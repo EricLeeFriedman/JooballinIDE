@@ -219,7 +219,7 @@ static void check_theme(b32 light_mode) {
                                            (WPARAM)dc, (LPARAM)panes[i]);
         LOGBRUSH info;
         ZeroMemory(&info, sizeof(info));
-        CHECK(GetObjectW(brush, sizeof(info), &info) == sizeof(info));
+        CHECK(GetObjectW(brush, (int)sizeof(info), &info) == (int)sizeof(info));
         CHECK(info.lbColor == GetBkColor(dc));
         CHECK(GetTextColor(dc) == text);
         if (panes[i] == g_app.details) CHECK(info.lbColor == background);
