@@ -582,12 +582,18 @@ static void update_details(u32 node_index) {
     update_title();
 }
 
+static b32 editor_save_error(void) {
+    MessageBoxW(g_app.window, L"Unable to save the current file.", L"Jooballin IDE",
+                MB_OK | MB_ICONERROR);
+    return 0;
+}
+
 static b32 editor_save(void) {
-    if (!g_app.loaded || g_app.editor_node >= g_app.tree.count) return 0;
+    if (!g_app.loaded || g_app.editor_node >= g_app.tree.count) return editor_save_error();
     String path = tree_node_path(&g_app.tree, &g_app.sol, g_app.editor_node);
     int path_len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.data, (int)path.len,
                                        g_app.wide_buffer, PATH_CAPACITY - 1);
-    if (path_len <= 0) return 0;
+    if (path_len <= 0) return editor_save_error();
     g_app.wide_buffer[path_len] = 0;
 
     Arena* ui = &g_app.memory.ui;
@@ -596,29 +602,27 @@ static b32 editor_save(void) {
     wchar_t* wide = ARENA_PUSH_ARRAY(ui, wchar_t, (u32)length + 1);
     if (!wide) {
         arena_restore(mark);
-        return 0;
+        return editor_save_error();
     }
     GetWindowTextW(g_app.details, wide, length + 1);
     int bytes = length ? WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, length,
                                               0, 0, 0, 0) : 0;
     if (length && bytes <= 0) {
         arena_restore(mark);
-        return 0;
+        return editor_save_error();
     }
     char* utf8 = (char*)arena_push(ui, (u64)bytes + 1, 1);
     if (!utf8 || (bytes && WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, length,
                                                utf8, bytes, 0, 0) != bytes)) {
         arena_restore(mark);
-        return 0;
+        return editor_save_error();
     }
 
     HANDLE file = CreateFileW(g_app.wide_buffer, GENERIC_WRITE, FILE_SHARE_READ,
                               0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
     if (file == INVALID_HANDLE_VALUE) {
         arena_restore(mark);
-        MessageBoxW(g_app.window, L"Unable to save the current file.", L"Jooballin IDE",
-                    MB_OK | MB_ICONERROR);
-        return 0;
+        return editor_save_error();
     }
     u32 written_total = 0;
     b32 success = 1;
@@ -634,9 +638,7 @@ static b32 editor_save(void) {
     if (!CloseHandle(file)) success = 0;
     arena_restore(mark);
     if (!success) {
-        MessageBoxW(g_app.window, L"Unable to save the current file.", L"Jooballin IDE",
-                    MB_OK | MB_ICONERROR);
-        return 0;
+        return editor_save_error();
     }
     g_app.editor_dirty = 0;
     update_title();
@@ -1536,6 +1538,7 @@ static void create_children(HWND window) {
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE |
             ES_AUTOVSCROLL | ES_AUTOHSCROLL,
         0, 0, 0, 0, window, (HMENU)(INT_PTR)ID_DETAILS, g_app.instance, 0);
+    SendMessageW(g_app.details, EM_SETREADONLY, TRUE, 0);
     SendMessageW(g_app.details, EM_SETLIMITTEXT, (WPARAM)TEXT_PREVIEW_MAX_BYTES, 0);
     g_app.status = CreateWindowExW(0, STATUSCLASSNAMEW, L"", WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP,
                                    0, 0, 0, 0, window, (HMENU)(INT_PTR)ID_STATUS, g_app.instance, 0);
@@ -1739,7 +1742,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LP
                 }
                 case CMD_ABOUT:
                     MessageBoxW(window,
-                                L"Jooballin IDE\n\nA fast, read-only solution explorer for .sln and .slnx files.",
+                                L"Jooballin IDE\n\nA fast solution explorer and text editor for .sln and .slnx files.",
                                 L"About Jooballin IDE", MB_OK | MB_ICONINFORMATION);
                     return 0;
             }
@@ -1786,6 +1789,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR command_line, int 
                                                         ICON_CACHE_SIZE * sizeof(IconCacheEntry), 8);
     if (!g_app.path_utf8 || !g_app.worker_path || !g_app.wide_buffer || !g_app.icon_cache) return 1;
     g_app.pending_head = g_app.pending_tail = INVALID_INDEX;
+    g_app.editor_node = INVALID_INDEX;
     g_app.reveal_node = INVALID_INDEX;
     // Without an index the finder still opens; it just never finds anything.
     app_init_search();

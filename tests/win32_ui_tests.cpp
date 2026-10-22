@@ -954,7 +954,10 @@ static void test_preview_line_endings(void) {
     for (u32 i = 0; i < ARRAY_COUNT(contents); ++i) {
         require(ui_write(&fx, "src\\deep\\Widget.h", contents[i]));
         ArenaMark mark = arena_mark(&g_app.memory.ui);
-        set_window_text_utf8(g_app.details, read_text_preview(&g_app.memory.ui, str_cstr(path)));
+        b32 editable = 0;
+        String preview = read_text_preview(&g_app.memory.ui, str_cstr(path), &editable);
+        CHECK(editable);
+        set_window_text_utf8(g_app.details, preview);
         arena_restore(mark);
         wchar_t text[128];
         GetWindowTextW(g_app.details, text, ARRAY_COUNT(text));
@@ -965,6 +968,44 @@ static void test_preview_line_endings(void) {
         CHECK(SendMessageW(g_app.details, EM_LINELENGTH, (WPARAM)begin, 0) == 10);
         CHECK(SendMessageW(g_app.details, EM_LINEFROMCHAR, (WPARAM)begin, 0) == 2);
     }
+    ui_fixture_destroy(&fx);
+}
+
+static void test_text_editor_save(void) {
+    UiFixture fx;
+    require(ui_fixture_create(&fx));
+    load_solution(str_cstr(fx.sln));
+    settle();
+
+    u32 source = INVALID_INDEX;
+    for (u32 i = 0; i < g_app.tree.count; ++i) {
+        if (g_app.tree.nodes[i].label == STR("Widget.h")) source = i;
+    }
+    require(source != INVALID_INDEX);
+    update_details(source);
+    CHECK(SendMessageW(g_app.details, EM_GETREADONLY, 0, 0) == FALSE);
+    SetWindowTextW(g_app.details, L"// saved caf\u00E9\r\n");
+    CHECK(g_app.editor_dirty);
+    SendMessageW(g_app.window, WM_COMMAND, CMD_SAVE, 0);
+    CHECK(!g_app.editor_dirty);
+
+    char path[MAX_PATH + 64];
+    snprintf(path, sizeof(path), "%s\\src\\deep\\Widget.h", fx.dir);
+    FILE* file = fopen(path, "rb");
+    require(file != 0);
+    char saved[64];
+    size_t length = fread(saved, 1, sizeof(saved) - 1, file);
+    CHECK(fclose(file) == 0);
+    saved[length] = 0;
+    CHECK(strcmp(saved, "// saved caf\xC3\xA9\r\n") == 0);
+
+    update_details(source);
+    wchar_t text[64];
+    GetWindowTextW(g_app.details, text, ARRAY_COUNT(text));
+    CHECK(lstrcmpW(text, L"// saved caf\u00E9\r\n") == 0);
+    update_details(0);
+    CHECK(SendMessageW(g_app.details, EM_GETREADONLY, 0, 0) == TRUE);
+    clear_solution();
     ui_fixture_destroy(&fx);
 }
 
@@ -1083,6 +1124,7 @@ int main(void) {
     g_app.icon_cache = ARENA_PUSH_ARRAY(&g_app.memory.permanent, IconCacheEntry, ICON_CACHE_SIZE);
     require(g_app.path_utf8 && g_app.worker_path && g_app.wide_buffer && g_app.icon_cache);
     g_app.pending_head = g_app.pending_tail = INVALID_INDEX;
+    g_app.editor_node = INVALID_INDEX;
     g_app.reveal_node = INVALID_INDEX;
     require(app_init_search());
     HRESULT com = CoInitializeEx(0, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
@@ -1104,6 +1146,7 @@ int main(void) {
     require(window != 0 && g_app.treeview && g_app.details && g_app.status);
     CHECK(!IsWindowVisible(window));
     test_preview_line_endings();
+    test_text_editor_save();
     // Startup icon-list setup is allowed; subsequent model/display work is not.
     InterlockedExchange(&g_ui_shell_calls, 0);
     test_theme_switch();
