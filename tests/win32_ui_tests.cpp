@@ -998,6 +998,7 @@ static void test_text_editor_save(void) {
     CHECK(g_app.editor_tab_count == 2);
     CHECK(TabCtrl_GetItemCount(g_app.editor_tabs) == 2);
     CHECK(g_app.editor_node == second);
+    CHECK(!g_app.updating_details);
     SetWindowTextW(g_app.details, L"// second file\r\n");
     CHECK(g_app.editor_dirty);
     update_details(source);
