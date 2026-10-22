@@ -9,6 +9,15 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
+# Enable link-time optimization for shipping builds when the toolchain supports it.
+include(CheckIPOSupported)
+check_ipo_supported(RESULT JOOBALLIN_IPO_SUPPORTED OUTPUT JOOBALLIN_IPO_ERROR LANGUAGES CXX)
+if(JOOBALLIN_IPO_SUPPORTED)
+    set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+else()
+    message(STATUS "Release IPO is unavailable: ${JOOBALLIN_IPO_ERROR}")
+endif()
+
 # C-style C++: no exceptions, no RTTI, warnings as errors.
 if(MSVC)
     string(REPLACE "/EHsc" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
