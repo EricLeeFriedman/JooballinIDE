@@ -1,7 +1,7 @@
 // win32_main.cpp - the Windows shell of the IDE.
 //
-// A main window with a menu, a Solution Explorer tree on the left, a read-only
-// details pane on the right and a status bar. The tree view never owns any
+// A main window with a menu, a Solution Explorer tree on the left, a text editor
+// and details pane on the right, and a status bar. The tree view never owns any
 // data: every item stores the index of its TreeNode in lParam, text and icons
 // are supplied on demand (LPSTR_TEXTCALLBACK / I_IMAGECALLBACK) and children
 // are inserted lazily in short batches when a node is expanded.
@@ -20,11 +20,13 @@
 #include <uxtheme.h>
 #include <dwmapi.h>
 #include <stdio.h>
+#include <wchar.h>
 
 #include "jobs.h"
 #include "memory.h"
 #include "platform.h"
 #include "search.h"
+#include "syntax.h"
 #include "solution.h"
 #include "tree.h"
 
@@ -35,6 +37,7 @@ enum {
     ID_FINDER_EDIT,
     ID_FINDER_LIST,
     ID_FINDER_STATUS,
+    ID_EDITOR_TABS,
     CMD_OPEN = 200,
     CMD_RELOAD,
     CMD_CLOSE,
@@ -47,12 +50,16 @@ enum {
     CMD_GOTO_SYMBOL,
     CMD_FIND_CURRENT,
     CMD_FIND_ALL,
+    CMD_SAVE,
+    CMD_CLOSE_TAB,
 };
 
 #define PATH_CAPACITY 32768
 #define ICON_CACHE_SIZE 256 // power of two
 #define SPLITTER_WIDTH 5
 #define TEXT_PREVIEW_MAX_BYTES KB(512)
+#define EDITOR_TAB_CAPACITY 16
+#define EDITOR_SYMBOL_CAPACITY 65536
 #define WORK_TIMER 1
 #define WORK_INTERVAL_MS 10
 #define FINDER_WIDTH 1100
@@ -71,6 +78,13 @@ struct IconCacheEntry {
     u64 hash;
     s32 image;
     b32 used;
+};
+
+struct EditorTab {
+    u32 node;
+    u32 buffer_slot;
+    wchar_t* snapshot;
+    b32 dirty;
 };
 
 struct App {
@@ -102,7 +116,23 @@ struct App {
     HWND      window;
     HWND      header;
     HWND      treeview;
+    HWND      editor_tabs;
     HWND      details;
+    EditorTab editor_tab_list[EDITOR_TAB_CAPACITY];
+    wchar_t*  editor_buffers[EDITOR_TAB_CAPACITY];
+    b32       editor_buffer_used[EDITOR_TAB_CAPACITY];
+    u32       editor_tab_count;
+    u32       active_editor_tab;
+    u32       editor_node;
+    b32       editor_dirty;
+    b32       updating_details;
+    wchar_t*  syntax_text;
+    u8*       syntax_kinds;
+    u32*      syntax_symbols;
+    u32       syntax_length;
+    u32       syntax_symbol_cursor;
+    u32       syntax_index_version;
+    b32       syntax_dirty;
     HWND      status;
     HFONT     font;
     HACCEL    accelerators;
@@ -404,7 +434,10 @@ static void update_title(void) {
     if (g_app.loaded) {
         Arena* ui = &g_app.memory.ui;
         ArenaMark mark = arena_mark(ui);
-        String title = str_concat(ui, path_file_name(g_app.sol.path), STR(" - Jooballin IDE"));
+        b32 dirty = g_app.editor_dirty;
+        for (u32 i = 0; i < g_app.editor_tab_count; ++i) dirty |= g_app.editor_tab_list[i].dirty;
+        String title = str_concat(ui, path_file_name(g_app.sol.path),
+                                  dirty ? STR(" * - Jooballin IDE") : STR(" - Jooballin IDE"));
         set_window_text_utf8(g_app.window, title);
         arena_restore(mark);
     } else {
@@ -441,7 +474,8 @@ static b32 is_text_file(String path) {
     return 0;
 }
 
-static String read_text_preview(Arena* arena, String path) {
+static String read_text_preview(Arena* arena, String path, b32* editable) {
+    *editable = 0;
     int path_len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.data, (int)path.len,
                                        g_app.wide_buffer, PATH_CAPACITY - 1);
     if (path_len <= 0) return STR("Unable to read this file.");
@@ -501,25 +535,520 @@ static String read_text_preview(Arena* arena, String path) {
             normalized[count++] = data[i];
         }
         normalized[count] = 0;
+        *editable = 1;
         return str_make(normalized, count);
     }
+    *editable = 1;
     return str_make(data + start, size - start);
+}
+
+static s32 editor_find_tab(u32 node) {
+    for (u32 i = 0; i < g_app.editor_tab_count; ++i) {
+        if (g_app.editor_tab_list[i].node == node) return (s32)i;
+    }
+    return -1;
+}
+
+static void editor_update_tab_label(u32 index) {
+    if (index >= g_app.editor_tab_count) return;
+    EditorTab* tab = &g_app.editor_tab_list[index];
+    wchar_t text[256];
+    utf8_to_wide(g_app.tree.nodes[tab->node].label, text, ARRAY_COUNT(text) - 2);
+    if (tab->dirty) {
+        int length = (int)wcslen(text);
+        text[length++] = L' ';
+        text[length++] = L'*';
+        text[length] = 0;
+    }
+    TCITEMW item;
+    ZeroMemory(&item, sizeof(item));
+    item.mask = TCIF_TEXT;
+    item.pszText = text;
+    TabCtrl_SetItem(g_app.editor_tabs, (int)index, &item);
+}
+
+static void editor_update_tab_labels(void) {
+    for (u32 i = 0; i < g_app.editor_tab_count; ++i) editor_update_tab_label(i);
+}
+
+static b32 editor_init_buffers(void) {
+    u64 buffer_chars = (u64)TEXT_PREVIEW_MAX_BYTES + 1;
+    wchar_t* buffers = (wchar_t*)arena_push(&g_app.memory.ui,
+                                            buffer_chars * EDITOR_TAB_CAPACITY * sizeof(wchar_t),
+                                            sizeof(wchar_t));
+    if (!buffers) return 0;
+    for (u32 i = 0; i < EDITOR_TAB_CAPACITY; ++i) {
+        g_app.editor_buffers[i] = buffers + i * buffer_chars;
+    }
+    g_app.syntax_text = (wchar_t*)arena_push(&g_app.memory.ui, buffer_chars * sizeof(wchar_t), sizeof(wchar_t));
+    g_app.syntax_kinds = (u8*)arena_push(&g_app.memory.ui, buffer_chars, 1);
+    g_app.syntax_symbols = (u32*)arena_push(&g_app.memory.ui, EDITOR_SYMBOL_CAPACITY * sizeof(u32), sizeof(u32));
+    if (!g_app.syntax_text || !g_app.syntax_kinds || !g_app.syntax_symbols) return 0;
+    memset(g_app.syntax_symbols, 0xFF, EDITOR_SYMBOL_CAPACITY * sizeof(u32));
+    g_app.syntax_dirty = 1;
+    return 1;
+}
+
+static void editor_reset_symbols(void) {
+    memset(g_app.syntax_symbols, 0xFF, EDITOR_SYMBOL_CAPACITY * sizeof(u32));
+    g_app.syntax_symbol_cursor = 0;
+    g_app.syntax_index_version = atomic_load_u32(&g_app.search.version);
+    g_app.syntax_dirty = 1;
+}
+
+static u32 editor_name_hash(const char* text, u32 length) {
+    u32 hash = 2166136261u;
+    for (u32 i = 0; i < length; ++i) hash = (hash ^ (u8)text[i]) * 16777619u;
+    return hash;
+}
+
+static u8 editor_symbol_kind(u32 kind) {
+    switch (kind) {
+        case SYMBOL_CLASS: case SYMBOL_STRUCT: case SYMBOL_UNION:
+        case SYMBOL_INTERFACE: case SYMBOL_ENUM: case SYMBOL_TYPEDEF: return SYNTAX_TYPE;
+        case SYMBOL_FUNCTION: return SYNTAX_FUNCTION;
+        case SYMBOL_MACRO: return SYNTAX_PREPROCESSOR;
+        default: return SYNTAX_TEXT;
+    }
+}
+
+// Consume a bounded prefix of the release-published index, never the worker's
+// unpublished tail. The table stores indices, not copies of the symbol names.
+static void editor_index_slice(void) {
+    SearchIndex* index = &g_app.search;
+    if (!index->initialized || !g_app.syntax_symbols) return;
+    if (g_app.syntax_index_version != atomic_load_u32(&index->version)) editor_reset_symbols();
+    u32 count = atomic_load_u32(&index->symbol_count);
+    u32 end = g_app.syntax_symbol_cursor + 2048;
+    if (end > count) end = count;
+    b32 changed = end != g_app.syntax_symbol_cursor;
+    while (g_app.syntax_symbol_cursor < end) {
+        u32 symbol = g_app.syntax_symbol_cursor++;
+        if (!search_symbol_alive(index, symbol) || editor_symbol_kind(index->symbol_kind[symbol]) == SYNTAX_TEXT) continue;
+        String name = search_symbol_name(index, symbol);
+        u32 slot = editor_name_hash(name.data, name.len) & (EDITOR_SYMBOL_CAPACITY - 1);
+        // Bound collisions too: a full table degrades to lexical highlighting.
+        for (u32 probe = 0; probe < 16; ++probe) {
+            u32 previous = g_app.syntax_symbols[slot];
+            if (previous == INVALID_INDEX || !search_symbol_alive(index, previous)) {
+                g_app.syntax_symbols[slot] = symbol;
+                break;
+            }
+            if (name == search_symbol_name(index, previous)) break;
+            slot = (slot + 1) & (EDITOR_SYMBOL_CAPACITY - 1);
+        }
+    }
+    if (changed) {
+        g_app.syntax_dirty = 1;
+        InvalidateRect(g_app.details, 0, FALSE);
+    }
+}
+
+static void editor_classify(void) {
+    if (!g_app.syntax_dirty) return;
+    g_app.syntax_dirty = 0;
+    g_app.syntax_length = (u32)GetWindowTextW(g_app.details, g_app.syntax_text, TEXT_PREVIEW_MAX_BYTES + 1);
+    String path = tree_node_path(&g_app.tree, &g_app.sol, g_app.editor_node);
+    syntax_classify(g_app.syntax_text, g_app.syntax_length, syntax_language_from_path(path), g_app.syntax_kinds);
+    if (source_language_from_path(path) == SOURCE_NONE || !g_app.search.initialized) return;
+    for (u32 at = 0; at < g_app.syntax_length;) {
+        if (g_app.syntax_kinds[at] != SYNTAX_TEXT || !syntax_identifier_start(g_app.syntax_text[at])) { ++at; continue; }
+        u32 start = at++;
+        while (at < g_app.syntax_length && g_app.syntax_kinds[at] == SYNTAX_TEXT &&
+               syntax_identifier_continue(g_app.syntax_text[at])) ++at;
+        // UTF-8 index names and UTF-16 editor positions are deliberately kept
+        // separate; conversion uses a bounded stack buffer, not an arena push.
+        char name[SEARCH_MAX_NAME + 1];
+        int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, g_app.syntax_text + start,
+                                       (int)(at - start), name, sizeof(name), 0, 0);
+        if (bytes <= 0) continue;
+        u32 slot = editor_name_hash(name, (u32)bytes) & (EDITOR_SYMBOL_CAPACITY - 1);
+        for (u32 probe = 0; probe < 16; ++probe) {
+            u32 symbol = g_app.syntax_symbols[slot];
+            if (symbol == INVALID_INDEX) break;
+            if (search_symbol_alive(&g_app.search, symbol) &&
+                search_symbol_name(&g_app.search, symbol) == str_make(name, (u32)bytes)) {
+                memset(g_app.syntax_kinds + start, editor_symbol_kind(g_app.search.symbol_kind[symbol]), at - start);
+                break;
+            }
+            slot = (slot + 1) & (EDITOR_SYMBOL_CAPACITY - 1);
+        }
+    }
+}
+
+static COLORREF editor_syntax_color(u8 kind) {
+    static const COLORREF dark[SYNTAX_KIND_COUNT] = {
+        RGB(220,220,220), RGB(86,156,214), RGB(206,145,120), RGB(106,153,85),
+        RGB(181,206,168), RGB(197,134,192), RGB(78,201,176), RGB(220,220,170),
+    };
+    static const COLORREF light[SYNTAX_KIND_COUNT] = {
+        RGB(30,30,30), RGB(0,70,180), RGB(163,21,21), RGB(0,110,40),
+        RGB(9,110,94), RGB(128,0,128), RGB(0,100,120), RGB(121,80,0),
+    };
+    return kind == SYNTAX_TEXT || kind >= SYNTAX_KIND_COUNT ? g_app.text_color :
+           (g_app.light_mode ? light[kind] : dark[kind]);
+}
+
+// Keep the native EDIT's storage, input, undo, navigation and caret. Painting
+// reads cached flat color bytes and only visits visible lines; no rich-text
+// formatting objects or allocations are needed.
+static void editor_paint(HWND window) {
+    editor_classify();
+    PAINTSTRUCT paint;
+    HDC dc = BeginPaint(window, &paint);
+    HideCaret(window);
+    FillRect(dc, &paint.rcPaint, g_app.background_brush);
+    HFONT font = (HFONT)SendMessageW(window, WM_GETFONT, 0, 0);
+    HGDIOBJ previous = SelectObject(dc, font ? font : GetStockObject(SYSTEM_FONT));
+    SetBkMode(dc, OPAQUE);
+    RECT format;
+    SendMessageW(window, EM_GETRECT, 0, (LPARAM)&format);
+    IntersectClipRect(dc, format.left, format.top, format.right, format.bottom);
+    TEXTMETRICW metrics;
+    GetTextMetricsW(dc, &metrics);
+    DWORD selection_start = 0, selection_end = 0;
+    SendMessageW(window, EM_GETSEL, (WPARAM)&selection_start, (LPARAM)&selection_end);
+    b32 focused = GetFocus() == window;
+    int scroll_x = GetScrollPos(window, SB_HORZ);
+    u32 line = (u32)SendMessageW(window, EM_GETFIRSTVISIBLELINE, 0, 0);
+    u32 lines = (u32)SendMessageW(window, EM_GETLINECOUNT, 0, 0);
+    for (; line < lines; ++line) {
+        LRESULT first = SendMessageW(window, EM_LINEINDEX, line, 0);
+        if (first < 0 || (u32)first >= g_app.syntax_length) break;
+        u32 at = (u32)first;
+        DWORD position = (DWORD)SendMessageW(window, EM_POSFROMCHAR, at, 0);
+        int y = (s16)HIWORD(position);
+        if (y >= format.bottom) break;
+        if (y + metrics.tmHeight <= paint.rcPaint.top) continue;
+        u32 end = at + (u32)SendMessageW(window, EM_LINELENGTH, at, 0);
+        if (end > g_app.syntax_length) end = g_app.syntax_length;
+        // EDIT returns packed 16-bit coordinates, even for very long lines.
+        // Anchor at the full-width pixel scroll offset and unwrap only short
+        // run advances; otherwise far-offscreen text wraps over visible text.
+        int origin = format.left - scroll_x;
+        int x = origin + (s16)((u16)LOWORD(position) - (u16)origin);
+        while (at < end) {
+            if (x >= format.right) break;
+            b32 selected = focused && at >= selection_start && at < selection_end;
+            u8 kind = g_app.syntax_kinds[at];
+            u32 next = at + 1;
+            if (g_app.syntax_text[at] != L'\t') {
+                while (next < end && next - at < 128 && g_app.syntax_text[next] != L'\t' &&
+                       g_app.syntax_kinds[next] == kind &&
+                       (focused && next >= selection_start && next < selection_end) == selected) ++next;
+                // Do not split a UTF-16 surrogate pair at the drawing batch limit.
+                if (next < end && g_app.syntax_text[next - 1] >= 0xD800 &&
+                    g_app.syntax_text[next - 1] <= 0xDBFF &&
+                    g_app.syntax_text[next] >= 0xDC00 && g_app.syntax_text[next] <= 0xDFFF &&
+                    g_app.syntax_kinds[next] == kind &&
+                    (focused && next >= selection_start && next < selection_end) == selected) ++next;
+            }
+            DWORD after = 0;
+            int next_x;
+            if (next < g_app.syntax_length) after = (DWORD)SendMessageW(window, EM_POSFROMCHAR, next, 0);
+            if (next < g_app.syntax_length && (s16)HIWORD(after) == y) {
+                next_x = x + (s16)((u16)LOWORD(after) - (u16)LOWORD(position));
+            } else if (g_app.syntax_text[at] == L'\t') {
+                int width = MAX(1, metrics.tmAveCharWidth * 8);
+                next_x = x + width - (x - origin) % width;
+            } else {
+                SIZE extent;
+                GetTextExtentPoint32W(dc, g_app.syntax_text + at, (int)(next - at), &extent);
+                next_x = x + extent.cx;
+            }
+            if (next_x > format.left) {
+                if (g_app.syntax_text[at] != L'\t') {
+                    SetTextColor(dc, selected ? GetSysColor(COLOR_HIGHLIGHTTEXT) : editor_syntax_color(kind));
+                    SetBkColor(dc, selected ? GetSysColor(COLOR_HIGHLIGHT) : g_app.background_color);
+                    ExtTextOutW(dc, x, y, ETO_OPAQUE, 0, g_app.syntax_text + at, next - at, 0);
+                } else if (selected) {
+                    RECT tab = { x, y, next_x, y + metrics.tmHeight };
+                    FillRect(dc, &tab, GetSysColorBrush(COLOR_HIGHLIGHT));
+                }
+            }
+            x = next_x;
+            position = after;
+            at = next;
+        }
+        if (at == end && focused && end >= selection_start && end < selection_end) {
+            RECT newline = { x, y, x + metrics.tmAveCharWidth,
+                             y + metrics.tmHeight };
+            FillRect(dc, &newline, GetSysColorBrush(COLOR_HIGHLIGHT));
+        }
+    }
+    SelectObject(dc, previous);
+    ShowCaret(window);
+    EndPaint(window, &paint);
+}
+
+static LRESULT CALLBACK editor_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam,
+                                    UINT_PTR subclass, DWORD_PTR data) {
+    (void)subclass;
+    (void)data;
+    if (message == WM_PAINT && g_app.editor_node != INVALID_INDEX && g_app.syntax_text) {
+        editor_paint(window);
+        return 0;
+    }
+    if (message == WM_SETTEXT || message == EM_REPLACESEL ||
+        message == WM_CUT || message == WM_PASTE || message == WM_CLEAR ||
+        message == WM_UNDO || message == EM_UNDO) g_app.syntax_dirty = 1;
+    LRESULT result = DefSubclassProc(window, message, wparam, lparam);
+    switch (message) {
+        case WM_SETTEXT: case EM_REPLACESEL: case WM_CHAR: case WM_KEYDOWN:
+        case WM_CUT: case WM_PASTE: case WM_CLEAR: case WM_UNDO: case EM_UNDO:
+        case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK:
+        case WM_VSCROLL: case WM_HSCROLL: case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL:
+        case EM_SETSEL: case EM_LINESCROLL: case EM_SCROLL: case EM_SCROLLCARET:
+        case WM_SETFOCUS: case WM_KILLFOCUS: case WM_SIZE: case WM_TIMER:
+            InvalidateRect(window, 0, FALSE);
+            break;
+        case WM_MOUSEMOVE:
+            if (wparam & MK_LBUTTON) InvalidateRect(window, 0, FALSE);
+            break;
+    }
+    return result;
+}
+
+static b32 editor_capture_active(void) {
+    if (!g_app.editor_dirty || g_app.active_editor_tab >= g_app.editor_tab_count ||
+        g_app.editor_node == INVALID_INDEX) return 1;
+    EditorTab* tab = &g_app.editor_tab_list[g_app.active_editor_tab];
+    if (!tab->snapshot) {
+        u32 slot = INVALID_INDEX;
+        for (u32 i = 0; i < EDITOR_TAB_CAPACITY; ++i) {
+            if (!g_app.editor_buffer_used[i]) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot == INVALID_INDEX) return 0;
+        tab->snapshot = g_app.editor_buffers[slot];
+        if (!tab->snapshot) return 0;
+        tab->buffer_slot = slot;
+        g_app.editor_buffer_used[slot] = 1;
+    }
+    GetWindowTextW(g_app.details, tab->snapshot, TEXT_PREVIEW_MAX_BYTES + 1);
+    tab->dirty = 1;
+    editor_update_tab_label(g_app.active_editor_tab);
+    update_title();
+    return 1;
+}
+
+static b32 editor_select_tab(u32 index) {
+    if (index >= g_app.editor_tab_count || !editor_capture_active()) return 0;
+    EditorTab* tab = &g_app.editor_tab_list[index];
+    g_app.active_editor_tab = index;
+    g_app.editor_node = tab->node;
+    g_app.editor_dirty = tab->dirty;
+    g_app.updating_details = 1;
+    SendMessageW(g_app.details, EM_SETREADONLY, FALSE, 0);
+    if (tab->dirty && tab->snapshot) {
+        SetWindowTextW(g_app.details, tab->snapshot);
+    } else {
+        Arena* ui = &g_app.memory.ui;
+        ArenaMark mark = arena_mark(ui);
+        String path = tree_node_path(&g_app.tree, &g_app.sol, tab->node);
+        b32 editable = 0;
+        String text = read_text_preview(ui, path, &editable);
+        set_window_text_utf8(g_app.details, text);
+        if (!editable) {
+            SendMessageW(g_app.details, EM_SETREADONLY, TRUE, 0);
+            g_app.editor_node = INVALID_INDEX;
+        }
+        arena_restore(mark);
+    }
+    g_app.updating_details = 0;
+    TabCtrl_SetCurSel(g_app.editor_tabs, (int)index);
+    update_title();
+    return 1;
+}
+
+static b32 editor_open_tab(u32 node) {
+    s32 found = editor_find_tab(node);
+    if (found >= 0) return editor_select_tab((u32)found);
+    if (g_app.editor_tab_count >= EDITOR_TAB_CAPACITY || !editor_capture_active()) return 0;
+    Arena* ui = &g_app.memory.ui;
+    ArenaMark mark = arena_mark(ui);
+    String path = tree_node_path(&g_app.tree, &g_app.sol, node);
+    b32 editable = 0;
+    read_text_preview(ui, path, &editable);
+    arena_restore(mark);
+    if (!editable) return 0;
+
+    u32 index = g_app.editor_tab_count++;
+    EditorTab* tab = &g_app.editor_tab_list[index];
+    tab->node = node;
+    tab->buffer_slot = INVALID_INDEX;
+    tab->snapshot = 0;
+    tab->dirty = 0;
+    wchar_t text[256];
+    utf8_to_wide(g_app.tree.nodes[node].label, text, ARRAY_COUNT(text));
+    TCITEMW item;
+    ZeroMemory(&item, sizeof(item));
+    item.mask = TCIF_TEXT;
+    item.pszText = text;
+    TabCtrl_InsertItem(g_app.editor_tabs, (int)index, &item);
+    return editor_select_tab(index);
+}
+
+static b32 editor_save_error(void) {
+    MessageBoxW(g_app.window, L"Unable to save the current file.", L"Jooballin IDE",
+                MB_OK | MB_ICONERROR);
+    return 0;
+}
+
+static b32 editor_save_tab(u32 index) {
+    if (index >= g_app.editor_tab_count || !g_app.loaded) return editor_save_error();
+    if (index == g_app.active_editor_tab && !editor_capture_active()) return editor_save_error();
+    EditorTab* tab = &g_app.editor_tab_list[index];
+    if (!tab->dirty || !tab->snapshot) return 1;
+    String path = tree_node_path(&g_app.tree, &g_app.sol, tab->node);
+    int path_len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.data, (int)path.len,
+                                       g_app.wide_buffer, PATH_CAPACITY - 1);
+    if (path_len <= 0) return editor_save_error();
+    g_app.wide_buffer[path_len] = 0;
+
+    Arena* ui = &g_app.memory.ui;
+    ArenaMark mark = arena_mark(ui);
+    int length = (int)wcslen(tab->snapshot);
+    int bytes = length ? WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, tab->snapshot, length,
+                                              0, 0, 0, 0) : 0;
+    if (length && bytes <= 0) {
+        arena_restore(mark);
+        return editor_save_error();
+    }
+    char* utf8 = (char*)arena_push(ui, (u64)bytes + 1, 1);
+    if (!utf8 || (bytes && WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, tab->snapshot, length,
+                                               utf8, bytes, 0, 0) != bytes)) {
+        arena_restore(mark);
+        return editor_save_error();
+    }
+
+    HANDLE file = CreateFileW(g_app.wide_buffer, GENERIC_WRITE, FILE_SHARE_READ,
+                              0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+    if (file == INVALID_HANDLE_VALUE) {
+        arena_restore(mark);
+        return editor_save_error();
+    }
+    u32 written_total = 0;
+    b32 success = 1;
+    while (written_total < (u32)bytes) {
+        DWORD written = 0;
+        if (!WriteFile(file, utf8 + written_total, (DWORD)((u32)bytes - written_total), &written, 0) ||
+            written == 0) {
+            success = 0;
+            break;
+        }
+        written_total += written;
+    }
+    if (!CloseHandle(file)) success = 0;
+    arena_restore(mark);
+    if (!success) return editor_save_error();
+    tab->dirty = 0;
+    if (index == g_app.active_editor_tab) g_app.editor_dirty = 0;
+    editor_update_tab_label(index);
+    update_title();
+    return 1;
+}
+
+static b32 editor_save(void) {
+    return g_app.active_editor_tab < g_app.editor_tab_count
+               ? editor_save_tab(g_app.active_editor_tab)
+               : 0;
+}
+
+static b32 editor_confirm_changes(void) {
+    if (!editor_capture_active()) return 0;
+    b32 dirty = 0;
+    for (u32 i = 0; i < g_app.editor_tab_count; ++i) dirty |= g_app.editor_tab_list[i].dirty;
+    if (!dirty) return 1;
+    int choice = MessageBoxW(g_app.window, L"Save changes to open files before continuing?",
+                             L"Unsaved Changes", MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON3);
+    if (choice != IDYES && choice != IDNO) return 0;
+    for (u32 i = 0; i < g_app.editor_tab_count; ++i) {
+        EditorTab* tab = &g_app.editor_tab_list[i];
+        if (!tab->dirty) continue;
+        if (choice == IDYES) {
+            if (!editor_save_tab(i)) return 0;
+        } else {
+            if (tab->buffer_slot < EDITOR_TAB_CAPACITY) g_app.editor_buffer_used[tab->buffer_slot] = 0;
+            tab->dirty = 0;
+            tab->snapshot = 0;
+            tab->buffer_slot = INVALID_INDEX;
+            editor_update_tab_label(i);
+        }
+    }
+    if (g_app.active_editor_tab < g_app.editor_tab_count) {
+        g_app.editor_dirty = g_app.editor_tab_list[g_app.active_editor_tab].dirty;
+    }
+    update_title();
+    return 1;
+}
+
+static void editor_clear_tabs(void) {
+    TabCtrl_DeleteAllItems(g_app.editor_tabs);
+    for (u32 i = 0; i < g_app.editor_tab_count; ++i) {
+        u32 slot = g_app.editor_tab_list[i].buffer_slot;
+        if (slot < EDITOR_TAB_CAPACITY) g_app.editor_buffer_used[slot] = 0;
+        g_app.editor_tab_list[i].snapshot = 0;
+    }
+    g_app.editor_tab_count = 0;
+    g_app.active_editor_tab = INVALID_INDEX;
+    g_app.editor_node = INVALID_INDEX;
+    g_app.editor_dirty = 0;
+    SendMessageW(g_app.details, EM_SETREADONLY, TRUE, 0);
+}
+
+static void editor_close_active_tab(void) {
+    u32 index = g_app.active_editor_tab;
+    if (index >= g_app.editor_tab_count || !editor_capture_active()) return;
+    EditorTab* tab = &g_app.editor_tab_list[index];
+    if (tab->dirty) {
+        int choice = MessageBoxW(g_app.window, L"Save changes to this file before closing its tab?",
+                                 L"Unsaved Changes", MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON3);
+        if (choice == IDCANCEL) return;
+        if (choice == IDYES && !editor_save_tab(index)) return;
+    }
+    if (tab->buffer_slot < EDITOR_TAB_CAPACITY) g_app.editor_buffer_used[tab->buffer_slot] = 0;
+    TabCtrl_DeleteItem(g_app.editor_tabs, (int)index);
+    for (u32 i = index + 1; i < g_app.editor_tab_count; ++i) {
+        g_app.editor_tab_list[i - 1] = g_app.editor_tab_list[i];
+    }
+    --g_app.editor_tab_count;
+    if (g_app.active_editor_tab >= g_app.editor_tab_count && g_app.editor_tab_count) {
+        g_app.active_editor_tab = g_app.editor_tab_count - 1;
+    }
+    if (!g_app.editor_tab_count) {
+        g_app.active_editor_tab = INVALID_INDEX;
+        g_app.editor_node = INVALID_INDEX;
+        g_app.editor_dirty = 0;
+        SendMessageW(g_app.details, EM_SETREADONLY, TRUE, 0);
+        SetWindowTextW(g_app.details, L"");
+    } else {
+        editor_update_tab_labels();
+        editor_select_tab(g_app.active_editor_tab);
+    }
+    update_title();
 }
 
 static void update_details(u32 node_index) {
     Arena* ui = &g_app.memory.ui;
+    if (!editor_capture_active()) return;
     ArenaMark mark = arena_mark(ui);
     if (g_app.loaded && node_index < g_app.tree.count) {
         TreeNode* node = &g_app.tree.nodes[node_index];
-        if ((node->kind == NODE_FILE || node->kind == NODE_SOLUTION_FILE)) {
-            String path = tree_node_path(&g_app.tree, &g_app.sol, node_index);
-            if (is_text_file(path)) {
-                set_window_text_utf8(g_app.details, read_text_preview(ui, path));
+        if ((node->kind == NODE_FILE || node->kind == NODE_SOLUTION_FILE) &&
+            is_text_file(tree_node_path(&g_app.tree, &g_app.sol, node_index))) {
+            if (editor_open_tab(node_index)) {
                 arena_restore(mark);
                 return;
             }
         }
     }
+    g_app.editor_node = INVALID_INDEX;
+    g_app.editor_dirty = 0;
+    g_app.updating_details = 1;
+    SendMessageW(g_app.details, EM_SETREADONLY, TRUE, 0);
     char* start = (char*)arena_push(ui, 0, 1);
     if (g_app.loaded && node_index < g_app.tree.count) {
         TreeNode* node = &g_app.tree.nodes[node_index];
@@ -563,7 +1092,9 @@ static void update_details(u32 node_index) {
     }
     char* end = (char*)arena_push(ui, 0, 1);
     set_window_text_utf8(g_app.details, str_make(start, (u32)(end - start)));
+    g_app.updating_details = 0;
     arena_restore(mark);
+    update_title();
 }
 
 // ---------------------------------------------------------------------------
@@ -572,6 +1103,8 @@ static void update_details(u32 node_index) {
 static void finder_reset_results(void);
 
 static void close_solution(void) {
+    if (!editor_confirm_changes()) return;
+    editor_clear_tabs();
     g_app.loaded = 0;
     g_app.current_file = INVALID_INDEX;
     g_app.reveal_node = INVALID_INDEX;
@@ -642,6 +1175,7 @@ static DWORD WINAPI load_worker(void*) {
 }
 
 static void start_load(void) {
+    editor_reset_symbols();
     memcpy(g_app.worker_path, g_app.path_utf8, strlen(g_app.path_utf8) + 1);
     g_app.pending_load = 0;
     g_app.discard_load = 0;
@@ -658,6 +1192,8 @@ static void start_load(void) {
 
 static void load_solution(String path) {
     if (!path.len || path.len >= PATH_CAPACITY) return;
+    if (!editor_confirm_changes()) return;
+    editor_clear_tabs();
     g_app.request_start = platform_ticks();
     memmove(g_app.path_utf8, path.data, path.len);
     g_app.path_utf8[path.len] = 0;
@@ -721,6 +1257,9 @@ static void apply_finder_theme(void);
 
 static void work_slice(void) {
     finder_poll();
+    // The solution loader can replace index arrays; wait for its join before
+    // borrowing any published symbol names on the UI thread.
+    if (g_app.loaded && !g_app.loader) editor_index_slice();
     if (g_app.retiring) {
         u64 start = platform_ticks();
         u32 operations = 0;
@@ -831,7 +1370,11 @@ static void layout(void) {
     s32 right = left + SPLITTER_WIDTH;
     s32 right_width = width - right;
     if (right_width < 0) right_width = 0;
-    MoveWindow(g_app.details, right, 0, right_width, height, TRUE);
+    HDC tabs_dc = GetDC(g_app.editor_tabs);
+    s32 tabs_height = MAX(24, MulDiv(28, GetDeviceCaps(tabs_dc, LOGPIXELSY), 96));
+    ReleaseDC(g_app.editor_tabs, tabs_dc);
+    MoveWindow(g_app.editor_tabs, right, 0, right_width, tabs_height, TRUE);
+    MoveWindow(g_app.details, right, tabs_height - 2, right_width, MAX(0, height - tabs_height + 2), TRUE);
 }
 
 static void set_font(HWND window) {
@@ -858,6 +1401,7 @@ static b32 apply_theme(b32 light_mode) {
     g_app.surface_brush = surface_brush;
 
     SetWindowTheme(g_app.treeview, light_mode ? L"Explorer" : L"DarkMode_Explorer", 0);
+    SetWindowTheme(g_app.editor_tabs, light_mode ? L"Explorer" : L"DarkMode_Explorer", 0);
     TreeView_SetBkColor(g_app.treeview, background);
     TreeView_SetTextColor(g_app.treeview, g_app.text_color);
     TreeView_SetLineColor(g_app.treeview, light_mode ? GetSysColor(COLOR_GRAYTEXT) : RGB(128, 128, 128));
@@ -1491,7 +2035,7 @@ static void apply_finder_theme(void) {
 }
 
 static HACCEL create_accelerators(void) {
-    ACCEL accels[7];
+    ACCEL accels[9];
     accels[0].fVirt = FVIRTKEY | FCONTROL; accels[0].key = 'O';    accels[0].cmd = CMD_OPEN;
     accels[1].fVirt = FVIRTKEY;            accels[1].key = VK_F5;  accels[1].cmd = CMD_RELOAD;
     accels[2].fVirt = FVIRTKEY | FCONTROL; accels[2].key = 'R';    accels[2].cmd = CMD_RELOAD;
@@ -1499,6 +2043,8 @@ static HACCEL create_accelerators(void) {
     accels[4].fVirt = FVIRTKEY | FALT | FSHIFT; accels[4].key = 'S'; accels[4].cmd = CMD_GOTO_SYMBOL;
     accels[5].fVirt = FVIRTKEY | FCONTROL; accels[5].key = 'F'; accels[5].cmd = CMD_FIND_CURRENT;
     accels[6].fVirt = FVIRTKEY | FCONTROL | FSHIFT; accels[6].key = 'F'; accels[6].cmd = CMD_FIND_ALL;
+    accels[7].fVirt = FVIRTKEY | FCONTROL; accels[7].key = 'S'; accels[7].cmd = CMD_SAVE;
+    accels[8].fVirt = FVIRTKEY | FCONTROL; accels[8].key = 'W'; accels[8].cmd = CMD_CLOSE_TAB;
     return CreateAcceleratorTableW(accels, ARRAY_COUNT(accels));
 }
 
@@ -1518,12 +2064,18 @@ static void create_children(HWND window) {
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | TVS_HASBUTTONS | TVS_HASLINES | TVS_LINESATROOT |
             TVS_SHOWSELALWAYS | TVS_DISABLEDRAGDROP,
         0, 0, 0, 0, window, (HMENU)(INT_PTR)ID_TREE, g_app.instance, 0);
+    g_app.editor_tabs = CreateWindowExW(
+        0, WC_TABCONTROLW, L"",
+        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_TABSTOP,
+        0, 0, 0, 0, window, (HMENU)(INT_PTR)ID_EDITOR_TABS, g_app.instance, 0);
     g_app.details = CreateWindowExW(
         WS_EX_CLIENTEDGE, L"EDIT", L"",
-        WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE | ES_READONLY |
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE |
             ES_AUTOVSCROLL | ES_AUTOHSCROLL,
         0, 0, 0, 0, window, (HMENU)(INT_PTR)ID_DETAILS, g_app.instance, 0);
+    SendMessageW(g_app.details, EM_SETREADONLY, TRUE, 0);
     SendMessageW(g_app.details, EM_SETLIMITTEXT, (WPARAM)TEXT_PREVIEW_MAX_BYTES, 0);
+    SetWindowSubclass(g_app.details, editor_proc, 1, 0);
     g_app.status = CreateWindowExW(0, STATUSCLASSNAMEW, L"", WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP,
                                    0, 0, 0, 0, window, (HMENU)(INT_PTR)ID_STATUS, g_app.instance, 0);
 
@@ -1531,6 +2083,7 @@ static void create_children(HWND window) {
     TreeView_SetExtendedStyle(g_app.treeview, TVS_EX_DOUBLEBUFFER, TVS_EX_DOUBLEBUFFER);
     set_font(g_app.header);
     set_font(g_app.treeview);
+    set_font(g_app.editor_tabs);
     set_font(g_app.details);
     set_font(g_app.status);
     SetWindowSubclass(g_app.status, status_proc, 1, 0);
@@ -1541,6 +2094,8 @@ static void create_children(HWND window) {
     AppendMenuW(file_menu, MF_STRING, CMD_OPEN, L"&Open Solution...\tCtrl+O");
     AppendMenuW(file_menu, MF_STRING, CMD_RELOAD, L"&Reload Solution\tF5");
     AppendMenuW(file_menu, MF_STRING, CMD_CLOSE, L"&Close Solution");
+    AppendMenuW(file_menu, MF_STRING, CMD_SAVE, L"&Save File\tCtrl+S");
+    AppendMenuW(file_menu, MF_STRING, CMD_CLOSE_TAB, L"&Close Tab\tCtrl+W");
     AppendMenuW(file_menu, MF_SEPARATOR, 0, 0);
     AppendMenuW(file_menu, MF_STRING, CMD_GOTO_FILE, L"Open &Any File...\tAlt+Shift+O");
     AppendMenuW(file_menu, MF_STRING, CMD_GOTO_SYMBOL, L"Go To &Symbol...\tAlt+Shift+S");
@@ -1580,6 +2135,22 @@ static void select_search_file(u32 node) {
 // Window procedure.
 
 static LRESULT on_notify(NMHDR* header) {
+    if (header->idFrom == ID_EDITOR_TABS) {
+        if (header->code == TCN_SELCHANGE) {
+            s32 selected = TabCtrl_GetCurSel(g_app.editor_tabs);
+            if (selected >= 0 && !editor_select_tab((u32)selected) &&
+                g_app.active_editor_tab < g_app.editor_tab_count) {
+                TabCtrl_SetCurSel(g_app.editor_tabs, (int)g_app.active_editor_tab);
+            }
+        } else if (header->code == NM_CLICK) {
+            s32 selected = TabCtrl_GetCurSel(g_app.editor_tabs);
+            if (selected >= 0 && (u32)selected == g_app.active_editor_tab &&
+                g_app.editor_node == INVALID_INDEX) {
+                editor_select_tab((u32)selected);
+            }
+        }
+        return 0;
+    }
     if (header->idFrom != ID_TREE) return 0;
     switch (header->code) {
         case TVN_GETDISPINFOW: {
@@ -1614,8 +2185,9 @@ static LRESULT on_notify(NMHDR* header) {
         }
         case TVN_SELCHANGEDW: {
             NMTREEVIEWW* tv = (NMTREEVIEWW*)header;
-            select_search_file((u32)tv->itemNew.lParam);
-            update_details((u32)tv->itemNew.lParam);
+            u32 node = (u32)tv->itemNew.lParam;
+            select_search_file(node);
+            update_details(node);
             return 0;
         }
     }
@@ -1712,7 +2284,15 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LP
                     if (g_app.path_utf8[0]) load_solution(str_cstr(g_app.path_utf8));
                     return 0;
                 case CMD_CLOSE:  close_solution(); return 0;
-                case CMD_EXIT:   DestroyWindow(window); return 0;
+                case CMD_EXIT:
+                    if (editor_confirm_changes()) DestroyWindow(window);
+                    return 0;
+                case CMD_SAVE:
+                    if (g_app.active_editor_tab < g_app.editor_tab_count) editor_save();
+                    return 0;
+                case CMD_CLOSE_TAB:
+                    editor_close_active_tab();
+                    return 0;
                 case CMD_DARK_MODE: apply_theme(!g_app.light_mode); return 0;
                 case CMD_GOTO_FILE: show_finder(SEARCH_FILES); return 0;
                 case CMD_GOTO_SYMBOL: show_finder(SEARCH_SYMBOLS); return 0;
@@ -1728,11 +2308,26 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LP
                 }
                 case CMD_ABOUT:
                     MessageBoxW(window,
-                                L"Jooballin IDE\n\nA fast, read-only solution explorer for .sln and .slnx files.",
+                                L"Jooballin IDE\n\nA fast solution explorer and text editor for .sln and .slnx files.",
                                 L"About Jooballin IDE", MB_OK | MB_ICONINFORMATION);
                     return 0;
             }
+            if (LOWORD(wparam) == ID_DETAILS && HIWORD(wparam) == EN_CHANGE &&
+                !g_app.updating_details && g_app.editor_node != INVALID_INDEX) {
+                g_app.syntax_dirty = 1;
+                InvalidateRect(g_app.details, 0, FALSE);
+                g_app.editor_dirty = 1;
+                if (g_app.active_editor_tab < g_app.editor_tab_count) {
+                    g_app.editor_tab_list[g_app.active_editor_tab].dirty = 1;
+                    editor_update_tab_label(g_app.active_editor_tab);
+                }
+                update_title();
+                return 0;
+            }
             break;
+        case WM_CLOSE:
+            if (editor_confirm_changes()) DestroyWindow(window);
+            return 0;
         case WM_DESTROY:
             if (g_app.background_brush) DeleteObject(g_app.background_brush);
             if (g_app.surface_brush) DeleteObject(g_app.surface_brush);
@@ -1756,6 +2351,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR command_line, int 
         MessageBoxW(0, L"Unable to reserve the memory required to start.", L"Jooballin IDE", MB_OK | MB_ICONERROR);
         return 1;
     }
+    if (!editor_init_buffers()) {
+        memory_shutdown(&g_app.memory);
+        MessageBoxW(0, L"Unable to reserve the memory required to start.", L"Jooballin IDE", MB_OK | MB_ICONERROR);
+        return 1;
+    }
     // Loading fans out over every core but one; the UI thread stays free.
     u32 cores = platform_logical_processor_count();
     jobs_init(&g_app.memory.permanent, cores > 1 ? cores - 1 : 0);
@@ -1766,6 +2366,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR command_line, int 
                                                         ICON_CACHE_SIZE * sizeof(IconCacheEntry), 8);
     if (!g_app.path_utf8 || !g_app.worker_path || !g_app.wide_buffer || !g_app.icon_cache) return 1;
     g_app.pending_head = g_app.pending_tail = INVALID_INDEX;
+    g_app.active_editor_tab = INVALID_INDEX;
+    g_app.editor_node = INVALID_INDEX;
     g_app.reveal_node = INVALID_INDEX;
     g_app.current_file = INVALID_INDEX;
     // Without an index the finder still opens; it just never finds anything.
@@ -1774,7 +2376,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR command_line, int 
     CoInitializeEx(0, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     INITCOMMONCONTROLSEX controls;
     controls.dwSize = sizeof(controls);
-    controls.dwICC = ICC_TREEVIEW_CLASSES | ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_STANDARD_CLASSES;
+    controls.dwICC = ICC_TREEVIEW_CLASSES | ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES |
+                     ICC_STANDARD_CLASSES | ICC_TAB_CLASSES;
     InitCommonControlsEx(&controls);
 
     WNDCLASSEXW wc;
