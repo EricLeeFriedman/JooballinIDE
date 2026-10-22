@@ -845,6 +845,23 @@ void search_query(SearchIndex* x, SearchMode mode, String text) {
     }
     x->query_len = len;
     x->query_mode = (u32)mode;
+    x->query_file = INVALID_INDEX;
+    atomic_add_u32(&x->query_seq, 1);
+    spin_unlock(&x->query_lock);
+    platform_semaphore_signal(&x->search_wake, 1);
+}
+
+void search_find_query(SearchIndex* x, SearchMode mode, u32 file, String text) {
+    if (!x->initialized || (mode != SEARCH_FIND_CURRENT && mode != SEARCH_FIND_ALL)) return;
+    spin_lock(&x->query_lock);
+    u32 len = MIN(text.len, (u32)SEARCH_MAX_QUERY);
+    for (u32 i = 0; i < len; ++i) {
+        char c = text.data[i];
+        x->query_text[i] = c >= 'A' && c <= 'Z' ? (char)(c + ('a' - 'A')) : c;
+    }
+    x->query_len = len;
+    x->query_mode = (u32)mode;
+    x->query_file = file;
     atomic_add_u32(&x->query_seq, 1);
     spin_unlock(&x->query_lock);
     platform_semaphore_signal(&x->search_wake, 1);
@@ -884,6 +901,7 @@ struct Query {
     char parent[SEARCH_MAX_QUERY];
     u32  parent_len;
     u32  mode;
+    u32  file;
     b32  match_path;
     u32  seq;
 };
@@ -893,7 +911,7 @@ static inline b32 better(SearchResult a, SearchResult b) {
 }
 
 static void top_insert(SearchIndex* x, u32 item, s32 score) {
-    SearchResult r = { item, score };
+    SearchResult r = { item, score, 0 };
     u32 n = x->top_count;
     if (n == SEARCH_MAX_RESULTS) {
         if (!better(r, x->top[n - 1])) return;
@@ -948,7 +966,7 @@ static b32 scan_files(SearchIndex* x, Query* q, u32 begin, u32 end) {
         }
         if (score < 0) continue;
         u32 before = x->top_count;
-        SearchResult last = before ? x->top[before - 1] : SearchResult{ 0, 0 };
+        SearchResult last = before ? x->top[before - 1] : SearchResult{ 0, 0, 0 };
         top_insert(x, f, score);
         changed |= x->top_count != before || x->top[x->top_count - 1].item != last.item ||
                    x->top[x->top_count - 1].score != last.score;
@@ -973,7 +991,7 @@ static b32 scan_symbols(SearchIndex* x, Query* q, u32 begin, u32 end) {
         }
         score += kind_bonus(x->symbol_kind[s]);
         if (x->top_count == SEARCH_MAX_RESULTS) {
-            SearchResult r = { s, score };
+            SearchResult r = { s, score, 0 };
             if (!better(r, x->top[SEARCH_MAX_RESULTS - 1])) continue;
         }
         top_insert(x, s, score);
@@ -982,13 +1000,144 @@ static b32 scan_symbols(SearchIndex* x, Query* q, u32 begin, u32 end) {
     return changed;
 }
 
+static inline char find_lower(char c) {
+    return c >= 'A' && c <= 'Z' ? (char)(c + ('a' - 'A')) : c;
+}
+
+static b32 searchable_text_path(String path) {
+    static const char* const extensions[] = {
+        ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".m", ".mm",
+        ".cs", ".vb", ".fs", ".java", ".js", ".jsx", ".ts", ".tsx", ".py", ".rs", ".go",
+        ".html", ".htm", ".css", ".xml", ".xaml", ".resx", ".json", ".yaml", ".yml", ".toml",
+        ".ini", ".cfg", ".conf", ".cmake", ".md", ".txt", ".sql", ".sh", ".bat", ".ps1",
+        ".sln", ".slnx", ".vcxproj", ".vcxitems", ".csproj", ".vbproj", ".fsproj", ".props",
+        ".targets", ".filters", ".editorconfig", ".gradle",
+    };
+    String ext = path_extension(path);
+    for (u32 i = 0; i < ARRAY_COUNT(extensions); ++i) {
+        if (str_eq_nocase(ext, str_cstr(extensions[i]))) return 1;
+    }
+    return 0;
+}
+
+static void find_insert(SearchIndex* x, u32 file, u32 line) {
+    if (x->top_count >= SEARCH_MAX_RESULTS) return;
+    SearchResult result = { file, 0, line };
+    x->top[x->top_count++] = result;
+}
+
+static b32 scan_find_file(SearchIndex* x, Query* q, u32 file_index, Arena* scratch, u8* buffer) {
+    String path = search_file_path(x, file_index);
+    if (!searchable_text_path(path)) return 1;
+
+    PlatformFile file;
+    PlatformFileInfo info;
+    if (!platform_file_open_read(scratch, path, &file, &info)) return 1;
+    if (info.size < q->len) {
+        platform_file_close(&file);
+        return 1;
+    }
+
+    u32 skip[256];
+    for (u32 i = 0; i < ARRAY_COUNT(skip); ++i) skip[i] = q->len;
+    for (u32 i = 0; i + 1 < q->len; ++i) {
+        skip[(u8)q->text[i]] = q->len - i - 1;
+    }
+
+    u64 bytes_read = 0;
+    u32 carry = 0;
+    u32 lines_read = 0;
+    b32 first_chunk = 1;
+    while (bytes_read < info.size) {
+        u32 old_carry = carry;
+        u32 amount = (u32)MIN((u64)SEARCH_CHUNK, info.size - bytes_read);
+        if (!platform_file_read(&file, buffer + carry, amount)) break;
+        u32 length = carry + amount;
+        if (first_chunk) {
+            first_chunk = 0;
+            if (length >= 2 && (((u8)buffer[0] == 0xFF && (u8)buffer[1] == 0xFE) ||
+                                ((u8)buffer[0] == 0xFE && (u8)buffer[1] == 0xFF))) {
+                platform_file_close(&file);
+                return 1;
+            }
+            if (length >= 3 && (u8)buffer[0] == 0xEF && (u8)buffer[1] == 0xBB && (u8)buffer[2] == 0xBF) {
+                memmove(buffer, buffer + 3, length - 3);
+                length -= 3;
+            }
+        }
+
+        u32 carry_lines = 0;
+        for (u32 i = 0; i < old_carry; ++i) carry_lines += buffer[i] == '\n';
+        u32 line = lines_read - carry_lines + 1;
+        u32 line_cursor = 0;
+
+        u32 last = length >= q->len ? length - q->len : 0;
+        b32 has_candidate = length >= q->len;
+        u32 results_before = x->top_count;
+        for (u32 i = 0; has_candidate && i <= last;) {
+            while (line_cursor < i) {
+                if (buffer[line_cursor] == '\n') ++line;
+                ++line_cursor;
+            }
+            u32 matched = 0;
+            while (matched < q->len &&
+                   find_lower((char)buffer[i + q->len - 1 - matched]) == q->text[q->len - 1 - matched]) {
+                ++matched;
+            }
+            if (matched == q->len) {
+                find_insert(x, file_index, line);
+                if (x->top_count == SEARCH_MAX_RESULTS) break;
+                ++i;
+            } else {
+                u32 advance = skip[(u8)find_lower((char)buffer[i + q->len - 1])];
+                i += advance ? advance : 1;
+            }
+        }
+
+        u32 newlines = 0;
+        for (u32 i = carry; i < length; ++i) newlines += buffer[i] == '\n';
+        lines_read += newlines;
+        bytes_read += amount;
+        if (x->top_count != results_before) publish_results(x, q->seq, 1);
+        if (x->top_count == SEARCH_MAX_RESULTS || interrupted(x, q->seq)) {
+            platform_file_close(&file);
+            return x->top_count == SEARCH_MAX_RESULTS;
+        }
+
+        carry = MIN(q->len - 1, length);
+        if (carry) memmove(buffer, buffer + length - carry, carry);
+    }
+    platform_file_close(&file);
+    return !interrupted(x, q->seq);
+}
+
+static b32 scan_find_files(SearchIndex* x, Query* q, Arena* scratch, u8* buffer) {
+    u32 begin = 0;
+    u32 end = x->file_count;
+    if (q->mode == SEARCH_FIND_CURRENT) {
+        begin = q->file;
+        end = q->file < x->file_count ? q->file + 1 : q->file;
+    }
+    for (u32 f = begin; f < end; ++f) {
+        if (!scan_find_file(x, q, f, scratch, buffer)) return 0;
+        if (x->top_count == SEARCH_MAX_RESULTS) break;
+        if (interrupted(x, q->seq)) return 0;
+    }
+    publish_results(x, q->seq, 0);
+    return 1;
+}
+
 // Answers one query. Returns 0 when interrupted by a newer query, a hold or
 // shutdown, 1 when the answer is final.
-static b32 run_query(SearchIndex* x, Query* q) {
+static b32 run_query(SearchIndex* x, Query* q, Arena* scratch, u8* buffer) {
     x->top_count = 0;
     if (q->len == 0) {
         publish_results(x, q->seq, 0);
         return 1;
+    }
+    if (q->mode == SEARCH_FIND_CURRENT || q->mode == SEARCH_FIND_ALL) {
+        publish_results(x, q->seq, 1);
+        return scan_find_files(x, q, scratch, buffer);
     }
     u32 scanned = 0;
     u32 version = atomic_load_u32(&x->version);
@@ -1035,6 +1184,10 @@ static void search_thread(void* data) {
     SearchIndex* x = (SearchIndex*)data;
     u32 answered = 0;
     Query q;
+    u8 file_buffer[SEARCH_CHUNK + SEARCH_MAX_QUERY];
+    u8 scratch_memory[SEARCH_PATH_ARENA];
+    Arena scratch;
+    arena_init(&scratch, scratch_memory, sizeof(scratch_memory), "search text paths");
     for (;;) {
         platform_semaphore_wait(&x->search_wake);
         if (atomic_load_u32(&x->shutdown)) break;
@@ -1048,6 +1201,7 @@ static void search_thread(void* data) {
             q.seq = x->query_seq;
             q.len = x->query_len;
             q.mode = x->query_mode;
+            q.file = x->query_file;
             memcpy(q.text, x->query_text, q.len);
             spin_unlock(&x->query_lock);
             if (q.seq == answered) {
@@ -1056,7 +1210,11 @@ static void search_thread(void* data) {
             }
             q.parent_len = 0;
             q.match_path = 0;
-            if (q.mode == SEARCH_FILES) {
+            if (q.mode == SEARCH_FIND_CURRENT || q.mode == SEARCH_FIND_ALL) {
+                q.parent_len = 0;
+                q.match_path = 0;
+                q.mask = 0;
+            } else if (q.mode == SEARCH_FILES) {
                 for (u32 i = 0; i < q.len; ++i) q.match_path |= q.text[i] == '/';
             } else {
                 // "Vector::length" / "Vector.length": the part after the last
@@ -1076,7 +1234,7 @@ static void search_thread(void* data) {
                 }
             }
             q.mask = search_char_mask(q.text, q.len);
-            if (run_query(x, &q)) answered = q.seq;
+            if (run_query(x, &q, &scratch, file_buffer)) answered = q.seq;
             atomic_store_u32(&x->search_busy, 0);
         }
     }
