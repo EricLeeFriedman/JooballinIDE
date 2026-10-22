@@ -11,6 +11,7 @@ MemoryBudget memory_default_budget(void) {
     budget.tree      = MB(48);
     budget.scratch   = MB(128);
     budget.ui        = MB(4);
+    budget.search    = MB(320);
     return budget;
 }
 
@@ -21,10 +22,10 @@ static u64 align_up(u64 value, u64 align) {
 b32 memory_init(Memory* memory, MemoryBudget budget) {
     memset(memory, 0, sizeof(*memory));
     const u64 align = KB(64);
-    u64 sizes[7] = {
+    u64 sizes[8] = {
         align_up(budget.permanent, align), align_up(budget.files, align), align_up(budget.strings, align),
         align_up(budget.model, align),     align_up(budget.tree, align),  align_up(budget.scratch, align),
-        align_up(budget.ui, align),
+        align_up(budget.ui, align),    align_up(budget.search, align),
     };
     u64 total = 0;
     for (u32 i = 0; i < ARRAY_COUNT(sizes); ++i) total += sizes[i];
@@ -34,11 +35,11 @@ b32 memory_init(Memory* memory, MemoryBudget budget) {
     memory->block = block;
     memory->block_size = total;
 
-    Arena* arenas[7] = {
+    Arena* arenas[8] = {
         &memory->permanent, &memory->files, &memory->strings, &memory->model,
-        &memory->tree,      &memory->scratch, &memory->ui,
+        &memory->tree,      &memory->scratch, &memory->ui, &memory->search,
     };
-    const char* names[7] = { "permanent", "files", "strings", "model", "tree", "scratch", "ui" };
+    const char* names[8] = { "permanent", "files", "strings", "model", "tree", "scratch", "ui", "search" };
     u64 offset = 0;
     for (u32 i = 0; i < ARRAY_COUNT(arenas); ++i) {
         arena_init(arenas[i], block + offset, sizes[i], names[i]);

@@ -68,3 +68,6 @@ Testing/
 .cache/
 /.vs
 /tests/data/Sample/src/Legacy/obj
+
+# Jooballin search index cache (written next to each solution)
+.jooballin/

@@ -8,8 +8,11 @@
 //   tree      - the flattened solution explorer tree
 //   scratch   - load temporaries, then native tree bookkeeping until close
 //   ui        - per-frame / per-message UI temporaries
+//   search    - the file/symbol search index (search.h); its fixed-capacity
+//               arrays are carved once and reused by every solution
 // Loading a new solution resets files/strings/model/tree/scratch; nothing is
-// ever freed individually.
+// ever freed individually. The search arena is never reset: the index owns
+// it and rewinds its own counts once its background threads have stopped.
 #pragma once
 
 #include "arena.h"
@@ -22,6 +25,7 @@ struct MemoryBudget {
     u64 tree;
     u64 scratch;
     u64 ui;
+    u64 search;
 };
 
 struct Memory {
@@ -34,6 +38,7 @@ struct Memory {
     Arena tree;
     Arena scratch;
     Arena ui;
+    Arena search;
 };
 
 MemoryBudget memory_default_budget(void);

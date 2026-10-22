@@ -1,7 +1,8 @@
 // sln_dump.cpp - console tool that loads a solution and prints the Solution
 // Explorer tree. Useful for diagnostics, benchmarking and CI.
 //
-// usage: jooballin_dump [--kinds] [--quiet] [--profile] [--repeat N] [--threads N] <file.sln|file.slnx>
+// usage: jooballin_dump [--kinds] [--quiet] [--profile] [--repeat N] [--threads N]
+//                       [--index] [--find-file TEXT] [--find-symbol TEXT] <file.sln|file.slnx>
 //
 //   --profile    print where load time goes (phases, workers, slowest
 //                projects), arena usage and whether the process asked the OS
@@ -9,12 +10,19 @@
 //   --repeat N   load N times (warm file cache) and report min/avg/max
 //   --threads N  job worker threads (default: logical processors - 1; 0 runs
 //                everything on the main thread)
+//   --index      also build the file/symbol search index: N full scans
+//                without a cache, then a cold build that writes the cache
+//                and a warm build that reuses it
+//   --find-file TEXT, --find-symbol TEXT
+//                search the index (implies --index) and print the best
+//                matches with the search time
 #include <stdio.h>
 #include <stdlib.h>
 
 #include "../src/jobs.h"
 #include "../src/memory.h"
 #include "../src/platform.h"
+#include "../src/search.h"
 #include "../src/solution.h"
 #include "../src/tree.h"
 static const char* const kind_names[NODE_KIND_COUNT] = {
@@ -89,6 +97,44 @@ static void print_profile(Solution* sol, Memory* memory) {
     (void)memory;
 }
 
+static f64 index_run(SearchIndex* index, Tree* tree, Solution* sol, String cache, SearchProgress* progress) {
+    u64 start = platform_ticks();
+    search_index_begin(index, tree, sol, cache);
+    search_index_wait(index);
+    f64 elapsed = ms(platform_ticks() - start);
+    search_progress(index, progress);
+    return elapsed;
+}
+
+static void find(SearchIndex* index, SearchMode mode, const char* text, b32 print) {
+    static SearchResult results[SEARCH_MAX_RESULTS];
+    u64 start = platform_ticks();
+    search_query(index, mode, str_cstr(text));
+    u32 count = 0;
+    for (;;) {
+        u32 version = 0;
+        b32 searching = 1;
+        count = search_results(index, results, SEARCH_MAX_RESULTS, &version, &searching);
+        if (!searching) break;
+        cpu_relax();
+    }
+    f64 elapsed = ms(platform_ticks() - start);
+    if (!print) return;
+    fprintf(stderr, "%s '%s': %u results in %.3f ms\n", mode == SEARCH_FILES ? "file" : "symbol", text, count, elapsed);
+    for (u32 i = 0; i < count && i < 20; ++i) {
+        u32 item = results[i].item;
+        if (mode == SEARCH_FILES) {
+            String path = search_file_path(index, item);
+            printf("  %8d  %.*s\n", results[i].score, (int)path.len, path.data);
+        } else {
+            String name = search_symbol_name(index, item);
+            String file = search_file_path(index, index->symbol_file[item]);
+            printf("  %8d  %-10s %.*s  %.*s:%u\n", results[i].score, symbol_kind_name(index->symbol_kind[item]),
+                   (int)name.len, name.data, (int)file.len, file.data, index->symbol_line[item]);
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     b32 show_kinds = 0;
     b32 quiet = 0;
@@ -96,6 +142,9 @@ int main(int argc, char** argv) {
     u32 repeat = 1;
     u32 threads = platform_logical_processor_count() - 1;
     const char* path = 0;
+    b32 index_wanted = 0;
+    const char* find_file = 0;
+    const char* find_symbol = 0;
     for (int i = 1; i < argc; ++i) {
         String arg = str_cstr(argv[i]);
         if (arg == STR("--kinds")) show_kinds = 1;
@@ -103,10 +152,14 @@ int main(int argc, char** argv) {
         else if (arg == STR("--profile")) profile = 1;
         else if (arg == STR("--repeat") && i + 1 < argc) repeat = (u32)atoi(argv[++i]);
         else if (arg == STR("--threads") && i + 1 < argc) threads = (u32)atoi(argv[++i]);
+        else if (arg == STR("--index")) index_wanted = 1;
+        else if (arg == STR("--find-file") && i + 1 < argc) find_file = argv[++i], index_wanted = 1;
+        else if (arg == STR("--find-symbol") && i + 1 < argc) find_symbol = argv[++i], index_wanted = 1;
         else path = argv[i];
     }
     if (!path) {
-        fprintf(stderr, "usage: jooballin_dump [--kinds] [--quiet] [--profile] [--repeat N] [--threads N] <file.sln|file.slnx>\n");
+        fprintf(stderr, "usage: jooballin_dump [--kinds] [--quiet] [--profile] [--repeat N] [--threads N]\n"
+                        "                      [--index] [--find-file TEXT] [--find-symbol TEXT] <file.sln|file.slnx>\n");
         return 2;
     }
     if (repeat == 0) repeat = 1;
@@ -194,7 +247,62 @@ int main(int argc, char** argv) {
                 tree_sum / repeat, tree_max);
     }
     if (profile) print_profile(&sol, &memory);
-    Arena* arenas[] = { &memory.permanent, &memory.files, &memory.strings, &memory.model, &memory.tree, &memory.scratch };
+    if (index_wanted) {
+        SearchIndex index;
+        SearchConfig config = search_default_config(platform_logical_processor_count());
+        if (!search_init(&index, &memory.search, config)) {
+            fprintf(stderr, "error: unable to start the search index\n");
+            jobs_shutdown();
+            memory_shutdown(&memory);
+            return 1;
+        }
+        char cache[4096];
+        String dir = path_directory(sol.path);
+        String name = path_file_name(sol.path);
+        int written = snprintf(cache, sizeof(cache), "%.*s%c.jooballin%c%.*s.index", (int)dir.len, dir.data, PATH_SEP,
+                               PATH_SEP, (int)name.len, name.data);
+        String cache_path = written > 0 && written < (int)sizeof(cache) ? str_make(cache, (u32)written) : str_make("", 0);
+        SearchProgress progress;
+        PlatformMemoryCounters index_first, index_after;
+        f64 scan_min = 0, scan_sum = 0, scan_max = 0;
+        if (cache_path.len) remove(cache); // the cold build below must not find a cache
+        for (u32 r = 0; r < repeat; ++r) {
+            f64 t = index_run(&index, &tree, &sol, str_make("", 0), &progress);
+            if (r == 0 || t < scan_min) scan_min = t;
+            if (r == 0 || t > scan_max) scan_max = t;
+            scan_sum += t;
+            if (r == 0) platform_memory_counters(&index_first);
+        }
+        f64 mb = (f64)progress.bytes_parsed / (1024.0 * 1024.0);
+        fprintf(stderr, "index: %u files, %u source files, %u parsed (%.2f MB), %u skipped, %u symbols%s\n",
+                progress.files, progress.source_files, progress.files_parsed, mb, progress.files_skipped,
+                progress.symbols, progress.truncated ? " (TRUNCATED)" : "");
+        fprintf(stderr, "  full scan, %u threads, %u runs: min %.2f avg %.2f max %.2f ms (%.0f MB/s)\n", config.threads,
+                repeat, scan_min, scan_sum / repeat, scan_max, scan_min > 0 ? mb * 1000.0 / scan_min : 0.0);
+        if (cache_path.len) {
+            f64 cold = index_run(&index, &tree, &sol, cache_path, &progress);
+            fprintf(stderr, "  cold build + cache write: %.2f ms (%u parsed)\n", cold, progress.files_parsed);
+            f64 warm = index_run(&index, &tree, &sol, cache_path, &progress);
+            fprintf(stderr, "  warm build from cache:    %.2f ms (%u reused, %u parsed)\n", warm, progress.files_reused,
+                    progress.files_parsed);
+        }
+        // Search first without printing: console output is allowed to allocate.
+        if (find_file) find(&index, SEARCH_FILES, find_file, 0);
+        if (find_symbol) find(&index, SEARCH_SYMBOLS, find_symbol, 0);
+        platform_memory_counters(&index_after);
+        if (find_file) find(&index, SEARCH_FILES, find_file, 1);
+        if (find_symbol) find(&index, SEARCH_SYMBOLS, find_symbol, 1);
+        if (profile && repeat > 1) {
+            long long private_delta = (long long)index_after.private_bytes - (long long)index_first.private_bytes;
+            long long heap_delta = (long long)index_after.heap_bytes - (long long)index_first.heap_bytes;
+            fprintf(stderr, "  OS memory later index runs: private bytes %+lld, process heap %+lld bytes%s\n",
+                    private_delta, heap_delta,
+                    (private_delta > 0 || heap_delta > 0) ? "  <-- indexing allocated outside the arenas" : "");
+        }
+        search_shutdown(&index);
+    }
+    Arena* arenas[] = { &memory.permanent, &memory.files, &memory.strings, &memory.model, &memory.tree, &memory.scratch,
+                        &memory.search };
     for (u32 i = 0; i < ARRAY_COUNT(arenas); ++i) {
         fprintf(stderr, "  arena %-9s %10llu / %10llu bytes (peak %llu)\n", arenas[i]->name, (unsigned long long)arenas[i]->used,
                 (unsigned long long)arenas[i]->capacity, (unsigned long long)arenas[i]->high_water);

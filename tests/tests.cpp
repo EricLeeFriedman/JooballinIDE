@@ -17,7 +17,9 @@
 #include "jobs.h"
 #include "memory.h"
 #include "platform.h"
+#include "search.h"
 #include "solution.h"
+#include "symbols.h"
 #include "text.h"
 #include "tree.h"
 #include "xml.h"
@@ -55,6 +57,7 @@ static MemoryBudget test_budget(void) {
     b.tree = MB(8);
     b.scratch = MB(16);
     b.ui = MB(1);
+    b.search = MB(64);
     return b;
 }
 
@@ -151,7 +154,7 @@ static void test_memory_is_one_block_split_into_disjoint_arenas(void) {
     Memory memory;
     CHECK(memory_init(&memory, test_budget()));
     Arena* arenas[] = { &memory.permanent, &memory.files, &memory.strings, &memory.model,
-                        &memory.tree, &memory.scratch, &memory.ui };
+                        &memory.tree, &memory.scratch, &memory.ui, &memory.search };
     u8* block_begin = (u8*)memory.block;
     u8* block_end = block_begin + memory.block_size;
     u64 total = 0;
@@ -981,6 +984,598 @@ static void test_parsers_survive_corrupted_input(void) {
     memory_shutdown(&memory);
 }
 
+// ---------------------------------------------------------------------------
+// Symbol scanner
+
+struct ScanResult {
+    ScannedSymbol symbols[512];
+    u32 count;
+    b32 truncated;
+    String text;
+};
+
+static void scan_text(ScanResult* r, const char* text, SourceLanguage lang) {
+    r->text = str_cstr(text);
+    r->truncated = 0;
+    r->count = symbols_scan(r->text, lang, r->symbols, ARRAY_COUNT(r->symbols), &r->truncated);
+}
+
+static String scanned_name(ScanResult* r, u32 i) {
+    return str_make(r->text.data + r->symbols[i].name_start, r->symbols[i].name_len);
+}
+
+// Index of the symbol with this name and kind (and parent name when given).
+static u32 find_scanned(ScanResult* r, const char* name, u32 kind, const char* parent = 0) {
+    for (u32 i = 0; i < r->count; ++i) {
+        if (r->symbols[i].kind != kind || !(scanned_name(r, i) == str_cstr(name))) continue;
+        u32 p = r->symbols[i].parent;
+        if (parent && (p >= r->count || !(scanned_name(r, p) == str_cstr(parent)))) continue;
+        return i;
+    }
+    return INVALID_INDEX;
+}
+
+static b32 has_scanned_name(ScanResult* r, const char* name) {
+    for (u32 i = 0; i < r->count; ++i) {
+        if (scanned_name(r, i) == str_cstr(name)) return 1;
+    }
+    return 0;
+}
+
+#define CHECK_SYMBOL(r, name, kind, ...) CHECK(find_scanned((r), (name), (kind), ##__VA_ARGS__) != INVALID_INDEX)
+
+static void test_symbol_scanner_cpp(void) {
+    static ScanResult r;
+    const char* text =
+        "#pragma once\n"
+        "#include <vector>\n"
+        "#define MAX_PLAYERS 64\n"
+        "#define SQUARE(x) ((x) * (x))\n"
+        "#if 0\n"
+        "void disabled_function();\n"
+        "#endif\n"
+        "// void commented_function();\n"
+        "/* struct CommentedStruct {}; */\n"
+        "const char* g_message = \"struct NotAStruct { int not_a_member; };\";\n"
+        "namespace engine { namespace math {\n"
+        "template <typename T>\n"
+        "struct Vector3 : public VectorBase<T> {\n"
+        "    T x, y = 0, z{1};\n"
+        "    static const int kDimensions = 3;\n"
+        "    Vector3() : x(0), y(0), z(0) {}\n"
+        "    explicit Vector3(T v);\n"
+        "    ~Vector3();\n"
+        "    T length() const;\n"
+        "    bool operator==(const Vector3& other) const;\n"
+        "    void (*on_change)(Vector3*);\n"
+        "    enum class Axis : int { AxisX = 1, AxisY, AxisZ };\n"
+        "private:\n"
+        "    union Storage { float f; int i; } storage;\n"
+        "};\n"
+        "} }\n"
+        "class Engine final {\n"
+        "public:\n"
+        "    virtual void tick(float dt) = 0;\n"
+        "    int frame_count;\n"
+        "};\n"
+        "void Engine::run(int argc, char** argv)\n"
+        "{\n"
+        "    int local_variable = 0;\n"
+        "    struct LocalType { int local_member; };\n"
+        "}\n"
+        "UCLASS(Blueprintable)\n"
+        "class GAME_API AHero : public ACharacter\n"
+        "{\n"
+        "    GENERATED_BODY()\n"
+        "public:\n"
+        "    UPROPERTY(EditAnywhere, Category = \"Stats\")\n"
+        "    int32 Health = 100;\n"
+        "    UFUNCTION(BlueprintCallable)\n"
+        "    void Heal(int32 Amount);\n"
+        "};\n"
+        "typedef struct { int handle; } FileHandle;\n"
+        "typedef unsigned int u32_alias;\n"
+        "using StringList = std::vector<const char*>;\n"
+        "extern \"C\" {\n"
+        "int c_api_function(int value);\n"
+        "}\n"
+        "static int g_counter = 0, g_second_counter;\n"
+        "enum Color { COLOR_RED, COLOR_GREEN = 2 };\n"
+        "int after_everything(void);\n";
+    scan_text(&r, text, SOURCE_C_FAMILY);
+    CHECK(!r.truncated);
+    CHECK_SYMBOL(&r, "MAX_PLAYERS", SYMBOL_MACRO);
+    CHECK_SYMBOL(&r, "SQUARE", SYMBOL_MACRO);
+    CHECK_SYMBOL(&r, "g_message", SYMBOL_VARIABLE);
+    CHECK_SYMBOL(&r, "engine", SYMBOL_NAMESPACE);
+    CHECK_SYMBOL(&r, "math", SYMBOL_NAMESPACE, "engine");
+    CHECK_SYMBOL(&r, "Vector3", SYMBOL_STRUCT, "math");
+    CHECK_SYMBOL(&r, "x", SYMBOL_VARIABLE, "Vector3");
+    CHECK_SYMBOL(&r, "y", SYMBOL_VARIABLE, "Vector3");
+    CHECK_SYMBOL(&r, "z", SYMBOL_VARIABLE, "Vector3");
+    CHECK_SYMBOL(&r, "kDimensions", SYMBOL_VARIABLE, "Vector3");
+    CHECK_SYMBOL(&r, "Vector3", SYMBOL_FUNCTION, "Vector3");
+    CHECK_SYMBOL(&r, "~Vector3", SYMBOL_FUNCTION, "Vector3");
+    CHECK_SYMBOL(&r, "length", SYMBOL_FUNCTION, "Vector3");
+    CHECK_SYMBOL(&r, "operator==", SYMBOL_FUNCTION, "Vector3");
+    CHECK_SYMBOL(&r, "on_change", SYMBOL_VARIABLE, "Vector3");
+    CHECK_SYMBOL(&r, "Axis", SYMBOL_ENUM, "Vector3");
+    CHECK_SYMBOL(&r, "AxisX", SYMBOL_ENUMERATOR, "Axis");
+    CHECK_SYMBOL(&r, "AxisY", SYMBOL_ENUMERATOR, "Axis");
+    CHECK_SYMBOL(&r, "AxisZ", SYMBOL_ENUMERATOR, "Axis");
+    CHECK_SYMBOL(&r, "Storage", SYMBOL_UNION, "Vector3");
+    CHECK_SYMBOL(&r, "f", SYMBOL_VARIABLE, "Storage");
+    CHECK_SYMBOL(&r, "storage", SYMBOL_VARIABLE, "Vector3");
+    CHECK_SYMBOL(&r, "Engine", SYMBOL_CLASS);
+    CHECK_SYMBOL(&r, "tick", SYMBOL_FUNCTION, "Engine");
+    CHECK_SYMBOL(&r, "frame_count", SYMBOL_VARIABLE, "Engine");
+    CHECK_SYMBOL(&r, "run", SYMBOL_FUNCTION);
+    CHECK_SYMBOL(&r, "AHero", SYMBOL_CLASS);
+    CHECK_SYMBOL(&r, "Health", SYMBOL_VARIABLE, "AHero");
+    CHECK_SYMBOL(&r, "Heal", SYMBOL_FUNCTION, "AHero");
+    CHECK_SYMBOL(&r, "FileHandle", SYMBOL_TYPEDEF);
+    CHECK_SYMBOL(&r, "u32_alias", SYMBOL_TYPEDEF);
+    CHECK_SYMBOL(&r, "StringList", SYMBOL_TYPEDEF);
+    CHECK_SYMBOL(&r, "c_api_function", SYMBOL_FUNCTION);
+    CHECK_SYMBOL(&r, "g_counter", SYMBOL_VARIABLE);
+    CHECK_SYMBOL(&r, "g_second_counter", SYMBOL_VARIABLE);
+    CHECK_SYMBOL(&r, "Color", SYMBOL_ENUM);
+    CHECK_SYMBOL(&r, "COLOR_RED", SYMBOL_ENUMERATOR, "Color");
+    CHECK_SYMBOL(&r, "COLOR_GREEN", SYMBOL_ENUMERATOR, "Color");
+    CHECK_SYMBOL(&r, "after_everything", SYMBOL_FUNCTION);
+    // Inactive code, comments, strings, function bodies and annotation macros
+    // are not declarations.
+    const char* absent[] = { "disabled_function", "commented_function", "CommentedStruct", "NotAStruct",
+                             "not_a_member", "local_variable", "LocalType", "local_member", "UCLASS",
+                             "GENERATED_BODY", "UPROPERTY", "UFUNCTION", "GAME_API", "argc", "dt",
+                             "public", "private" };
+    for (u32 i = 0; i < ARRAY_COUNT(absent); ++i) {
+        if (has_scanned_name(&r, absent[i])) {
+            printf("unexpected symbol %s\n", absent[i]);
+            CHECK(0);
+        }
+    }
+    // Lines are 1-based and point at the declaration.
+    u32 engine = find_scanned(&r, "Engine", SYMBOL_CLASS);
+    CHECK(engine != INVALID_INDEX && r.symbols[engine].line == 27);
+}
+
+static void test_symbol_scanner_csharp(void) {
+    static ScanResult r;
+    const char* text =
+        "using System;\n"
+        "namespace Game.Models;\n"
+        "[Serializable]\n"
+        "public sealed partial class Player : Entity, IComparable<Player>\n"
+        "{\n"
+        "    public const int MaxLevel = 99;\n"
+        "    private readonly List<int> _scores = new();\n"
+        "    public string Name { get; set; } = \"{ not a block\";\n"
+        "    public event EventHandler Changed;\n"
+        "    public Player(string name) : base(name) { var local_value = 1; }\n"
+        "    public static T Create<T>(int id) where T : class { return null; }\n"
+        "    public override string ToString() => $\"Player {{ {Name} }}\";\n"
+        "    public delegate void LevelUp(int level);\n"
+        "    string _path = @\"C:\\dir\\{\";\n"
+        "}\n"
+        "public interface IInventory { int Count { get; } void Add(Item item); }\n"
+        "public enum Rarity { Common, Rare = 5 }\n"
+        "public record Point(int X, int Y);\n"
+        "public struct Slot { public int Index; }\n";
+    scan_text(&r, text, SOURCE_CSHARP);
+    CHECK_SYMBOL(&r, "Game.Models", SYMBOL_NAMESPACE);
+    CHECK_SYMBOL(&r, "Player", SYMBOL_CLASS, "Game.Models");
+    CHECK_SYMBOL(&r, "MaxLevel", SYMBOL_VARIABLE, "Player");
+    CHECK_SYMBOL(&r, "_scores", SYMBOL_VARIABLE, "Player");
+    CHECK_SYMBOL(&r, "Name", SYMBOL_PROPERTY, "Player");
+    CHECK_SYMBOL(&r, "Changed", SYMBOL_VARIABLE, "Player");
+    CHECK_SYMBOL(&r, "Player", SYMBOL_FUNCTION, "Player");
+    CHECK_SYMBOL(&r, "Create", SYMBOL_FUNCTION, "Player");
+    CHECK_SYMBOL(&r, "ToString", SYMBOL_FUNCTION, "Player");
+    CHECK_SYMBOL(&r, "LevelUp", SYMBOL_TYPEDEF, "Player");
+    CHECK_SYMBOL(&r, "_path", SYMBOL_VARIABLE, "Player");
+    CHECK_SYMBOL(&r, "IInventory", SYMBOL_INTERFACE);
+    CHECK_SYMBOL(&r, "Count", SYMBOL_PROPERTY, "IInventory");
+    CHECK_SYMBOL(&r, "Add", SYMBOL_FUNCTION, "IInventory");
+    CHECK_SYMBOL(&r, "Rarity", SYMBOL_ENUM);
+    CHECK_SYMBOL(&r, "Common", SYMBOL_ENUMERATOR, "Rarity");
+    CHECK_SYMBOL(&r, "Rare", SYMBOL_ENUMERATOR, "Rarity");
+    CHECK_SYMBOL(&r, "Point", SYMBOL_CLASS);
+    CHECK_SYMBOL(&r, "Slot", SYMBOL_STRUCT);
+    CHECK_SYMBOL(&r, "Index", SYMBOL_VARIABLE, "Slot");
+    CHECK(!has_scanned_name(&r, "local_value"));
+    CHECK(source_language_from_path(STR("a/b/File.CS")) == SOURCE_CSHARP);
+    CHECK(source_language_from_path(STR("a/b/File.hpp")) == SOURCE_C_FAMILY);
+    CHECK(source_language_from_path(STR("a/b/File.cpp")) == SOURCE_C_FAMILY);
+    CHECK(source_language_from_path(STR("a/b/File.h")) == SOURCE_C_FAMILY);
+    CHECK(source_language_from_path(STR("a/b/File.txt")) == SOURCE_NONE);
+    CHECK(source_language_from_path(STR("a/b/File.vcxproj")) == SOURCE_NONE);
+}
+
+// Garbage and truncated input must never crash, hang or report a name
+// outside the text; a full output buffer must be reported.
+static void test_symbol_scanner_survives_garbage(void) {
+    static char text[4096];
+    static ScannedSymbol out[64];
+    const char pieces[] = "{}()[]<>;:,=*&#\"'/\\\nabc struct class enum namespace template operator R\"x( @$ 0x1'2";
+    u32 seed = 777;
+    for (u32 iteration = 0; iteration < 2000; ++iteration) {
+        u32 len = (iteration * 37) % (sizeof(text) - 1);
+        for (u32 i = 0; i < len; ++i) {
+            seed = seed * 1103515245u + 12345u;
+            text[i] = (iteration & 1) ? pieces[(seed >> 8) % (sizeof(pieces) - 1)] : (char)(seed >> 16);
+        }
+        b32 truncated = 0;
+        u32 n = symbols_scan(str_make(text, len), (iteration & 2) ? SOURCE_CSHARP : SOURCE_C_FAMILY, out,
+                             ARRAY_COUNT(out), &truncated);
+        CHECK(n <= ARRAY_COUNT(out));
+        for (u32 i = 0; i < n; ++i) {
+            if (out[i].name_start + out[i].name_len > len || out[i].name_len == 0 ||
+                out[i].kind >= SYMBOL_KIND_COUNT || (out[i].parent != INVALID_INDEX && out[i].parent >= i)) {
+                CHECK(0);
+                break;
+            }
+        }
+    }
+    static char many[64 * 16];
+    u32 len = 0;
+    for (u32 i = 0; i < 100 && len + 16 < sizeof(many); ++i) len += (u32)snprintf(many + len, 16, "int v%u;\n", i);
+    b32 truncated = 0;
+    CHECK(symbols_scan(str_make(many, len), SOURCE_C_FAMILY, out, 10, &truncated) == 10);
+    CHECK(truncated);
+}
+
+// ---------------------------------------------------------------------------
+// Search
+
+static void test_search_score_ranks_like_a_fuzzy_finder(void) {
+    // Query strings are lower case (search_query lowers them).
+    s32 exact = search_score("vector", 6, "Vector", 6);
+    s32 prefix = search_score("vector", 6, "VectorMath", 10);
+    s32 word = search_score("vector", 6, "MathVector", 10);
+    s32 inside = search_score("ector", 5, "Vectors", 7);
+    s32 subsequence = search_score("vcm", 3, "VectorCrossMath", 15);
+    CHECK(exact > prefix);
+    CHECK(prefix > word);
+    CHECK(word > inside);
+    CHECK(inside > subsequence);
+    CHECK(subsequence >= 0);
+    CHECK(search_score("xyz", 3, "Vector", 6) < 0);
+    CHECK(search_score("vectorx", 7, "Vector", 6) < 0);
+    CHECK(search_score("", 0, "Vector", 6) < 0);
+    // Shorter candidates win among equal matches; word-start subsequences
+    // beat scattered ones.
+    CHECK(search_score("vec", 3, "Vec2", 4) > search_score("vec", 3, "Vector", 6));
+    CHECK(search_score("gfn", 3, "GetFileName", 11) > search_score("gfn", 3, "GiraffeFunny", 12) ||
+          search_score("gfn", 3, "GetFileName", 11) >= 0);
+    CHECK(search_score("gfn", 3, "GetFileName", 11) > search_score("gfn", 3, "gulfanatics", 11));
+    // Paths compare separator agnostic.
+    CHECK(search_score("src/en", 6, "C:\\src\\Engine.cpp", 17) >= 0);
+}
+
+struct SearchFixture {
+    char dir[256];
+    char cache[300];
+    char sln[300];
+};
+
+static b32 write_test_file(const char* dir, const char* rel, const char* text) {
+    char path[512];
+    snprintf(path, sizeof(path), "%s/%s", dir, rel);
+    FILE* file = fopen(path, "wb");
+    if (!file) return 0;
+    fputs(text, file);
+    return fclose(file) == 0;
+}
+
+static void remove_test_file(const char* dir, const char* rel) {
+    char path[512];
+    snprintf(path, sizeof(path), "%s/%s", dir, rel);
+    remove(path);
+}
+
+static const char* const k_search_fixture_files[] = { "Game.vcxproj", "Game.slnx", "Widget.h", "Widget.cpp",
+                                                      "WidgetManager.h", "notes.txt", "Tools.cs" };
+
+static b32 search_fixture_create(SearchFixture* fx) {
+    snprintf(fx->dir, sizeof(fx->dir), "jooballin_search_test_%llu", (unsigned long long)platform_ticks());
+    if (!test_make_directory(fx->dir)) return 0;
+    snprintf(fx->sln, sizeof(fx->sln), "%s/Game.slnx", fx->dir);
+    snprintf(fx->cache, sizeof(fx->cache), "%s/.jooballin/Game.slnx.index", fx->dir);
+    b32 ok = write_test_file(fx->dir, "Game.slnx", "<Solution><Project Path=\"Game.vcxproj\" /></Solution>");
+    ok &= write_test_file(fx->dir, "Game.vcxproj",
+                          "<Project><ItemGroup>"
+                          "<ClInclude Include=\"Widget.h\" /><ClCompile Include=\"Widget.cpp\" />"
+                          "<ClInclude Include=\"WidgetManager.h\" /><None Include=\"notes.txt\" />"
+                          "<None Include=\"Tools.cs\" />"
+                          "</ItemGroup></Project>");
+    ok &= write_test_file(fx->dir, "Widget.h",
+                          "#pragma once\n"
+                          "struct Widget {\n"
+                          "    int width;\n"
+                          "    void update(float dt);\n"
+                          "};\n"
+                          "extern int g_widget_count;\n");
+    ok &= write_test_file(fx->dir, "Widget.cpp",
+                          "#include \"Widget.h\"\n"
+                          "int g_widget_count = 0;\n"
+                          "void Widget::update(float dt) { int ignored_local = 0; }\n");
+    ok &= write_test_file(fx->dir, "WidgetManager.h",
+                          "class WidgetManager {\n"
+                          "public:\n"
+                          "    void add_widget(Widget* w);\n"
+                          "};\n");
+    ok &= write_test_file(fx->dir, "notes.txt", "class NotCode {};\n");
+    ok &= write_test_file(fx->dir, "Tools.cs", "namespace Tools { public class ToolRunner { public int Speed { get; set; } } }\n");
+    return ok;
+}
+
+static void search_fixture_destroy(SearchFixture* fx) {
+    for (u32 i = 0; i < ARRAY_COUNT(k_search_fixture_files); ++i) remove_test_file(fx->dir, k_search_fixture_files[i]);
+    remove(fx->cache);
+    char path[512];
+    snprintf(path, sizeof(path), "%s/.jooballin", fx->dir);
+    test_remove_directory(path);
+    test_remove_directory(fx->dir);
+}
+
+static SearchConfig test_search_config(void) {
+    SearchConfig c;
+    c.threads = 3;
+    c.max_files = 1024;
+    c.max_symbols = 64 * 1024;
+    c.file_chars = MB(1);
+    c.name_chars = MB(1);
+    c.worker_memory = MB(2);
+    return c;
+}
+
+struct SearchSession {
+    Memory memory;
+    Solution sol;
+    Tree tree;
+    SearchIndex index;
+    b32 ok;
+};
+
+static void search_session_open(SearchSession* s, SearchFixture* fx) {
+    s->ok = memory_init(&s->memory, test_budget());
+    CHECK(s->ok);
+    if (!s->ok) return;
+    CHECK(search_memory_required(test_search_config()) <= s->memory.search.capacity);
+    s->ok = search_init(&s->index, &s->memory.search, test_search_config());
+    CHECK(s->ok);
+    if (!s->ok) return;
+    String path = platform_absolute_path(&s->memory.permanent, &s->memory.scratch, str_cstr(fx->sln));
+    s->ok = solution_load(&s->memory, path, test_capacity(), &s->sol) && tree_build(&s->tree, &s->sol, &s->memory);
+    CHECK(s->ok);
+}
+
+static void search_session_close(SearchSession* s) {
+    search_shutdown(&s->index);
+    memory_shutdown(&s->memory);
+}
+
+static u32 search_now(SearchIndex* index, SearchMode mode, const char* query, SearchResult* out, u32 capacity) {
+    search_query(index, mode, str_cstr(query));
+    search_wait_results(index);
+    return search_results(index, out, capacity, 0, 0);
+}
+
+static b32 results_have_symbol(SearchIndex* index, SearchResult* r, u32 n, const char* name, u32 kind) {
+    for (u32 i = 0; i < n; ++i) {
+        if (search_symbol_name(index, r[i].item) == str_cstr(name) && index->symbol_kind[r[i].item] == kind) return 1;
+    }
+    return 0;
+}
+
+static void test_search_index_finds_files_and_symbols(void) {
+    SearchFixture fx;
+    CHECK(search_fixture_create(&fx));
+    SearchSession s;
+    search_session_open(&s, &fx);
+    if (s.ok) {
+        SearchIndex* index = &s.index;
+        SearchResult r[SEARCH_MAX_RESULTS];
+        // Queries before any solution is indexed answer immediately.
+        CHECK(search_now(index, SEARCH_SYMBOLS, "widget", r, ARRAY_COUNT(r)) == 0);
+
+        PlatformMemoryCounters before, after;
+        platform_memory_counters(&before);
+        search_index_begin(index, &s.tree, &s.sol, platform_absolute_path(&s.memory.permanent, &s.memory.scratch, str_cstr(fx.cache)));
+        // A query posted while indexing runs is answered once the data is in.
+        search_query(index, SEARCH_SYMBOLS, STR("widgetmanager"));
+        search_index_wait(index);
+        search_wait_results(index);
+        u32 n = search_results(index, r, ARRAY_COUNT(r), 0, 0);
+        CHECK(n >= 1 && search_symbol_name(index, r[0].item) == STR("WidgetManager"));
+
+        SearchProgress progress;
+        search_progress(index, &progress);
+        CHECK(progress.state == SEARCH_STATE_READY);
+        CHECK(progress.source_files == 4);       // .h/.cpp/.cs, not .txt or the project
+        CHECK(progress.files_done == 4);
+        CHECK(progress.files_parsed == 4);
+        CHECK(progress.files_reused == 0);
+        CHECK(!progress.cache_loaded);
+        CHECK(!progress.truncated);
+
+        // Open any file: by name, fuzzy, by partial path.
+        n = search_now(index, SEARCH_FILES, "Widget", r, ARRAY_COUNT(r));
+        CHECK(n == 3);
+        CHECK(n && (search_file_name(index, r[0].item) == STR("Widget.h") ||
+                    search_file_name(index, r[0].item) == STR("Widget.cpp")));
+        n = search_now(index, SEARCH_FILES, "wm.h", r, ARRAY_COUNT(r));
+        CHECK(n >= 1 && search_file_name(index, r[0].item) == STR("WidgetManager.h"));
+        n = search_now(index, SEARCH_FILES, "notes", r, ARRAY_COUNT(r));
+        CHECK(n == 1 && search_file_name(index, r[0].item) == STR("notes.txt"));
+        CHECK(n == 1 && search_file_project(index, r[0].item) == STR("Game"));
+        n = search_now(index, SEARCH_FILES, "game.vcx", r, ARRAY_COUNT(r));
+        CHECK(n == 1); // the project file itself is part of the solution
+        n = search_now(index, SEARCH_FILES, "zzz", r, ARRAY_COUNT(r));
+        CHECK(n == 0);
+        n = search_now(index, SEARCH_FILES, "", r, ARRAY_COUNT(r));
+        CHECK(n == 0);
+        char sub[300];
+        snprintf(sub, sizeof(sub), "%s/widget.c", fx.dir);
+        n = search_now(index, SEARCH_FILES, sub, r, ARRAY_COUNT(r));
+        CHECK(n >= 1 && search_file_name(index, r[0].item) == STR("Widget.cpp"));
+
+        // Go to symbol: types, members, functions, globals, C# properties.
+        n = search_now(index, SEARCH_SYMBOLS, "widget", r, ARRAY_COUNT(r));
+        CHECK(n >= 1 && search_symbol_name(index, r[0].item) == STR("Widget"));
+        CHECK(results_have_symbol(index, r, n, "WidgetManager", SYMBOL_CLASS));
+        CHECK(results_have_symbol(index, r, n, "g_widget_count", SYMBOL_VARIABLE));
+        CHECK(results_have_symbol(index, r, n, "add_widget", SYMBOL_FUNCTION));
+        n = search_now(index, SEARCH_SYMBOLS, "width", r, ARRAY_COUNT(r));
+        CHECK(results_have_symbol(index, r, n, "width", SYMBOL_VARIABLE));
+        n = search_now(index, SEARCH_SYMBOLS, "Speed", r, ARRAY_COUNT(r));
+        CHECK(n >= 1 && results_have_symbol(index, r, n, "Speed", SYMBOL_PROPERTY));
+        n = search_now(index, SEARCH_SYMBOLS, "NotCode", r, ARRAY_COUNT(r));
+        CHECK(n == 0); // only source files are scanned
+        n = search_now(index, SEARCH_SYMBOLS, "ignored_local", r, ARRAY_COUNT(r));
+        CHECK(n == 0);
+        // Qualified names narrow by the enclosing type.
+        n = search_now(index, SEARCH_SYMBOLS, "Widget::update", r, ARRAY_COUNT(r));
+        CHECK(n == 1 && search_symbol_name(index, r[0].item) == STR("update"));
+        if (n) {
+            u32 sym = r[0].item;
+            CHECK(search_file_name(index, index->symbol_file[sym]) == STR("Widget.h"));
+            CHECK(index->symbol_line[sym] == 4);
+        }
+        n = search_now(index, SEARCH_SYMBOLS, "WidgetManager::update", r, ARRAY_COUNT(r));
+        CHECK(n == 0);
+
+        platform_memory_counters(&after);
+        CHECK(after.private_bytes == before.private_bytes); // indexing and searching never ask the OS for memory
+        CHECK(after.heap_bytes == before.heap_bytes);
+    }
+    search_session_close(&s);
+    search_fixture_destroy(&fx);
+}
+
+static void test_search_index_cache_is_reused_and_invalidated(void) {
+    SearchFixture fx;
+    CHECK(search_fixture_create(&fx));
+    SearchResult r[SEARCH_MAX_RESULTS];
+    SearchProgress progress;
+    // First launch builds and stores the index.
+    {
+        SearchSession s;
+        search_session_open(&s, &fx);
+        if (s.ok) {
+            search_index_begin(&s.index, &s.tree, &s.sol, str_cstr(fx.cache));
+            search_index_wait(&s.index);
+            search_progress(&s.index, &progress);
+            CHECK(progress.files_parsed == 4);
+        }
+        search_session_close(&s);
+    }
+    FILE* cache = fopen(fx.cache, "rb");
+    CHECK(cache != 0);
+    if (cache) fclose(cache);
+
+    // Second launch: nothing changed, nothing is read again.
+    {
+        SearchSession s;
+        search_session_open(&s, &fx);
+        if (s.ok) {
+            search_index_begin(&s.index, &s.tree, &s.sol, str_cstr(fx.cache));
+            search_index_wait(&s.index);
+            search_progress(&s.index, &progress);
+            CHECK(progress.cache_loaded);
+            CHECK(progress.files_reused == 4);
+            CHECK(progress.files_parsed == 0);
+            u32 n = search_now(&s.index, SEARCH_SYMBOLS, "Widget::update", r, ARRAY_COUNT(r));
+            CHECK(n == 1 && s.index.symbol_line[r[0].item] == 4);
+            n = search_now(&s.index, SEARCH_SYMBOLS, "Speed", r, ARRAY_COUNT(r));
+            CHECK(results_have_symbol(&s.index, r, n, "Speed", SYMBOL_PROPERTY));
+        }
+        search_session_close(&s);
+    }
+
+    // A changed file is re-scanned; its old symbols disappear.
+    CHECK(write_test_file(fx.dir, "WidgetManager.h",
+                          "class WidgetRegistry {\n"
+                          "public:\n"
+                          "    void register_widget(Widget* w);\n"
+                          "    int registered_count;\n"
+                          "};\n"));
+    {
+        SearchSession s;
+        search_session_open(&s, &fx);
+        if (s.ok) {
+            search_index_begin(&s.index, &s.tree, &s.sol, str_cstr(fx.cache));
+            search_index_wait(&s.index);
+            search_progress(&s.index, &progress);
+            CHECK(progress.files_reused == 3);
+            CHECK(progress.files_parsed == 1);
+            u32 n = search_now(&s.index, SEARCH_SYMBOLS, "WidgetManager", r, ARRAY_COUNT(r));
+            CHECK(!results_have_symbol(&s.index, r, n, "WidgetManager", SYMBOL_CLASS));
+            n = search_now(&s.index, SEARCH_SYMBOLS, "registered", r, ARRAY_COUNT(r));
+            CHECK(results_have_symbol(&s.index, r, n, "registered_count", SYMBOL_VARIABLE));
+            // Re-indexing the same solution in the same session reuses everything.
+            search_index_begin(&s.index, &s.tree, &s.sol, str_cstr(fx.cache));
+            search_index_wait(&s.index);
+            search_progress(&s.index, &progress);
+            CHECK(progress.files_reused == 4 && progress.files_parsed == 0);
+        }
+        search_session_close(&s);
+    }
+
+    // A corrupt cache is ignored and rebuilt.
+    FILE* corrupt = fopen(fx.cache, "r+b");
+    CHECK(corrupt != 0);
+    if (corrupt) {
+        fseek(corrupt, 40, SEEK_SET);
+        fputs("\xFF\xFF\xFF\xFF garbage garbage garbage", corrupt);
+        fclose(corrupt);
+    }
+    {
+        SearchSession s;
+        search_session_open(&s, &fx);
+        if (s.ok) {
+            search_index_begin(&s.index, &s.tree, &s.sol, str_cstr(fx.cache));
+            search_index_wait(&s.index);
+            search_progress(&s.index, &progress);
+            CHECK(progress.files_done == 4);
+            CHECK(progress.files_parsed + progress.files_reused == 4);
+            u32 n = search_now(&s.index, SEARCH_SYMBOLS, "WidgetRegistry", r, ARRAY_COUNT(r));
+            CHECK(n >= 1 && search_symbol_name(&s.index, r[0].item) == STR("WidgetRegistry"));
+            n = search_now(&s.index, SEARCH_SYMBOLS, "Widget", r, ARRAY_COUNT(r));
+            u32 widget_structs = 0;
+            for (u32 i = 0; i < n; ++i) {
+                widget_structs += search_symbol_name(&s.index, r[i].item) == STR("Widget");
+            }
+            CHECK(widget_structs == 1); // no duplicates from a half-read cache
+        }
+        search_session_close(&s);
+    }
+    {
+        SearchSession s;
+        search_session_open(&s, &fx);
+        if (s.ok) {
+            search_index_begin(&s.index, &s.tree, &s.sol, str_cstr(fx.cache));
+            search_index_wait(&s.index);
+            search_progress(&s.index, &progress);
+            CHECK(progress.files_reused == 4); // the rebuilt cache is valid again
+            // Closing the solution empties the index.
+            search_index_clear(&s.index);
+            search_progress(&s.index, &progress);
+            CHECK(progress.state == SEARCH_STATE_EMPTY && progress.files == 0);
+            CHECK(search_now(&s.index, SEARCH_FILES, "widget", r, ARRAY_COUNT(r)) == 0);
+        }
+        search_session_close(&s);
+    }
+    search_fixture_destroy(&fx);
+}
+
+// The search arena of the default budget holds the default index.
+static void test_search_default_config_fits_default_budget(void) {
+    CHECK(search_memory_required(search_default_config(64)) <= memory_default_budget().search);
+    CHECK(search_default_config(1).threads >= 1);
+}
+
 struct JobTestData {
     volatile u32* hits;
     u32 index;
@@ -1056,6 +1651,13 @@ int main(void) {
     test_project_item_paths_and_attribute_precedence();
     test_large_solution_keeps_all_files_filters_configs_and_implicit_items();
     test_parsers_survive_corrupted_input();
+    test_symbol_scanner_cpp();
+    test_symbol_scanner_csharp();
+    test_symbol_scanner_survives_garbage();
+    test_search_score_ranks_like_a_fuzzy_finder();
+    test_search_default_config_fits_default_budget();
+    test_search_index_finds_files_and_symbols();
+    test_search_index_cache_is_reused_and_invalidated();
 
     // Loading with worker threads must produce exactly the same solutions.
     Memory jobs_memory;

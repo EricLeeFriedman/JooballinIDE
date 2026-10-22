@@ -58,6 +58,7 @@ inline u64 atomic_cas_u64(volatile u64* p, u64 expected, u64 desired) {
 inline u32 atomic_load_u32(volatile u32* p) { return (u32)_InterlockedOr((volatile long*)p, 0); }
 inline u64 atomic_load_u64(volatile u64* p) { return (u64)_InterlockedOr64((volatile long long*)p, 0); }
 inline void atomic_store_u32(volatile u32* p, u32 v) { _InterlockedExchange((volatile long*)p, (long)v); }
+inline void atomic_store_u64(volatile u64* p, u64 v) { _InterlockedExchange64((volatile long long*)p, (long long)v); }
 inline void cpu_relax(void) { _mm_pause(); }
 #else
 inline u32 atomic_add_u32(volatile u32* p, u32 v) { return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST); }
@@ -73,6 +74,7 @@ inline u64 atomic_cas_u64(volatile u64* p, u64 expected, u64 desired) {
 inline u32 atomic_load_u32(volatile u32* p) { return __atomic_load_n(p, __ATOMIC_SEQ_CST); }
 inline u64 atomic_load_u64(volatile u64* p) { return __atomic_load_n(p, __ATOMIC_SEQ_CST); }
 inline void atomic_store_u32(volatile u32* p, u32 v) { __atomic_store_n(p, v, __ATOMIC_SEQ_CST); }
+inline void atomic_store_u64(volatile u64* p, u64 v) { __atomic_store_n(p, v, __ATOMIC_SEQ_CST); }
 #if defined(__x86_64__) || defined(__i386__)
 inline void cpu_relax(void) { __builtin_ia32_pause(); }
 #else

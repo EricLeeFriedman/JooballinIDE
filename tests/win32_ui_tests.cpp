@@ -557,6 +557,378 @@ static void test_open_during_retirement(void) {
     clear_solution();
 }
 
+// ---------------------------------------------------------------------------
+// Open Any File (Alt+Shift+O) and Go To Symbol (Alt+Shift+S).
+
+static b32 finder_status_has(const char* text) {
+    return strstr(g_app.finder_status_text, text) != 0;
+}
+
+static void finder_type(const wchar_t* text) {
+    SetWindowTextW(g_app.finder_edit, text); // EN_CHANGE posts the query
+}
+
+static void finder_key(WPARAM key) {
+    SendMessageW(g_app.finder_edit, WM_KEYDOWN, key, 0);
+}
+
+static void finder_text(u32 row, u32 column, char* out, u32 capacity) {
+    wchar_t wide[1024];
+    finder_display_text(row, column, wide, ARRAY_COUNT(wide));
+    WideCharToMultiByte(CP_UTF8, 0, wide, -1, out, (int)capacity, 0, 0);
+}
+
+static b32 finder_has_row(u32 column, const char* text) {
+    for (u32 i = 0; i < g_app.finder_count; ++i) {
+        char row[1024];
+        finder_text(i, column, row, sizeof(row));
+        if (strcmp(row, text) == 0) return 1;
+    }
+    return 0;
+}
+
+static s32 finder_selected(void) {
+    return ListView_GetNextItem(g_app.finder_list, -1, LVNI_SELECTED);
+}
+
+// Waits (pumping the UI like the real message loop) until results satisfy
+// `column == text` for the top row, or the deadline passes.
+static b32 wait_for_top(u32 column, const char* text) {
+    ULONGLONG deadline = GetTickCount64() + 15000;
+    for (;;) {
+        pump_messages();
+        work_slice();
+        char row[1024];
+        row[0] = 0;
+        if (g_app.finder_count) finder_text(0, column, row, sizeof(row));
+        if (strcmp(row, text) == 0) return 1;
+        if (GetTickCount64() > deadline) {
+            printf("top result is '%s', wanted '%s' (%s)\n", row, text, g_app.finder_status_text);
+            return 0;
+        }
+        Sleep(1);
+    }
+}
+
+static void wait_for_index(void) {
+    ULONGLONG deadline = GetTickCount64() + 15000;
+    SearchProgress progress;
+    do {
+        pump_messages();
+        work_slice();
+        search_progress(&g_app.search, &progress);
+        Sleep(1);
+    } while (progress.state != SEARCH_STATE_READY && GetTickCount64() < deadline);
+    CHECK(progress.state == SEARCH_STATE_READY);
+    search_index_wait(&g_app.search); // also waits for the cache write
+}
+
+static void wait_for_reveal(void) {
+    ULONGLONG deadline = GetTickCount64() + 15000;
+    while ((g_app.reveal_node != INVALID_INDEX || busy()) && GetTickCount64() < deadline) {
+        pump_messages();
+        work_slice();
+        Sleep(1);
+    }
+    CHECK(g_app.reveal_node == INVALID_INDEX);
+}
+
+static u32 selected_tree_node(void) {
+    HTREEITEM item = TreeView_GetSelection(g_app.treeview);
+    if (!item) return INVALID_INDEX;
+    TVITEMW native;
+    ZeroMemory(&native, sizeof(native));
+    native.mask = TVIF_PARAM;
+    native.hItem = item;
+    if (!TreeView_GetItem(g_app.treeview, &native)) return INVALID_INDEX;
+    return (u32)native.lParam;
+}
+
+static void test_finder_shortcuts(void) {
+    // Both shortcuts are on the accelerator table the message loop uses.
+    HACCEL table = create_accelerators();
+    require(table != 0);
+    ACCEL accels[16];
+    int count = CopyAcceleratorTableW(table, accels, ARRAY_COUNT(accels));
+    b32 files = 0, symbols = 0;
+    for (int i = 0; i < count; ++i) {
+        b32 alt_shift = (accels[i].fVirt & (FVIRTKEY | FALT | FSHIFT | FCONTROL)) == (FVIRTKEY | FALT | FSHIFT);
+        if (alt_shift && accels[i].key == 'O' && accels[i].cmd == CMD_GOTO_FILE) files = 1;
+        if (alt_shift && accels[i].key == 'S' && accels[i].cmd == CMD_GOTO_SYMBOL) symbols = 1;
+    }
+    CHECK(files);
+    CHECK(symbols);
+    DestroyAcceleratorTable(table);
+}
+
+static void test_finder_opens_instantly(void) {
+    CHECK(!g_app.loaded);
+    CHECK(!finder_visible());
+    // No solution at all: the finder still opens immediately and says why it
+    // is empty.
+    u64 start = platform_ticks();
+    SendMessageW(g_app.window, WM_COMMAND, CMD_GOTO_FILE, 0);
+    double elapsed = platform_ticks_to_ms(platform_ticks() - start);
+    CHECK(finder_visible());
+    CHECK(elapsed < 250.0);
+    CHECK(g_app.finder_mode == SEARCH_FILES);
+    CHECK(g_app.finder_count == 0);
+    CHECK(finder_status_has("No solution"));
+    finder_type(L"engine");
+    work_slice();
+    CHECK(g_app.finder_count == 0);
+    // Escape closes it.
+    finder_key(VK_ESCAPE);
+    CHECK(!finder_visible());
+
+    // While the solution is still loading the finder opens immediately too,
+    // and results appear by themselves once the index has data.
+    char path[PATH_CAPACITY];
+    fixture_path(path, sizeof(path), "Sample.slnx");
+    load_solution(str_cstr(path));
+    CHECK(g_app.loader != 0);
+    start = platform_ticks();
+    SendMessageW(g_app.window, WM_COMMAND, CMD_GOTO_FILE, 0);
+    elapsed = platform_ticks_to_ms(platform_ticks() - start);
+    CHECK(finder_visible());
+    CHECK(elapsed < 250.0);
+    if (g_app.loader) CHECK(finder_status_has("Loading"));
+    finder_type(L"engine.cpp");
+    CHECK(wait_for_top(0, "Engine.cpp"));
+    CHECK(wait_for_top(1, "Engine"));
+    CHECK(finder_selected() == 0);
+    settle();
+
+    // Typing narrows results; the file name ranks above partial matches.
+    finder_type(L"vector");
+    CHECK(wait_for_top(0, "Vector.h") || wait_for_top(0, "Vector.cpp"));
+    wait_for_index();
+    work_slice();
+    CHECK(finder_has_row(0, "Vector.h"));
+    CHECK(finder_has_row(0, "Vector.cpp"));
+    CHECK(!finder_has_row(0, "Engine.cpp"));
+    CHECK(finder_status_has("2 matches"));
+    // A query with a separator matches against the path.
+    finder_type(L"math/vector.cpp");
+    CHECK(wait_for_top(0, "Vector.cpp"));
+    // Projects and the solution itself are files that can be opened too.
+    finder_type(L"sample.slnx");
+    CHECK(wait_for_top(0, "Sample.slnx"));
+
+    // Enter reveals the selected file in the tree, expanding folders as
+    // needed, and closes the finder.
+    SendMessageW(g_app.window, WM_COMMAND, CMD_COLLAPSE_ALL, 0);
+    settle();
+    finder_type(L"vector.cpp");
+    CHECK(wait_for_top(0, "Vector.cpp"));
+    SendMessageW(g_app.window, WM_COMMAND, CMD_GOTO_FILE, 0); // reopen keeps the query
+    CHECK(GetWindowTextLengthW(g_app.finder_edit) == 10);
+    CHECK(wait_for_top(0, "Vector.cpp"));
+    u32 file = g_app.finder_results[0].item;
+    finder_key(VK_RETURN);
+    CHECK(!finder_visible());
+    wait_for_reveal();
+    u32 node = selected_tree_node();
+    require(node < g_app.tree.count);
+    CHECK(node == g_app.search.file_node[file]);
+    CHECK(g_app.tree.nodes[node].label == STR("Vector.cpp"));
+
+    // Closing the solution clears the results immediately.
+    SendMessageW(g_app.window, WM_COMMAND, CMD_GOTO_FILE, 0);
+    close_solution();
+    work_slice();
+    CHECK(g_app.finder_count == 0);
+    CHECK(ListView_GetItemCount(g_app.finder_list) == 0);
+    CHECK(finder_status_has("No solution"));
+    finder_hide();
+    clear_solution();
+    CHECK(!finder_visible());
+}
+
+struct UiFixture {
+    char dir[MAX_PATH];
+    char sln[MAX_PATH + 32];
+};
+
+static b32 ui_write(const UiFixture* fx, const char* rel, const char* text) {
+    char path[MAX_PATH + 64];
+    snprintf(path, sizeof(path), "%s\\%s", fx->dir, rel);
+    FILE* file = fopen(path, "wb");
+    if (!file) return 0;
+    fputs(text, file);
+    return fclose(file) == 0;
+}
+
+static void ui_fixture_destroy(UiFixture* fx) {
+    const char* files[] = { "Game.slnx", "Game.vcxproj", "src\\deep\\Widget.h", "src\\deep\\Widget.cpp",
+                            "src\\Tools.cs", ".jooballin\\Game.slnx.index" };
+    for (u32 i = 0; i < ARRAY_COUNT(files); ++i) {
+        char path[MAX_PATH + 64];
+        snprintf(path, sizeof(path), "%s\\%s", fx->dir, files[i]);
+        DeleteFileA(path);
+    }
+    const char* dirs[] = { "src\\deep", "src", ".jooballin", "" };
+    for (u32 i = 0; i < ARRAY_COUNT(dirs); ++i) {
+        char path[MAX_PATH + 64];
+        snprintf(path, sizeof(path), "%s\\%s", fx->dir, dirs[i]);
+        RemoveDirectoryA(path);
+    }
+}
+
+static b32 ui_fixture_create(UiFixture* fx) {
+    char temp[MAX_PATH];
+    if (!GetTempPathA(sizeof(temp), temp)) return 0;
+    snprintf(fx->dir, sizeof(fx->dir), "%sjooballin_ui_search_%lu_%llu", temp, GetCurrentProcessId(),
+             (unsigned long long)GetTickCount64());
+    snprintf(fx->sln, sizeof(fx->sln), "%s\\Game.slnx", fx->dir);
+    char path[MAX_PATH + 64];
+    if (!CreateDirectoryA(fx->dir, 0)) return 0;
+    snprintf(path, sizeof(path), "%s\\src", fx->dir);
+    CreateDirectoryA(path, 0);
+    snprintf(path, sizeof(path), "%s\\src\\deep", fx->dir);
+    CreateDirectoryA(path, 0);
+    b32 ok = ui_write(fx, "Game.slnx", "<Solution><Project Path=\"Game.vcxproj\" /></Solution>");
+    ok &= ui_write(fx, "Game.vcxproj",
+                   "<Project><ItemGroup>"
+                   "<ClInclude Include=\"src\\deep\\Widget.h\" /><ClCompile Include=\"src\\deep\\Widget.cpp\" />"
+                   "<None Include=\"src\\Tools.cs\" />"
+                   "</ItemGroup></Project>");
+    ok &= ui_write(fx, "src\\deep\\Widget.h",
+                   "#pragma once\n"         // 1
+                   "\n"                     // 2
+                   "namespace ui {\n"       // 3
+                   "\n"                     // 4
+                   "struct Widget {\n"      // 5
+                   "    int width;\n"       // 6
+                   "    int height;\n"      // 7
+                   "    void update(float dt);\n" // 8
+                   "};\n"                   // 9
+                   "\n"                     // 10
+                   "extern int g_widget_count;\n" // 11
+                   "enum WidgetFlags { WIDGET_VISIBLE = 1 };\n" // 12
+                   "}\n");
+    ok &= ui_write(fx, "src\\deep\\Widget.cpp",
+                   "#include \"Widget.h\"\n"
+                   "int ui::g_widget_count = 0;\n"
+                   "void ui::Widget::update(float dt) { int ignored_local = 0; (void)ignored_local; }\n"
+                   "static void refresh_widgets(void) {}\n");
+    ok &= ui_write(fx, "src\\Tools.cs",
+                   "namespace Tools {\n"
+                   "    public class ToolRunner {\n"
+                   "        public int Speed { get; set; }\n"
+                   "        public void Run() {}\n"
+                   "    }\n"
+                   "}\n");
+    return ok;
+}
+
+static void check_symbol_row(u32 row, const char* name, const char* kind) {
+    char text[1024];
+    finder_text(row, 0, text, sizeof(text));
+    CHECK(strcmp(text, name) == 0);
+    finder_text(row, 1, text, sizeof(text));
+    CHECK(strcmp(text, kind) == 0);
+}
+
+static void test_go_to_symbol(void) {
+    UiFixture fx;
+    require(ui_fixture_create(&fx));
+    // Open the finder first, then load: results must arrive on their own as
+    // the index fills in.
+    SendMessageW(g_app.window, WM_COMMAND, CMD_GOTO_SYMBOL, 0);
+    CHECK(finder_visible());
+    CHECK(g_app.finder_mode == SEARCH_SYMBOLS);
+    finder_type(L"widget");
+    load_solution(str_cstr(fx.sln));
+    CHECK(wait_for_top(0, "ui::Widget"));
+    settle();
+    wait_for_index();
+    work_slice();
+    check_symbol_row(0, "ui::Widget", "struct");
+    CHECK(finder_has_row(0, "ui::WidgetFlags"));
+    CHECK(finder_has_row(0, "ui::g_widget_count"));
+    CHECK(finder_has_row(0, "refresh_widgets"));
+    // Every kind of symbol is searchable.
+    finder_type(L"height");
+    CHECK(wait_for_top(0, "Widget::height"));
+    check_symbol_row(0, "Widget::height", "member variable");
+    finder_type(L"update");
+    CHECK(wait_for_top(0, "Widget::update"));
+    finder_type(L"WIDGET_VISIBLE");
+    CHECK(wait_for_top(1, "enumerator"));
+    finder_type(L"speed");
+    CHECK(wait_for_top(0, "ToolRunner::Speed"));
+    finder_type(L"ToolRunner.Run");
+    CHECK(wait_for_top(0, "ToolRunner::Run"));
+    // Locals are not symbols.
+    finder_type(L"ignored_local");
+    work_slice();
+    wait_for_index();
+    for (u32 i = 0; i < 50; ++i) { pump_messages(); work_slice(); Sleep(1); }
+    CHECK(g_app.finder_count == 0);
+    // Switching between modes clears the query.
+    SendMessageW(g_app.window, WM_COMMAND, CMD_GOTO_FILE, 0);
+    CHECK(g_app.finder_mode == SEARCH_FILES);
+    CHECK(GetWindowTextLengthW(g_app.finder_edit) == 0);
+    finder_type(L"widget.h");
+    CHECK(wait_for_top(0, "Widget.h"));
+    char location[1024];
+    finder_text(0, 2, location, sizeof(location));
+    CHECK(strstr(location, "deep") != 0);
+
+    // Arrow keys move the selection; Enter opens the selected symbol at its
+    // line, inside a folder that has never been expanded.
+    SendMessageW(g_app.window, WM_COMMAND, CMD_COLLAPSE_ALL, 0);
+    settle();
+    SendMessageW(g_app.window, WM_COMMAND, CMD_GOTO_SYMBOL, 0);
+    finder_type(L"g_widget");
+    wait_for_top(0, "ui::g_widget_count");
+    CHECK(finder_has_row(0, "ui::g_widget_count"));
+    require(g_app.finder_count >= 2);
+    u32 header = INVALID_INDEX;
+    for (u32 i = 0; i < g_app.finder_count; ++i) {
+        u32 symbol = g_app.finder_results[i].item;
+        if (search_file_name(&g_app.search, g_app.search.symbol_file[symbol]) == STR("Widget.h")) header = i;
+    }
+    require(header != INVALID_INDEX);
+    finder_select(0);
+    for (u32 i = 0; i < header; ++i) finder_key(VK_DOWN);
+    CHECK(finder_selected() == (s32)header);
+    finder_key(VK_DOWN);
+    finder_key(VK_UP);
+    CHECK(finder_selected() == (s32)header);
+    u32 symbol = g_app.finder_results[header].item;
+    CHECK(g_app.search.symbol_line[symbol] == 11);
+    finder_key(VK_RETURN);
+    CHECK(!finder_visible());
+    wait_for_reveal();
+    u32 node = selected_tree_node();
+    require(node < g_app.tree.count);
+    CHECK(g_app.tree.nodes[node].label == STR("Widget.h"));
+    DWORD begin = 0, end = 0;
+    SendMessageW(g_app.details, EM_GETSEL, (WPARAM)&begin, (LPARAM)&end);
+    CHECK((s32)SendMessageW(g_app.details, EM_LINEFROMCHAR, begin, 0) == 10);
+    CHECK(end > begin);
+    CHECK(GetFocus() == g_app.details);
+
+    // Reloading reuses the saved index instead of rescanning every file.
+    clear_solution();
+    load_solution(str_cstr(fx.sln));
+    settle();
+    wait_for_index();
+    SearchProgress progress;
+    search_progress(&g_app.search, &progress);
+    CHECK(progress.cache_loaded);
+    CHECK(progress.files_reused == 3);
+    CHECK(progress.files_parsed == 0);
+    SendMessageW(g_app.window, WM_COMMAND, CMD_GOTO_SYMBOL, 0);
+    finder_type(L"widget");
+    CHECK(wait_for_top(0, "ui::Widget"));
+    finder_hide();
+    clear_solution();
+    ui_fixture_destroy(&fx);
+}
+
 int main(void) {
     g_ui_thread = GetCurrentThreadId();
     g_app.instance = GetModuleHandleW(0);
@@ -569,11 +941,13 @@ int main(void) {
     g_app.icon_cache = ARENA_PUSH_ARRAY(&g_app.memory.permanent, IconCacheEntry, ICON_CACHE_SIZE);
     require(g_app.path_utf8 && g_app.worker_path && g_app.wide_buffer && g_app.icon_cache);
     g_app.pending_head = g_app.pending_tail = INVALID_INDEX;
+    g_app.reveal_node = INVALID_INDEX;
+    require(app_init_search());
     HRESULT com = CoInitializeEx(0, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     require(SUCCEEDED(com));
     INITCOMMONCONTROLSEX controls;
     controls.dwSize = sizeof(controls);
-    controls.dwICC = ICC_TREEVIEW_CLASSES | ICC_BAR_CLASSES | ICC_STANDARD_CLASSES;
+    controls.dwICC = ICC_TREEVIEW_CLASSES | ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_STANDARD_CLASSES;
     require(InitCommonControlsEx(&controls));
     WNDCLASSEXW wc;
     ZeroMemory(&wc, sizeof(wc));
@@ -596,6 +970,9 @@ int main(void) {
     test_collapse_interrupts_population();
     test_queued_folders_make_progress();
     test_open_during_retirement();
+    test_finder_shortcuts();
+    test_finder_opens_instantly();
+    test_go_to_symbol();
     CHECK(g_ui_shell_calls == 0);
     CHECK(g_dialogs == 0);
     DestroyWindow(window);
@@ -604,6 +981,7 @@ int main(void) {
     if (g_app.font) DeleteObject(g_app.font);
     UnregisterClassW(wc.lpszClassName, g_app.instance);
     CoUninitialize();
+    app_shutdown_search();
     jobs_shutdown();
     memory_shutdown(&g_app.memory);
     printf("%d checks, %d failures\n", g_checks, g_failures);
