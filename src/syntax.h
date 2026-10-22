@@ -1,0 +1,50 @@
+// syntax.h - allocation-free lexical highlighting of wide source text.
+#pragma once
+
+#include "symbols.h"
+
+enum SyntaxKind {
+    SYNTAX_TEXT = 0,
+    SYNTAX_KEYWORD,
+    SYNTAX_STRING,
+    SYNTAX_COMMENT,
+    SYNTAX_NUMBER,
+    SYNTAX_PREPROCESSOR,
+    SYNTAX_TYPE,
+    SYNTAX_FUNCTION,
+    SYNTAX_KIND_COUNT,
+};
+
+enum SyntaxLanguage {
+    SYNTAX_LANG_PLAIN = 0,
+    SYNTAX_LANG_C,
+    SYNTAX_LANG_CSHARP,
+    SYNTAX_LANG_SCRIPT, // Lightweight shared JS/TS/Java/Go/Rust vocabulary.
+    SYNTAX_LANG_PYTHON,
+    SYNTAX_LANG_JSON,
+    SYNTAX_LANG_MARKUP,
+    SYNTAX_LANG_COUNT,
+};
+
+// Uses the symbol scanner's path rules for C-family and C# sources.
+SyntaxLanguage syntax_language_from_path(String path);
+
+// Writes exactly length bytes; neither buffer needs a terminator. PLAIN
+// (and unknown languages) is plain text. Null buffers and zero length are safe.
+// Types are built-in types; functions are identifiers followed by '('.
+// Preprocessor markers and directive names are colored, not directive bodies.
+// This is lexical, not semantic: interpolated strings are colored as a whole.
+// Markup tag names use TYPE, attribute names KEYWORD and values STRING.
+void syntax_classify(const wchar_t* text, u32 length, SyntaxLanguage language, u8* kinds);
+
+// SourceLanguage callers can share the scanner's existing language selection.
+inline void syntax_classify(const wchar_t* text, u32 length, SourceLanguage language, u8* kinds) {
+    SyntaxLanguage syntax = language == SOURCE_C_FAMILY ? SYNTAX_LANG_C :
+                            language == SOURCE_CSHARP ? SYNTAX_LANG_CSHARP : SYNTAX_LANG_PLAIN;
+    syntax_classify(text, length, syntax, kinds);
+}
+
+// Shared lexical identifier predicates for consumers doing semantic lookup.
+// Non-ASCII code units are conservatively retained as identifier characters.
+b32 syntax_identifier_start(wchar_t c);
+b32 syntax_identifier_continue(wchar_t c);
