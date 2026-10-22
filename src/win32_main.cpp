@@ -41,6 +41,7 @@ enum {
 #define ICON_CACHE_SIZE 256 // power of two
 #define SPLITTER_WIDTH 5
 #define HEADER_HEIGHT 22
+#define TEXT_PREVIEW_MAX_BYTES KB(512)
 #define WORK_TIMER 1
 #define WORK_INTERVAL_MS 10
 
@@ -388,9 +389,85 @@ static void append_line(Arena* arena, String name, String value) {
     append(arena, STR("\r\n"));
 }
 
+static b32 is_text_file(String path) {
+    String ext = path_extension(path);
+    static const char* const extensions[] = {
+        ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".m", ".mm",
+        ".cs", ".vb", ".fs", ".java", ".js", ".jsx", ".ts", ".tsx", ".py", ".rs", ".go",
+        ".html", ".htm", ".css", ".xml", ".xaml", ".resx", ".json", ".yaml", ".yml", ".toml",
+        ".ini", ".cfg", ".conf", ".cmake", ".md", ".txt", ".sql", ".sh", ".bat", ".ps1",
+        ".sln", ".slnx", ".vcxproj", ".vcxitems", ".csproj", ".vbproj", ".fsproj", ".props",
+        ".targets", ".filters", ".editorconfig", ".gradle",
+    };
+    for (u32 i = 0; i < ARRAY_COUNT(extensions); ++i) {
+        if (str_eq_nocase(ext, str_cstr(extensions[i]))) return 1;
+    }
+    return 0;
+}
+
+static String read_text_preview(Arena* arena, String path) {
+    int path_len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.data, (int)path.len,
+                                       g_app.wide_buffer, PATH_CAPACITY - 1);
+    if (path_len <= 0) return STR("Unable to read this file.");
+    g_app.wide_buffer[path_len] = 0;
+
+    HANDLE file = CreateFileW(g_app.wide_buffer, GENERIC_READ,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, 0);
+    if (file == INVALID_HANDLE_VALUE) return STR("Unable to read this file.");
+
+    LARGE_INTEGER file_size;
+    if (!GetFileSizeEx(file, &file_size) || file_size.QuadPart < 0) {
+        CloseHandle(file);
+        return STR("Unable to read this file.");
+    }
+    if ((u64)file_size.QuadPart > TEXT_PREVIEW_MAX_BYTES) {
+        CloseHandle(file);
+        return STR("File is larger than 512 KiB; preview unavailable.");
+    }
+
+    u32 size = (u32)file_size.QuadPart;
+    char* data = (char*)arena_push(arena, (u64)size + 1, 1);
+    if (!data) {
+        CloseHandle(file);
+        return STR("Unable to read this file.");
+    }
+
+    u32 total = 0;
+    while (total < size) {
+        DWORD read = 0;
+        if (!ReadFile(file, data + total, size - total, &read, 0) || read == 0) break;
+        total += read;
+    }
+    CloseHandle(file);
+    if (total != size) return STR("Unable to read this file.");
+    for (u32 i = 0; i < size; ++i) {
+        if (data[i] == 0) return STR("This file contains binary data and cannot be previewed.");
+    }
+
+    data[size] = 0;
+    u32 start = size >= 3 && (u8)data[0] == 0xEF && (u8)data[1] == 0xBB && (u8)data[2] == 0xBF ? 3 : 0;
+    if (size > start &&
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, data + start, (int)(size - start), 0, 0) == 0) {
+        return STR("File is not valid UTF-8 text.");
+    }
+    return str_make(data + start, size - start);
+}
+
 static void update_details(u32 node_index) {
     Arena* ui = &g_app.memory.ui;
     ArenaMark mark = arena_mark(ui);
+    if (g_app.loaded && node_index < g_app.tree.count) {
+        TreeNode* node = &g_app.tree.nodes[node_index];
+        if ((node->kind == NODE_FILE || node->kind == NODE_SOLUTION_FILE)) {
+            String path = tree_node_path(&g_app.tree, &g_app.sol, node_index);
+            if (is_text_file(path)) {
+                set_window_text_utf8(g_app.details, read_text_preview(ui, path));
+                arena_restore(mark);
+                return;
+            }
+        }
+    }
     char* start = (char*)arena_push(ui, 0, 1);
     if (g_app.loaded && node_index < g_app.tree.count) {
         TreeNode* node = &g_app.tree.nodes[node_index];
@@ -762,6 +839,7 @@ static void create_children(HWND window) {
         WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE | ES_READONLY |
             ES_AUTOVSCROLL | ES_AUTOHSCROLL,
         0, 0, 0, 0, window, (HMENU)(INT_PTR)ID_DETAILS, g_app.instance, 0);
+    SendMessageW(g_app.details, EM_SETLIMITTEXT, (WPARAM)TEXT_PREVIEW_MAX_BYTES, 0);
     g_app.status = CreateWindowExW(0, STATUSCLASSNAMEW, L"", WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP,
                                    0, 0, 0, 0, window, (HMENU)(INT_PTR)ID_STATUS, g_app.instance, 0);
 
