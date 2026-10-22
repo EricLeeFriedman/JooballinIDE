@@ -136,6 +136,15 @@ ctest --test-dir build -C Release --output-on-failure
 build\Release\JooballinIDE.exe
 ```
 
+For Visual Studio 2026, use `-G "Visual Studio 18 2026"` in a separate build
+directory. Compiler warnings are errors on every target; MSVC linker warnings
+are errors too. Changes must pass native MSVC builds and tests in **both Debug
+and Release**, not just Linux or MinGW. CI covers Visual Studio 2022 and 2026
+on explicitly matched Windows runners. See [AGENTS.md](AGENTS.md) for the
+verification commands and agent requirements. CI's `Build verification` check
+only passes after all platform jobs succeed; make it a required status check
+where branch protection is available.
+
 Linux (core library, dump tool and tests only):
 
 ```

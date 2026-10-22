@@ -1022,7 +1022,7 @@ static b32 has_scanned_name(ScanResult* r, const char* name) {
     return 0;
 }
 
-#define CHECK_SYMBOL(r, name, kind, ...) CHECK(find_scanned((r), (name), (kind), ##__VA_ARGS__) != INVALID_INDEX)
+#define CHECK_SYMBOL(...) CHECK(find_scanned(__VA_ARGS__) != INVALID_INDEX)
 
 static void test_symbol_scanner_cpp(void) {
     static ScanResult r;

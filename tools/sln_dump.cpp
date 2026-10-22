@@ -264,14 +264,15 @@ int main(int argc, char** argv) {
         String cache_path = written > 0 && written < (int)sizeof(cache) ? str_make(cache, (u32)written) : str_make("", 0);
         SearchProgress progress;
         PlatformMemoryCounters index_first, index_after;
-        f64 scan_min = 0, scan_sum = 0, scan_max = 0;
         if (cache_path.len) remove(cache); // the cold build below must not find a cache
-        for (u32 r = 0; r < repeat; ++r) {
+        f64 scan_min = index_run(&index, &tree, &sol, str_make("", 0), &progress);
+        f64 scan_sum = scan_min, scan_max = scan_min;
+        platform_memory_counters(&index_first);
+        for (u32 r = 1; r < repeat; ++r) {
             f64 t = index_run(&index, &tree, &sol, str_make("", 0), &progress);
-            if (r == 0 || t < scan_min) scan_min = t;
-            if (r == 0 || t > scan_max) scan_max = t;
+            if (t < scan_min) scan_min = t;
+            if (t > scan_max) scan_max = t;
             scan_sum += t;
-            if (r == 0) platform_memory_counters(&index_first);
         }
         f64 mb = (f64)progress.bytes_parsed / (1024.0 * 1024.0);
         fprintf(stderr, "index: %u files, %u source files, %u parsed (%.2f MB), %u skipped, %u symbols%s\n",

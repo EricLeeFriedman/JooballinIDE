@@ -1,7 +1,7 @@
 // symbols.cpp - lexical declaration scanner (see symbols.h).
 #include "symbols.h"
 
-enum TokenType {
+enum TokenType : u8 {
     TOK_EOF = 0,
     TOK_IDENT,
     TOK_NUMBER,
@@ -19,11 +19,11 @@ struct Token {
     u32  inner_start; // "(*name)" declarator inside a paren group
     u32  inner_len;
     u32  inner_line;
-    u8   type;
+    TokenType type;
     char c;
 };
 
-enum ScopeKind {
+enum ScopeKind : u8 {
     SCOPE_DECL = 0, // file, namespace, extern "C"
     SCOPE_CLASS,
     SCOPE_ENUM,
@@ -33,7 +33,7 @@ struct Scope {
     u32 symbol;     // parent for symbols declared inside
     u32 name_start; // class name, for constructor detection
     u32 name_len;
-    u8  kind;
+    ScopeKind kind;
     u8  typedef_body; // "typedef struct { ... } Name;"
 };
 
@@ -648,7 +648,7 @@ static void stmt_reset(Scanner* sc) {
     sc->in_operator = 0;
 }
 
-static void push_scope(Scanner* sc, u8 kind, u32 symbol, u32 name_start, u32 name_len, b32 typedef_body) {
+static void push_scope(Scanner* sc, ScopeKind kind, u32 symbol, u32 name_start, u32 name_len, b32 typedef_body) {
     if (sc->depth >= SCANNER_MAX_SCOPES) {
         skip_braces(sc);
         return;
