@@ -22,7 +22,7 @@ b32 build_targets_collect(const Solution* sol, Arena* model, BuildTargets* out, 
     if (!out) return 0;
     memset(out, 0, sizeof(*out));
     if (!sol || !model) return 0;
-    if (capacity) out->targets = ARENA_PUSH_ARRAY(model, BuildTarget, capacity);
+    if (capacity) out->targets = ARENA_PUSH_ARRAY_NOZERO(model, BuildTarget, capacity);
     if (capacity && !out->targets) { out->truncated = 1; return 0; }
     for (u32 i = 0; i < sol->project_count; ++i) {
         const Project* p = sol->projects + i;
@@ -35,7 +35,8 @@ b32 build_targets_collect(const Solution* sol, Arena* model, BuildTargets* out, 
                 if ((str_eq_nocase(prop->name, STR("OutputType")) &&
                      (str_eq_nocase(prop->value, STR("Exe")) || str_eq_nocase(prop->value, STR("WinExe")))) ||
                     (str_eq_nocase(prop->name, STR("ConfigurationType")) &&
-                     str_eq_nocase(prop->value, STR("Application")))) runnable = 1;
+                     (str_eq_nocase(prop->value, STR("Application")) ||
+                      str_eq_nocase(prop->value, STR("Makefile"))))) runnable = 1;
             }
         }
         b32 own = p->config_count != 0;

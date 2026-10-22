@@ -276,7 +276,7 @@ static b32 process_request(BuildExecutor* e) {
     quoted(&c, e->directory);
     append(&c, STR(" && "));
     tool_command(e, &c);
-    append(&c, STR(" -verbosity:minimal -target:Build"));
+    append(&c, STR(" -restore -verbosity:minimal -target:Build"));
     if (c.failed) return 0;
     s32 code = -1;
     if (!execute(e, e->command, 0, &code)) { message(e, "\r\nBuild shell unavailable.\r\n"); return 0; }
@@ -291,11 +291,17 @@ static b32 process_request(BuildExecutor* e) {
     char path[2048], output_type[128], configuration_type[128];
     if (!property(e->capture, "TargetPath", path, sizeof(path)) ||
         !property(e->capture, "OutputType", output_type, sizeof(output_type)) ||
-        !property(e->capture, "ConfigurationType", configuration_type, sizeof(configuration_type)) ||
-        !build_command_value_safe(str_cstr(path)) || !path_is_absolute(str_cstr(path))) {
+        !property(e->capture, "ConfigurationType", configuration_type, sizeof(configuration_type))) {
+        message(e, "\r\nRun refused: invalid evaluated output properties.\r\n"); return 0;
+    }
+    b32 makefile = e->cpp && str_eq_nocase(str_cstr(configuration_type), STR("Makefile"));
+    if (makefile && !property(e->capture, "NMakeOutput", path, sizeof(path))) {
+        message(e, "\r\nRun refused: no evaluated NMakeOutput.\r\n"); return 0;
+    }
+    if (!build_command_value_safe(str_cstr(path)) || !path_is_absolute(str_cstr(path))) {
         message(e, "\r\nRun refused: no safe absolute evaluated TargetPath.\r\n"); return 0;
     }
-    b32 executable = e->cpp ? str_eq_nocase(str_cstr(configuration_type), STR("Application")) :
+    b32 executable = e->cpp ? (makefile || str_eq_nocase(str_cstr(configuration_type), STR("Application"))) :
         (str_eq_nocase(str_cstr(output_type), STR("Exe")) || str_eq_nocase(str_cstr(output_type), STR("WinExe")));
     b32 dll = !e->cpp && str_ends_with_nocase(str_cstr(path), STR(".dll"));
     if (!executable || (!dll && !str_ends_with_nocase(str_cstr(path), STR(".exe"))) || (dll && !e->dotnet[0])) {
@@ -402,10 +408,19 @@ BuildExecutor* build_executor_init(Arena* permanent) {
     arena_restore(scratch_mark);
     wchar_t shell_path[2048], shell_command[2200];
     UINT system_len = GetSystemDirectoryW(shell_path, ARRAY_COUNT(shell_path));
-    if (!system_len || system_len + 9 >= ARRAY_COUNT(shell_path)) goto fail;
-    memcpy(shell_path + system_len, L"\\cmd.exe", sizeof(L"\\cmd.exe"));
+    const wchar_t shell_suffix[] = L"\\WindowsPowerShell\\v1.0\\powershell.exe";
+    if (!system_len || system_len + ARRAY_COUNT(shell_suffix) > ARRAY_COUNT(shell_path)) goto fail;
+    memcpy(shell_path + system_len, shell_suffix, sizeof(shell_suffix));
+    // cmd's redirected-input decoder does not reliably honor chcp on Windows.
+    // The startup broker decodes UTF-8 explicitly and passes a Unicode command
+    // line to cmd. All process creation after startup stays outside the IDE.
     if (swprintf(shell_command, ARRAY_COUNT(shell_command),
-        L"\"%ls\" /D /Q /E:ON /V:ON /A /K \"set ERRORLEVEL=& chcp 65001 >nul\"", shell_path) < 0) goto fail;
+        L"\"%ls\" -NoLogo -NoProfile -NonInteractive -Command \""
+        L"[Console]::InputEncoding = New-Object Text.UTF8Encoding($false); "
+        L"[Console]::OutputEncoding = New-Object Text.UTF8Encoding($false); "
+        L"$env:ERRORLEVEL = $null; "
+        L"while (($line = [Console]::ReadLine()) -ne $null) { "
+        L"& $env:ComSpec /D /Q /E:ON /V:ON /S /C $line }\"", shell_path) < 0) goto fail;
     {
         SECURITY_ATTRIBUTES security = { sizeof(security), 0, TRUE };
         HANDLE child_input = 0, child_output = 0;
@@ -472,12 +487,14 @@ b32 build_executor_submit(BuildExecutor* e, const Solution* sol, const BuildTarg
     const Project* p = sol->projects + target->project;
     b32 cpp = p->kind == PROJECT_KIND_CPP;
     b32 managed = p->kind == PROJECT_KIND_CSHARP || p->kind == PROJECT_KIND_VB || p->kind == PROJECT_KIND_FSHARP;
+    String platform = managed && str_eq_nocase(target->platform, STR("Any CPU"))
+                          ? STR("AnyCPU") : target->platform;
     if (!e->busy && (p->flags & PROJECT_FLAG_LOADED) && p->kind != PROJECT_KIND_SHARED &&
         (e->msbuild[0] || (managed && e->dotnet[0])) &&
         copy_value(e->project, sizeof(e->project), p->abs_path) &&
         copy_value(e->directory, sizeof(e->directory), p->dir) &&
         copy_value(e->configuration, sizeof(e->configuration), target->configuration) &&
-        copy_value(e->platform, sizeof(e->platform), target->platform)) {
+        copy_value(e->platform, sizeof(e->platform), platform)) {
         e->cpp = cpp;
         e->dotnet_tool = !e->msbuild[0];
         e->run = run;

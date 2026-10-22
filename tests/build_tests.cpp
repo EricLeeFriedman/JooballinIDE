@@ -75,7 +75,7 @@ static void command_test(void) {
 
 #if defined(_WIN32)
 static int fixture(int argc, char** argv) {
-    b32 query = 0, fail = 0, library = 0, long_log = 0, native = 0, malformed = 0;
+    b32 query = 0, fail = 0, library = 0, long_log = 0, native = 0, malformed = 0, makefile = 0, restore = 0;
     for (int i = 1; i < argc; ++i) {
         if (strstr(argv[i], "-getProperty:")) query = 1;
         if (strstr(argv[i], "Configuration=Fail")) fail = 1;
@@ -83,7 +83,11 @@ static int fixture(int argc, char** argv) {
         if (strstr(argv[i], "Configuration=LongLog")) long_log = 1;
         if (strstr(argv[i], "Configuration=Native")) native = 1;
         if (strstr(argv[i], "Configuration=Malformed")) malformed = 1;
+        if (strstr(argv[i], "Configuration=Makefile")) makefile = 1;
+        if (strcmp(argv[i], "-restore") == 0) restore = 1;
+        if (strstr(argv[i], "Platform=Any CPU")) return 42;
     }
+    if (argc > 1 && !query && !restore) return 43;
     if (fail) { printf("Intentional build failure\n"); return 37; }
     if (query) {
         if (malformed) { printf("{\"Properties\":{\"TargetPath\":\"C:\\\\bad\\u\"}}\n"); return 0; }
@@ -92,13 +96,14 @@ static int fixture(int argc, char** argv) {
         DWORD length = GetModuleFileNameW(0, wide, ARRAY_COUNT(wide));
         if (!length || length >= ARRAY_COUNT(wide) ||
             !WideCharToMultiByte(CP_UTF8, 0, wide, -1, path, sizeof(path), 0, 0)) return 2;
-        printf("{\"Properties\":{\"TargetPath\":\"");
+        printf("{\"Properties\":{\"%s\":\"", makefile ? "NMakeOutput" : "TargetPath");
         for (u32 i = 0; path[i]; ++i) {
             if (path[i] == '\\' || path[i] == '"') putchar('\\');
             putchar(path[i]);
         }
-        printf("\",\"OutputType\":\"%s\",\"ConfigurationType\":\"%s\",\"NMakeOutput\":\"\"}}\n",
-            library ? "Library" : "Exe", native ? "Application" : "");
+        printf("\",\"OutputType\":\"%s\",\"ConfigurationType\":\"%s\",\"%s\":\"\"}}\n",
+            library ? "Library" : "Exe", makefile ? "Makefile" : native ? "Application" : "",
+            makefile ? "TargetPath" : "NMakeOutput");
     } else if (long_log) {
         for (u32 i = 0; i < 10000; ++i) printf("Bounded build log line %u\n", i);
     } else printf("BUILD_FIXTURE_OK\n");
@@ -173,7 +178,7 @@ static void executor_test(void) {
         Solution sol = {};
         sol.projects = &p;
         sol.project_count = 1;
-        BuildTarget target = { 0, STR("Debug"), STR("AnyCPU"), 1 };
+        BuildTarget target = { 0, STR("Debug"), STR("Any CPU"), 1 };
         wait_executor(executor, 0, "");
         PlatformMemoryCounters before, after;
         platform_memory_counters(&before);
@@ -194,9 +199,12 @@ static void executor_test(void) {
         wait_executor(executor, 0, "not a supported executable");
         target.configuration = STR("Malformed");
         CHECK(build_executor_submit(executor, &sol, &target, 1));
-        wait_executor(executor, 0, "no safe absolute evaluated TargetPath");
+        wait_executor(executor, 0, "invalid evaluated output properties");
         p.kind = PROJECT_KIND_CPP;
         target.configuration = STR("Native");
+        CHECK(build_executor_submit(executor, &sol, &target, 1));
+        wait_executor(executor, 1, "Program exited successfully");
+        target.configuration = STR("Makefile");
         CHECK(build_executor_submit(executor, &sol, &target, 1));
         wait_executor(executor, 1, "Program exited successfully");
         p.kind = PROJECT_KIND_CSHARP;

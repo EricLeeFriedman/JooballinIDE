@@ -121,10 +121,11 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
 * **Build/run** (`src/build.h`). A flat, bounded array borrows project/configuration
   strings from the loaded model; no recursive output-directory scan is needed.
   The existing model arena holds the records and reclaims them on reload. A
-  persistent command shell, pipes, worker and fixed command/log buffers are
+  persistent Windows PowerShell broker, pipes, worker and fixed command/log buffers are
   created once at startup using the existing permanent arena. Command dispatch
   and output collection do not invoke process-creation APIs inside the IDE at
-  runtime. External shells, build tools and launched programs have their own
+  runtime. The broker decodes UTF-8 commands explicitly and invokes Windows
+  command lines without losing Unicode paths. External shells, build tools and launched programs have their own
   memory; they are not allocation-free. The existing native UI controls also
   retain their Windows-managed storage.
 
