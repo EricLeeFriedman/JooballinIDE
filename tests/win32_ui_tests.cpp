@@ -1647,6 +1647,7 @@ static void test_find_in_current_and_all_files(void) {
     SendMessageW(g_app.details, EM_SETREADONLY, TRUE, 0);
     CHECK(g_app.finder_count == 2);
     CHECK(strcmp(g_app.finder_status_text, "2 matches") == 0);
+    SendMessageW(g_app.details, EM_SETSEL, begin, end);
     SendMessageW(g_app.finder, WM_COMMAND, MAKEWPARAM(ID_FINDER_NEXT, BN_CLICKED),
                  (LPARAM)g_app.finder_next);
     DWORD appended = 0;

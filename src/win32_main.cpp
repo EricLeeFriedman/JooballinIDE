@@ -1595,10 +1595,6 @@ static void finder_update_status(void) {
         finder_set_status(text);
         return;
     }
-    if (g_app.finder_mode == SEARCH_FIND_CURRENT && g_app.current_file == INVALID_INDEX) {
-        finder_set_status("Select a text file to search.");
-        return;
-    }
     SearchProgress progress;
     search_progress(&g_app.search, &progress);
     char matches[64];
@@ -1945,19 +1941,19 @@ static void finder_display_text(u32 index, u32 column, wchar_t* out, int capacit
         if (column == 0) {
             utf8_to_wide(name, out, capacity);
         } else if (column == 1) {
-                if (g_app.finder_mode == SEARCH_FIND_ALL) {
-                    utf8_to_wide(search_file_path(x, item), out, capacity);
-                } else {
-                    utf8_to_wide(search_file_project(x, item), out, capacity);
-                }
+            if (g_app.finder_mode == SEARCH_FIND_ALL) {
+                utf8_to_wide(search_file_path(x, item), out, capacity);
             } else {
-                if (g_app.finder_mode == SEARCH_FIND_CURRENT) {
-                    snprintf(text, sizeof(text), "line %u", g_app.finder_results[index].line);
-                } else {
-                    snprintf(text, sizeof(text), "%u:%u", g_app.finder_results[index].line,
-                             g_app.finder_results[index].column);
-                }
-                utf8_to_wide(str_cstr(text), out, capacity);
+                utf8_to_wide(search_file_project(x, item), out, capacity);
+            }
+        } else {
+            if (g_app.finder_mode == SEARCH_FIND_CURRENT) {
+                snprintf(text, sizeof(text), "line %u", g_app.finder_results[index].line);
+            } else {
+                snprintf(text, sizeof(text), "%u:%u", g_app.finder_results[index].line,
+                         g_app.finder_results[index].column);
+            }
+            utf8_to_wide(str_cstr(text), out, capacity);
         }
         return;
     }
