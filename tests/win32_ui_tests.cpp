@@ -1008,8 +1008,8 @@ static void test_text_editor_save(void) {
     CHECK(lstrcmpW(text, L"// saved caf\u00E9\r\n") == 0);
     update_details(0);
     GetWindowTextW(g_app.details, text, ARRAY_COUNT(text));
-    SendMessageW(g_app.details, EM_SETSEL, 0, -1);
-    SendMessageW(g_app.details, EM_REPLACESEL, TRUE, (LPARAM)L"not editable");
+    SendMessageW(g_app.details, EM_SETSEL, 0, 0);
+    SendMessageW(g_app.details, WM_CHAR, 'x', 0);
     wchar_t after[64];
     GetWindowTextW(g_app.details, after, ARRAY_COUNT(after));
     CHECK(lstrcmpW(text, after) == 0);
