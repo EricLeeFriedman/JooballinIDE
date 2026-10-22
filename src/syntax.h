@@ -19,10 +19,11 @@ enum SyntaxLanguage {
     SYNTAX_LANG_PLAIN = 0,
     SYNTAX_LANG_C,
     SYNTAX_LANG_CSHARP,
-    SYNTAX_LANG_SCRIPT, // Lightweight shared JS/TS/Java/Go/Rust vocabulary.
+    SYNTAX_LANG_SCRIPT, // Lightweight shared JS/TS/Java/Rust vocabulary.
     SYNTAX_LANG_PYTHON,
     SYNTAX_LANG_JSON,
     SYNTAX_LANG_MARKUP,
+    SYNTAX_LANG_GO, // Shared script vocabulary with raw backtick strings.
     SYNTAX_LANG_COUNT,
 };
 

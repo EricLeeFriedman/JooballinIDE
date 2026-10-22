@@ -739,8 +739,8 @@ static void editor_paint(HWND window) {
             }
             DWORD after = 0;
             int next_x;
-            if (next < g_app.syntax_length) {
-                after = (DWORD)SendMessageW(window, EM_POSFROMCHAR, next, 0);
+            if (next < g_app.syntax_length) after = (DWORD)SendMessageW(window, EM_POSFROMCHAR, next, 0);
+            if (next < g_app.syntax_length && (s16)HIWORD(after) == y) {
                 next_x = x + (s16)((u16)LOWORD(after) - (u16)LOWORD(position));
             } else if (g_app.syntax_text[at] == L'\t') {
                 int width = MAX(1, metrics.tmAveCharWidth * 8);

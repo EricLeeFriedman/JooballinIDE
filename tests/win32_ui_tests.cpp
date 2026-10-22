@@ -1344,13 +1344,21 @@ static void test_editor_large_text_paint(void) {
     // A visible token far along one unwrapped line must remain visible even
     // when off-screen character positions exceed signed packed coordinates.
     // Trailing spaces must not wrap back and paint over the visible token.
-    const u32 padding = 70000;
+    // Windows EDIT splits long logical lines, so use wide glyphs instead.
+    font_info.lfWidth = 160;
+    font_info.lfHeight = 20;
+    font_info.lfPitchAndFamily = FIXED_PITCH | FF_MODERN;
+    lstrcpyW(font_info.lfFaceName, L"Consolas");
+    HFONT wide_font = CreateFontIndirectW(&font_info);
+    require(wide_font != 0);
+    SendMessageW(g_app.details, WM_SETFONT, (WPARAM)wide_font, TRUE);
+    const u32 padding = 450;
     for (u32 i = 0; i < padding; ++i) large_text[i] = L' ';
     tail = L"const int scroll_marker=7;";
     tail_length = (u32)lstrlenW(tail);
     u32 marker_end = padding + tail_length;
     length = marker_end + padding;
-    require(length < ARRAY_COUNT(large_text));
+    require(length < 1024 && length < ARRAY_COUNT(large_text));
     memcpy(large_text + padding, tail, tail_length * sizeof(wchar_t));
     for (u32 i = marker_end; i < length; ++i) large_text[i] = L' ';
     large_text[length] = 0;
@@ -1363,12 +1371,26 @@ static void test_editor_large_text_paint(void) {
     // in average-character units so this exercises painting, not that native bug.
     HDC dc = GetDC(g_app.details);
     require(dc != 0);
-    HGDIOBJ previous_font = SelectObject(dc, test_font);
+    HGDIOBJ previous_font = SelectObject(dc, wide_font);
     TEXTMETRICW metrics;
     SIZE prefix;
     require(GetTextMetricsW(dc, &metrics));
     require(GetTextExtentPoint32W(dc, large_text, (int)padding, &prefix));
-    require(metrics.tmAveCharWidth > 0 && prefix.cx > 80);
+    require(metrics.tmAveCharWidth > 0 && prefix.cx > 65535 + 80);
+    const wchar_t* tokens[] = { L"const int", L"int scroll_marker", L"7" };
+    const u8 kinds[] = { SYNTAX_KEYWORD, SYNTAX_TYPE, SYNTAX_NUMBER };
+    const u32 token_lengths[] = { 5, 3, 1 };
+    const wchar_t* token_text[ARRAY_COUNT(tokens)];
+    SIZE token_prefixes[ARRAY_COUNT(tokens)][5] = {};
+    for (u32 token = 0; token < ARRAY_COUNT(tokens); ++token) {
+        token_text[token] = wcsstr(large_text, tokens[token]);
+        require(token_text[token] != 0);
+        for (u32 character = 0; character < token_lengths[token]; ++character) {
+            require(GetTextExtentPoint32W(dc, large_text,
+                (int)(token_text[token] - large_text) + (int)character,
+                &token_prefixes[token][character]));
+        }
+    }
     SelectObject(dc, previous_font);
     ReleaseDC(g_app.details, dc);
     SendMessageW(g_app.details, EM_LINESCROLL, (WPARAM)(INT_PTR)-1000000, 0);
@@ -1377,7 +1399,71 @@ static void test_editor_large_text_paint(void) {
     int horizontal_offset = GetScrollPos(g_app.details, SB_HORZ);
     printf("Long-line viewport offset: %d pixels (prefix %ld, average width %ld)\n",
            horizontal_offset, prefix.cx, metrics.tmAveCharWidth);
-    CHECK(horizontal_offset > 400000);
+    CHECK(horizontal_offset > 65535);
+    for (u32 i = 0; i < 3; ++i) {
+        g_app.syntax_dirty = 1;
+        CHECK(check_editor_kind(L"scroll_marker", SYNTAX_TEXT) == padding + 10);
+        for (u32 token = 0; token < ARRAY_COUNT(tokens); ++token) {
+            check_editor_kind(tokens[token], kinds[token], token_lengths[token]);
+            // Even one wide token can exceed the viewport. Check every glyph
+            // at its native position without moving the selection/caret.
+            for (u32 character = 0; character < token_lengths[token]; ++character) {
+                SendMessageW(g_app.details, EM_LINESCROLL, (WPARAM)(INT_PTR)-1000000, 0);
+                SendMessageW(g_app.details, EM_LINESCROLL,
+                    (WPARAM)((token_prefixes[token][character].cx - 80) / metrics.tmAveCharWidth), 0);
+                CHECK(GetScrollPos(g_app.details, SB_HORZ) > 65535);
+                check_editor_pixels(token_text[token] + character, kinds[token], 1);
+            }
+        }
+        CHECK(g_app.syntax_length == length);
+        CHECK(lstrcmpW(g_app.syntax_text, large_text) == 0);
+        DWORD start = 0, end = 0;
+        SendMessageW(g_app.details, EM_GETSEL, (WPARAM)&start, (LPARAM)&end);
+        CHECK(start == marker_end && end == marker_end);
+        check_editor_arenas(&before);
+    }
+
+    // Native EDIT may split a logical line without inserting newlines. Its
+    // final character position then belongs to the next visual line.
+    SendMessageW(g_app.details, WM_SETFONT, (WPARAM)test_font, TRUE);
+    const u32 long_padding = 70000;
+    for (u32 i = 0; i < long_padding; ++i) large_text[i] = L' ';
+    marker_end = long_padding + tail_length;
+    length = marker_end + long_padding;
+    require(length < ARRAY_COUNT(large_text));
+    memcpy(large_text + long_padding, tail, tail_length * sizeof(wchar_t));
+    for (u32 i = marker_end; i < length; ++i) large_text[i] = L' ';
+    large_text[length] = 0;
+    SendMessageW(g_app.details, EM_SETSEL, 0, -1);
+    SendMessageW(g_app.details, EM_REPLACESEL, TRUE, (LPARAM)large_text);
+    CHECK(GetWindowTextLengthW(g_app.details) == (int)length);
+    SendMessageW(g_app.details, EM_SETSEL, marker_end, marker_end);
+    LRESULT marker_line = SendMessageW(g_app.details, EM_LINEFROMCHAR, long_padding, 0);
+    LRESULT line_start = SendMessageW(g_app.details, EM_LINEINDEX, (WPARAM)marker_line, 0);
+    require(marker_line >= 0 && line_start >= 0 && (u32)line_start <= long_padding);
+    SendMessageW(g_app.details, EM_LINESCROLL, 0, -1000000);
+    SendMessageW(g_app.details, EM_LINESCROLL, 0, marker_line);
+    CHECK(SendMessageW(g_app.details, EM_GETFIRSTVISIBLELINE, 0, 0) == marker_line);
+    dc = GetDC(g_app.details);
+    require(dc != 0);
+    previous_font = SelectObject(dc, test_font);
+    require(GetTextMetricsW(dc, &metrics));
+    require(GetTextExtentPoint32W(dc, large_text + line_start,
+                                (int)(long_padding - (u32)line_start), &prefix));
+    require(metrics.tmAveCharWidth > 0 && prefix.cx > 80);
+    SelectObject(dc, previous_font);
+    ReleaseDC(g_app.details, dc);
+    SendMessageW(g_app.details, EM_LINESCROLL, (WPARAM)(INT_PTR)-1000000, 0);
+    SendMessageW(g_app.details, EM_LINESCROLL,
+                 (WPARAM)((prefix.cx - 80) / metrics.tmAveCharWidth), 0);
+    LRESULT next_line = SendMessageW(g_app.details, EM_LINEINDEX, (WPARAM)(marker_line + 1), 0);
+    if (next_line >= 0) {
+        require((u32)next_line > marker_end && (u32)next_line < length);
+        LRESULT last_position = SendMessageW(g_app.details, EM_POSFROMCHAR, (WPARAM)(next_line - 1), 0);
+        LRESULT after_position = SendMessageW(g_app.details, EM_POSFROMCHAR, (WPARAM)next_line, 0);
+        require(last_position != -1 && after_position != -1);
+        CHECK(HIWORD((DWORD)last_position) != HIWORD((DWORD)after_position));
+    }
     for (u32 i = 0; i < 3; ++i) {
         g_app.syntax_dirty = 1;
         CHECK(check_editor_kind(L"scroll_marker", SYNTAX_TEXT) > 65535);
@@ -1395,6 +1481,7 @@ static void test_editor_large_text_paint(void) {
     SendMessageW(g_app.window, WM_COMMAND, CMD_SAVE, 0);
     CHECK(!g_app.editor_dirty);
     SendMessageW(g_app.details, WM_SETFONT, (WPARAM)original_font, TRUE);
+    CHECK(DeleteObject(wide_font));
     CHECK(DeleteObject(test_font));
     ShowWindow(g_app.window, SW_HIDE);
     clear_solution();

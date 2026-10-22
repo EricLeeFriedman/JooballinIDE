@@ -1850,9 +1850,11 @@ static void test_syntax_editable_file_languages(void) {
     CHECK(syntax_language_from_path(STR("src/FILE.CPP")) == SYNTAX_LANG_C);
     CHECK(syntax_language_from_path(STR("src/FILE.CS")) == SYNTAX_LANG_CSHARP);
     const char* scripts[] = { "a.js", "a.jsx", "a.ts", "a.tsx", "a.mjs", "a.cjs",
-                              "a.java", "a.go", "a.rs" };
+                              "a.java", "a.rs" };
     for (u32 i = 0; i < ARRAY_COUNT(scripts); ++i)
         CHECK(syntax_language_from_path(str_cstr(scripts[i])) == SYNTAX_LANG_SCRIPT);
+    CHECK(syntax_language_from_path(STR("src/main.go")) == SYNTAX_LANG_GO);
+    CHECK(syntax_language_from_path(STR("src/MAIN.GO")) == SYNTAX_LANG_GO);
     CHECK(syntax_language_from_path(STR("scripts/Main.PY")) == SYNTAX_LANG_PYTHON);
     CHECK(syntax_language_from_path(STR("scripts/a.pyi")) == SYNTAX_LANG_PYTHON);
     CHECK(syntax_language_from_path(STR("data/FILE.JSON")) == SYNTAX_LANG_JSON);
@@ -1912,6 +1914,24 @@ static void test_syntax_python_and_scripts(void) {
     check_syntax_token(L"func", SYNTAX_LANG_SCRIPT, SYNTAX_KEYWORD);
     check_syntax_token(L"fn", SYNTAX_LANG_SCRIPT, SYNTAX_KEYWORD);
     check_syntax_token(L"boolean", SYNTAX_LANG_SCRIPT, SYNTAX_TYPE);
+    const wchar_t* go[] = {
+        L"const", L" p = ", L"`C:\\`", L"\n", L"func", L" ", L"main", L"() {} ",
+        L"// after raw string" };
+    const SyntaxKind go_kinds[] = {
+        SYNTAX_KEYWORD, SYNTAX_TEXT, SYNTAX_STRING, SYNTAX_TEXT, SYNTAX_KEYWORD,
+        SYNTAX_TEXT, SYNTAX_FUNCTION, SYNTAX_TEXT, SYNTAX_COMMENT };
+    check_syntax_spans(go, go_kinds, ARRAY_COUNT(go), SYNTAX_LANG_GO);
+    check_syntax_token(L"``", SYNTAX_LANG_GO, SYNTAX_STRING);
+    check_syntax_token(L"`\"quotes\" \\\r\n// raw body /* text */`", SYNTAX_LANG_GO, SYNTAX_STRING);
+    check_syntax_token(L"`unterminated\\\nfunc main() {}", SYNTAX_LANG_GO, SYNTAX_STRING);
+    check_syntax_token(L"int", SYNTAX_LANG_GO, SYNTAX_TYPE);
+    const wchar_t* quoted[] = { L"\"escaped \\\" quote\"", L" ", L"'\\''", L" ", L"return" };
+    const SyntaxKind quoted_kinds[] = {
+        SYNTAX_STRING, SYNTAX_TEXT, SYNTAX_STRING, SYNTAX_TEXT, SYNTAX_KEYWORD };
+    check_syntax_spans(quoted, quoted_kinds, ARRAY_COUNT(quoted), SYNTAX_LANG_GO);
+    const wchar_t* template_spans[] = { L"`escaped \\` still\r\n${name}`", L"; ", L"return" };
+    const SyntaxKind template_kinds[] = { SYNTAX_STRING, SYNTAX_TEXT, SYNTAX_KEYWORD };
+    check_syntax_spans(template_spans, template_kinds, ARRAY_COUNT(template_spans), SYNTAX_LANG_SCRIPT);
 }
 
 static void test_syntax_markup(void) {
@@ -1949,7 +1969,8 @@ static void test_syntax_large_identifier_buffer(void) {
         CHECK(kinds[0] == 0xCD && kinds[length + 1] == 0xCD);
         b32 correct = 1;
         for (u32 i = 0; i < length; ++i) {
-            SyntaxKind expected = language >= SYNTAX_LANG_C && language <= SYNTAX_LANG_SCRIPT &&
+            SyntaxKind expected = ((language >= SYNTAX_LANG_C && language <= SYNTAX_LANG_SCRIPT) ||
+                                   language == SYNTAX_LANG_GO) &&
                                   i % stride < 3 ? SYNTAX_TYPE : SYNTAX_TEXT;
             correct &= kinds[i + 1] == expected;
         }

@@ -5,7 +5,8 @@ SyntaxLanguage syntax_language_from_path(String path) {
     if (source == SOURCE_C_FAMILY) return SYNTAX_LANG_C;
     if (source == SOURCE_CSHARP) return SYNTAX_LANG_CSHARP;
     String ext = path_extension(path);
-    const char* script[] = { ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".java", ".go", ".rs" };
+    if (str_eq_nocase(ext, STR(".go"))) return SYNTAX_LANG_GO;
+    const char* script[] = { ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".java", ".rs" };
     for (u32 i = 0; i < ARRAY_COUNT(script); ++i)
         if (str_eq_nocase(ext, str_cstr(script[i]))) return SYNTAX_LANG_SCRIPT;
     if (str_eq_nocase(ext, STR(".py")) || str_eq_nocase(ext, STR(".pyw")) ||
@@ -72,7 +73,7 @@ static SyntaxKind syntax_identifier_kind(const wchar_t* text, u32 length, Syntax
             SYNTAX_WORD(yield),
         };
         if (syntax_word(text, length, keywords, ARRAY_COUNT(keywords))) return SYNTAX_KEYWORD;
-    } else if (language == SYNTAX_LANG_SCRIPT) {
+    } else if (language == SYNTAX_LANG_SCRIPT || language == SYNTAX_LANG_GO) {
         static const SyntaxWord types[] = {
             SYNTAX_WORD(boolean), SYNTAX_WORD(bool), SYNTAX_WORD(byte), SYNTAX_WORD(char),
             SYNTAX_WORD(double), SYNTAX_WORD(float), SYNTAX_WORD(int), SYNTAX_WORD(long),
@@ -199,7 +200,8 @@ static u32 syntax_quote(const wchar_t* text, u32 length, u32 start,
     *raw = 0;
     *verbatim = 0;
     if (text[start] == L'"' || text[start] == L'\'') return start;
-    if (language == SYNTAX_LANG_SCRIPT && text[start] == L'`') return start;
+    if ((language == SYNTAX_LANG_SCRIPT || language == SYNTAX_LANG_GO) &&
+        text[start] == L'`') return start;
     if (language == SYNTAX_LANG_PYTHON) {
         u32 i = start;
         while (i < length && i - start < 2 &&
@@ -303,10 +305,11 @@ static u32 syntax_number_end(const wchar_t* text, u32 length, u32 start, SyntaxL
     return i;
 }
 
-static u32 syntax_multiline_string_end(const wchar_t* text, u32 length, u32 quote, u32 quote_count) {
+static u32 syntax_multiline_string_end(const wchar_t* text, u32 length, u32 quote,
+                                      u32 quote_count, b32 escapes) {
     u32 i = quote + quote_count;
     while (i < length) {
-        if (text[i] == L'\\') {
+        if (escapes && text[i] == L'\\') {
             ++i;
             if (i < length) ++i;
             continue;
@@ -479,9 +482,11 @@ void syntax_classify(const wchar_t* text, u32 length, SyntaxLanguage language, u
             if (quote < length) {
                 if (language == SYNTAX_LANG_PYTHON && length - quote >= 3 &&
                     text[quote + 1] == text[quote] && text[quote + 2] == text[quote])
-                    i = syntax_multiline_string_end(text, length, quote, 3);
-                else if (language == SYNTAX_LANG_SCRIPT && text[quote] == L'`')
-                    i = syntax_multiline_string_end(text, length, quote, 1);
+                    i = syntax_multiline_string_end(text, length, quote, 3, 1);
+                else if ((language == SYNTAX_LANG_SCRIPT || language == SYNTAX_LANG_GO) &&
+                         text[quote] == L'`')
+                    i = syntax_multiline_string_end(text, length, quote, 1,
+                                                    language != SYNTAX_LANG_GO);
                 else i = syntax_string_end(text, length, quote, raw, verbatim);
                 kind = SYNTAX_STRING;
             } else if (syntax_digit(text[i]) ||
