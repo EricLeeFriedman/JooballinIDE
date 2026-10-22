@@ -367,7 +367,12 @@ static void test_sln_parsing(void) {
         CHECK(sol->projects[managed].parent_folder == INVALID_INDEX);
         CHECK(sol->projects[native].kind == PROJECT_KIND_CPP);
         CHECK(sol->projects[managed].kind == PROJECT_KIND_CSHARP);
+        // Absolute paths use the native separator.
+#if defined(_WIN32)
+        CHECK_STR(sol->projects[native].abs_path, "\\base\\native\\Native.vcxproj");
+#else
         CHECK_STR(sol->projects[native].abs_path, "/base/native/Native.vcxproj");
+#endif
     }
     CHECK(sol->file_count == 1);
     if (sol->file_count == 1) {
