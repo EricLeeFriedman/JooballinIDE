@@ -1,0 +1,74 @@
+cmake_minimum_required(VERSION 3.16)
+project(JooballinIDE LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
+# C-style C++: no exceptions, no RTTI, warnings as errors.
+if(MSVC)
+    set(JOOBALLIN_FLAGS /W4 /WX /GR- /EHs-c- /permissive- /utf-8 /D_HAS_EXCEPTIONS=0 /D_CRT_SECURE_NO_WARNINGS)
+else()
+    set(JOOBALLIN_FLAGS -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
+endif()
+
+set(JOOBALLIN_CORE_SOURCES
+    src/base.cpp
+    src/arena.cpp
+    src/hash.cpp
+    src/text.cpp
+    src/memory.cpp
+    src/xml.cpp
+    src/solution.cpp
+    src/solution_sln.cpp
+    src/solution_slnx.cpp
+    src/project.cpp
+    src/tree.cpp
+)
+if(WIN32)
+    list(APPEND JOOBALLIN_CORE_SOURCES src/platform_win32.cpp)
+else()
+    list(APPEND JOOBALLIN_CORE_SOURCES src/platform_posix.cpp)
+endif()
+
+add_library(jooballin_core STATIC ${JOOBALLIN_CORE_SOURCES})
+target_include_directories(jooballin_core PUBLIC src)
+target_compile_options(jooballin_core PRIVATE ${JOOBALLIN_FLAGS})
+if(WIN32)
+    target_compile_definitions(jooballin_core PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0601)
+endif()
+
+# The IDE itself (Windows only).
+if(WIN32)
+    set(JOOBALLIN_APP_SOURCES src/win32_main.cpp)
+    if(MSVC)
+        list(APPEND JOOBALLIN_APP_SOURCES src/app.manifest)
+    else()
+        list(APPEND JOOBALLIN_APP_SOURCES src/app.rc)
+    endif()
+    add_executable(JooballinIDE WIN32 ${JOOBALLIN_APP_SOURCES})
+    target_link_libraries(JooballinIDE PRIVATE jooballin_core comctl32 comdlg32 shell32 user32 gdi32)
+    target_compile_options(JooballinIDE PRIVATE ${JOOBALLIN_FLAGS})
+    if(NOT MSVC)
+        target_link_options(JooballinIDE PRIVATE -municode -static)
+    endif()
+endif()
+
+# Console tool that prints the explorer tree (all platforms).
+add_executable(jooballin_dump tools/sln_dump.cpp)
+target_link_libraries(jooballin_dump PRIVATE jooballin_core)
+target_compile_options(jooballin_dump PRIVATE ${JOOBALLIN_FLAGS})
+
+# Tests.
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(jooballin_tests tests/tests.cpp)
+    target_link_libraries(jooballin_tests PRIVATE jooballin_core)
+    target_compile_options(jooballin_tests PRIVATE ${JOOBALLIN_FLAGS})
+    target_compile_definitions(jooballin_tests PRIVATE JOOBALLIN_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
+    add_test(NAME jooballin_tests COMMAND jooballin_tests)
+endif()
