@@ -75,6 +75,7 @@ struct SearchProgress {
     u32 files_parsed;
     u32 files_reused;   // taken from the cache without reading the file
     u32 files_skipped;  // unreadable or too large
+    u64 bytes_parsed;   // bytes of source read and scanned this run
     u32 symbols;        // symbols published (including retired ones)
     b32 cache_loaded;
     b32 truncated;      // a capacity was exceeded
@@ -138,6 +139,7 @@ struct SearchIndex {
     volatile u32  next_file;
     volatile u32  files_done;
     volatile u32  files_parsed;
+    volatile u64  bytes_parsed;
     volatile u32  files_reused;
     volatile u32  files_skipped;
     volatile u32  cache_loaded;

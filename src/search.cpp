@@ -290,6 +290,7 @@ void search_progress(SearchIndex* x, SearchProgress* out) {
     out->source_files = x->source_file_count;
     out->files_done = atomic_load_u32(&x->files_done);
     out->files_parsed = atomic_load_u32(&x->files_parsed);
+    out->bytes_parsed = atomic_load_u64(&x->bytes_parsed);
     out->files_reused = atomic_load_u32(&x->files_reused);
     out->files_skipped = atomic_load_u32(&x->files_skipped);
     out->symbols = atomic_load_u32(&x->symbol_count);
@@ -648,6 +649,7 @@ static void index_files(SearchIndex* x, SearchWorker* w, Arena* path_arena) {
             x->file_modified[f] = info.modified;
             atomic_store_u32(&x->file_state[f], SEARCH_FILE_DONE);
             atomic_add_u32(&x->files_parsed, 1);
+            atomic_add_u64(&x->bytes_parsed, info.size);
         } else {
             retire_file(x, f);
             atomic_store_u32(&x->file_state[f], SEARCH_FILE_FAILED);
@@ -705,6 +707,7 @@ static void reset_index(SearchIndex* x, u32 state) {
     atomic_store_u32(&x->next_file, 0);
     atomic_store_u32(&x->files_done, 0);
     atomic_store_u32(&x->files_parsed, 0);
+    atomic_store_u64(&x->bytes_parsed, 0);
     atomic_store_u32(&x->files_reused, 0);
     atomic_store_u32(&x->files_skipped, 0);
     atomic_store_u32(&x->cache_loaded, 0);

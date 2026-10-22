@@ -26,9 +26,29 @@ properties, MSBuild targets and load warnings. It does not edit anything.
   Collapse All and removal of old tree items run in bounded UI slices, so a
   folder with thousands of children does not monopolize the message loop.
 
-`jooballin_dump [--kinds] [--quiet] [--profile] [--repeat N] [--threads N] file.sln`
-prints the same tree to the console (Windows and Linux); it is used for
-testing and benchmarking.
+* **File > Open Any File...** (`Alt+Shift+O`) finds any file in the solution
+  (source files, projects, solution items, the solution itself) by name, or by
+  path when the query contains `/` or `\`.
+* **File > Go To Symbol...** (`Alt+Shift+S`) finds classes, structs, unions,
+  enums and enumerators, interfaces, namespaces, functions and methods,
+  global and member variables, properties, typedefs/aliases and macros in
+  C/C++ and C# files. `Type::member` (or `Type.member`) narrows to members of
+  a type. Matching is case-insensitive: exact, prefix, word-start and
+  substring matches rank above scattered ("fuzzy") subsequence matches.
+* Both open instantly, even while the solution is still loading or being
+  indexed; results appear and improve as the index fills in. Use the arrow
+  keys / Page Up / Page Down to choose, `Enter` (or double-click) to reveal
+  the file in the tree (for symbols the declaration line is selected in the
+  preview) and `Esc` to close.
+* The index is built in the background after each load (one thread per
+  logical processor minus one, at most 12, at below-normal priority) and saved to
+  `.jooballin\<solution file name>.index` next to the solution. On the next
+  open only files whose size or modification time changed are rescanned.
+
+`jooballin_dump [--kinds] [--quiet] [--profile] [--repeat N] [--threads N]
+[--index] [--find-file TEXT] [--find-symbol TEXT] file.sln` prints the same
+tree to the console (Windows and Linux); it is used for testing and
+benchmarking.
 
 ## Design
 
@@ -40,7 +60,8 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
   start-up and splits it into arenas, one per aspect of the program
   (`src/memory.h`): `permanent`, `files` (raw file contents), `strings`
   (constructed strings), `model` (the parsed solution), `tree` (the explorer
-  tree), `scratch` (temporaries) and `ui`. Nothing is freed individually;
+  tree), `scratch` (temporaries), `ui` and `search` (the file/symbol index,
+  which lives across solution loads). Nothing is freed individually;
   opening another solution simply resets the solution arenas.
 * **Fixed capacities, graceful degradation.** Arena pushes never crash when
   full; they return null and the loaders record a "truncated" diagnostic and
@@ -66,6 +87,16 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
   solutions. Windows file and directory access goes straight to ntdll
   (`NtOpenFile`, `NtQueryDirectoryFile`) because the kernel32 wrappers allocate
   from the process heap.
+* **Search index** (`src/search.h`, `src/symbols.h`). A fast, non-allocating
+  lexical scanner (not a compiler) finds declarations in C/C++ and C#. Index
+  threads claim files with an atomic counter and append symbols to flat
+  arrays (name offset, file, line, kind, parent) that are published with an
+  atomic count, so searching the partial index while it grows is safe. A
+  dedicated search thread scores names against the latest query (a character
+  mask rejects most candidates first) and keeps the best 256 results; the UI
+  thread only polls the results from its work timer. The cache is a single
+  streamed file validated per file by size and modification time; a damaged
+  or outdated cache is ignored and rebuilt.
 
 | Path | Purpose |
 | --- | --- |
@@ -76,6 +107,8 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
 | `src/project.cpp` | MSBuild project reader (items, globs, filters, references, targets, ...) |
 | `src/jobs.*` | job pool used by the loader |
 | `src/tree.*` | builds and sorts the Solution Explorer tree |
+| `src/symbols.*` | lexical C/C++/C# symbol scanner |
+| `src/search.*` | background file/symbol index, on-disk cache and search thread |
 | `src/platform_win32.cpp`, `src/platform_posix.cpp` | thin OS layer (POSIX is only for CI/tests) |
 | `src/win32_main.cpp` | the Windows application |
 | `tools/sln_dump.cpp` | console tree dumper |
@@ -157,8 +190,26 @@ synthetic fixture or responsive background loading alone does not prove that
 target. Compare both first-open (cold filesystem cache) and repeated-open
 timings, keeping the same files, configuration and machine.
 
+For the search index benchmark add `--index`:
+
+```
+build\Release\jooballin_dump.exe --quiet --profile --repeat 10 --index --find-symbol FVector path\to\UE5.slnx
+```
+
+It reports `--repeat` full scans without a cache (time and MB/s), then a cold
+build that writes the cache and a warm build that reuses it, followed by the
+time of each `--find-file` / `--find-symbol` search. With `--profile` it
+also reports OS memory growth across the repeated index runs, which must be
+`+0`. On a 2-core Linux CI machine, 11,165 system headers (179 MB, 1.0 M
+symbols) took ~500 ms to scan on one index thread (~360 MB/s), ~85 ms to
+reuse from the cache, and searches took 1–2 ms.
+
 ## Limitations
 
 This is a viewer, not a build system: MSBuild conditions are not evaluated
 (all items are shown), imported `.props`/`.targets` files are not followed
 and only common properties are expanded in paths.
+
+The symbol scanner is lexical: only the first branch of `#if`/`#else` is
+scanned, macros are not expanded, local variables are not indexed, and
+unusual code can produce a missing or extra symbol.
