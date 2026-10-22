@@ -244,17 +244,22 @@ void platform_thread_join(PlatformThread* thread) {
 }
 
 // Semaphores live in a small static pool so that no heap memory is needed.
-static sem_t g_semaphores[16];
-static u32 g_semaphore_count;
+// Destroyed slots are reused.
+static sem_t g_semaphores[32];
+static volatile u32 g_semaphore_used[32];
 
 b32 platform_semaphore_init(PlatformSemaphore* semaphore) {
-    u32 index = atomic_add_u32(&g_semaphore_count, 1);
-    if (index >= ARRAY_COUNT(g_semaphores) || sem_init(&g_semaphores[index], 0, 0) != 0) {
-        semaphore->handle = 0;
-        return 0;
+    semaphore->handle = 0;
+    for (u32 index = 0; index < ARRAY_COUNT(g_semaphores); ++index) {
+        if (atomic_cas_u32(&g_semaphore_used[index], 0, 1) != 0) continue;
+        if (sem_init(&g_semaphores[index], 0, 0) != 0) {
+            atomic_store_u32(&g_semaphore_used[index], 0);
+            return 0;
+        }
+        semaphore->handle = (u64)index + 1;
+        return 1;
     }
-    semaphore->handle = (u64)index + 1;
-    return 1;
+    return 0;
 }
 
 void platform_semaphore_signal(PlatformSemaphore* semaphore, u32 count) {
@@ -268,7 +273,10 @@ void platform_semaphore_wait(PlatformSemaphore* semaphore) {
 }
 
 void platform_semaphore_destroy(PlatformSemaphore* semaphore) {
-    if (semaphore->handle) sem_destroy(&g_semaphores[semaphore->handle - 1]);
+    if (semaphore->handle) {
+        sem_destroy(&g_semaphores[semaphore->handle - 1]);
+        atomic_store_u32(&g_semaphore_used[semaphore->handle - 1], 0);
+    }
     semaphore->handle = 0;
 }
 

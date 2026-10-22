@@ -5,7 +5,7 @@
 #define SEARCH_CACHE_END       0x444E454Au // "JEND"
 #define SEARCH_CACHE_VERSION   1u
 #define SEARCH_MAX_PATH        4096u
-#define SEARCH_PATH_ARENA      KB(64)
+#define SEARCH_PATH_ARENA      KB(256)
 #define SEARCH_CHUNK           65536u
 
 // ---------------------------------------------------------------------------
@@ -209,6 +209,9 @@ b32 search_init(SearchIndex* x, Arena* arena, SearchConfig config) {
     }
     if (!platform_semaphore_init(&x->start_main) || !platform_semaphore_init(&x->start_others) ||
         !platform_semaphore_init(&x->search_wake)) {
+        platform_semaphore_destroy(&x->start_main);
+        platform_semaphore_destroy(&x->start_others);
+        platform_semaphore_destroy(&x->search_wake);
         memset(x, 0, sizeof(*x));
         return 0;
     }
