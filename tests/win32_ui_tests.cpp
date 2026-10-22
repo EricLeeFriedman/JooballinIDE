@@ -644,6 +644,34 @@ static u32 selected_tree_node(void) {
     return (u32)native.lParam;
 }
 
+static void test_explorer_header_layout(void) {
+    LOGFONTW description;
+    require(GetObjectW(g_app.font, sizeof(description), &description) != 0);
+    description.lfHeight *= 2;
+    HFONT large_font = CreateFontIndirectW(&description);
+    require(large_font != 0);
+    HFONT fonts[] = { g_app.font, large_font };
+    for (u32 i = 0; i < ARRAY_COUNT(fonts); ++i) {
+        SendMessageW(g_app.header, WM_SETFONT, (WPARAM)fonts[i], TRUE);
+        layout();
+        HDC dc = GetDC(g_app.header);
+        HGDIOBJ old_font = SelectObject(dc, fonts[i]);
+        TEXTMETRICW metrics;
+        GetTextMetricsW(dc, &metrics);
+        SelectObject(dc, old_font);
+        ReleaseDC(g_app.header, dc);
+        RECT header, tree;
+        GetClientRect(g_app.header, &header);
+        CHECK(header.bottom >= metrics.tmHeight + 8);
+        GetWindowRect(g_app.header, &header);
+        GetWindowRect(g_app.treeview, &tree);
+        CHECK(tree.top == header.bottom);
+    }
+    set_font(g_app.header);
+    layout();
+    DeleteObject(large_font);
+}
+
 static void test_finder_shortcuts(void) {
     // Both shortcuts are on the accelerator table the message loop uses.
     HACCEL table = create_accelerators();
@@ -659,6 +687,89 @@ static void test_finder_shortcuts(void) {
     CHECK(files);
     CHECK(symbols);
     DestroyAcceleratorTable(table);
+}
+
+static void check_finder_readability(void) {
+    RECT client, edit, status, list;
+    GetClientRect(g_app.finder, &client);
+    GetClientRect(g_app.finder_edit, &edit);
+    GetClientRect(g_app.finder_status, &status);
+    GetClientRect(g_app.finder_list, &list);
+    HDC dc = GetDC(g_app.finder_edit);
+    HGDIOBJ old_font = SelectObject(dc, g_app.font);
+    TEXTMETRICW metrics;
+    GetTextMetricsW(dc, &metrics);
+    CHECK(edit.bottom >= metrics.tmHeight + 4);
+    wchar_t cue[256];
+    SendMessageW(g_app.finder_edit, EM_GETCUEBANNER, (WPARAM)cue, ARRAY_COUNT(cue));
+    SIZE cue_size;
+    GetTextExtentPoint32W(dc, cue, lstrlenW(cue), &cue_size);
+    CHECK(edit.right >= cue_size.cx + 8);
+    wchar_t text[256];
+    GetWindowTextW(g_app.finder_status, text, ARRAY_COUNT(text));
+    RECT required = { 0, 0, status.right, 0 };
+    DrawTextW(dc, text, -1, &required, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+    CHECK(status.bottom >= required.bottom);
+    SelectObject(dc, old_font);
+    ReleaseDC(g_app.finder_edit, dc);
+    CHECK(ListView_GetCountPerPage(g_app.finder_list) >= 10);
+    CHECK(IsWindowVisible(ListView_GetHeader(g_app.finder_list)));
+    s32 columns = 0;
+    for (s32 i = 0; i < 3; ++i) {
+        columns += ListView_GetColumnWidth(g_app.finder_list, i);
+        wchar_t label[64] = {};
+        HDITEMW item;
+        ZeroMemory(&item, sizeof(item));
+        item.mask = HDI_TEXT;
+        item.pszText = label;
+        item.cchTextMax = ARRAY_COUNT(label);
+        CHECK(Header_GetItem(ListView_GetHeader(g_app.finder_list), i, &item));
+        CHECK(label[0] != 0);
+    }
+    CHECK(columns == list.right);
+    RECT frame;
+    GetWindowRect(g_app.finder, &frame);
+    RECT work = finder_work_area(g_app.window);
+    CHECK(frame.left >= work.left && frame.top >= work.top);
+    CHECK(frame.right <= work.right && frame.bottom <= work.bottom);
+    CHECK(client.right > 0);
+}
+
+static void test_finder_layout(void) {
+    show_finder(SEARCH_FILES);
+    check_finder_readability();
+    RECT original;
+    GetWindowRect(g_app.finder, &original);
+    // A narrow owner must not force the search window to become unreadable.
+    RECT owner;
+    GetWindowRect(g_app.window, &owner);
+    SetWindowPos(g_app.window, 0, 0, 0, 450, 350, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    finder_hide();
+    show_finder(SEARCH_SYMBOLS);
+    check_finder_readability();
+    RECT reopened;
+    GetWindowRect(g_app.finder, &reopened);
+    CHECK(EqualRect(&original, &reopened));
+
+    MINMAXINFO limits;
+    ZeroMemory(&limits, sizeof(limits));
+    SendMessageW(g_app.finder, WM_GETMINMAXINFO, 0, (LPARAM)&limits);
+    SetWindowPos(g_app.finder, 0, 0, 0, limits.ptMinTrackSize.x, limits.ptMinTrackSize.y,
+                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    finder_set_status("best 256 matches so far | indexing 123456 of 999999 source files | "
+                      "999999 files, 9999999 symbols | TRUNCATED: index capacity exhausted");
+    check_finder_readability();
+    GetWindowRect(g_app.finder, &reopened);
+    finder_hide();
+    show_finder(SEARCH_FILES);
+    RECT retained;
+    GetWindowRect(g_app.finder, &retained);
+    CHECK(EqualRect(&reopened, &retained));
+    SetWindowPos(g_app.finder, 0, original.left, original.top,
+                 original.right - original.left, original.bottom - original.top, SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(g_app.window, 0, owner.left, owner.top,
+                 owner.right - owner.left, owner.bottom - owner.top, SWP_NOZORDER | SWP_NOACTIVATE);
+    finder_hide();
 }
 
 static void test_finder_opens_instantly(void) {
@@ -964,6 +1075,7 @@ int main(void) {
     // Startup icon-list setup is allowed; subsequent model/display work is not.
     InterlockedExchange(&g_ui_shell_calls, 0);
     test_theme_switch();
+    test_explorer_header_layout();
     test_background_open();
     test_latest_open_and_close();
     test_wide_population_and_retirement();
@@ -971,6 +1083,7 @@ int main(void) {
     test_queued_folders_make_progress();
     test_open_during_retirement();
     test_finder_shortcuts();
+    test_finder_layout();
     test_finder_opens_instantly();
     test_go_to_symbol();
     CHECK(g_ui_shell_calls == 0);

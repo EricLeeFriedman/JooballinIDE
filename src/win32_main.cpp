@@ -50,14 +50,11 @@ enum {
 #define PATH_CAPACITY 32768
 #define ICON_CACHE_SIZE 256 // power of two
 #define SPLITTER_WIDTH 5
-#define HEADER_HEIGHT 22
 #define TEXT_PREVIEW_MAX_BYTES KB(512)
 #define WORK_TIMER 1
 #define WORK_INTERVAL_MS 10
-#define FINDER_WIDTH 760
-#define FINDER_HEIGHT 420
-#define FINDER_EDIT_HEIGHT 26
-#define FINDER_STATUS_HEIGHT 22
+#define FINDER_WIDTH 1100
+#define FINDER_HEIGHT 640
 
 struct ViewNode {
     HTREEITEM item;
@@ -138,6 +135,7 @@ struct App {
     HWND      finder_edit;
     HWND      finder_list;
     HWND      finder_status;
+    b32       finder_positioned;
     u32       finder_mode;      // SearchMode
     SearchResult finder_results[SEARCH_MAX_RESULTS];
     u32       finder_count;
@@ -794,10 +792,18 @@ static void layout(void) {
     if (g_app.splitter_x < min_pane) g_app.splitter_x = min_pane;
 
     s32 left = g_app.splitter_x;
-    s32 tree_height = height - HEADER_HEIGHT;
+    HDC dc = GetDC(g_app.header);
+    HFONT font = (HFONT)SendMessageW(g_app.header, WM_GETFONT, 0, 0);
+    HGDIOBJ old_font = font ? SelectObject(dc, font) : 0;
+    TEXTMETRICW metrics;
+    GetTextMetricsW(dc, &metrics);
+    s32 header_height = metrics.tmHeight + MulDiv(12, GetDeviceCaps(dc, LOGPIXELSY), 96);
+    if (old_font) SelectObject(dc, old_font);
+    ReleaseDC(g_app.header, dc);
+    s32 tree_height = height - header_height;
     if (tree_height < 0) tree_height = 0;
-    MoveWindow(g_app.header, 0, 0, left, HEADER_HEIGHT, TRUE);
-    MoveWindow(g_app.treeview, 0, HEADER_HEIGHT, left, tree_height, TRUE);
+    MoveWindow(g_app.header, 0, 0, left, header_height, TRUE);
+    MoveWindow(g_app.treeview, 0, header_height, left, tree_height, TRUE);
     s32 right = left + SPLITTER_WIDTH;
     s32 right_width = width - right;
     if (right_width < 0) right_width = 0;
@@ -895,6 +901,8 @@ static b32 finder_visible(void) {
     return g_app.finder && IsWindowVisible(g_app.finder);
 }
 
+static void finder_layout(void);
+
 static void finder_reset_results(void) {
     g_app.finder_count = 0;
     g_app.finder_fresh = 1;
@@ -908,6 +916,7 @@ static void finder_set_status(const char* text) {
     if (!g_app.finder_status || strcmp(text, g_app.finder_status_text) == 0) return;
     snprintf(g_app.finder_status_text, sizeof(g_app.finder_status_text), "%s", text);
     set_window_text_utf8(g_app.finder_status, str_cstr(text));
+    finder_layout();
 }
 
 static void finder_update_status(void) {
@@ -985,22 +994,59 @@ static void finder_poll(void) {
     finder_update_status();
 }
 
+static s32 finder_pixels(s32 value) {
+    HDC dc = GetDC(g_app.finder);
+    s32 dpi = GetDeviceCaps(dc, LOGPIXELSX);
+    ReleaseDC(g_app.finder, dc);
+    return MulDiv(value, dpi, 96);
+}
+
+static RECT finder_frame(s32 width, s32 height) {
+    RECT frame = { 0, 0, finder_pixels(width), finder_pixels(height) };
+    AdjustWindowRectEx(&frame, WS_POPUP | WS_CAPTION | WS_THICKFRAME, FALSE, WS_EX_TOOLWINDOW);
+    return frame;
+}
+
+static RECT finder_work_area(HWND owner) {
+    MONITORINFO monitor;
+    ZeroMemory(&monitor, sizeof(monitor));
+    monitor.cbSize = sizeof(monitor);
+    GetMonitorInfoW(MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST), &monitor);
+    return monitor.rcWork;
+}
+
 static void finder_layout(void) {
     if (!g_app.finder) return;
     RECT client;
     GetClientRect(g_app.finder, &client);
     s32 width = client.right - client.left;
     s32 height = client.bottom - client.top;
-    s32 pad = 6;
-    MoveWindow(g_app.finder_edit, pad, pad, width - 2 * pad, FINDER_EDIT_HEIGHT, TRUE);
-    s32 list_top = pad * 2 + FINDER_EDIT_HEIGHT;
-    s32 list_height = height - list_top - FINDER_STATUS_HEIGHT - pad;
+    s32 pad = finder_pixels(12);
+    s32 gap = finder_pixels(8);
+    s32 content_width = MAX(1, width - 2 * pad);
+    HDC dc = GetDC(g_app.finder_status);
+    HGDIOBJ old_font = g_app.font ? SelectObject(dc, g_app.font) : 0;
+    TEXTMETRICW metrics;
+    GetTextMetricsW(dc, &metrics);
+    wchar_t status[256];
+    GetWindowTextW(g_app.finder_status, status, ARRAY_COUNT(status));
+    RECT text = { 0, 0, content_width, 0 };
+    DrawTextW(dc, status, -1, &text, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+    if (old_font) SelectObject(dc, old_font);
+    ReleaseDC(g_app.finder_status, dc);
+    s32 edit_height = MAX(finder_pixels(34), metrics.tmHeight + finder_pixels(12));
+    s32 status_height = MAX(metrics.tmHeight, text.bottom);
+    MoveWindow(g_app.finder_edit, pad, pad, content_width, edit_height, TRUE);
+    s32 list_top = pad + edit_height + gap;
+    s32 list_height = height - list_top - gap - status_height - pad;
     if (list_height < 0) list_height = 0;
-    MoveWindow(g_app.finder_list, pad, list_top, width - 2 * pad, list_height, TRUE);
-    MoveWindow(g_app.finder_status, pad, list_top + list_height + 2, width - 2 * pad, FINDER_STATUS_HEIGHT, TRUE);
-    s32 list_width = width - 2 * pad - GetSystemMetrics(SM_CXVSCROLL) - 4;
-    s32 first = list_width * 36 / 100;
-    s32 second = list_width * 22 / 100;
+    MoveWindow(g_app.finder_list, pad, list_top, content_width, list_height, TRUE);
+    MoveWindow(g_app.finder_status, pad, list_top + list_height + gap, content_width, status_height, TRUE);
+    RECT list_client;
+    GetClientRect(g_app.finder_list, &list_client);
+    s32 list_width = MAX(0, list_client.right);
+    s32 first = list_width * (g_app.finder_mode == SEARCH_FILES ? 28 : 38) / 100;
+    s32 second = list_width * (g_app.finder_mode == SEARCH_FILES ? 20 : 18) / 100;
     ListView_SetColumnWidth(g_app.finder_list, 0, first);
     ListView_SetColumnWidth(g_app.finder_list, 1, second);
     ListView_SetColumnWidth(g_app.finder_list, 2, list_width - first - second);
@@ -1019,14 +1065,37 @@ static void show_finder(SearchMode mode) {
                                                : L"Go to symbol: type a name, or Type::member"));
     if (switched) SetWindowTextW(g_app.finder_edit, L""); // EN_CHANGE posts the (empty) query
     SetWindowTextW(g_app.finder, mode == SEARCH_FILES ? L"Open Any File" : L"Go To Symbol");
+    const wchar_t* labels[3] = {
+        mode == SEARCH_FILES ? L"File" : L"Symbol",
+        mode == SEARCH_FILES ? L"Project" : L"Kind",
+        mode == SEARCH_FILES ? L"Folder" : L"Location",
+    };
+    for (s32 column = 0; column < 3; ++column) {
+        LVCOLUMNW info;
+        ZeroMemory(&info, sizeof(info));
+        info.mask = LVCF_TEXT;
+        info.pszText = (wchar_t*)labels[column];
+        ListView_SetColumn(g_app.finder_list, column, &info);
+    }
     RECT frame;
     GetWindowRect(g_app.window, &frame);
-    s32 frame_width = frame.right - frame.left;
-    s32 width = MIN(FINDER_WIDTH, frame_width - 40);
-    if (width < 300) width = 300;
-    s32 x = frame.left + (frame_width - width) / 2;
-    s32 y = frame.top + GetSystemMetrics(SM_CYCAPTION) + GetSystemMetrics(SM_CYMENU) + 40;
-    SetWindowPos(g_app.finder, HWND_TOP, x, y, width, FINDER_HEIGHT, SWP_SHOWWINDOW);
+    RECT work = finder_work_area(g_app.window);
+    RECT desired = finder_frame(FINDER_WIDTH, FINDER_HEIGHT);
+    s32 width = desired.right - desired.left;
+    s32 height = desired.bottom - desired.top;
+    if (g_app.finder_positioned) {
+        GetWindowRect(g_app.finder, &frame);
+        width = frame.right - frame.left;
+        height = frame.bottom - frame.top;
+    }
+    width = MIN(width, work.right - work.left);
+    height = MIN(height, work.bottom - work.top);
+    s32 x = g_app.finder_positioned ? frame.left : frame.left + (frame.right - frame.left - width) / 2;
+    s32 y = g_app.finder_positioned ? frame.top : frame.top + finder_pixels(60);
+    x = MAX(work.left, MIN(x, work.right - width));
+    y = MAX(work.top, MIN(y, work.bottom - height));
+    SetWindowPos(g_app.finder, HWND_TOP, x, y, width, height, SWP_SHOWWINDOW);
+    g_app.finder_positioned = 1;
     finder_layout();
     SetForegroundWindow(g_app.finder);
     SetFocus(g_app.finder_edit);
@@ -1174,8 +1243,49 @@ static LRESULT CALLBACK finder_edit_proc(HWND window, UINT message, WPARAM wpara
     return DefSubclassProc(window, message, wparam, lparam);
 }
 
+static LRESULT CALLBACK finder_list_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam,
+                                         UINT_PTR subclass_id, DWORD_PTR reference) {
+    (void)reference;
+    if (message == WM_NOTIFY) {
+        NMHDR* header = (NMHDR*)lparam;
+        if (header->hwndFrom == ListView_GetHeader(window) &&
+            header->code == NM_CUSTOMDRAW && g_app.surface_brush) {
+            NMCUSTOMDRAW* draw = (NMCUSTOMDRAW*)lparam;
+            if (draw->dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+            if (draw->dwDrawStage == CDDS_ITEMPREPAINT) {
+                wchar_t text[64] = {};
+                HDITEMW item;
+                ZeroMemory(&item, sizeof(item));
+                item.mask = HDI_TEXT;
+                item.pszText = text;
+                item.cchTextMax = ARRAY_COUNT(text);
+                Header_GetItem(header->hwndFrom, (int)draw->dwItemSpec, &item);
+                FillRect(draw->hdc, &draw->rc, g_app.surface_brush);
+                SetTextColor(draw->hdc, g_app.text_color);
+                SetBkMode(draw->hdc, TRANSPARENT);
+                RECT rect = draw->rc;
+                rect.left += finder_pixels(8);
+                rect.right -= finder_pixels(8);
+                DrawTextW(draw->hdc, text, -1, &rect, DT_LEFT | DT_VCENTER | DT_SINGLELINE |
+                          DT_END_ELLIPSIS | DT_NOPREFIX);
+                return CDRF_SKIPDEFAULT;
+            }
+        }
+    }
+    if (message == WM_NCDESTROY) RemoveWindowSubclass(window, finder_list_proc, subclass_id);
+    return DefSubclassProc(window, message, wparam, lparam);
+}
+
 static LRESULT CALLBACK finder_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
     switch (message) {
+        case WM_GETMINMAXINFO: {
+            RECT frame = finder_frame(720, 400);
+            RECT work = finder_work_area(window);
+            MINMAXINFO* info = (MINMAXINFO*)lparam;
+            info->ptMinTrackSize.x = MIN(frame.right - frame.left, work.right - work.left);
+            info->ptMinTrackSize.y = MIN(frame.bottom - frame.top, work.bottom - work.top);
+            return 0;
+        }
         case WM_SIZE:
             finder_layout();
             return 0;
@@ -1248,12 +1358,11 @@ static void create_finder(HWND owner) {
                                         0, 0, 0, 0, g_app.finder, (HMENU)(INT_PTR)ID_FINDER_EDIT, g_app.instance, 0);
     g_app.finder_list = CreateWindowExW(
         WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
-        WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_OWNERDATA | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOCOLUMNHEADER,
+        WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_OWNERDATA | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
         0, 0, 0, 0, g_app.finder, (HMENU)(INT_PTR)ID_FINDER_LIST, g_app.instance, 0);
-    g_app.finder_status = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE |
-                                          SS_ENDELLIPSIS | SS_NOPREFIX,
+    g_app.finder_status = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
                                           0, 0, 0, 0, g_app.finder, (HMENU)(INT_PTR)ID_FINDER_STATUS, g_app.instance, 0);
-    ListView_SetExtendedListViewStyle(g_app.finder_list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    ListView_SetExtendedListViewStyle(g_app.finder_list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
     for (int column = 0; column < 3; ++column) {
         LVCOLUMNW info;
         ZeroMemory(&info, sizeof(info));
@@ -1266,6 +1375,7 @@ static void create_finder(HWND owner) {
     set_font(g_app.finder_list);
     set_font(g_app.finder_status);
     SetWindowSubclass(g_app.finder_edit, finder_edit_proc, 1, 0);
+    SetWindowSubclass(g_app.finder_list, finder_list_proc, 1, 0);
     finder_layout();
 }
 
@@ -1523,6 +1633,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LP
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR command_line, int show) {
     (void)prev;
     (void)command_line;
+    (void)show;
     g_app.instance = instance;
 
     if (!memory_init(&g_app.memory, memory_default_budget())) {
@@ -1574,7 +1685,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR command_line, int 
 
     g_app.accelerators = create_accelerators();
 
-    ShowWindow(window, show);
+    ShowWindow(window, SW_SHOWMAXIMIZED);
     update_status();
     UpdateWindow(window);
 
