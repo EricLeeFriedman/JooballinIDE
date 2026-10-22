@@ -1777,6 +1777,7 @@ static void finder_hide(void) {
 static void show_finder(SearchMode mode) {
     if (!g_app.finder) return;
     b32 switched = g_app.finder_mode != (u32)mode;
+    b32 compact_changed = (g_app.finder_mode == SEARCH_FIND_CURRENT) != (mode == SEARCH_FIND_CURRENT);
     g_app.finder_mode = (u32)mode;
     SendMessageW(g_app.finder_edit, EM_SETCUEBANNER, TRUE,
                  (LPARAM)(mode == SEARCH_FILES ? L"Open any file: type a name or part of a path"
@@ -1810,7 +1811,13 @@ static void show_finder(SearchMode mode) {
     s32 width = desired.right - desired.left;
     s32 height = desired.bottom - desired.top;
     RECT frame = owner_frame;
-    if (g_app.finder_positioned) GetWindowRect(g_app.finder, &frame);
+    if (g_app.finder_positioned) {
+        GetWindowRect(g_app.finder, &frame);
+        if (!compact_changed) {
+            width = frame.right - frame.left;
+            height = frame.bottom - frame.top;
+        }
+    }
     s32 x = g_app.finder_positioned ? frame.left : owner_frame.left + (owner_frame.right - owner_frame.left - width) / 2;
     s32 y = g_app.finder_positioned ? frame.top : owner_frame.top + finder_pixels(60);
     width = MIN(width, work.right - work.left);
@@ -1954,7 +1961,12 @@ static void finder_display_text(u32 index, u32 column, wchar_t* out, int capacit
             if (g_app.finder_mode == SEARCH_FIND_CURRENT) {
                 snprintf(text, sizeof(text), "line %u", g_app.finder_results[index].line);
             } else {
-                utf8_to_wide(str_cstr(g_app.finder_results[index].preview), out, capacity);
+                wchar_t preview[SEARCH_MAX_PREVIEW];
+                utf8_to_wide(str_cstr(g_app.finder_results[index].preview), preview, ARRAY_COUNT(preview));
+                s32 length = MIN(lstrlenW(preview), capacity - 1);
+                if (length && preview[length - 1] >= 0xD800 && preview[length - 1] <= 0xDBFF) --length;
+                memcpy(out, preview, (u32)length * sizeof(wchar_t));
+                out[length] = 0;
                 return;
             }
             utf8_to_wide(str_cstr(text), out, capacity);

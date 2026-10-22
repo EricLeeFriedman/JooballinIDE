@@ -1668,7 +1668,8 @@ static void test_find_in_current_and_all_files(void) {
     CHECK(wrapped == appended);
 
     SendMessageW(g_app.details, EM_SETREADONLY, FALSE, 0);
-    SetWindowTextW(g_app.details, L"aaaa");
+    SendMessageW(g_app.details, EM_SETSEL, 0, -1);
+    SendMessageW(g_app.details, EM_REPLACESEL, TRUE, (LPARAM)L"aaaa");
     finder_type(L"aa");
     CHECK(g_app.finder_count == 3);
     SendMessageW(g_app.details, EM_SETSEL, 0, 0);
@@ -1695,7 +1696,8 @@ static void test_find_in_current_and_all_files(void) {
     wchar_t many[601];
     for (u32 i = 0; i < 600; ++i) many[i] = L'a';
     many[600] = 0;
-    SetWindowTextW(g_app.details, many);
+    SendMessageW(g_app.details, EM_SETSEL, 0, -1);
+    SendMessageW(g_app.details, EM_REPLACESEL, TRUE, (LPARAM)many);
     CHECK(g_app.finder_count == 599); // Counts are not capped at the results-list capacity.
     finder_type(L"");
     CHECK(g_app.finder_count == 0);
@@ -1721,6 +1723,26 @@ static void test_find_in_current_and_all_files(void) {
     CHECK(strcmp(path_text + source_path.len, location) == 0);
     CHECK(finder_has_row(2, "static void refresh_widgets(void) {}"));
     CHECK(!finder_has_row(1, "Game"));
+    char saved_preview[SEARCH_MAX_PREVIEW];
+    memcpy(saved_preview, g_app.finder_results[0].preview, sizeof(saved_preview));
+    memset(g_app.finder_results[0].preview, 'a', SEARCH_MAX_PREVIEW - 1);
+    g_app.finder_results[0].preview[SEARCH_MAX_PREVIEW - 1] = 0;
+    wchar_t short_preview[9];
+    for (u32 i = 0; i < ARRAY_COUNT(short_preview); ++i) short_preview[i] = L'x';
+    finder_display_text(0, 2, short_preview, 8);
+    CHECK(lstrcmpW(short_preview, L"aaaaaaa") == 0);
+    CHECK(short_preview[8] == L'x');
+    memcpy(g_app.finder_results[0].preview, "A\xF0\x9F\x98\x80" "B", 7);
+    finder_display_text(0, 2, short_preview, 3);
+    CHECK(lstrcmpW(short_preview, L"A") == 0); // Do not leave a lone high surrogate.
+    finder_display_text(0, 2, short_preview, 4);
+    CHECK(lstrcmpW(short_preview, L"A\xD83D\xDE00") == 0);
+    finder_display_text(0, 2, short_preview, 1);
+    CHECK(short_preview[0] == 0);
+    short_preview[0] = L'x';
+    finder_display_text(0, 2, short_preview, 0);
+    CHECK(short_preview[0] == L'x');
+    memcpy(g_app.finder_results[0].preview, saved_preview, sizeof(saved_preview));
     finder_key(VK_RETURN);
     wait_for_reveal();
     CHECK(selected_tree_node() == g_app.search.file_node[source]);
@@ -1729,9 +1751,7 @@ static void test_find_in_current_and_all_files(void) {
     CHECK(end - begin == 15);
 
     g_app.editor_dirty = 0;
-    if (g_app.active_editor_tab < g_app.editor_tab_count) {
-        g_app.editor_tab_list[g_app.active_editor_tab].dirty = 0;
-    }
+    for (u32 i = 0; i < g_app.editor_tab_count; ++i) g_app.editor_tab_list[i].dirty = 0;
     clear_solution();
     ui_fixture_destroy(&fx);
     ShowWindow(g_app.window, SW_HIDE);
