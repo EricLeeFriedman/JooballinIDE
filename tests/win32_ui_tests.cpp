@@ -983,7 +983,11 @@ static void test_text_editor_save(void) {
     }
     require(source != INVALID_INDEX);
     update_details(source);
-    CHECK(SendMessageW(g_app.details, EM_GETREADONLY, 0, 0) == FALSE);
+    SendMessageW(g_app.details, EM_SETSEL, 0, -1);
+    SendMessageW(g_app.details, EM_REPLACESEL, TRUE, (LPARAM)L"// editable\r\n");
+    wchar_t text[64];
+    GetWindowTextW(g_app.details, text, ARRAY_COUNT(text));
+    CHECK(lstrcmpW(text, L"// editable\r\n") == 0);
     SetWindowTextW(g_app.details, L"// saved caf\u00E9\r\n");
     CHECK(g_app.editor_dirty);
     SendMessageW(g_app.window, WM_COMMAND, CMD_SAVE, 0);
@@ -1000,11 +1004,15 @@ static void test_text_editor_save(void) {
     CHECK(strcmp(saved, "// saved caf\xC3\xA9\r\n") == 0);
 
     update_details(source);
-    wchar_t text[64];
     GetWindowTextW(g_app.details, text, ARRAY_COUNT(text));
     CHECK(lstrcmpW(text, L"// saved caf\u00E9\r\n") == 0);
     update_details(0);
-    CHECK(SendMessageW(g_app.details, EM_GETREADONLY, 0, 0) == TRUE);
+    GetWindowTextW(g_app.details, text, ARRAY_COUNT(text));
+    SendMessageW(g_app.details, EM_SETSEL, 0, -1);
+    SendMessageW(g_app.details, EM_REPLACESEL, TRUE, (LPARAM)L"not editable");
+    wchar_t after[64];
+    GetWindowTextW(g_app.details, after, ARRAY_COUNT(after));
+    CHECK(lstrcmpW(text, after) == 0);
     clear_solution();
     ui_fixture_destroy(&fx);
 }
