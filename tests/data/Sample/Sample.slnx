@@ -1,0 +1,21 @@
+<Solution>
+  <Configurations>
+    <BuildType Name="Debug" />
+    <BuildType Name="Release" />
+    <Platform Name="x64" />
+  </Configurations>
+  <Folder Name="/Solution Items/">
+    <File Path="README.md" />
+    <File Path=".editorconfig" />
+  </Folder>
+  <Folder Name="/src/">
+    <Project Path="src/App/App.csproj" />
+    <Project Path="src/Legacy/Legacy.csproj" Type="Classic C#" />
+  </Folder>
+  <Folder Name="/src/Libraries/">
+    <Project Path="src/Engine/Engine.vcxproj" Id="aaaaaaaa-0000-0000-0000-000000000001">
+      <BuildDependency Project="src/App/App.csproj" />
+    </Project>
+  </Folder>
+  <Project Path="src/Missing/Missing.vcxproj" />
+</Solution>

@@ -1,0 +1,61 @@
+// memory.cpp - up-front allocation and arena partitioning.
+#include "memory.h"
+#include "platform.h"
+
+MemoryBudget memory_default_budget(void) {
+    MemoryBudget budget;
+    budget.permanent = MB(1);
+    budget.files     = MB(160);
+    budget.strings   = MB(48);
+    budget.model     = MB(80);
+    budget.tree      = MB(48);
+    budget.scratch   = MB(48);
+    budget.ui        = MB(4);
+    return budget;
+}
+
+static u64 align_up(u64 value, u64 align) {
+    return (value + align - 1) & ~(align - 1);
+}
+
+b32 memory_init(Memory* memory, MemoryBudget budget) {
+    memset(memory, 0, sizeof(*memory));
+    const u64 align = KB(64);
+    u64 sizes[7] = {
+        align_up(budget.permanent, align), align_up(budget.files, align), align_up(budget.strings, align),
+        align_up(budget.model, align),     align_up(budget.tree, align),  align_up(budget.scratch, align),
+        align_up(budget.ui, align),
+    };
+    u64 total = 0;
+    for (u32 i = 0; i < ARRAY_COUNT(sizes); ++i) total += sizes[i];
+
+    u8* block = (u8*)platform_alloc_block(total);
+    if (!block) return 0;
+    memory->block = block;
+    memory->block_size = total;
+
+    Arena* arenas[7] = {
+        &memory->permanent, &memory->files, &memory->strings, &memory->model,
+        &memory->tree,      &memory->scratch, &memory->ui,
+    };
+    const char* names[7] = { "permanent", "files", "strings", "model", "tree", "scratch", "ui" };
+    u64 offset = 0;
+    for (u32 i = 0; i < ARRAY_COUNT(arenas); ++i) {
+        arena_init(arenas[i], block + offset, sizes[i], names[i]);
+        offset += sizes[i];
+    }
+    return 1;
+}
+
+void memory_shutdown(Memory* memory) {
+    platform_free_block(memory->block, memory->block_size);
+    memset(memory, 0, sizeof(*memory));
+}
+
+void memory_reset_solution(Memory* memory) {
+    arena_reset(&memory->files);
+    arena_reset(&memory->strings);
+    arena_reset(&memory->model);
+    arena_reset(&memory->tree);
+    arena_reset(&memory->scratch);
+}
