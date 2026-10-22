@@ -53,6 +53,7 @@ set(JOOBALLIN_CORE_SOURCES
     src/project.cpp
     src/tree.cpp
     src/symbols.cpp
+    src/syntax.cpp
     src/search.cpp
 )
 if(WIN32)

@@ -23,6 +23,15 @@ be edited in the right pane and saved with **File > Save File** (`Ctrl+S`).
   Other nodes show read-only details (full path, item type, project properties,
   ...). Unsaved edits are marked in the title and prompted before closing tabs,
   changing solutions or exiting. The status bar shows counts, timings and memory use.
+* Editable source files have syntax highlighting in both themes: blue keywords,
+  warm strings, green comments, pale green numbers, purple directives, teal types
+  and gold functions (with darker equivalents in light mode). C/C++ and C#
+  identifiers also use the existing solution symbol index as it fills in;
+  unsaved text is lexed directly, so comments and strings update immediately.
+  Lexical highlighting covers C/C++, C#, JS/TS/Java/Go/Rust, Python, JSON and
+  XML/HTML/MSBuild markup. Interpolation is colored as a whole string, script
+  languages share a lightweight vocabulary, and embedded markup scripts are
+  not parsed. Other file types remain plain text.
 * Loading and shell file-icon lookup run in the background. Opening another
   solution while loading queues the latest request; closing discards the
   in-flight result. The window remains usable while loading.
@@ -67,6 +76,11 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
   tree), `scratch` (temporaries), `ui` and `search` (the file/symbol index,
   which lives across solution loads). Nothing is freed individually;
   opening another solution simply resets the solution arenas.
+  Editor highlighting reuses fixed text, per-character color and symbol-lookup
+  arrays carved from `ui` at startup (24 MiB total UI budget). Highlighting never
+  grows an arena or allocates additional application memory while editing,
+  switching tabs, scrolling or changing themes. It retains the existing
+  512 KiB text limit; a full symbol lookup table falls back to lexical colors.
 * **Fixed capacities, graceful degradation.** Arena pushes never crash when
   full; they return null and the loaders record a "truncated" diagnostic and
   show what fit.
@@ -112,6 +126,7 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
 | `src/jobs.*` | job pool used by the loader |
 | `src/tree.*` | builds and sorts the Solution Explorer tree |
 | `src/symbols.*` | lexical C/C++/C# symbol scanner |
+| `src/syntax.*` | allocation-free syntax classification for editor text |
 | `src/search.*` | background file/symbol index, on-disk cache and search thread |
 | `src/platform_win32.cpp`, `src/platform_posix.cpp` | thin OS layer (POSIX is only for CI/tests) |
 | `src/win32_main.cpp` | the Windows application |

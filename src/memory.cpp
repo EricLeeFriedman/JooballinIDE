@@ -10,7 +10,7 @@ MemoryBudget memory_default_budget(void) {
     budget.model     = MB(80);
     budget.tree      = MB(48);
     budget.scratch   = MB(128);
-    budget.ui        = MB(20);
+    budget.ui        = MB(24);
     budget.search    = MB(320);
     return budget;
 }

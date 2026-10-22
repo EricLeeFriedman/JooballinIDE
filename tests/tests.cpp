@@ -20,6 +20,7 @@
 #include "search.h"
 #include "solution.h"
 #include "symbols.h"
+#include "syntax.h"
 #include "text.h"
 #include "tree.h"
 #include "xml.h"
@@ -1629,7 +1630,365 @@ static void test_jobs_run_every_job_once(Arena* arena) {
     arena_restore(mark);
 }
 
+static void check_syntax_token(const wchar_t* text, SyntaxLanguage language, SyntaxKind kind) {
+    u8 kinds[512];
+    u32 length = 0;
+    while (text[length]) ++length;
+    CHECK(length + 2 <= ARRAY_COUNT(kinds));
+    if (length + 2 > ARRAY_COUNT(kinds)) return;
+    memset(kinds, 0xCD, sizeof(kinds));
+    syntax_classify(text, length, language, kinds + 1);
+    CHECK(kinds[0] == 0xCD && kinds[length + 1] == 0xCD);
+    for (u32 i = 0; i < length; ++i) {
+        if (kinds[i + 1] != kind)
+            printf("Syntax token %ls at %u: got %u, expected %u\n", text, i,
+                   (u32)kinds[i + 1], (u32)kind);
+        CHECK(kinds[i + 1] == kind);
+    }
+}
+
+static void check_syntax_token(const wchar_t* text, SourceLanguage language, SyntaxKind kind) {
+    SyntaxLanguage syntax = language == SOURCE_C_FAMILY ? SYNTAX_LANG_C :
+                            language == SOURCE_CSHARP ? SYNTAX_LANG_CSHARP : SYNTAX_LANG_PLAIN;
+    check_syntax_token(text, syntax, kind);
+}
+
+static void check_syntax_spans(const wchar_t* const* spans, const SyntaxKind* expected,
+                               u32 count, SyntaxLanguage language) {
+    wchar_t text[1024];
+    u8 kinds[1026];
+    u32 length = 0;
+    for (u32 s = 0; s < count; ++s) {
+        for (u32 i = 0; spans[s][i]; ++i) {
+            CHECK(length < ARRAY_COUNT(text));
+            if (length >= ARRAY_COUNT(text)) return;
+            text[length++] = spans[s][i];
+        }
+    }
+    memset(kinds, 0xCD, sizeof(kinds));
+    syntax_classify(text, length, language, kinds + 1);
+    CHECK(kinds[0] == 0xCD && kinds[length + 1] == 0xCD);
+    u32 offset = 0;
+    for (u32 s = 0; s < count; ++s) {
+        for (u32 i = 0; spans[s][i]; ++i) {
+            CHECK(kinds[offset + 1] == expected[s]);
+            ++offset;
+        }
+    }
+}
+
+static void check_syntax_spans(const wchar_t* const* spans, const SyntaxKind* expected,
+                               u32 count, SourceLanguage language) {
+    SyntaxLanguage syntax = language == SOURCE_C_FAMILY ? SYNTAX_LANG_C :
+                            language == SOURCE_CSHARP ? SYNTAX_LANG_CSHARP : SYNTAX_LANG_PLAIN;
+    check_syntax_spans(spans, expected, count, syntax);
+}
+
+static void test_syntax_language_accuracy(void) {
+    const wchar_t* cpp_keywords[] = { L"constexpr", L"static_cast", L"template", L"co_await",
+                                      L"_Generic", L"restrict", L"nullptr" };
+    for (u32 i = 0; i < ARRAY_COUNT(cpp_keywords); ++i) {
+        check_syntax_token(cpp_keywords[i], SOURCE_C_FAMILY, SYNTAX_KEYWORD);
+        check_syntax_token(cpp_keywords[i], SOURCE_CSHARP, SYNTAX_TEXT);
+    }
+    const wchar_t* cs_keywords[] = { L"namespace", L"public", L"return", L"if" };
+    for (u32 i = 0; i < ARRAY_COUNT(cs_keywords); ++i) {
+        check_syntax_token(cs_keywords[i], SOURCE_C_FAMILY, SYNTAX_KEYWORD);
+        check_syntax_token(cs_keywords[i], SOURCE_CSHARP, SYNTAX_KEYWORD);
+    }
+    const wchar_t* cs_only[] = { L"foreach", L"async", L"await", L"record", L"lock", L"null" };
+    for (u32 i = 0; i < ARRAY_COUNT(cs_only); ++i) {
+        check_syntax_token(cs_only[i], SOURCE_CSHARP, SYNTAX_KEYWORD);
+        check_syntax_token(cs_only[i], SOURCE_C_FAMILY, SYNTAX_TEXT);
+    }
+    check_syntax_token(L"int", SOURCE_CSHARP, SYNTAX_TYPE);
+    check_syntax_token(L"int", SOURCE_C_FAMILY, SYNTAX_TYPE);
+    check_syntax_token(L"wchar_t", SOURCE_C_FAMILY, SYNTAX_TYPE);
+    check_syntax_token(L"wchar_t", SOURCE_CSHARP, SYNTAX_TEXT);
+    check_syntax_token(L"string", SOURCE_CSHARP, SYNTAX_TYPE);
+    check_syntax_token(L"string", SOURCE_C_FAMILY, SYNTAX_TEXT);
+    check_syntax_token(L"@class", SOURCE_CSHARP, SYNTAX_TEXT);
+    check_syntax_token(L"returnValue int32 IF Class", SOURCE_C_FAMILY, SYNTAX_TEXT);
+    check_syntax_token(L"return\u03B1 \u03B1return \u4E2Dint int\u4E2D", SOURCE_CSHARP, SYNTAX_TEXT);
+    CHECK(syntax_identifier_start(L'\u03B1'));
+    CHECK(syntax_identifier_start(L'_'));
+    CHECK(!syntax_identifier_start(L'7'));
+    CHECK(syntax_identifier_continue(L'7'));
+    CHECK(!syntax_identifier_continue(L' '));
+}
+
+static void test_syntax_comments_strings_and_recovery(void) {
+    const wchar_t* spans[] = {
+        L"// \"return\" 123", L"\r\n", L"/* first\r\n\"not a string\" //\nlast */",
+        L"\r\n", L"int", L" x = ", L"\"escaped \\\" //\"", L"; ",
+        L"'\\''", L"; ", L"'\\\\'", L";\r\n", L"return", L" x;" };
+    const SyntaxKind expected[] = {
+        SYNTAX_COMMENT, SYNTAX_TEXT, SYNTAX_COMMENT, SYNTAX_TEXT, SYNTAX_TYPE,
+        SYNTAX_TEXT, SYNTAX_STRING, SYNTAX_TEXT, SYNTAX_STRING, SYNTAX_TEXT,
+        SYNTAX_STRING, SYNTAX_TEXT, SYNTAX_KEYWORD, SYNTAX_TEXT };
+    check_syntax_spans(spans, expected, ARRAY_COUNT(spans), SOURCE_C_FAMILY);
+    check_syntax_token(L"/* unterminated\r\nreturn", SOURCE_C_FAMILY, SYNTAX_COMMENT);
+    check_syntax_token(L"// unterminated", SOURCE_CSHARP, SYNTAX_COMMENT);
+    check_syntax_token(L"// continued\\\r\nreturn", SOURCE_C_FAMILY, SYNTAX_COMMENT);
+    const wchar_t* cs_comment[] = { L"// not continued\\", L"\r\n", L"return" };
+    const SyntaxKind cs_comment_kinds[] = { SYNTAX_COMMENT, SYNTAX_TEXT, SYNTAX_KEYWORD };
+    check_syntax_spans(cs_comment, cs_comment_kinds, ARRAY_COUNT(cs_comment), SOURCE_CSHARP);
+    check_syntax_token(L"\"unterminated\\", SOURCE_C_FAMILY, SYNTAX_STRING);
+    check_syntax_token(L"'\\", SOURCE_CSHARP, SYNTAX_STRING);
+    const wchar_t* recovery[] = { L"\"unfinished", L"\r\n", L"return", L"; ", L"\"ok\"" };
+    const SyntaxKind recovery_kinds[] = {
+        SYNTAX_STRING, SYNTAX_TEXT, SYNTAX_KEYWORD, SYNTAX_TEXT, SYNTAX_STRING };
+    check_syntax_spans(recovery, recovery_kinds, ARRAY_COUNT(recovery), SOURCE_C_FAMILY);
+    check_syntax_token(L"\"line\\\r\ncontinued\"", SOURCE_C_FAMILY, SYNTAX_STRING);
+    check_syntax_token(L"u8\"utf8\"", SOURCE_C_FAMILY, SYNTAX_STRING);
+    check_syntax_token(L"L'\\n'", SOURCE_C_FAMILY, SYNTAX_STRING);
+    const wchar_t* literal_suffix[] = { L"\"x\"", L"; ", L"return" };
+    const SyntaxKind literal_suffix_kinds[] = { SYNTAX_STRING, SYNTAX_TEXT, SYNTAX_KEYWORD };
+    check_syntax_spans(literal_suffix, literal_suffix_kinds, ARRAY_COUNT(literal_suffix), SOURCE_CSHARP);
+}
+
+static void test_syntax_raw_and_verbatim_strings(void) {
+    const wchar_t* raw[] = {
+        L"R\"(text \" // /*\r\nreturn)\"",
+        L"u8R\"tag(one )wrong\" two\n)tag\"",
+        L"LR\"1234567890123456(body)1234567890123456\"",
+        L"uR\"x(unterminated )y\"",
+        L"UR\"(unterminated",
+    };
+    for (u32 i = 0; i < ARRAY_COUNT(raw); ++i)
+        check_syntax_token(raw[i], SOURCE_C_FAMILY, SYNTAX_STRING);
+    const wchar_t* cs[] = {
+        L"@\"c:\\path\\file\"",
+        L"@\"first \"\"quoted\"\"\r\nsecond // /*\"",
+        L"$@\"value {call()} \"\"ok\"\"\"",
+        L"@$\"value {call()}\"",
+        L"$\"value {name}\"",
+        L"@\"unterminated\r\nreturn",
+        L"@\"ends with doubled \"\"",
+    };
+    for (u32 i = 0; i < ARRAY_COUNT(cs); ++i)
+        check_syntax_token(cs[i], SOURCE_CSHARP, SYNTAX_STRING);
+    const wchar_t* spans[] = { L"R\"tag(/*\r\n)tag\"", L"; ", L"int", L" value;" };
+    const SyntaxKind kinds[] = { SYNTAX_STRING, SYNTAX_TEXT, SYNTAX_TYPE, SYNTAX_TEXT };
+    check_syntax_spans(spans, kinds, ARRAY_COUNT(spans), SOURCE_C_FAMILY);
+}
+
+static void test_syntax_numbers_functions_and_directives(void) {
+    const wchar_t* numbers[] = { L"0", L"42", L"0xffUL", L"0b1010", L".5", L"1.25e-3f",
+                                 L"0x1.fp+2", L"1'000", L"1." };
+    for (u32 i = 0; i < ARRAY_COUNT(numbers); ++i)
+        check_syntax_token(numbers[i], SOURCE_C_FAMILY, SYNTAX_NUMBER);
+    check_syntax_token(L"1_000.25M", SOURCE_CSHARP, SYNTAX_NUMBER);
+    check_syntax_token(L"1.25D", SOURCE_CSHARP, SYNTAX_NUMBER);
+    const wchar_t* spans[] = {
+        L" \t", L"#include", L" ", L"\"file.h\"", L"\r\n", L"# define", L" X ",
+        L"/* multi\r\nline */", L" ", L"42", L"\r\n", L"int", L" ", L"main",
+        L"() { ", L"return", L" ", L"call", L" \t(", L"12", L"+", L"3",
+        L"); } x # notDirective\r\n", L"// #ignored", L"\n", L"#if", L" X" };
+    const SyntaxKind kinds[] = {
+        SYNTAX_TEXT, SYNTAX_PREPROCESSOR, SYNTAX_TEXT, SYNTAX_STRING, SYNTAX_TEXT,
+        SYNTAX_PREPROCESSOR, SYNTAX_TEXT, SYNTAX_COMMENT, SYNTAX_TEXT, SYNTAX_NUMBER,
+        SYNTAX_TEXT, SYNTAX_TYPE, SYNTAX_TEXT, SYNTAX_FUNCTION, SYNTAX_TEXT,
+        SYNTAX_KEYWORD, SYNTAX_TEXT, SYNTAX_FUNCTION, SYNTAX_TEXT, SYNTAX_NUMBER,
+        SYNTAX_TEXT, SYNTAX_NUMBER, SYNTAX_TEXT, SYNTAX_COMMENT, SYNTAX_TEXT,
+        SYNTAX_PREPROCESSOR, SYNTAX_TEXT };
+    check_syntax_spans(spans, kinds, ARRAY_COUNT(spans), SOURCE_C_FAMILY);
+    const wchar_t* cs[] = { L"#nullable", L" enable\r\n", L"@if", L"() ", L"if", L" (", L"true", L")" };
+    const SyntaxKind cs_kinds[] = { SYNTAX_PREPROCESSOR, SYNTAX_TEXT, SYNTAX_FUNCTION, SYNTAX_TEXT,
+                                    SYNTAX_KEYWORD, SYNTAX_TEXT, SYNTAX_KEYWORD, SYNTAX_TEXT };
+    check_syntax_spans(cs, cs_kinds, ARRAY_COUNT(cs), SOURCE_CSHARP);
+}
+
+static void test_syntax_bounds_and_plain_text(void) {
+    const wchar_t* plain = L"int f() { /* comment */ return \"text\" + 42; }\r\n#if X";
+    check_syntax_token(plain, source_language_from_path(STR("notes.txt")), SYNTAX_TEXT);
+    check_syntax_token(plain, (SourceLanguage)99, SYNTAX_TEXT);
+    check_syntax_token(L"/", SOURCE_C_FAMILY, SYNTAX_TEXT);
+    check_syntax_token(L"\"", SOURCE_C_FAMILY, SYNTAX_STRING);
+    check_syntax_token(L"#", SOURCE_CSHARP, SYNTAX_PREPROCESSOR);
+    u8 output[] = { 0xCD, 0xCD, 0xCD, 0xCD, 0xCD };
+    const wchar_t no_terminator[] = { L'i', L'n', L't' };
+    syntax_classify(no_terminator, ARRAY_COUNT(no_terminator), SOURCE_C_FAMILY, output + 1);
+    CHECK(output[0] == 0xCD && output[4] == 0xCD);
+    CHECK(output[1] == SYNTAX_TYPE && output[2] == SYNTAX_TYPE && output[3] == SYNTAX_TYPE);
+    syntax_classify(0, 0, SOURCE_C_FAMILY, output);
+    CHECK(output[0] == 0xCD);
+    syntax_classify(0, 3, SOURCE_C_FAMILY, output + 1);
+    CHECK(output[1] == SYNTAX_TEXT && output[2] == SYNTAX_TEXT && output[3] == SYNTAX_TEXT);
+    syntax_classify(no_terminator, 3, SOURCE_C_FAMILY, 0);
+    syntax_classify(0, 0, SOURCE_NONE, 0);
+    const wchar_t embedded_zero[] = { L'/', L'*', 0, L'*', L'/', L' ', L'i', L'n', L't' };
+    u8 embedded_kinds[ARRAY_COUNT(embedded_zero)];
+    syntax_classify(embedded_zero, ARRAY_COUNT(embedded_zero), SOURCE_C_FAMILY, embedded_kinds);
+    for (u32 i = 0; i < 5; ++i) CHECK(embedded_kinds[i] == SYNTAX_COMMENT);
+    CHECK(embedded_kinds[5] == SYNTAX_TEXT);
+    for (u32 i = 6; i < ARRAY_COUNT(embedded_zero); ++i) CHECK(embedded_kinds[i] == SYNTAX_TYPE);
+
+    // Every prefix is a valid editor buffer, including cuts inside escapes,
+    // raw delimiters, comments and CRLF. Bytes outside the requested output stay untouched.
+    const wchar_t* prefix_cases[] = {
+        L"u8R\"tag(/*)tag\" /*x*/ @\"a\"\"b\" 1e-2\r\n//x\nint f(",
+        L"<a name='value'><!-- body --><![CDATA[<x>]]></a>",
+        L"fr'''body\\'''more\r\n''' #comment\n{\"x\":-1.5e+2}" };
+    for (u32 sample = 0; sample < ARRAY_COUNT(prefix_cases); ++sample) {
+        const wchar_t* prefixes = prefix_cases[sample];
+        u32 length = 0;
+        while (prefixes[length]) ++length;
+        for (u32 lang = SYNTAX_LANG_PLAIN; lang < SYNTAX_LANG_COUNT; ++lang) {
+            for (u32 n = 0; n <= length; ++n) {
+                u8 kinds[128];
+                memset(kinds, 0xCD, sizeof(kinds));
+                syntax_classify(prefixes, n, (SyntaxLanguage)lang, kinds + 1);
+                CHECK(kinds[0] == 0xCD && kinds[n + 1] == 0xCD);
+                for (u32 i = 0; i < n; ++i) CHECK(kinds[i + 1] < SYNTAX_KIND_COUNT);
+            }
+        }
+    }
+}
+
+static void test_syntax_editable_file_languages(void) {
+    CHECK(syntax_language_from_path(STR("src/FILE.CPP")) == SYNTAX_LANG_C);
+    CHECK(syntax_language_from_path(STR("src/FILE.CS")) == SYNTAX_LANG_CSHARP);
+    const char* scripts[] = { "a.js", "a.jsx", "a.ts", "a.tsx", "a.mjs", "a.cjs",
+                              "a.java", "a.rs" };
+    for (u32 i = 0; i < ARRAY_COUNT(scripts); ++i)
+        CHECK(syntax_language_from_path(str_cstr(scripts[i])) == SYNTAX_LANG_SCRIPT);
+    CHECK(syntax_language_from_path(STR("src/main.go")) == SYNTAX_LANG_GO);
+    CHECK(syntax_language_from_path(STR("src/MAIN.GO")) == SYNTAX_LANG_GO);
+    CHECK(syntax_language_from_path(STR("scripts/Main.PY")) == SYNTAX_LANG_PYTHON);
+    CHECK(syntax_language_from_path(STR("scripts/a.pyi")) == SYNTAX_LANG_PYTHON);
+    CHECK(syntax_language_from_path(STR("data/FILE.JSON")) == SYNTAX_LANG_JSON);
+    const char* markup[] = { "a.xml", "a.HTML", "a.svg", "a.xaml", "a.csproj", "a.vcxproj",
+                             "a.vcxproj.filters", "a.props", "a.targets", "a.slnx", "a.config" };
+    for (u32 i = 0; i < ARRAY_COUNT(markup); ++i)
+        CHECK(syntax_language_from_path(str_cstr(markup[i])) == SYNTAX_LANG_MARKUP);
+    CHECK(syntax_language_from_path(STR("notes.txt")) == SYNTAX_LANG_PLAIN);
+    CHECK(syntax_language_from_path(STR("file.unknown")) == SYNTAX_LANG_PLAIN);
+    CHECK(syntax_language_from_path(STR("README")) == SYNTAX_LANG_PLAIN);
+    CHECK(syntax_language_from_path(STR("dir.json/notes.txt")) == SYNTAX_LANG_PLAIN);
+    check_syntax_token(L"int f() // # <xml> \"text\"", SYNTAX_LANG_PLAIN, SYNTAX_TEXT);
+    check_syntax_token(L"int \"text\"", (SyntaxLanguage)99, SYNTAX_TEXT);
+}
+
+static void test_syntax_json(void) {
+    const wchar_t* spans[] = {
+        L"{", L"\"active\"", L": ", L"true", L", ", L"\"value\"", L": ", L"-1.5e+2",
+        L", ", L"\"empty\"", L": ", L"null", L", ", L"\"items\"", L": [", L"false", L"]}" };
+    const SyntaxKind kinds[] = {
+        SYNTAX_TEXT, SYNTAX_STRING, SYNTAX_TEXT, SYNTAX_KEYWORD, SYNTAX_TEXT, SYNTAX_STRING,
+        SYNTAX_TEXT, SYNTAX_NUMBER, SYNTAX_TEXT, SYNTAX_STRING, SYNTAX_TEXT, SYNTAX_KEYWORD,
+        SYNTAX_TEXT, SYNTAX_STRING, SYNTAX_TEXT, SYNTAX_KEYWORD, SYNTAX_TEXT };
+    check_syntax_spans(spans, kinds, ARRAY_COUNT(spans), SYNTAX_LANG_JSON);
+    check_syntax_token(L"// comment /* text */ #define int class undefined True return(x)",
+                       SYNTAX_LANG_JSON, SYNTAX_TEXT);
+    check_syntax_token(L"'single-quoted'", SYNTAX_LANG_JSON, SYNTAX_TEXT);
+    check_syntax_token(L"\"/* # null */ \\\"quoted\\\"\"", SYNTAX_LANG_JSON, SYNTAX_STRING);
+    check_syntax_token(L"\"unterminated\\", SYNTAX_LANG_JSON, SYNTAX_STRING);
+}
+
+static void test_syntax_python_and_scripts(void) {
+    const wchar_t* spans[] = {
+        L"def", L" ", L"greet", L"(name):\r\n    ", L"# comment \"not a string\"",
+        L"\r\n    ", L"return", L" ", L"f\"hello {name}\"", L"\r\n", L"print", L"(",
+        L"'''multiple\r\nlines # not a comment'''", L")\n", L"42", L" // ", L"2" };
+    const SyntaxKind kinds[] = {
+        SYNTAX_KEYWORD, SYNTAX_TEXT, SYNTAX_FUNCTION, SYNTAX_TEXT, SYNTAX_COMMENT, SYNTAX_TEXT,
+        SYNTAX_KEYWORD, SYNTAX_TEXT, SYNTAX_STRING, SYNTAX_TEXT, SYNTAX_FUNCTION, SYNTAX_TEXT,
+        SYNTAX_STRING, SYNTAX_TEXT, SYNTAX_NUMBER, SYNTAX_TEXT, SYNTAX_NUMBER };
+    check_syntax_spans(spans, kinds, ARRAY_COUNT(spans), SYNTAX_LANG_PYTHON);
+    check_syntax_token(L"r\"C:\\path\"", SYNTAX_LANG_PYTHON, SYNTAX_STRING);
+    check_syntax_token(L"fr'''{value}\r\n# body'''", SYNTAX_LANG_PYTHON, SYNTAX_STRING);
+    check_syntax_token(L"\"\"\"unterminated\r\n# body", SYNTAX_LANG_PYTHON, SYNTAX_STRING);
+    check_syntax_token(L"'''escaped \\''' still body'''", SYNTAX_LANG_PYTHON, SYNTAX_STRING);
+    check_syntax_token(L"True", SYNTAX_LANG_PYTHON, SYNTAX_KEYWORD);
+    check_syntax_token(L"true", SYNTAX_LANG_PYTHON, SYNTAX_TEXT);
+    check_syntax_token(L"None", SYNTAX_LANG_PYTHON, SYNTAX_KEYWORD);
+    const wchar_t* scripts[] = {
+        L"function", L" ", L"greet", L"() { ", L"return", L" ",
+        L"`hello\r\n${name} // text`", L"; } ", L"/* comment */" };
+    const SyntaxKind script_kinds[] = {
+        SYNTAX_KEYWORD, SYNTAX_TEXT, SYNTAX_FUNCTION, SYNTAX_TEXT, SYNTAX_KEYWORD,
+        SYNTAX_TEXT, SYNTAX_STRING, SYNTAX_TEXT, SYNTAX_COMMENT };
+    check_syntax_spans(scripts, script_kinds, ARRAY_COUNT(scripts), SYNTAX_LANG_SCRIPT);
+    check_syntax_token(L"let", SYNTAX_LANG_SCRIPT, SYNTAX_KEYWORD);
+    check_syntax_token(L"func", SYNTAX_LANG_SCRIPT, SYNTAX_KEYWORD);
+    check_syntax_token(L"fn", SYNTAX_LANG_SCRIPT, SYNTAX_KEYWORD);
+    check_syntax_token(L"boolean", SYNTAX_LANG_SCRIPT, SYNTAX_TYPE);
+    const wchar_t* go[] = {
+        L"const", L" p = ", L"`C:\\`", L"\n", L"func", L" ", L"main", L"() {} ",
+        L"// after raw string" };
+    const SyntaxKind go_kinds[] = {
+        SYNTAX_KEYWORD, SYNTAX_TEXT, SYNTAX_STRING, SYNTAX_TEXT, SYNTAX_KEYWORD,
+        SYNTAX_TEXT, SYNTAX_FUNCTION, SYNTAX_TEXT, SYNTAX_COMMENT };
+    check_syntax_spans(go, go_kinds, ARRAY_COUNT(go), SYNTAX_LANG_GO);
+    check_syntax_token(L"``", SYNTAX_LANG_GO, SYNTAX_STRING);
+    check_syntax_token(L"`\"quotes\" \\\r\n// raw body /* text */`", SYNTAX_LANG_GO, SYNTAX_STRING);
+    check_syntax_token(L"`unterminated\\\nfunc main() {}", SYNTAX_LANG_GO, SYNTAX_STRING);
+    check_syntax_token(L"int", SYNTAX_LANG_GO, SYNTAX_TYPE);
+    const wchar_t* quoted[] = { L"\"escaped \\\" quote\"", L" ", L"'\\''", L" ", L"return" };
+    const SyntaxKind quoted_kinds[] = {
+        SYNTAX_STRING, SYNTAX_TEXT, SYNTAX_STRING, SYNTAX_TEXT, SYNTAX_KEYWORD };
+    check_syntax_spans(quoted, quoted_kinds, ARRAY_COUNT(quoted), SYNTAX_LANG_GO);
+    const wchar_t* template_spans[] = { L"`escaped \\` still\r\n${name}`", L"; ", L"return" };
+    const SyntaxKind template_kinds[] = { SYNTAX_STRING, SYNTAX_TEXT, SYNTAX_KEYWORD };
+    check_syntax_spans(template_spans, template_kinds, ARRAY_COUNT(template_spans), SYNTAX_LANG_SCRIPT);
+}
+
+static void test_syntax_markup(void) {
+    const wchar_t* spans[] = {
+        L"<?", L"xml", L" ", L"version", L"=", L"\"1.0\"", L"?>\r\n",
+        L"<!-- <not-a-tag attr='x'>\r\nstill a comment -->", L"\r\n<", L"Project",
+        L" ", L"Include", L"=", L"\"src/*.cpp\"", L">body 42 true ",
+        L"<![CDATA[<plain> \"not a string\" ]]>", L"</", L"Project", L">" };
+    const SyntaxKind kinds[] = {
+        SYNTAX_TEXT, SYNTAX_TYPE, SYNTAX_TEXT, SYNTAX_KEYWORD, SYNTAX_TEXT, SYNTAX_STRING,
+        SYNTAX_TEXT, SYNTAX_COMMENT, SYNTAX_TEXT, SYNTAX_TYPE, SYNTAX_TEXT, SYNTAX_KEYWORD,
+        SYNTAX_TEXT, SYNTAX_STRING, SYNTAX_TEXT, SYNTAX_TEXT, SYNTAX_TEXT, SYNTAX_TYPE, SYNTAX_TEXT };
+    check_syntax_spans(spans, kinds, ARRAY_COUNT(spans), SYNTAX_LANG_MARKUP);
+    check_syntax_token(L"<!-- unterminated\r\n<tag>", SYNTAX_LANG_MARKUP, SYNTAX_COMMENT);
+    check_syntax_token(L"int 123 return // /* plain body */", SYNTAX_LANG_MARKUP, SYNTAX_TEXT);
+    const wchar_t* attrs[] = { L"<", L"input", L" ", L"data-id", L"=", L"unquoted", L" ",
+                               L"disabled", L" ", L"title", L"=", L"'multi\r\nline'", L"/>" };
+    const SyntaxKind attr_kinds[] = {
+        SYNTAX_TEXT, SYNTAX_TYPE, SYNTAX_TEXT, SYNTAX_KEYWORD, SYNTAX_TEXT, SYNTAX_STRING,
+        SYNTAX_TEXT, SYNTAX_KEYWORD, SYNTAX_TEXT, SYNTAX_KEYWORD, SYNTAX_TEXT,
+        SYNTAX_STRING, SYNTAX_TEXT };
+    check_syntax_spans(attrs, attr_kinds, ARRAY_COUNT(attrs), SYNTAX_LANG_MARKUP);
+}
+
+static void test_syntax_large_identifier_buffer(void) {
+    static wchar_t text[(512 * 1024) / sizeof(wchar_t)];
+    static u8 kinds[ARRAY_COUNT(text) + 2];
+    const wchar_t pattern[] = L"int itemx;\n";
+    const u32 stride = ARRAY_COUNT(pattern) - 1;
+    const u32 length = (ARRAY_COUNT(text) / stride) * stride;
+    for (u32 i = 0; i < length; ++i) text[i] = pattern[i % stride];
+    for (u32 language = SYNTAX_LANG_PLAIN; language < SYNTAX_LANG_COUNT; ++language) {
+        memset(kinds, 0xCD, sizeof(kinds));
+        syntax_classify(text, length, (SyntaxLanguage)language, kinds + 1);
+        CHECK(kinds[0] == 0xCD && kinds[length + 1] == 0xCD);
+        b32 correct = 1;
+        for (u32 i = 0; i < length; ++i) {
+            SyntaxKind expected = ((language >= SYNTAX_LANG_C && language <= SYNTAX_LANG_SCRIPT) ||
+                                   language == SYNTAX_LANG_GO) &&
+                                  i % stride < 3 ? SYNTAX_TYPE : SYNTAX_TEXT;
+            correct &= kinds[i + 1] == expected;
+        }
+        CHECK(correct);
+    }
+}
+
 int main(void) {
+    test_syntax_large_identifier_buffer();
+    test_syntax_editable_file_languages();
+    test_syntax_json();
+    test_syntax_python_and_scripts();
+    test_syntax_markup();
+    test_syntax_language_accuracy();
+    test_syntax_comments_strings_and_recovery();
+    test_syntax_raw_and_verbatim_strings();
+    test_syntax_numbers_functions_and_directives();
+    test_syntax_bounds_and_plain_text();
     test_arena_alignment_and_overflow();
     test_chunked_arena_restore_reuses_chunks();
     test_memory_is_one_block_split_into_disjoint_arenas();

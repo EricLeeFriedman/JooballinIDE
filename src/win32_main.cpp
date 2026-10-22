@@ -26,6 +26,7 @@
 #include "memory.h"
 #include "platform.h"
 #include "search.h"
+#include "syntax.h"
 #include "solution.h"
 #include "tree.h"
 
@@ -56,6 +57,7 @@ enum {
 #define SPLITTER_WIDTH 5
 #define TEXT_PREVIEW_MAX_BYTES KB(512)
 #define EDITOR_TAB_CAPACITY 16
+#define EDITOR_SYMBOL_CAPACITY 65536
 #define WORK_TIMER 1
 #define WORK_INTERVAL_MS 10
 #define FINDER_WIDTH 1100
@@ -122,6 +124,13 @@ struct App {
     u32       editor_node;
     b32       editor_dirty;
     b32       updating_details;
+    wchar_t*  syntax_text;
+    u8*       syntax_kinds;
+    u32*      syntax_symbols;
+    u32       syntax_length;
+    u32       syntax_symbol_cursor;
+    u32       syntax_index_version;
+    b32       syntax_dirty;
     HWND      status;
     HFONT     font;
     HACCEL    accelerators;
@@ -565,7 +574,233 @@ static b32 editor_init_buffers(void) {
     for (u32 i = 0; i < EDITOR_TAB_CAPACITY; ++i) {
         g_app.editor_buffers[i] = buffers + i * buffer_chars;
     }
+    g_app.syntax_text = (wchar_t*)arena_push(&g_app.memory.ui, buffer_chars * sizeof(wchar_t), sizeof(wchar_t));
+    g_app.syntax_kinds = (u8*)arena_push(&g_app.memory.ui, buffer_chars, 1);
+    g_app.syntax_symbols = (u32*)arena_push(&g_app.memory.ui, EDITOR_SYMBOL_CAPACITY * sizeof(u32), sizeof(u32));
+    if (!g_app.syntax_text || !g_app.syntax_kinds || !g_app.syntax_symbols) return 0;
+    memset(g_app.syntax_symbols, 0xFF, EDITOR_SYMBOL_CAPACITY * sizeof(u32));
+    g_app.syntax_dirty = 1;
     return 1;
+}
+
+static void editor_reset_symbols(void) {
+    memset(g_app.syntax_symbols, 0xFF, EDITOR_SYMBOL_CAPACITY * sizeof(u32));
+    g_app.syntax_symbol_cursor = 0;
+    g_app.syntax_index_version = atomic_load_u32(&g_app.search.version);
+    g_app.syntax_dirty = 1;
+}
+
+static u32 editor_name_hash(const char* text, u32 length) {
+    u32 hash = 2166136261u;
+    for (u32 i = 0; i < length; ++i) hash = (hash ^ (u8)text[i]) * 16777619u;
+    return hash;
+}
+
+static u8 editor_symbol_kind(u32 kind) {
+    switch (kind) {
+        case SYMBOL_CLASS: case SYMBOL_STRUCT: case SYMBOL_UNION:
+        case SYMBOL_INTERFACE: case SYMBOL_ENUM: case SYMBOL_TYPEDEF: return SYNTAX_TYPE;
+        case SYMBOL_FUNCTION: return SYNTAX_FUNCTION;
+        case SYMBOL_MACRO: return SYNTAX_PREPROCESSOR;
+        default: return SYNTAX_TEXT;
+    }
+}
+
+// Consume a bounded prefix of the release-published index, never the worker's
+// unpublished tail. The table stores indices, not copies of the symbol names.
+static void editor_index_slice(void) {
+    SearchIndex* index = &g_app.search;
+    if (!index->initialized || !g_app.syntax_symbols) return;
+    if (g_app.syntax_index_version != atomic_load_u32(&index->version)) editor_reset_symbols();
+    u32 count = atomic_load_u32(&index->symbol_count);
+    u32 end = g_app.syntax_symbol_cursor + 2048;
+    if (end > count) end = count;
+    b32 changed = end != g_app.syntax_symbol_cursor;
+    while (g_app.syntax_symbol_cursor < end) {
+        u32 symbol = g_app.syntax_symbol_cursor++;
+        if (!search_symbol_alive(index, symbol) || editor_symbol_kind(index->symbol_kind[symbol]) == SYNTAX_TEXT) continue;
+        String name = search_symbol_name(index, symbol);
+        u32 slot = editor_name_hash(name.data, name.len) & (EDITOR_SYMBOL_CAPACITY - 1);
+        // Bound collisions too: a full table degrades to lexical highlighting.
+        for (u32 probe = 0; probe < 16; ++probe) {
+            u32 previous = g_app.syntax_symbols[slot];
+            if (previous == INVALID_INDEX || !search_symbol_alive(index, previous)) {
+                g_app.syntax_symbols[slot] = symbol;
+                break;
+            }
+            if (name == search_symbol_name(index, previous)) break;
+            slot = (slot + 1) & (EDITOR_SYMBOL_CAPACITY - 1);
+        }
+    }
+    if (changed) {
+        g_app.syntax_dirty = 1;
+        InvalidateRect(g_app.details, 0, FALSE);
+    }
+}
+
+static void editor_classify(void) {
+    if (!g_app.syntax_dirty) return;
+    g_app.syntax_dirty = 0;
+    g_app.syntax_length = (u32)GetWindowTextW(g_app.details, g_app.syntax_text, TEXT_PREVIEW_MAX_BYTES + 1);
+    String path = tree_node_path(&g_app.tree, &g_app.sol, g_app.editor_node);
+    syntax_classify(g_app.syntax_text, g_app.syntax_length, syntax_language_from_path(path), g_app.syntax_kinds);
+    if (source_language_from_path(path) == SOURCE_NONE || !g_app.search.initialized) return;
+    for (u32 at = 0; at < g_app.syntax_length;) {
+        if (g_app.syntax_kinds[at] != SYNTAX_TEXT || !syntax_identifier_start(g_app.syntax_text[at])) { ++at; continue; }
+        u32 start = at++;
+        while (at < g_app.syntax_length && g_app.syntax_kinds[at] == SYNTAX_TEXT &&
+               syntax_identifier_continue(g_app.syntax_text[at])) ++at;
+        // UTF-8 index names and UTF-16 editor positions are deliberately kept
+        // separate; conversion uses a bounded stack buffer, not an arena push.
+        char name[SEARCH_MAX_NAME + 1];
+        int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, g_app.syntax_text + start,
+                                       (int)(at - start), name, sizeof(name), 0, 0);
+        if (bytes <= 0) continue;
+        u32 slot = editor_name_hash(name, (u32)bytes) & (EDITOR_SYMBOL_CAPACITY - 1);
+        for (u32 probe = 0; probe < 16; ++probe) {
+            u32 symbol = g_app.syntax_symbols[slot];
+            if (symbol == INVALID_INDEX) break;
+            if (search_symbol_alive(&g_app.search, symbol) &&
+                search_symbol_name(&g_app.search, symbol) == str_make(name, (u32)bytes)) {
+                memset(g_app.syntax_kinds + start, editor_symbol_kind(g_app.search.symbol_kind[symbol]), at - start);
+                break;
+            }
+            slot = (slot + 1) & (EDITOR_SYMBOL_CAPACITY - 1);
+        }
+    }
+}
+
+static COLORREF editor_syntax_color(u8 kind) {
+    static const COLORREF dark[SYNTAX_KIND_COUNT] = {
+        RGB(220,220,220), RGB(86,156,214), RGB(206,145,120), RGB(106,153,85),
+        RGB(181,206,168), RGB(197,134,192), RGB(78,201,176), RGB(220,220,170),
+    };
+    static const COLORREF light[SYNTAX_KIND_COUNT] = {
+        RGB(30,30,30), RGB(0,70,180), RGB(163,21,21), RGB(0,110,40),
+        RGB(9,110,94), RGB(128,0,128), RGB(0,100,120), RGB(121,80,0),
+    };
+    return kind == SYNTAX_TEXT || kind >= SYNTAX_KIND_COUNT ? g_app.text_color :
+           (g_app.light_mode ? light[kind] : dark[kind]);
+}
+
+// Keep the native EDIT's storage, input, undo, navigation and caret. Painting
+// reads cached flat color bytes and only visits visible lines; no rich-text
+// formatting objects or allocations are needed.
+static void editor_paint(HWND window) {
+    editor_classify();
+    PAINTSTRUCT paint;
+    HDC dc = BeginPaint(window, &paint);
+    HideCaret(window);
+    FillRect(dc, &paint.rcPaint, g_app.background_brush);
+    HFONT font = (HFONT)SendMessageW(window, WM_GETFONT, 0, 0);
+    HGDIOBJ previous = SelectObject(dc, font ? font : GetStockObject(SYSTEM_FONT));
+    SetBkMode(dc, OPAQUE);
+    RECT format;
+    SendMessageW(window, EM_GETRECT, 0, (LPARAM)&format);
+    IntersectClipRect(dc, format.left, format.top, format.right, format.bottom);
+    TEXTMETRICW metrics;
+    GetTextMetricsW(dc, &metrics);
+    DWORD selection_start = 0, selection_end = 0;
+    SendMessageW(window, EM_GETSEL, (WPARAM)&selection_start, (LPARAM)&selection_end);
+    b32 focused = GetFocus() == window;
+    int scroll_x = GetScrollPos(window, SB_HORZ);
+    u32 line = (u32)SendMessageW(window, EM_GETFIRSTVISIBLELINE, 0, 0);
+    u32 lines = (u32)SendMessageW(window, EM_GETLINECOUNT, 0, 0);
+    for (; line < lines; ++line) {
+        LRESULT first = SendMessageW(window, EM_LINEINDEX, line, 0);
+        if (first < 0 || (u32)first >= g_app.syntax_length) break;
+        u32 at = (u32)first;
+        DWORD position = (DWORD)SendMessageW(window, EM_POSFROMCHAR, at, 0);
+        int y = (s16)HIWORD(position);
+        if (y >= format.bottom) break;
+        if (y + metrics.tmHeight <= paint.rcPaint.top) continue;
+        u32 end = at + (u32)SendMessageW(window, EM_LINELENGTH, at, 0);
+        if (end > g_app.syntax_length) end = g_app.syntax_length;
+        // EDIT returns packed 16-bit coordinates, even for very long lines.
+        // Anchor at the full-width pixel scroll offset and unwrap only short
+        // run advances; otherwise far-offscreen text wraps over visible text.
+        int origin = format.left - scroll_x;
+        int x = origin + (s16)((u16)LOWORD(position) - (u16)origin);
+        while (at < end) {
+            if (x >= format.right) break;
+            b32 selected = focused && at >= selection_start && at < selection_end;
+            u8 kind = g_app.syntax_kinds[at];
+            u32 next = at + 1;
+            if (g_app.syntax_text[at] != L'\t') {
+                while (next < end && next - at < 128 && g_app.syntax_text[next] != L'\t' &&
+                       g_app.syntax_kinds[next] == kind &&
+                       (focused && next >= selection_start && next < selection_end) == selected) ++next;
+                // Do not split a UTF-16 surrogate pair at the drawing batch limit.
+                if (next < end && g_app.syntax_text[next - 1] >= 0xD800 &&
+                    g_app.syntax_text[next - 1] <= 0xDBFF &&
+                    g_app.syntax_text[next] >= 0xDC00 && g_app.syntax_text[next] <= 0xDFFF &&
+                    g_app.syntax_kinds[next] == kind &&
+                    (focused && next >= selection_start && next < selection_end) == selected) ++next;
+            }
+            DWORD after = 0;
+            int next_x;
+            if (next < g_app.syntax_length) after = (DWORD)SendMessageW(window, EM_POSFROMCHAR, next, 0);
+            if (next < g_app.syntax_length && (s16)HIWORD(after) == y) {
+                next_x = x + (s16)((u16)LOWORD(after) - (u16)LOWORD(position));
+            } else if (g_app.syntax_text[at] == L'\t') {
+                int width = MAX(1, metrics.tmAveCharWidth * 8);
+                next_x = x + width - (x - origin) % width;
+            } else {
+                SIZE extent;
+                GetTextExtentPoint32W(dc, g_app.syntax_text + at, (int)(next - at), &extent);
+                next_x = x + extent.cx;
+            }
+            if (next_x > format.left) {
+                if (g_app.syntax_text[at] != L'\t') {
+                    SetTextColor(dc, selected ? GetSysColor(COLOR_HIGHLIGHTTEXT) : editor_syntax_color(kind));
+                    SetBkColor(dc, selected ? GetSysColor(COLOR_HIGHLIGHT) : g_app.background_color);
+                    ExtTextOutW(dc, x, y, ETO_OPAQUE, 0, g_app.syntax_text + at, next - at, 0);
+                } else if (selected) {
+                    RECT tab = { x, y, next_x, y + metrics.tmHeight };
+                    FillRect(dc, &tab, GetSysColorBrush(COLOR_HIGHLIGHT));
+                }
+            }
+            x = next_x;
+            position = after;
+            at = next;
+        }
+        if (at == end && focused && end >= selection_start && end < selection_end) {
+            RECT newline = { x, y, x + metrics.tmAveCharWidth,
+                             y + metrics.tmHeight };
+            FillRect(dc, &newline, GetSysColorBrush(COLOR_HIGHLIGHT));
+        }
+    }
+    SelectObject(dc, previous);
+    ShowCaret(window);
+    EndPaint(window, &paint);
+}
+
+static LRESULT CALLBACK editor_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam,
+                                    UINT_PTR subclass, DWORD_PTR data) {
+    (void)subclass;
+    (void)data;
+    if (message == WM_PAINT && g_app.editor_node != INVALID_INDEX && g_app.syntax_text) {
+        editor_paint(window);
+        return 0;
+    }
+    if (message == WM_SETTEXT || message == EM_REPLACESEL ||
+        message == WM_CUT || message == WM_PASTE || message == WM_CLEAR ||
+        message == WM_UNDO || message == EM_UNDO) g_app.syntax_dirty = 1;
+    LRESULT result = DefSubclassProc(window, message, wparam, lparam);
+    switch (message) {
+        case WM_SETTEXT: case EM_REPLACESEL: case WM_CHAR: case WM_KEYDOWN:
+        case WM_CUT: case WM_PASTE: case WM_CLEAR: case WM_UNDO: case EM_UNDO:
+        case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK:
+        case WM_VSCROLL: case WM_HSCROLL: case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL:
+        case EM_SETSEL: case EM_LINESCROLL: case EM_SCROLL: case EM_SCROLLCARET:
+        case WM_SETFOCUS: case WM_KILLFOCUS: case WM_SIZE: case WM_TIMER:
+            InvalidateRect(window, 0, FALSE);
+            break;
+        case WM_MOUSEMOVE:
+            if (wparam & MK_LBUTTON) InvalidateRect(window, 0, FALSE);
+            break;
+    }
+    return result;
 }
 
 static b32 editor_capture_active(void) {
@@ -933,6 +1168,7 @@ static DWORD WINAPI load_worker(void*) {
 }
 
 static void start_load(void) {
+    editor_reset_symbols();
     memcpy(g_app.worker_path, g_app.path_utf8, strlen(g_app.path_utf8) + 1);
     g_app.pending_load = 0;
     g_app.discard_load = 0;
@@ -1013,6 +1249,9 @@ static void apply_finder_theme(void);
 
 static void work_slice(void) {
     finder_poll();
+    // The solution loader can replace index arrays; wait for its join before
+    // borrowing any published symbol names on the UI thread.
+    if (g_app.loaded && !g_app.loader) editor_index_slice();
     if (g_app.retiring) {
         u64 start = platform_ticks();
         u32 operations = 0;
@@ -1752,6 +1991,7 @@ static void create_children(HWND window) {
         0, 0, 0, 0, window, (HMENU)(INT_PTR)ID_DETAILS, g_app.instance, 0);
     SendMessageW(g_app.details, EM_SETREADONLY, TRUE, 0);
     SendMessageW(g_app.details, EM_SETLIMITTEXT, (WPARAM)TEXT_PREVIEW_MAX_BYTES, 0);
+    SetWindowSubclass(g_app.details, editor_proc, 1, 0);
     g_app.status = CreateWindowExW(0, STATUSCLASSNAMEW, L"", WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP,
                                    0, 0, 0, 0, window, (HMENU)(INT_PTR)ID_STATUS, g_app.instance, 0);
 
@@ -1974,6 +2214,8 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LP
             }
             if (LOWORD(wparam) == ID_DETAILS && HIWORD(wparam) == EN_CHANGE &&
                 !g_app.updating_details && g_app.editor_node != INVALID_INDEX) {
+                g_app.syntax_dirty = 1;
+                InvalidateRect(g_app.details, 0, FALSE);
                 g_app.editor_dirty = 1;
                 if (g_app.active_editor_tab < g_app.editor_tab_count) {
                     g_app.editor_tab_list[g_app.active_editor_tab].dirty = 1;
