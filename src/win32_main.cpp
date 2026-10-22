@@ -481,6 +481,22 @@ static String read_text_preview(Arena* arena, String path) {
         MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, data + start, (int)(size - start), 0, 0) == 0) {
         return STR("File is not valid UTF-8 text.");
     }
+    // Native multiline EDIT controls require CRLF for line navigation.
+    u32 extra = 0;
+    for (u32 i = start; i < size; ++i) {
+        if (data[i] == '\n' && (i == start || data[i - 1] != '\r')) ++extra;
+    }
+    if (extra) {
+        char* normalized = (char*)arena_push(arena, (u64)(size - start) + extra + 1, 1);
+        if (!normalized) return STR("Unable to read this file.");
+        u32 count = 0;
+        for (u32 i = start; i < size; ++i) {
+            if (data[i] == '\n' && (i == start || data[i - 1] != '\r')) normalized[count++] = '\r';
+            normalized[count++] = data[i];
+        }
+        normalized[count] = 0;
+        return str_make(normalized, count);
+    }
     return str_make(data + start, size - start);
 }
 
