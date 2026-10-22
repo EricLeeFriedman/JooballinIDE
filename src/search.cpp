@@ -7,7 +7,7 @@
 #define SEARCH_MAX_PATH        4096u
 #define SEARCH_PATH_ARENA      KB(256)
 #define SEARCH_CHUNK           65536u
-#define SEARCH_FIND_BUFFER     (SEARCH_CHUNK + SEARCH_MAX_QUERY)
+#define SEARCH_FIND_BUFFER     (SEARCH_CHUNK + SEARCH_MAX_QUERY + 2 * SEARCH_MAX_PREVIEW)
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -911,12 +911,12 @@ struct Query {
     u32  seq;
 };
 
-static inline b32 better(SearchResult a, SearchResult b) {
+static inline b32 better(const SearchResult& a, const SearchResult& b) {
     return a.score > b.score || (a.score == b.score && a.item < b.item);
 }
 
 static void top_insert(SearchIndex* x, u32 item, s32 score) {
-    SearchResult r = { item, score, 0, 0 };
+    SearchResult r = { item, score, 0, 0, {} };
     u32 n = x->top_count;
     if (n == SEARCH_MAX_RESULTS) {
         if (!better(r, x->top[n - 1])) return;
@@ -971,10 +971,11 @@ static b32 scan_files(SearchIndex* x, Query* q, u32 begin, u32 end) {
         }
         if (score < 0) continue;
         u32 before = x->top_count;
-        SearchResult last = before ? x->top[before - 1] : SearchResult{ 0, 0, 0, 0 };
+        u32 last_item = before ? x->top[before - 1].item : 0;
+        s32 last_score = before ? x->top[before - 1].score : 0;
         top_insert(x, f, score);
-        changed |= x->top_count != before || x->top[x->top_count - 1].item != last.item ||
-                   x->top[x->top_count - 1].score != last.score;
+        changed |= x->top_count != before || x->top[x->top_count - 1].item != last_item ||
+                   x->top[x->top_count - 1].score != last_score;
     }
     return changed;
 }
@@ -996,7 +997,7 @@ static b32 scan_symbols(SearchIndex* x, Query* q, u32 begin, u32 end) {
         }
         score += kind_bonus(x->symbol_kind[s]);
         if (x->top_count == SEARCH_MAX_RESULTS) {
-            SearchResult r = { s, score, 0, 0 };
+            SearchResult r = { s, score, 0, 0, {} };
             if (!better(r, x->top[SEARCH_MAX_RESULTS - 1])) continue;
         }
         top_insert(x, s, score);
@@ -1025,10 +1026,27 @@ static b32 searchable_text_path(String path) {
     return 0;
 }
 
-static void find_insert(SearchIndex* x, u32 file, u32 line, u32 column) {
+static void find_insert(SearchIndex* x, u32 file, u32 line, u32 column,
+                        const u8* buffer, u32 length, u32 match) {
     if (x->top_count >= SEARCH_MAX_RESULTS) return;
-    SearchResult result = { file, 0, line, column };
-    x->top[x->top_count++] = result;
+    SearchResult* result = &x->top[x->top_count++];
+    memset(result, 0, sizeof(*result));
+    result->item = file;
+    result->line = line;
+    result->column = column;
+    u32 begin = match;
+    while (begin && match - begin < 96 && buffer[begin - 1] != '\n' && buffer[begin - 1] != '\r') --begin;
+    while (begin < match && (buffer[begin] & 0xC0) == 0x80) ++begin;
+    u32 end = begin;
+    while (end < length && end - begin < SEARCH_MAX_PREVIEW - 1 &&
+           buffer[end] && buffer[end] != '\n' && buffer[end] != '\r') ++end;
+    // Do not split a UTF-8 code point at the fixed-capacity excerpt boundary.
+    if (end < length) {
+        while (end > begin && (buffer[end] & 0xC0) == 0x80) --end;
+    }
+    for (u32 i = begin; i < end; ++i) {
+        result->preview[i - begin] = buffer[i] == '\t' ? ' ' : (char)buffer[i];
+    }
 }
 
 static void find_advance_position(char c, u32* line, u32* column) {
@@ -1060,6 +1078,7 @@ static b32 scan_find_file(SearchIndex* x, Query* q, u32 file_index, Arena* scrat
 
     u64 bytes_read = 0;
     u32 carry = 0;
+    u32 scan_start = 0;
     u32 carry_line = 1;
     u32 carry_column = 0;
     b32 first_chunk = 1;
@@ -1082,12 +1101,17 @@ static b32 scan_find_file(SearchIndex* x, Query* q, u32 file_index, Arena* scrat
 
         u32 line = carry_line;
         u32 column = carry_column;
-        u32 line_cursor = 0;
+        u32 line_cursor = scan_start;
 
-        u32 last = length >= q->len ? length - q->len : 0;
-        b32 has_candidate = length >= q->len;
+        // Retain both left context and right lookahead so excerpts and matches
+        // spanning reads are identical to those wholly inside a chunk.
+        b32 final_chunk = bytes_read + amount == info.size;
+        u32 lookahead = final_chunk ? 0 : SEARCH_MAX_PREVIEW;
+        u32 required = q->len + lookahead;
+        u32 last = length >= required ? length - required : 0;
+        b32 has_candidate = length >= required && scan_start <= last;
         u32 results_before = x->top_count;
-        for (u32 i = 0; has_candidate && i <= last;) {
+        for (u32 i = scan_start; has_candidate && i <= last;) {
             while (line_cursor < i) {
                 find_advance_position((char)buffer[line_cursor], &line, &column);
                 ++line_cursor;
@@ -1098,7 +1122,7 @@ static b32 scan_find_file(SearchIndex* x, Query* q, u32 file_index, Arena* scrat
                 ++matched;
             }
             if (matched == q->len) {
-                find_insert(x, file_index, line, column);
+                find_insert(x, file_index, line, column, buffer, length, i);
                 if (x->top_count == SEARCH_MAX_RESULTS) break;
                 ++i;
             } else {
@@ -1114,14 +1138,16 @@ static b32 scan_find_file(SearchIndex* x, Query* q, u32 file_index, Arena* scrat
             return x->top_count == SEARCH_MAX_RESULTS;
         }
 
-        carry = MIN(q->len - 1, length);
-        u32 tail_start = length - carry;
-        for (u32 i = line_cursor; i < tail_start; ++i) {
+        u32 next_start = has_candidate ? last + 1 : scan_start;
+        for (u32 i = line_cursor; i < next_start; ++i) {
             find_advance_position((char)buffer[i], &line, &column);
         }
         carry_line = line;
         carry_column = column;
-        if (carry) memmove(buffer, buffer + length - carry, carry);
+        u32 keep_start = next_start > SEARCH_MAX_PREVIEW ? next_start - SEARCH_MAX_PREVIEW : 0;
+        carry = length - keep_start;
+        scan_start = next_start - keep_start;
+        if (carry) memmove(buffer, buffer + keep_start, carry);
     }
     platform_file_close(&file);
     return !interrupted(x, q->seq);

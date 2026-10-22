@@ -1567,7 +1567,8 @@ static void finder_navigate_current(b32 forward) {
     if (!query_len) return;
     DWORD selection_start = 0, selection_end = 0;
     SendMessageW(g_app.details, EM_GETSEL, (WPARAM)&selection_start, (LPARAM)&selection_end);
-    u32 threshold = forward ? (u32)selection_end : (u32)selection_start;
+    u32 threshold = (u32)selection_start;
+    if (forward && selection_end > selection_start) ++threshold;
     u32 candidate, first, last;
     g_app.finder_count = finder_scan_current(query, query_len, threshold, forward,
                                              &candidate, &first, &last);
@@ -1759,9 +1760,9 @@ static void finder_layout(void) {
     RECT list_client;
     GetClientRect(g_app.finder_list, &list_client);
     s32 list_width = MAX(0, list_client.right);
-    s32 first_percent = g_app.finder_mode == SEARCH_FILES ? 28 : finder_text_mode() ? 25 : 38;
+    s32 first_percent = g_app.finder_mode == SEARCH_FILES ? 28 : finder_text_mode() ? 20 : 38;
     s32 second_percent = g_app.finder_mode == SEARCH_FILES ? 20
-                         : g_app.finder_mode == SEARCH_FIND_ALL ? 55 : 18;
+                         : g_app.finder_mode == SEARCH_FIND_ALL ? 35 : 18;
     s32 first = list_width * first_percent / 100;
     s32 second = list_width * second_percent / 100;
     ListView_SetColumnWidth(g_app.finder_list, 0, first);
@@ -1790,9 +1791,9 @@ static void show_finder(SearchMode mode) {
     SetWindowTextW(g_app.finder, title);
     const wchar_t* labels[3] = {
         mode == SEARCH_FILES || finder_text_mode() ? L"File" : L"Symbol",
-        mode == SEARCH_FIND_ALL ? L"Path" : mode == SEARCH_FILES ? L"Project"
+        mode == SEARCH_FIND_ALL ? L"Location" : mode == SEARCH_FILES ? L"Project"
                                   : finder_text_mode() ? L"Location" : L"Kind",
-        mode == SEARCH_FIND_ALL ? L"Line:Column" : mode == SEARCH_FILES ? L"Folder" : L"Location",
+        mode == SEARCH_FIND_ALL ? L"Source" : mode == SEARCH_FILES ? L"Folder" : L"Location",
     };
     for (s32 column = 0; column < 3; ++column) {
         LVCOLUMNW info;
@@ -1942,7 +1943,10 @@ static void finder_display_text(u32 index, u32 column, wchar_t* out, int capacit
             utf8_to_wide(name, out, capacity);
         } else if (column == 1) {
             if (g_app.finder_mode == SEARCH_FIND_ALL) {
-                utf8_to_wide(search_file_path(x, item), out, capacity);
+                String path = search_file_path(x, item);
+                snprintf(text, sizeof(text), "%.*s:%u:%u", (int)path.len, path.data,
+                         g_app.finder_results[index].line, g_app.finder_results[index].column + 1);
+                utf8_to_wide(str_cstr(text), out, capacity);
             } else {
                 utf8_to_wide(search_file_project(x, item), out, capacity);
             }
@@ -1950,8 +1954,8 @@ static void finder_display_text(u32 index, u32 column, wchar_t* out, int capacit
             if (g_app.finder_mode == SEARCH_FIND_CURRENT) {
                 snprintf(text, sizeof(text), "line %u", g_app.finder_results[index].line);
             } else {
-                snprintf(text, sizeof(text), "%u:%u", g_app.finder_results[index].line,
-                         g_app.finder_results[index].column);
+                utf8_to_wide(str_cstr(g_app.finder_results[index].preview), out, capacity);
+                return;
             }
             utf8_to_wide(str_cstr(text), out, capacity);
         }
@@ -2064,7 +2068,9 @@ static LRESULT CALLBACK finder_proc(HWND window, UINT message, WPARAM wparam, LP
             finder_layout();
             return 0;
         case WM_ACTIVATE:
-            if (LOWORD(wparam) == WA_INACTIVE) finder_hide();
+            if (LOWORD(wparam) == WA_INACTIVE) {
+                if (g_app.finder_mode != SEARCH_FIND_CURRENT) finder_hide();
+            }
             else SetFocus(g_app.finder_edit);
             return 0;
         case WM_CLOSE:

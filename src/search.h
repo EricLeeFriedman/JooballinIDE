@@ -34,6 +34,7 @@
 #define SEARCH_MAX_RESULTS 256
 #define SEARCH_MAX_QUERY   256
 #define SEARCH_MAX_NAME    255
+#define SEARCH_MAX_PREVIEW 512
 
 enum SearchMode {
     SEARCH_FILES = 0,
@@ -69,6 +70,7 @@ struct SearchResult {
     s32 score;
     u32 line;           // 1-based text-search line; zero for file/symbol results
     u32 column;         // 0-based UTF-16 column for text-search results
+    char preview[SEARCH_MAX_PREVIEW]; // copied UTF-8 source-line excerpt, NUL terminated
 };
 
 struct SearchProgress {

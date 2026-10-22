@@ -19,10 +19,13 @@ be edited in the right pane and saved with **File > Save File** (`Ctrl+S`).
   The app starts in dark mode each time.
 * **Edit > Find...** (`Ctrl+F`) opens a compact find bar for the active file.
   It reports the occurrence count as you type or edit, and **Prev**/**Next**
-  wrap through matches in the current editor contents, including unsaved edits.
-  **Edit > Find in Files...** (`Ctrl+Shift+F`) previews matching filenames,
-  paths and line/column locations across indexed solution text files; choose a
-  result and press `Enter` to select its match in the preview.
+  wrap through every occurrence (including overlaps) in the current editor
+  contents, including unsaved edits. The dialog stays open while you edit.
+  **Edit > Find in Files...** (`Ctrl+Shift+F`) shows matching filenames,
+  paths with 1-based line/column locations, and source-line excerpts across
+  indexed solution text files on disk (up to 256 results); choose a result and
+  press `Enter` to select its match in the editor. Both searches are literal
+  and ASCII-case-insensitive.
 * Selecting text files opens them in tabs in the right-hand editor; each tab
   keeps its unsaved edits when you switch files. Use **File > Save File**
   (`Ctrl+S`) to save and **File > Close Tab** (`Ctrl+W`) to close the active tab.

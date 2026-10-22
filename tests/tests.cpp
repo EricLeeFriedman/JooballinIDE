@@ -1468,6 +1468,7 @@ static void test_search_index_finds_files_and_symbols(void) {
         search_wait_results(index);
         n = search_results(index, r, ARRAY_COUNT(r), 0, 0);
         CHECK(n == 1 && r[0].item == header && r[0].line == 3 && r[0].column == 4);
+        CHECK(n == 1 && strcmp(r[0].preview, "    int width;") == 0);
         search_find_query(index, SEARCH_FIND_ALL, INVALID_INDEX, STR("int width;"));
         search_wait_results(index);
         n = search_results(index, r, ARRAY_COUNT(r), 0, 0);
@@ -1481,6 +1482,7 @@ static void test_search_index_finds_files_and_symbols(void) {
         search_wait_results(index);
         n = search_results(index, r, ARRAY_COUNT(r), 0, 0);
         CHECK(n == 1 && r[0].item == large_file && r[0].line == 2 && r[0].column == 4);
+        CHECK(n == 1 && strncmp(r[0].preview, "xxxxBoundaryMatch", 17) == 0);
         search_find_query(index, SEARCH_FIND_ALL, INVALID_INDEX, STR("intwidth"));
         search_wait_results(index);
         CHECK(search_results(index, r, ARRAY_COUNT(r), 0, 0) == 0); // literal matches preserve spaces
@@ -1494,14 +1496,112 @@ static void test_search_index_finds_files_and_symbols(void) {
     search_fixture_destroy(&fx);
 }
 
+static void test_search_source_previews(void) {
+    SearchFixture fx;
+    CHECK(search_fixture_create(&fx));
+    SearchSession s;
+    search_session_open(&s, &fx);
+    if (s.ok) {
+        SearchIndex* index = &s.index;
+        search_index_begin(index, &s.tree, &s.sol, str_cstr(fx.cache));
+        search_index_wait(index);
+        u32 file = INVALID_INDEX;
+        for (u32 i = 0; i < index->file_count; ++i) {
+            if (search_file_name(index, i) == STR("Large.txt")) file = i;
+        }
+        CHECK(file != INVALID_INDEX);
+        SearchResult results[SEARCH_MAX_RESULTS];
+        // Move the same UTF-8 source line across both sides of a read boundary.
+        static char text[70 * 1024];
+        static const char line[] = "\t\xC3\xA9\xF0\x9F\x98\x80 Needle tail\r\n";
+        for (u32 step = 0; step < 120; ++step) {
+            u32 start = step < 60 ? 64990 + step : 65500 + step - 60;
+            memset(text, 'x', start);
+            text[start - 1] = '\n';
+            memcpy(text + start, line, sizeof(line));
+            CHECK(write_test_file(fx.dir, "Large.txt", text));
+            search_find_query(index, SEARCH_FIND_CURRENT, file, STR("needle"));
+            search_wait_results(index);
+            u32 n = search_results(index, results, ARRAY_COUNT(results), 0, 0);
+            CHECK(n == 1);
+            if (n) {
+                CHECK(results[0].line == 2 && results[0].column == 5);
+                CHECK(strcmp(results[0].preview, " \xC3\xA9\xF0\x9F\x98\x80 Needle tail") == 0);
+            }
+        }
+        // Long lines retain the match and end on a whole UTF-8 code point.
+        memcpy(text, "\xEF\xBB\xBF", 3);
+        u32 used = 3;
+        for (u32 i = 0; i < 400; ++i) {
+            memcpy(text + used, "\xF0\x9F\x98\x80", 4);
+            used += 4;
+        }
+        memcpy(text + used, "Needle", 6);
+        used += 6;
+        for (u32 i = 0; i < 400; ++i) {
+            memcpy(text + used, "\xF0\x9F\x98\x80", 4);
+            used += 4;
+        }
+        text[used] = 0;
+        CHECK(write_test_file(fx.dir, "Large.txt", text));
+        search_find_query(index, SEARCH_FIND_CURRENT, file, STR("needle"));
+        search_wait_results(index);
+        u32 n = search_results(index, results, ARRAY_COUNT(results), 0, 0);
+        CHECK(n == 1);
+        if (n) {
+            CHECK(results[0].line == 1 && results[0].column == 800);
+            CHECK(strstr(results[0].preview, "Needle") != 0);
+            u32 len = (u32)strlen(results[0].preview);
+            CHECK(len < SEARCH_MAX_PREVIEW);
+            CHECK(len >= 102 && (len - 102) % 4 == 0); // 96 prefix bytes + match + complete emoji
+            CHECK((u8)results[0].preview[0] == 0xF0);
+        }
+        CHECK(write_test_file(fx.dir, "Large.txt", "aaaa"));
+        search_find_query(index, SEARCH_FIND_CURRENT, file, STR("aa"));
+        search_wait_results(index);
+        n = search_results(index, results, ARRAY_COUNT(results), 0, 0);
+        CHECK(n == 3);
+        for (u32 i = 0; i < n; ++i) {
+            CHECK(results[i].column == i && strcmp(results[i].preview, "aaaa") == 0);
+        }
+        // A full result buffer and a small caller capacity both stay bounded.
+        memset(text, 'a', 1000);
+        text[1000] = 0;
+        CHECK(write_test_file(fx.dir, "Large.txt", text));
+        search_find_query(index, SEARCH_FIND_CURRENT, file, STR("a"));
+        search_wait_results(index);
+        CHECK(search_results(index, results, ARRAY_COUNT(results), 0, 0) == SEARCH_MAX_RESULTS);
+        CHECK(search_results(index, results, 1, 0, 0) == 1);
+        CHECK(results[0].preview[SEARCH_MAX_PREVIEW - 1] == 0);
+        char query[SEARCH_MAX_QUERY];
+        memset(query, 'q', sizeof(query) - 1);
+        query[sizeof(query) - 2] = 'z';
+        query[sizeof(query) - 1] = 0;
+        memset(text, 'x', sizeof(text));
+        text[sizeof(text) - 1] = 0;
+        memcpy(text + 65500, query, sizeof(query) - 1);
+        CHECK(write_test_file(fx.dir, "Large.txt", text));
+        search_find_query(index, SEARCH_FIND_CURRENT, file, str_cstr(query));
+        search_wait_results(index);
+        n = search_results(index, results, ARRAY_COUNT(results), 0, 0);
+        CHECK(n == 1);
+        if (n) {
+            CHECK(results[0].line == 1 && results[0].column == 65500);
+            CHECK(strstr(results[0].preview, query) != 0);
+        }
+    }
+    search_session_close(&s);
+    search_fixture_destroy(&fx);
+}
+
 static void test_search_index_cache_is_reused_and_invalidated(void) {
     SearchFixture fx;
     CHECK(search_fixture_create(&fx));
+    SearchSession s;
     SearchResult r[SEARCH_MAX_RESULTS];
     SearchProgress progress;
     // First launch builds and stores the index.
     {
-        SearchSession s;
         search_session_open(&s, &fx);
         if (s.ok) {
             search_index_begin(&s.index, &s.tree, &s.sol, str_cstr(fx.cache));
@@ -1517,7 +1617,6 @@ static void test_search_index_cache_is_reused_and_invalidated(void) {
 
     // Second launch: nothing changed, nothing is read again.
     {
-        SearchSession s;
         search_session_open(&s, &fx);
         if (s.ok) {
             search_index_begin(&s.index, &s.tree, &s.sol, str_cstr(fx.cache));
@@ -1542,7 +1641,6 @@ static void test_search_index_cache_is_reused_and_invalidated(void) {
                           "    int registered_count;\n"
                           "};\n"));
     {
-        SearchSession s;
         search_session_open(&s, &fx);
         if (s.ok) {
             search_index_begin(&s.index, &s.tree, &s.sol, str_cstr(fx.cache));
@@ -1572,7 +1670,6 @@ static void test_search_index_cache_is_reused_and_invalidated(void) {
         fclose(corrupt);
     }
     {
-        SearchSession s;
         search_session_open(&s, &fx);
         if (s.ok) {
             search_index_begin(&s.index, &s.tree, &s.sol, str_cstr(fx.cache));
@@ -1592,7 +1689,6 @@ static void test_search_index_cache_is_reused_and_invalidated(void) {
         search_session_close(&s);
     }
     {
-        SearchSession s;
         search_session_open(&s, &fx);
         if (s.ok) {
             search_index_begin(&s.index, &s.tree, &s.sol, str_cstr(fx.cache));
@@ -2055,6 +2151,7 @@ int main(void) {
     test_search_score_ranks_like_a_fuzzy_finder();
     test_search_default_config_fits_default_budget();
     test_search_index_finds_files_and_symbols();
+    test_search_source_previews();
     test_search_index_cache_is_reused_and_invalidated();
 
     // Loading with worker threads must produce exactly the same solutions.

@@ -1640,6 +1640,10 @@ static void test_find_in_current_and_all_files(void) {
     CHECK((s32)SendMessageW(g_app.details, EM_LINEFROMCHAR, begin, 0) == 5);
     CHECK(end - begin == 10);
 
+    SetActiveWindow(g_app.window);
+    SetFocus(g_app.details);
+    pump_messages();
+    CHECK(finder_visible()); // Editing must not dismiss the live find dialog.
     SendMessageW(g_app.details, EM_SETREADONLY, FALSE, 0);
     s32 text_end = GetWindowTextLengthW(g_app.details);
     SendMessageW(g_app.details, EM_SETSEL, text_end, text_end);
@@ -1663,6 +1667,40 @@ static void test_find_in_current_and_all_files(void) {
     SendMessageW(g_app.details, EM_GETSEL, (WPARAM)&wrapped, (LPARAM)&end);
     CHECK(wrapped == appended);
 
+    SendMessageW(g_app.details, EM_SETREADONLY, FALSE, 0);
+    SetWindowTextW(g_app.details, L"aaaa");
+    finder_type(L"aa");
+    CHECK(g_app.finder_count == 3);
+    SendMessageW(g_app.details, EM_SETSEL, 0, 0);
+    const u32 next_positions[] = { 0, 1, 2, 0 };
+    for (u32 i = 0; i < ARRAY_COUNT(next_positions); ++i) {
+        finder_key(VK_RETURN);
+        SendMessageW(g_app.details, EM_GETSEL, (WPARAM)&begin, (LPARAM)&end);
+        CHECK(begin == next_positions[i] && end == begin + 2);
+    }
+    const u32 prev_positions[] = { 2, 1, 0, 2 };
+    for (u32 i = 0; i < ARRAY_COUNT(prev_positions); ++i) {
+        SendMessageW(g_app.finder, WM_COMMAND, MAKEWPARAM(ID_FINDER_PREV, BN_CLICKED),
+                     (LPARAM)g_app.finder_prev);
+        SendMessageW(g_app.details, EM_GETSEL, (WPARAM)&begin, (LPARAM)&end);
+        CHECK(begin == prev_positions[i] && end == begin + 2);
+    }
+    SetActiveWindow(g_app.window);
+    SetFocus(g_app.details);
+    SendMessageW(g_app.details, EM_SETSEL, 0, -1);
+    SendMessageW(g_app.details, EM_REPLACESEL, TRUE, (LPARAM)L"none");
+    CHECK(finder_visible());
+    CHECK(g_app.finder_count == 0);
+    CHECK(strcmp(g_app.finder_status_text, "0 matches") == 0);
+    wchar_t many[601];
+    for (u32 i = 0; i < 600; ++i) many[i] = L'a';
+    many[600] = 0;
+    SetWindowTextW(g_app.details, many);
+    CHECK(g_app.finder_count == 599); // Counts are not capped at the results-list capacity.
+    finder_type(L"");
+    CHECK(g_app.finder_count == 0);
+    SendMessageW(g_app.details, EM_SETREADONLY, TRUE, 0);
+
     SendMessageW(g_app.window, WM_COMMAND, CMD_FIND_ALL, 0);
     CHECK(g_app.finder_mode == SEARCH_FIND_ALL);
     CHECK(IsWindowVisible(g_app.finder_list));
@@ -1675,12 +1713,13 @@ static void test_find_in_current_and_all_files(void) {
     String source_path = search_file_path(&g_app.search, source);
     char path_text[1024];
     finder_text(0, 1, path_text, sizeof(path_text));
-    CHECK(strlen(path_text) == source_path.len);
-    CHECK(memcmp(path_text, source_path.data, source_path.len) == 0);
     char location[64];
-    snprintf(location, sizeof(location), "%u:%u", g_app.finder_results[0].line,
-             g_app.finder_results[0].column);
-    CHECK(finder_has_row(2, location));
+    snprintf(location, sizeof(location), ":%u:%u", g_app.finder_results[0].line,
+             g_app.finder_results[0].column + 1);
+    CHECK(strlen(path_text) == source_path.len + strlen(location));
+    CHECK(memcmp(path_text, source_path.data, source_path.len) == 0);
+    CHECK(strcmp(path_text + source_path.len, location) == 0);
+    CHECK(finder_has_row(2, "static void refresh_widgets(void) {}"));
     CHECK(!finder_has_row(1, "Game"));
     finder_key(VK_RETURN);
     wait_for_reveal();
