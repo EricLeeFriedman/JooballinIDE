@@ -30,6 +30,21 @@ be edited in the right pane and saved with **File > Save File** (`Ctrl+S`).
   Collapse All and removal of old tree items run in bounded UI slices, so a
   folder with thousands of children does not monopolize the message loop.
 
+* **Build > Select Target...** (`Ctrl+Alt+B`) lists buildable projects and their
+  configuration/platform pairs. Discovery runs on the solution loader, including
+  when a solution is supplied at startup; the window remains usable. Type to
+  filter by project, configuration or platform and press `Enter` to select.
+* **Build > Build Target** (`Ctrl+Shift+B`) saves modified editor tabs and builds
+  the selected project. **Build > Build and Run** (`Ctrl+F5`) builds first, then
+  asks MSBuild for the evaluated output instead of guessing an executable path.
+  Library projects are buildable, not launchable. Executable metadata in the
+  picker is only a candidate: conditions and imports are resolved on Run.
+* **Build > Output** shows a bounded, read-only log. Builds and launched programs
+  run in the background, so opening/reloading/closing solutions does not wait for
+  them. A submitted command owns a copy of its paths and settings. Exiting the IDE
+  stops its execution shell and child processes. One build/run action is active
+  at a time.
+
 * **File > Open Any File...** (`Alt+Shift+O`) finds any file in the solution
   (source files, projects, solution items, the solution itself) by name, or by
   path when the query contains `/` or `\`.
@@ -78,8 +93,10 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
   icons are produced on demand and children are inserted lazily on expansion.
   Siblings are inserted in reverse order at the head of the native list to
   avoid repeated end-of-list scans. Large insertions and removals yield to the
-  message loop between short batches. A single loader owns the solution arenas
-  until its thread finishes; UI temporaries use a separate arena.
+  message loop between short batches. A single startup-created loader owns the
+  solution arenas until its completion event is signaled; UI temporaries use a
+  separate arena. Its committed stack and synchronization handles are reused
+  across solution loads.
 * **Parallel loading** (`src/jobs.h`). A job pool started with the program
   (one worker per logical processor, minus one) loads every project as a
   coarse job. Directory scans for globs and implicit SDK items fan out as one
@@ -101,6 +118,15 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
   thread only polls the results from its work timer. The cache is a single
   streamed file validated per file by size and modification time; a damaged
   or outdated cache is ignored and rebuilt.
+* **Build/run** (`src/build.h`). A flat, bounded array borrows project/configuration
+  strings from the loaded model; no recursive output-directory scan is needed.
+  The existing model arena holds the records and reclaims them on reload. A
+  persistent command shell, pipes, worker and fixed command/log buffers are
+  created once at startup using the existing permanent arena. Command dispatch
+  and output collection do not invoke process-creation APIs inside the IDE at
+  runtime. External shells, build tools and launched programs have their own
+  memory; they are not allocation-free. The existing native UI controls also
+  retain their Windows-managed storage.
 
 | Path | Purpose |
 | --- | --- |
@@ -113,6 +139,7 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
 | `src/tree.*` | builds and sorts the Solution Explorer tree |
 | `src/symbols.*` | lexical C/C++/C# symbol scanner |
 | `src/search.*` | background file/symbol index, on-disk cache and search thread |
+| `src/build.*`, `src/build_win32.cpp` | build/run target discovery and background execution |
 | `src/platform_win32.cpp`, `src/platform_posix.cpp` | thin OS layer (POSIX is only for CI/tests) |
 | `src/win32_main.cpp` | the Windows application |
 | `tools/sln_dump.cpp` | console tree dumper |
@@ -219,9 +246,20 @@ reuse from the cache, and searches took 1–2 ms.
 
 ## Limitations
 
-This is a viewer, not a build system: MSBuild conditions are not evaluated
-(all items are shown), imported `.props`/`.targets` files are not followed
-and only common properties are expanded in paths.
+The explorer is not an MSBuild evaluator: conditions are not evaluated for its
+items (all items are shown), imported `.props`/`.targets` files are not followed
+and only common properties are expanded in displayed paths. Build and Run delegate
+evaluation to an installed MSBuild rather than duplicating it. Select targets
+explicitly; opening a solution never executes its build scripts.
+
+Build/run requires a supported MSBuild installation (Visual Studio/Build Tools or
+an appropriate .NET SDK); Run requires MSBuild's evaluated-property query support.
+Projects that require additional workloads, SDKs, environment setup or unsupported
+toolchains report tool/build errors in Output. Launch profiles, custom program
+arguments and target-framework selection are not supported; console input is not
+forwarded. Shell metacharacters in paths or configuration values are rejected
+rather than interpreted as commands.
+Target discovery and output have fixed capacities; the picker reports truncation.
 
 The symbol scanner is lexical: only the first branch of `#if`/`#else` is
 scanned, macros are not expanded, local variables are not indexed, and

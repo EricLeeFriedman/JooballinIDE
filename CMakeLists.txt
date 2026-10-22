@@ -54,9 +54,10 @@ set(JOOBALLIN_CORE_SOURCES
     src/tree.cpp
     src/symbols.cpp
     src/search.cpp
+    src/build.cpp
 )
 if(WIN32)
-    list(APPEND JOOBALLIN_CORE_SOURCES src/platform_win32.cpp)
+    list(APPEND JOOBALLIN_CORE_SOURCES src/platform_win32.cpp src/build_win32.cpp)
 else()
     list(APPEND JOOBALLIN_CORE_SOURCES src/platform_posix.cpp)
 endif()
@@ -97,6 +98,10 @@ if(BUILD_TESTING)
     target_link_libraries(jooballin_tests PRIVATE jooballin_core)
     target_compile_definitions(jooballin_tests PRIVATE JOOBALLIN_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
     add_test(NAME jooballin_tests COMMAND jooballin_tests)
+    add_executable(jooballin_build_tests tests/build_tests.cpp)
+    target_link_libraries(jooballin_build_tests PRIVATE jooballin_core)
+    add_test(NAME jooballin_build_tests COMMAND jooballin_build_tests)
+    set_tests_properties(jooballin_build_tests PROPERTIES TIMEOUT 30)
     if(WIN32)
         add_executable(jooballin_ui_tests tests/win32_ui_tests.cpp)
         target_link_libraries(jooballin_ui_tests PRIVATE jooballin_core comctl32 comdlg32 shell32 ole32 uxtheme dwmapi user32 gdi32)

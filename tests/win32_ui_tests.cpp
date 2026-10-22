@@ -679,14 +679,21 @@ static void test_finder_shortcuts(void) {
     require(table != 0);
     ACCEL accels[16];
     int count = CopyAcceleratorTableW(table, accels, ARRAY_COUNT(accels));
-    b32 files = 0, symbols = 0;
+    b32 files = 0, symbols = 0, build = 0, run = 0, targets = 0;
     for (int i = 0; i < count; ++i) {
         b32 alt_shift = (accels[i].fVirt & (FVIRTKEY | FALT | FSHIFT | FCONTROL)) == (FVIRTKEY | FALT | FSHIFT);
         if (alt_shift && accels[i].key == 'O' && accels[i].cmd == CMD_GOTO_FILE) files = 1;
         if (alt_shift && accels[i].key == 'S' && accels[i].cmd == CMD_GOTO_SYMBOL) symbols = 1;
+        if (accels[i].fVirt == (FVIRTKEY | FCONTROL | FSHIFT) &&
+            accels[i].key == 'B' && accels[i].cmd == CMD_BUILD) build = 1;
+        if (accels[i].fVirt == (FVIRTKEY | FCONTROL) &&
+            accels[i].key == VK_F5 && accels[i].cmd == CMD_RUN) run = 1;
+        if (accels[i].fVirt == (FVIRTKEY | FCONTROL | FALT) &&
+            accels[i].key == 'B' && accels[i].cmd == CMD_BUILD_TARGET) targets = 1;
     }
     CHECK(files);
     CHECK(symbols);
+    CHECK(build && run && targets);
     DestroyAcceleratorTable(table);
 }
 
@@ -1154,6 +1161,78 @@ static void test_go_to_symbol(void) {
     ShowWindow(g_app.window, SW_HIDE);
 }
 
+static void test_build_target_picker(void) {
+    HANDLE loader_thread = g_app.loader_thread;
+    HANDLE loader_done = g_app.loader_done;
+    u64 permanent_used = g_app.memory.permanent.used;
+    SendMessageW(g_app.window, WM_COMMAND, CMD_BUILD_TARGET, 0);
+    CHECK(g_app.finder_mode == FINDER_TARGETS);
+    CHECK(g_app.finder_count == 0);
+    CHECK(finder_status_has("No solution"));
+    finder_hide();
+
+    char path[PATH_CAPACITY];
+    fixture_path(path, sizeof(path), "Sample.slnx");
+    load_solution(str_cstr(path));
+    SendMessageW(g_app.window, WM_COMMAND, CMD_BUILD_TARGET, 0);
+    CHECK(finder_visible());
+    CHECK(g_app.finder_count == 0);
+    settle();
+    finder_type(L"engine");
+    CHECK(wait_for_top(0, "Engine"));
+    require(g_app.finder_count == 2);
+    CHECK(g_app.build_targets.count >= 2);
+    CHECK(finder_has_row(1, "Debug"));
+    CHECK(finder_has_row(1, "Release"));
+    char platform[256];
+    finder_text(0, 2, platform, sizeof(platform));
+    CHECK(strstr(platform, "x64") != 0);
+    u32 selected = g_app.finder_results[0].item;
+    finder_key(VK_RETURN);
+    CHECK(g_app.build_target == selected);
+    CHECK(!finder_visible());
+
+    // Target lookup and mode switching must not leave stale search results.
+    SendMessageW(g_app.window, WM_COMMAND, CMD_GOTO_FILE, 0);
+    CHECK(g_app.finder_mode == SEARCH_FILES);
+    finder_type(L"Engine.cpp");
+    CHECK(wait_for_top(0, "Engine.cpp"));
+    SendMessageW(g_app.window, WM_COMMAND, CMD_BUILD_TARGET, 0);
+    finder_type(L"not-a-target");
+    for (u32 i = 0; i < 10; ++i) { pump_messages(); work_slice(); }
+    CHECK(g_app.finder_count == 0);
+    CHECK(!g_app.finder_searching);
+
+    // Output can be opened without an executor or a loaded solution.
+    close_solution();
+    settle();
+    CHECK(g_app.build_target == INVALID_INDEX);
+    SendMessageW(g_app.window, WM_COMMAND, CMD_BUILD_OUTPUT, 0);
+    CHECK(g_app.finder_mode == FINDER_OUTPUT);
+    CHECK(finder_visible());
+    CHECK((GetWindowLongPtrW(g_app.finder_edit, GWL_STYLE) & ES_READONLY) != 0);
+    CHECK(g_app.finder_count == 0);
+    SendMessageW(g_app.window, WM_COMMAND, CMD_BUILD, 0);
+    CHECK(!g_app.build_busy);
+    snprintf(g_app.build_output, sizeof(g_app.build_output), "Retained build output");
+    g_app.build_output_lines = 1;
+    g_app.build_output_offsets[0] = 0;
+    g_app.build_output_first_line = 0;
+    SendMessageW(g_app.window, WM_COMMAND, CMD_BUILD_OUTPUT, 0);
+    close_solution();
+    settle();
+    CHECK(g_app.finder_count == 1);
+    CHECK(finder_has_row(0, "Retained build output"));
+    g_app.build_output[0] = 0;
+    g_app.build_output_lines = 0;
+    finder_reset_results();
+    CHECK(g_app.loader_thread == loader_thread);
+    CHECK(g_app.loader_done == loader_done);
+    CHECK(g_app.memory.permanent.used == permanent_used);
+    finder_hide();
+    clear_solution();
+}
+
 int main(void) {
     g_ui_thread = GetCurrentThreadId();
     g_app.instance = GetModuleHandleW(0);
@@ -1177,7 +1256,9 @@ int main(void) {
     g_app.active_editor_tab = INVALID_INDEX;
     g_app.editor_node = INVALID_INDEX;
     g_app.reveal_node = INVALID_INDEX;
+    g_app.build_target = INVALID_INDEX;
     require(app_init_search());
+    require(app_init_loader());
     HRESULT com = CoInitializeEx(0, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     require(SUCCEEDED(com));
     INITCOMMONCONTROLSEX controls;
@@ -1213,6 +1294,7 @@ int main(void) {
     test_finder_layout();
     test_finder_opens_instantly();
     test_go_to_symbol();
+    test_build_target_picker();
     CHECK(g_ui_shell_calls == 0);
     CHECK(g_dialogs == 0);
     DestroyWindow(window);
@@ -1221,6 +1303,7 @@ int main(void) {
     if (g_app.font) DeleteObject(g_app.font);
     UnregisterClassW(wc.lpszClassName, g_app.instance);
     CoUninitialize();
+    app_shutdown_loader();
     app_shutdown_search();
     jobs_shutdown();
     memory_shutdown(&g_app.memory);

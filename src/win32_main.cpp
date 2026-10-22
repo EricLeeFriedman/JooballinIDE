@@ -23,6 +23,7 @@
 #include <wchar.h>
 
 #include "jobs.h"
+#include "build.h"
 #include "memory.h"
 #include "platform.h"
 #include "search.h"
@@ -49,6 +50,10 @@ enum {
     CMD_GOTO_SYMBOL,
     CMD_SAVE,
     CMD_CLOSE_TAB,
+    CMD_BUILD_TARGET,
+    CMD_BUILD,
+    CMD_RUN,
+    CMD_BUILD_OUTPUT,
 };
 
 #define PATH_CAPACITY 32768
@@ -60,6 +65,10 @@ enum {
 #define WORK_INTERVAL_MS 10
 #define FINDER_WIDTH 1100
 #define FINDER_HEIGHT 640
+#define FINDER_TARGETS 2
+#define FINDER_OUTPUT 3
+#define BUILD_TARGET_CAPACITY 32768
+#define BUILD_OUTPUT_CAPACITY KB(64)
 
 struct ViewNode {
     HTREEITEM item;
@@ -88,8 +97,23 @@ struct App {
     Solution sol;
     Tree     tree;
     b32      loaded;
+    BuildTargets build_targets;
+    BuildExecutor* build_executor;
+    u32      build_target;
+    b32      build_busy;
+    b32      build_success;
+    char     build_output[BUILD_OUTPUT_CAPACITY];
+    u32      build_output_offsets[4096];
+    u32      build_output_first_line;
+    u32      build_output_lines;
+    u32      target_cursor;
+    char     target_query[256];
     f64      tree_ms;
     HANDLE   loader;
+    HANDLE   loader_thread;
+    HANDLE   loader_wake;
+    HANDLE   loader_done;
+    volatile LONG loader_stop;
     b32      load_ok;
     b32      pending_load;
     b32      discard_load;
@@ -170,6 +194,8 @@ struct App {
 };
 
 static App g_app;
+
+static void build_poll(void);
 
 static const char* const kind_display_names[NODE_KIND_COUNT] = {
     "Solution", "Solution Folder", "Solution Item", "Project", "Unavailable Project", "Folder",
@@ -865,6 +891,7 @@ static void close_solution(void) {
     if (!editor_confirm_changes()) return;
     editor_clear_tabs();
     g_app.loaded = 0;
+    g_app.build_target = INVALID_INDEX;
     g_app.reveal_node = INVALID_INDEX;
     search_index_cancel(&g_app.search);
     finder_reset_results();
@@ -885,10 +912,11 @@ static void close_solution(void) {
 }
 
 static DWORD WINAPI load_worker(void*) {
-    HRESULT com = CoInitializeEx(0, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     g_app.load_ok = solution_load(&g_app.memory, str_cstr(g_app.worker_path),
                                  solution_default_capacity(), &g_app.sol);
     if (g_app.load_ok) {
+        build_targets_collect(&g_app.sol, &g_app.memory.model, &g_app.build_targets,
+                              BUILD_TARGET_CAPACITY);
         u64 start = platform_ticks();
         g_app.load_ok = tree_build(&g_app.tree, &g_app.sol, &g_app.memory);
         g_app.tree_ms = platform_ticks_to_ms(platform_ticks() - start);
@@ -928,8 +956,47 @@ static DWORD WINAPI load_worker(void*) {
                                                                                    : str_make("", 0);
         search_index_begin(&g_app.search, &g_app.tree, &g_app.sol, cache_path);
     }
+    return 0;
+}
+
+static DWORD WINAPI loader_loop(void*) {
+    HRESULT com = CoInitializeEx(0, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    SetEvent(g_app.loader_done);
+    for (;;) {
+        WaitForSingleObject(g_app.loader_wake, INFINITE);
+        if (InterlockedCompareExchange(&g_app.loader_stop, 0, 0)) break;
+        load_worker(0);
+        SetEvent(g_app.loader_done);
+    }
     if (SUCCEEDED(com)) CoUninitialize();
     return 0;
+}
+
+static void app_shutdown_loader(void) {
+    InterlockedExchange(&g_app.loader_stop, 1);
+    if (g_app.loader_wake) SetEvent(g_app.loader_wake);
+    if (g_app.loader_thread) {
+        WaitForSingleObject(g_app.loader_thread, INFINITE);
+        CloseHandle(g_app.loader_thread);
+    }
+    if (g_app.loader_wake) CloseHandle(g_app.loader_wake);
+    if (g_app.loader_done) CloseHandle(g_app.loader_done);
+    g_app.loader = g_app.loader_thread = g_app.loader_wake = g_app.loader_done = 0;
+}
+
+static b32 app_init_loader(void) {
+    g_app.loader_wake = CreateEventW(0, FALSE, FALSE, 0);
+    g_app.loader_done = CreateEventW(0, TRUE, FALSE, 0);
+    if (g_app.loader_wake && g_app.loader_done) {
+        // Commit the stack up front rather than growing it during discovery.
+        g_app.loader_thread = CreateThread(0, (SIZE_T)MB(1), loader_loop, 0, 0, 0);
+    }
+    if (!g_app.loader_thread) {
+        app_shutdown_loader();
+        return 0;
+    }
+    WaitForSingleObject(g_app.loader_done, INFINITE);
+    return 1;
 }
 
 static void start_load(void) {
@@ -940,7 +1007,10 @@ static void start_load(void) {
     g_app.view_nodes = 0;
     g_app.inserted_nodes = 0;
     memory_reset_solution(&g_app.memory);
-    g_app.loader = CreateThread(0, 0, load_worker, 0, 0, 0);
+    if (g_app.loader_thread && ResetEvent(g_app.loader_done)) {
+        g_app.loader = g_app.loader_done;
+        if (!SetEvent(g_app.loader_wake)) g_app.loader = 0;
+    }
     if (!g_app.loader) {
         MessageBoxW(g_app.window, L"Unable to start the solution loader.", L"Jooballin IDE", MB_OK | MB_ICONERROR);
     }
@@ -975,7 +1045,6 @@ static void load_solution(String path) {
 
 static void finish_load(void) {
     if (!g_app.loader || WaitForSingleObject(g_app.loader, 0) != WAIT_OBJECT_0) return;
-    CloseHandle(g_app.loader);
     g_app.loader = 0;
     if (g_app.pending_load) {
         start_load();
@@ -990,6 +1059,7 @@ static void finish_load(void) {
         return;
     }
     g_app.loaded = g_app.load_ok;
+    g_app.build_target = INVALID_INDEX;
     show_tree();
     g_app.ready_ms = platform_ticks_to_ms(platform_ticks() - g_app.request_start);
     update_details(g_app.loaded ? 0 : INVALID_INDEX);
@@ -1012,6 +1082,7 @@ static void finder_poll(void);
 static void apply_finder_theme(void);
 
 static void work_slice(void) {
+    build_poll();
     finder_poll();
     if (g_app.retiring) {
         u64 start = platform_ticks();
@@ -1225,10 +1296,11 @@ static b32 finder_visible(void) {
 static void finder_layout(void);
 
 static void finder_reset_results(void) {
-    g_app.finder_count = 0;
+    g_app.finder_count = g_app.finder_mode == FINDER_OUTPUT ? g_app.build_output_lines : 0;
+    g_app.target_cursor = 0;
     g_app.finder_fresh = 1;
     if (g_app.finder_list) {
-        ListView_SetItemCountEx(g_app.finder_list, 0, 0);
+        ListView_SetItemCountEx(g_app.finder_list, g_app.finder_count, 0);
         InvalidateRect(g_app.finder_list, 0, TRUE);
     }
 }
@@ -1242,8 +1314,23 @@ static void finder_set_status(const char* text) {
 
 static void finder_update_status(void) {
     char text[256];
+    if (g_app.finder_mode == FINDER_OUTPUT) {
+        snprintf(text, sizeof(text), "%s | bounded build/run output (latest 64 KiB)",
+                 g_app.build_busy ? "Working in background; waiting for command/program exit" :
+                 g_app.build_success ? "Completed successfully" : "Idle or failed");
+        finder_set_status(text);
+        return;
+    }
     if (!g_app.loaded) {
         snprintf(text, sizeof(text), "%s", g_app.loader ? "Loading solution..." : "No solution is open.");
+        finder_set_status(text);
+        return;
+    }
+    if (g_app.finder_mode == FINDER_TARGETS) {
+        snprintf(text, sizeof(text), "%u shown of %u targets%s%s | Enter selects; Ctrl+Shift+B builds; Ctrl+F5 runs",
+                 g_app.finder_count, g_app.build_targets.count,
+                 g_app.finder_searching ? " | searching" : "",
+                 g_app.build_targets.truncated ? " | TRUNCATED" : "");
         finder_set_status(text);
         return;
     }
@@ -1273,7 +1360,13 @@ static void finder_post_query(void) {
     if (wide) {
         GetWindowTextW(g_app.finder_edit, wide, length + 1);
         String text = wide_to_utf8(ui, wide);
-        search_query(&g_app.search, (SearchMode)g_app.finder_mode, text);
+        if (g_app.finder_mode == FINDER_TARGETS) {
+            snprintf(g_app.target_query, sizeof(g_app.target_query), "%.*s",
+                     (int)text.len, text.data);
+            finder_reset_results();
+        } else if (g_app.finder_mode != FINDER_OUTPUT) {
+            search_query(&g_app.search, (SearchMode)g_app.finder_mode, text);
+        }
     }
     arena_restore(mark);
     g_app.finder_fresh = 1;
@@ -1288,9 +1381,48 @@ static void finder_select(s32 index) {
     ListView_EnsureVisible(g_app.finder_list, index, FALSE);
 }
 
+static b32 target_matches(String text, String query) {
+    if (!query.len) return 1;
+    if (query.len > text.len) return 0;
+    for (u32 i = 0; i <= text.len - query.len; ++i) {
+        if (str_eq_nocase(str_make(text.data + i, query.len), query)) return 1;
+    }
+    return 0;
+}
+
+static void target_picker_poll(void) {
+    if (!g_app.loaded) return;
+    u32 before = g_app.finder_count;
+    u64 start = platform_ticks();
+    for (u32 work = 0; work < 256 && g_app.target_cursor < g_app.build_targets.count &&
+                           g_app.finder_count < SEARCH_MAX_RESULTS; ++work) {
+        u32 index = g_app.target_cursor++;
+        BuildTarget* target = &g_app.build_targets.targets[index];
+        String query = str_cstr(g_app.target_query);
+        if (target->project < g_app.sol.project_count &&
+            (target_matches(g_app.sol.projects[target->project].name, query) ||
+             target_matches(target->configuration, query) || target_matches(target->platform, query))) {
+            g_app.finder_results[g_app.finder_count++].item = index;
+        }
+        if (platform_ticks_to_ms(platform_ticks() - start) >= 2.0) break;
+    }
+    g_app.finder_searching = g_app.target_cursor < g_app.build_targets.count &&
+                             g_app.finder_count < SEARCH_MAX_RESULTS;
+    if (before != g_app.finder_count) {
+        ListView_SetItemCountEx(g_app.finder_list, g_app.finder_count, LVSICF_NOSCROLL);
+        if (!before) finder_select(0);
+        InvalidateRect(g_app.finder_list, 0, FALSE);
+    }
+}
+
 // Pulls new results from the search thread (called by the work timer).
 static void finder_poll(void) {
     if (!finder_visible()) return;
+    if (g_app.finder_mode == FINDER_TARGETS || g_app.finder_mode == FINDER_OUTPUT) {
+        if (g_app.finder_mode == FINDER_TARGETS) target_picker_poll();
+        finder_update_status();
+        return;
+    }
     if (g_app.loaded) {
         u32 version = 0;
         b32 searching = 0;
@@ -1366,8 +1498,10 @@ static void finder_layout(void) {
     RECT list_client;
     GetClientRect(g_app.finder_list, &list_client);
     s32 list_width = MAX(0, list_client.right);
-    s32 first = list_width * (g_app.finder_mode == SEARCH_FILES ? 28 : 38) / 100;
-    s32 second = list_width * (g_app.finder_mode == SEARCH_FILES ? 20 : 18) / 100;
+    s32 first = g_app.finder_mode == FINDER_OUTPUT ? list_width :
+                 list_width * (g_app.finder_mode == SEARCH_FILES ? 28 : 38) / 100;
+    s32 second = g_app.finder_mode == FINDER_OUTPUT ? 0 :
+                  list_width * (g_app.finder_mode == SEARCH_FILES ? 20 : 18) / 100;
     ListView_SetColumnWidth(g_app.finder_list, 0, first);
     ListView_SetColumnWidth(g_app.finder_list, 1, second);
     ListView_SetColumnWidth(g_app.finder_list, 2, list_width - first - second);
@@ -1377,19 +1511,24 @@ static void finder_hide(void) {
     if (finder_visible()) ShowWindow(g_app.finder, SW_HIDE);
 }
 
-static void show_finder(SearchMode mode) {
+static void show_finder(u32 mode) {
     if (!g_app.finder) return;
     b32 switched = g_app.finder_mode != (u32)mode;
     g_app.finder_mode = (u32)mode;
+    SendMessageW(g_app.finder_edit, EM_SETREADONLY, mode == FINDER_OUTPUT, 0);
     SendMessageW(g_app.finder_edit, EM_SETCUEBANNER, TRUE,
-                 (LPARAM)(mode == SEARCH_FILES ? L"Open any file: type a name or part of a path"
+                 (LPARAM)(mode == FINDER_TARGETS ? L"Select a build/run target: filter by project, configuration or platform" :
+                          mode == FINDER_OUTPUT ? L"Build/run output (read only)" :
+                          mode == SEARCH_FILES ? L"Open any file: type a name or part of a path"
                                                : L"Go to symbol: type a name, or Type::member"));
     if (switched) SetWindowTextW(g_app.finder_edit, L""); // EN_CHANGE posts the (empty) query
-    SetWindowTextW(g_app.finder, mode == SEARCH_FILES ? L"Open Any File" : L"Go To Symbol");
+    SetWindowTextW(g_app.finder, mode == FINDER_TARGETS ? L"Select Build/Run Target" :
+                                mode == FINDER_OUTPUT ? L"Build/Run Output" :
+                                mode == SEARCH_FILES ? L"Open Any File" : L"Go To Symbol");
     const wchar_t* labels[3] = {
-        mode == SEARCH_FILES ? L"File" : L"Symbol",
-        mode == SEARCH_FILES ? L"Project" : L"Kind",
-        mode == SEARCH_FILES ? L"Folder" : L"Location",
+        mode == FINDER_TARGETS ? L"Project" : mode == FINDER_OUTPUT ? L"Output" : mode == SEARCH_FILES ? L"File" : L"Symbol",
+        mode == FINDER_TARGETS ? L"Configuration" : mode == FINDER_OUTPUT ? L"" : mode == SEARCH_FILES ? L"Project" : L"Kind",
+        mode == FINDER_TARGETS ? L"Platform / Run eligibility" : mode == FINDER_OUTPUT ? L"" : mode == SEARCH_FILES ? L"Folder" : L"Location",
     };
     for (s32 column = 0; column < 3; ++column) {
         LVCOLUMNW info;
@@ -1422,7 +1561,70 @@ static void show_finder(SearchMode mode) {
     SetFocus(g_app.finder_edit);
     SendMessageW(g_app.finder_edit, EM_SETSEL, 0, -1);
     finder_post_query();
+    if (mode == FINDER_OUTPUT) {
+        g_app.finder_count = g_app.build_output_lines;
+        ListView_SetItemCountEx(g_app.finder_list, g_app.finder_count, 0);
+        InvalidateRect(g_app.finder_list, 0, FALSE);
+    }
     finder_poll();
+}
+
+static void build_poll(void) {
+    if (!g_app.build_executor) return;
+    b32 was_busy = g_app.build_busy;
+    if (!build_executor_poll(g_app.build_executor, g_app.build_output,
+                             sizeof(g_app.build_output), &g_app.build_busy, &g_app.build_success)) return;
+    u32 lines = 0;
+    if (g_app.build_output[0]) {
+        g_app.build_output_offsets[lines++] = 0;
+        for (u32 i = 0; g_app.build_output[i]; ++i) {
+            if (g_app.build_output[i] == '\n' && g_app.build_output[i + 1]) {
+                g_app.build_output_offsets[lines++ % ARRAY_COUNT(g_app.build_output_offsets)] = i + 1;
+            }
+        }
+    }
+    g_app.build_output_lines = MIN(lines, (u32)ARRAY_COUNT(g_app.build_output_offsets));
+    g_app.build_output_first_line = lines > ARRAY_COUNT(g_app.build_output_offsets)
+                                      ? lines % (u32)ARRAY_COUNT(g_app.build_output_offsets) : 0;
+    if (finder_visible() && g_app.finder_mode == FINDER_OUTPUT) {
+        g_app.finder_count = g_app.build_output_lines;
+        ListView_SetItemCountEx(g_app.finder_list, g_app.finder_count, LVSICF_NOSCROLL);
+        InvalidateRect(g_app.finder_list, 0, FALSE);
+        finder_update_status();
+    }
+    if (was_busy && !g_app.build_busy) {
+        set_window_text_utf8(g_app.status, g_app.build_success
+                             ? STR("Build/run completed successfully. Build > Output shows details.")
+                             : STR("Build/run failed. Build > Output shows details."));
+    }
+}
+
+static void build_start(b32 run) {
+    if (!g_app.loaded || g_app.loader || g_app.retiring) return;
+    if (g_app.build_busy) {
+        show_finder(FINDER_OUTPUT);
+        return;
+    }
+    if (!g_app.build_executor) {
+        set_window_text_utf8(g_app.status, STR("Build execution is unavailable: startup resources could not be created."));
+        return;
+    }
+    if (g_app.build_target >= g_app.build_targets.count) {
+        show_finder(FINDER_TARGETS);
+        return;
+    }
+    if (!editor_capture_active()) return;
+    for (u32 i = 0; i < g_app.editor_tab_count; ++i) {
+        if (g_app.editor_tab_list[i].dirty && !editor_save_tab(i)) return;
+    }
+    if (!build_executor_submit(g_app.build_executor, &g_app.sol,
+                                &g_app.build_targets.targets[g_app.build_target], run)) {
+        set_window_text_utf8(g_app.status, STR("Cannot submit build/run: busy, unsupported or unsafe arguments. See Build > Output."));
+        return;
+    }
+    g_app.build_busy = 1;
+    set_window_text_utf8(g_app.status, run ? STR("Building and launching in background...") : STR("Building in background..."));
+    show_finder(FINDER_OUTPUT);
 }
 
 // Selects `node` in the tree, inserting its ancestors first when needed.
@@ -1483,7 +1685,24 @@ static b32 reveal_step(void) {
 }
 
 static void finder_open(s32 index) {
+    if (g_app.finder_mode == FINDER_OUTPUT) return;
     if (!g_app.loaded || index < 0 || (u32)index >= g_app.finder_count) return;
+    if (g_app.finder_mode == FINDER_TARGETS) {
+        u32 target = g_app.finder_results[index].item;
+        if (target >= g_app.build_targets.count) return;
+        g_app.build_target = target;
+        finder_hide();
+        SetForegroundWindow(g_app.window);
+        const BuildTarget* selected = &g_app.build_targets.targets[target];
+        const Project* project = &g_app.sol.projects[selected->project];
+        char text[1024];
+        snprintf(text, sizeof(text), "Target: %.*s | %.*s | %.*s | Ctrl+Shift+B builds; Ctrl+F5 builds and runs",
+                 (int)project->name.len, project->name.data,
+                 (int)selected->configuration.len, selected->configuration.data,
+                 (int)selected->platform.len, selected->platform.data);
+        set_window_text_utf8(g_app.status, str_cstr(text));
+        return;
+    }
     SearchIndex* x = &g_app.search;
     u32 item = g_app.finder_results[index].item;
     u32 file = item;
@@ -1505,11 +1724,34 @@ static void finder_open(s32 index) {
 static void finder_display_text(u32 index, u32 column, wchar_t* out, int capacity) {
     if (capacity <= 0) return;
     out[0] = 0;
+    if (g_app.finder_mode == FINDER_OUTPUT) {
+        if (column || index >= g_app.build_output_lines) return;
+        u32 slot = (g_app.build_output_first_line + index) % (u32)ARRAY_COUNT(g_app.build_output_offsets);
+        const char* line = g_app.build_output + g_app.build_output_offsets[slot];
+        const char* end = strchr(line, '\n');
+        u32 length = end ? (u32)(end - line) : (u32)strlen(line);
+        if (length && line[length - 1] == '\r') --length;
+        utf8_to_wide(str_make(line, MIN(length, (u32)capacity - 1)), out, capacity);
+        return;
+    }
     if (!g_app.loaded || index >= g_app.finder_count) return;
     SearchIndex* x = &g_app.search;
     u32 item = g_app.finder_results[index].item;
     char text[1024];
     text[0] = 0;
+    if (g_app.finder_mode == FINDER_TARGETS) {
+        if (item >= g_app.build_targets.count) return;
+        const BuildTarget* target = &g_app.build_targets.targets[item];
+        if (target->project >= g_app.sol.project_count) return;
+        if (column == 0) utf8_to_wide(g_app.sol.projects[target->project].name, out, capacity);
+        else if (column == 1) utf8_to_wide(target->configuration, out, capacity);
+        else {
+            snprintf(text, sizeof(text), "%.*s | %s", (int)target->platform.len, target->platform.data,
+                     target->runnable ? "executable candidate (evaluated on Run)" : "build / evaluate on Run");
+            utf8_to_wide(str_cstr(text), out, capacity);
+        }
+        return;
+    }
     if (g_app.finder_mode == SEARCH_FILES) {
         if (item >= x->file_count) return;
         String value = column == 0 ? search_file_name(x, item)
@@ -1714,7 +1956,7 @@ static void apply_finder_theme(void) {
 }
 
 static HACCEL create_accelerators(void) {
-    ACCEL accels[7];
+    ACCEL accels[10];
     accels[0].fVirt = FVIRTKEY | FCONTROL; accels[0].key = 'O';    accels[0].cmd = CMD_OPEN;
     accels[1].fVirt = FVIRTKEY;            accels[1].key = VK_F5;  accels[1].cmd = CMD_RELOAD;
     accels[2].fVirt = FVIRTKEY | FCONTROL; accels[2].key = 'R';    accels[2].cmd = CMD_RELOAD;
@@ -1722,6 +1964,9 @@ static HACCEL create_accelerators(void) {
     accels[4].fVirt = FVIRTKEY | FALT | FSHIFT; accels[4].key = 'S'; accels[4].cmd = CMD_GOTO_SYMBOL;
     accels[5].fVirt = FVIRTKEY | FCONTROL; accels[5].key = 'S'; accels[5].cmd = CMD_SAVE;
     accels[6].fVirt = FVIRTKEY | FCONTROL; accels[6].key = 'W'; accels[6].cmd = CMD_CLOSE_TAB;
+    accels[7].fVirt = FVIRTKEY | FCONTROL | FSHIFT; accels[7].key = 'B'; accels[7].cmd = CMD_BUILD;
+    accels[8].fVirt = FVIRTKEY | FCONTROL; accels[8].key = VK_F5; accels[8].cmd = CMD_RUN;
+    accels[9].fVirt = FVIRTKEY | FCONTROL | FALT; accels[9].key = 'B'; accels[9].cmd = CMD_BUILD_TARGET;
     return CreateAcceleratorTableW(accels, ARRAY_COUNT(accels));
 }
 
@@ -1784,6 +2029,12 @@ static void create_children(HWND window) {
     AppendMenuW(view_menu, MF_SEPARATOR, 0, 0);
     AppendMenuW(view_menu, MF_STRING, CMD_DARK_MODE, L"&Dark Mode");
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)view_menu, L"&View");
+    HMENU build_menu = CreatePopupMenu();
+    AppendMenuW(build_menu, MF_STRING, CMD_BUILD_TARGET, L"Select &Target...\tCtrl+Alt+B");
+    AppendMenuW(build_menu, MF_STRING, CMD_BUILD, L"&Build Target\tCtrl+Shift+B");
+    AppendMenuW(build_menu, MF_STRING, CMD_RUN, L"Build and &Run\tCtrl+F5");
+    AppendMenuW(build_menu, MF_STRING, CMD_BUILD_OUTPUT, L"&Output");
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)build_menu, L"&Build");
     HMENU help_menu = CreatePopupMenu();
     AppendMenuW(help_menu, MF_STRING, CMD_ABOUT, L"&About");
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)help_menu, L"&Help");
@@ -1868,6 +2119,15 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LP
         case WM_TIMER:
             if (wparam == WORK_TIMER) work_slice();
             return 0;
+        case WM_INITMENUPOPUP: {
+            HMENU menu = GetMenu(window);
+            b32 available = g_app.loaded && !g_app.loader && !g_app.retiring;
+            EnableMenuItem(menu, CMD_BUILD_TARGET, MF_BYCOMMAND | (available ? MF_ENABLED : MF_GRAYED));
+            b32 can_build = available && g_app.build_executor && !g_app.build_busy;
+            EnableMenuItem(menu, CMD_BUILD, MF_BYCOMMAND | (can_build ? MF_ENABLED : MF_GRAYED));
+            EnableMenuItem(menu, CMD_RUN, MF_BYCOMMAND | (can_build ? MF_ENABLED : MF_GRAYED));
+            return 0;
+        }
         case WM_GETMINMAXINFO: {
             MINMAXINFO* info = (MINMAXINFO*)lparam;
             info->ptMinTrackSize.x = 400;
@@ -1958,6 +2218,10 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LP
                 case CMD_DARK_MODE: apply_theme(!g_app.light_mode); return 0;
                 case CMD_GOTO_FILE: show_finder(SEARCH_FILES); return 0;
                 case CMD_GOTO_SYMBOL: show_finder(SEARCH_SYMBOLS); return 0;
+                case CMD_BUILD_TARGET: show_finder(FINDER_TARGETS); return 0;
+                case CMD_BUILD: build_start(0); return 0;
+                case CMD_RUN: build_start(1); return 0;
+                case CMD_BUILD_OUTPUT: show_finder(FINDER_OUTPUT); return 0;
                 case CMD_EXPAND_ALL:
                 case CMD_COLLAPSE_ALL: {
                     if (!g_app.loaded) return 0;
@@ -2027,8 +2291,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR command_line, int 
     g_app.active_editor_tab = INVALID_INDEX;
     g_app.editor_node = INVALID_INDEX;
     g_app.reveal_node = INVALID_INDEX;
+    g_app.build_target = INVALID_INDEX;
+    g_app.build_executor = build_executor_init(&g_app.memory.permanent);
     // Without an index the finder still opens; it just never finds anything.
     app_init_search();
+    if (!app_init_loader()) {
+        build_executor_shutdown(g_app.build_executor);
+        app_shutdown_search();
+        jobs_shutdown();
+        memory_shutdown(&g_app.memory);
+        return 1;
+    }
 
     CoInitializeEx(0, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     INITCOMMONCONTROLSEX controls;
@@ -2055,6 +2328,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR command_line, int 
     if (!window) return 1;
     if (!SetTimer(window, WORK_TIMER, WORK_INTERVAL_MS, 0)) {
         DestroyWindow(window);
+        app_shutdown_loader();
+        build_executor_shutdown(g_app.build_executor);
+        app_shutdown_search();
         jobs_shutdown();
         memory_shutdown(&g_app.memory);
         return 1;
@@ -2084,12 +2360,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR command_line, int 
 
     // No windows remain, so waiting here cannot freeze the UI. Never release
     // the arenas while the worker may still be reading or writing them.
-    if (g_app.loader) {
-        WaitForSingleObject(g_app.loader, INFINITE);
-        CloseHandle(g_app.loader);
-    }
+    app_shutdown_loader();
     // Indexing threads stop at the next file and save what they learned.
     app_shutdown_search();
+    build_executor_shutdown(g_app.build_executor);
     if (g_app.accelerators) DestroyAcceleratorTable(g_app.accelerators);
     if (g_app.font) DeleteObject(g_app.font);
     CoUninitialize();
