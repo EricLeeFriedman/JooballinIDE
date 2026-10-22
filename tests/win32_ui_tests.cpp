@@ -997,8 +997,13 @@ static void test_text_editor_save(void) {
     update_details(second);
     CHECK(g_app.editor_tab_count == 2);
     CHECK(TabCtrl_GetItemCount(g_app.editor_tabs) == 2);
+    CHECK(g_app.editor_node == second);
     SetWindowTextW(g_app.details, L"// second file\r\n");
+    CHECK(g_app.editor_dirty);
     update_details(source);
+    CHECK(g_app.editor_tab_list[1].dirty);
+    CHECK(g_app.editor_tab_list[1].snapshot != 0);
+    CHECK(lstrcmpW(g_app.editor_tab_list[1].snapshot, L"// second file\r\n") == 0);
     GetWindowTextW(g_app.details, text, ARRAY_COUNT(text));
     CHECK(lstrcmpW(text, L"// saved caf\u00E9\r\n") == 0);
     update_details(second);
