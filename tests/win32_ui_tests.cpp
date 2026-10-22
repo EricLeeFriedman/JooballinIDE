@@ -941,9 +941,39 @@ static void check_symbol_row(u32 row, const char* name, const char* kind) {
     CHECK(strcmp(text, kind) == 0);
 }
 
+static void test_preview_line_endings(void) {
+    UiFixture fx;
+    require(ui_fixture_create(&fx));
+    const char* contents[] = {
+        "\xEF\xBB\xBF// caf\xC3\xA9\n\nint value;\n",
+        "// caf\xC3\xA9\r\n\r\nint value;\r\n",
+        "// caf\xC3\xA9\r\n\nint value;\r\n",
+    };
+    char path[PATH_CAPACITY];
+    snprintf(path, sizeof(path), "%s\\src\\deep\\Widget.h", fx.dir);
+    for (u32 i = 0; i < ARRAY_COUNT(contents); ++i) {
+        require(ui_write(&fx, "src\\deep\\Widget.h", contents[i]));
+        ArenaMark mark = arena_mark(&g_app.memory.ui);
+        set_window_text_utf8(g_app.details, read_text_preview(&g_app.memory.ui, str_cstr(path)));
+        arena_restore(mark);
+        wchar_t text[128];
+        GetWindowTextW(g_app.details, text, ARRAY_COUNT(text));
+        CHECK(lstrcmpW(text, L"// caf\u00E9\r\n\r\nint value;\r\n") == 0);
+        CHECK(SendMessageW(g_app.details, EM_GETLINECOUNT, 0, 0) == 4);
+        s32 begin = (s32)SendMessageW(g_app.details, EM_LINEINDEX, 2, 0);
+        CHECK(begin >= 0);
+        CHECK(SendMessageW(g_app.details, EM_LINELENGTH, (WPARAM)begin, 0) == 10);
+        CHECK(SendMessageW(g_app.details, EM_LINEFROMCHAR, (WPARAM)begin, 0) == 2);
+    }
+    ui_fixture_destroy(&fx);
+}
+
 static void test_go_to_symbol(void) {
     UiFixture fx;
     require(ui_fixture_create(&fx));
+    // Keyboard focus requires a visible owner, just as in the application.
+    ShowWindow(g_app.window, SW_SHOWNORMAL);
+    SetForegroundWindow(g_app.window);
     // Open the finder first, then load: results must arrive on their own as
     // the index fills in.
     SendMessageW(g_app.window, WM_COMMAND, CMD_GOTO_SYMBOL, 0);
@@ -1038,6 +1068,7 @@ static void test_go_to_symbol(void) {
     finder_hide();
     clear_solution();
     ui_fixture_destroy(&fx);
+    ShowWindow(g_app.window, SW_HIDE);
 }
 
 int main(void) {
@@ -1072,6 +1103,7 @@ int main(void) {
                                   0, 0, 900, 600, 0, 0, g_app.instance, 0);
     require(window != 0 && g_app.treeview && g_app.details && g_app.status);
     CHECK(!IsWindowVisible(window));
+    test_preview_line_endings();
     // Startup icon-list setup is allowed; subsequent model/display work is not.
     InterlockedExchange(&g_ui_shell_calls, 0);
     test_theme_switch();
