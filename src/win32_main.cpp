@@ -784,6 +784,7 @@ static void editor_close_active_tab(void) {
 
 static void update_details(u32 node_index) {
     Arena* ui = &g_app.memory.ui;
+    if (!editor_capture_active()) return;
     ArenaMark mark = arena_mark(ui);
     if (g_app.loaded && node_index < g_app.tree.count) {
         TreeNode* node = &g_app.tree.nodes[node_index];
@@ -794,10 +795,6 @@ static void update_details(u32 node_index) {
                 return;
             }
         }
-    }
-    if (!editor_capture_active()) {
-        arena_restore(mark);
-        return;
     }
     g_app.editor_node = INVALID_INDEX;
     g_app.editor_dirty = 0;
