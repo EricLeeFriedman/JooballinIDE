@@ -126,6 +126,52 @@ struct SolutionCapacity {
     u32 diagnostics;
 };
 
+// Load diagnostics. Ticks are platform_ticks units; times stored relative to
+// the start of solution_load. Kept in the model so tools can report them.
+struct ProjectLoadStats {
+    u64 start_ticks;     // job start, relative to the load start
+    u64 end_ticks;
+    u64 read_ticks;      // reading + decoding the project file
+    u64 parse_ticks;     // XML parse, excluding directory scans
+    u64 scan_ticks;      // wildcard / SDK directory scans (wall time)
+    u64 filters_ticks;   // reading + applying the .filters file
+    u64 bytes_read;      // project + filters file bytes
+    u32 files_read;
+    u32 scans;           // directory walks started
+    u32 dirs;            // directories listed by those walks
+    u32 entries;         // directory entries seen
+    u32 worker;          // worker that ran the project job
+};
+
+struct LoadWorkerStats {
+    u64 busy_ticks;
+    u32 fine_jobs;
+    u32 coarse_jobs;
+    u32 inline_jobs;
+};
+
+enum LoadPhase {
+    LOAD_PHASE_INIT = 0,       // model arrays
+    LOAD_PHASE_READ_SOLUTION,  // read + decode the .sln/.slnx
+    LOAD_PHASE_PARSE_SOLUTION,
+    LOAD_PHASE_PROJECTS,       // parallel project jobs
+    LOAD_PHASE_MERGE,          // staged outputs -> model arrays
+    LOAD_PHASE_COUNT,
+};
+
+struct LoadStats {
+    u64               phase_ticks[LOAD_PHASE_COUNT];
+    u64               total_ticks;
+    u32               worker_count;
+    ProjectLoadStats* projects;      // project_count entries (model arena)
+    LoadWorkerStats   workers[64];
+    u64               files_read;
+    u64               bytes_read;
+    u64               dirs_scanned;
+    u64               entries_scanned;
+    u64               scratch_peak;  // global scratch used at the end of the parallel phase
+};
+
 struct Solution {
     SolutionFormat format;
     String path;       // absolute path to the .sln/.slnx
@@ -143,15 +189,10 @@ struct Solution {
     ProjectProperty*  properties;      u32 property_count;
     String*           diagnostics;     u32 diagnostic_count;
 
-    // Open addressing index over items by absolute path, used to de-duplicate
-    // files within a project. Slots hold item indices (INVALID_INDEX = empty).
-    u32* item_slots;
-    u32* item_slot_hashes;
-    u32  item_slot_mask;
-
     SolutionCapacity capacity;
     b32 truncated;   // some capacity was exhausted; the model is partial
     f64 load_ms;
+    LoadStats stats;
 };
 
 SolutionCapacity solution_default_capacity(void);
@@ -160,15 +201,63 @@ SolutionCapacity solution_default_capacity(void);
 // freshly reset) files/strings/model/scratch arenas. Returns 0 only when the
 // solution file itself cannot be read; project problems become diagnostics
 // and "unavailable" projects.
+//
+// Projects are loaded in parallel on the job system (jobs.h) when it was
+// started; otherwise everything runs on the calling thread. The result is the
+// same either way: every project job writes into its own staged output and
+// the outputs are appended to the model in solution order afterwards.
 b32 solution_load(Memory* memory, String path, SolutionCapacity capacity, Solution* out);
 
 // Lower level entry points (used by solution_load and by tests).
 b32  solution_init(Solution* sol, Arena* model, SolutionCapacity capacity);
 void solution_parse_sln(Solution* sol, Memory* memory, String text);
 void solution_parse_slnx(Solution* sol, Memory* memory, String text);
-void project_load(Solution* sol, Memory* memory, u32 project_index);
-// Parses project XML that has already been read (project_load calls this).
+// Parses project XML that has already been read and appends its items,
+// references, ... to the model (single threaded; used by tests).
 void project_parse(Solution* sol, Memory* memory, u32 project_index, String text);
+
+// ---------------------------------------------------------------------------
+// Loader internals shared by solution.cpp and project.cpp.
+
+// Everything one project produces, staged in worker memory until the merge.
+struct ProjectOutput {
+    ProjectItem*      items;       u32 item_count;       u32 item_capacity;
+    ProjectReference* references;  u32 reference_count;  u32 reference_capacity;
+    ProjectTarget*    targets;     u32 target_count;     u32 target_capacity;
+    ProjectConfig*    configs;     u32 config_count;     u32 config_capacity;
+    ProjectProperty*  properties;  u32 property_count;   u32 property_capacity;
+    String*           diagnostics; u32 diagnostic_count; u32 diagnostic_capacity;
+    b32               truncated;
+};
+
+// Per-worker memory. With several workers all four arenas are chunked and
+// draw from the shared Memory arenas, so workers never contend except when
+// taking a new chunk. A lone worker uses the shared files/strings directly.
+struct LoadWorker {
+    Arena* files;    // file contents          (memory->files)
+    Arena* strings;  // persistent strings     (memory->strings)
+    Arena* scratch;  // temporaries, restored  (chunks of memory->scratch)
+    Arena* stage;    // outputs + directory snapshots until the merge (chunks of memory->scratch)
+    Arena  own[4];
+};
+
+struct LoadContext {
+    Solution*      sol;
+    Memory*        memory;
+    LoadWorker*    workers;
+    u32            worker_count;
+    ProjectOutput* outputs;     // one per project
+    u64            start_ticks;
+};
+
+// Creates per-worker arenas in `memory->scratch` (caller marks/restores it).
+b32  load_context_init(LoadContext* ctx, Solution* sol, Memory* memory, u32 worker_count);
+// Reads and parses one project into ctx->outputs[project_index]. Thread safe
+// for distinct projects; `worker` selects the per-worker memory.
+void project_load_staged(LoadContext* ctx, u32 project_index, u32 worker);
+void project_parse_staged(LoadContext* ctx, u32 project_index, u32 worker, String text);
+// Appends a staged output to the model (single threaded, in project order).
+void project_merge(Solution* sol, u32 project_index, ProjectOutput* output);
 
 // Helpers shared by the parsers.
 ProjectKind project_kind_from_path(String path);

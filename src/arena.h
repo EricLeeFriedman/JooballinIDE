@@ -16,17 +16,33 @@ struct Arena {
     u64         high_water;
     const char* name;
     b32         overflowed;
+    // Chunked arenas (used by worker threads) own no memory up front: they
+    // take chunks from a shared backing arena with arena_push_atomic. Space
+    // left at the end of a chunk is abandoned until the backing is reset.
+    // Each chunk starts with a link to the previous chunk so arena_restore
+    // can put every chunk taken since the mark on the free list.
+    Arena*      backing;
+    u64         chunk_size;
+    u8*         free_chunks;
 };
 
 struct ArenaMark {
     Arena* arena;
+    u8*    base;
+    u64    capacity;
     u64    used;
 };
 
 void  arena_init(Arena* arena, void* memory, u64 capacity, const char* name);
+// A chunked arena drawing `chunk_size` blocks from `backing`. Requests larger
+// than half a chunk are taken from the backing directly.
+void  arena_init_chunked(Arena* arena, Arena* backing, u64 chunk_size, const char* name);
 // Returns null (and sets arena->overflowed) when the arena is full.
 void* arena_push(Arena* arena, u64 size, u64 align);
 void* arena_push_zero(Arena* arena, u64 size, u64 align);
+// Thread safe push: many threads may call this concurrently on one arena as
+// long as nobody uses the non-atomic functions on it at the same time.
+void* arena_push_atomic(Arena* arena, u64 size, u64 align);
 void  arena_reset(Arena* arena);
 u64   arena_remaining(Arena* arena);
 

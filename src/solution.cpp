@@ -1,7 +1,10 @@
 // solution.cpp - solution model storage, shared helpers and the top level loader.
 #include "solution.h"
+#include "jobs.h"
 #include "platform.h"
 #include "text.h"
+
+static_assert(JOBS_MAX_WORKERS == ARRAY_COUNT(((LoadStats*)0)->workers), "LoadStats.workers must cover every job worker");
 
 SolutionCapacity solution_default_capacity(void) {
     SolutionCapacity c;
@@ -31,19 +34,10 @@ b32 solution_init(Solution* sol, Arena* model, SolutionCapacity capacity) {
     sol->project_configs = ARENA_PUSH_ARRAY_NOZERO(model, ProjectConfig, capacity.project_configs);
     sol->properties      = ARENA_PUSH_ARRAY_NOZERO(model, ProjectProperty, capacity.properties);
     sol->diagnostics     = ARENA_PUSH_ARRAY_NOZERO(model, String, capacity.diagnostics);
-
-    u64 slots = 16;
-    while (slots < (u64)capacity.items * 2) slots <<= 1;
-    if (slots > 0x80000000ull) return 0;
-    sol->item_slots       = ARENA_PUSH_ARRAY_NOZERO(model, u32, slots);
-    sol->item_slot_hashes = ARENA_PUSH_ARRAY_NOZERO(model, u32, slots);
     if (!sol->folders || !sol->files || !sol->configs || !sol->projects || !sol->items || !sol->references ||
-        !sol->targets || !sol->project_configs || !sol->properties || !sol->diagnostics || !sol->item_slots ||
-        !sol->item_slot_hashes) {
+        !sol->targets || !sol->project_configs || !sol->properties || !sol->diagnostics) {
         return 0;
     }
-    memset(sol->item_slots, 0xFF, (size_t)(slots * sizeof(u32)));
-    sol->item_slot_mask = (u32)(slots - 1);
     return 1;
 }
 
@@ -142,12 +136,56 @@ static b32 looks_like_xml(String text) {
     return text.len > 0 && text.data[0] == '<';
 }
 
+b32 load_context_init(LoadContext* ctx, Solution* sol, Memory* memory, u32 worker_count) {
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->sol = sol;
+    ctx->memory = memory;
+    ctx->start_ticks = platform_ticks();
+    if (worker_count == 0) worker_count = 1;
+    ctx->workers = ARENA_PUSH_ARRAY(&memory->scratch, LoadWorker, worker_count);
+    ctx->outputs = ARENA_PUSH_ARRAY(&memory->scratch, ProjectOutput, sol->project_count ? sol->project_count : 1);
+    if (!ctx->workers || !ctx->outputs) return 0;
+    ctx->worker_count = worker_count;
+    // Chunk sizes keep a worker's hot allocations within its L2 (512 KB on
+    // the reference Zen 3) while making chunk hand-outs rare.
+    for (u32 i = 0; i < worker_count; ++i) {
+        LoadWorker* w = &ctx->workers[i];
+        arena_init_chunked(&w->own[0], &memory->files, MB(1), "worker files");
+        arena_init_chunked(&w->own[1], &memory->strings, KB(256), "worker strings");
+        arena_init_chunked(&w->own[2], &memory->scratch, KB(256), "worker scratch");
+        arena_init_chunked(&w->own[3], &memory->scratch, KB(512), "worker stage");
+        b32 shared = worker_count == 1;
+        w->files = shared ? &memory->files : &w->own[0];
+        w->strings = shared ? &memory->strings : &w->own[1];
+        w->scratch = &w->own[2];
+        w->stage = &w->own[3];
+    }
+    return 1;
+}
+
+struct ProjectJob {
+    LoadContext* ctx;
+    u32          project_index;
+};
+
+static void project_job(void* data, u32 worker) {
+    ProjectJob* job = (ProjectJob*)data;
+    project_load_staged(job->ctx, job->project_index, worker);
+}
+
 b32 solution_load(Memory* memory, String path, SolutionCapacity capacity, Solution* out) {
     u64 start = platform_ticks();
+    u64 phase_start = start;
+    LoadStats stats;
+    memset(&stats, 0, sizeof(stats));
     if (!solution_init(out, &memory->model, capacity)) {
         memset(out, 0, sizeof(*out));
         return 0;
     }
+    u64 now = platform_ticks();
+    stats.phase_ticks[LOAD_PHASE_INIT] = now - phase_start;
+    phase_start = now;
+
     out->path = platform_absolute_path(&memory->strings, &memory->scratch, path);
     out->dir = path_directory(out->path);
     out->name = path_stem(out->path);
@@ -156,9 +194,15 @@ b32 solution_load(Memory* memory, String path, SolutionCapacity capacity, Soluti
     if (!platform_read_file(&memory->files, &memory->scratch, out->path, &raw)) {
         solution_add_diagnostic(out, memory, STR("Unable to read solution file: "), out->path, STR(""));
         out->load_ms = platform_ticks_to_ms(platform_ticks() - start);
+        out->stats = stats;
         return 0;
     }
     String text = text_decode_to_utf8(&memory->files, raw);
+    stats.files_read = 1;
+    stats.bytes_read = raw.len;
+    now = platform_ticks();
+    stats.phase_ticks[LOAD_PHASE_READ_SOLUTION] = now - phase_start;
+    phase_start = now;
 
     b32 slnx = str_ends_with_nocase(out->path, STR(".slnx")) ||
                (!str_ends_with_nocase(out->path, STR(".sln")) && looks_like_xml(text));
@@ -169,18 +213,76 @@ b32 solution_load(Memory* memory, String path, SolutionCapacity capacity, Soluti
         out->format = SOLUTION_FORMAT_SLN;
         solution_parse_sln(out, memory, text);
     }
+    now = platform_ticks();
+    stats.phase_ticks[LOAD_PHASE_PARSE_SOLUTION] = now - phase_start;
+    phase_start = now;
 
-    for (u32 i = 0; i < out->project_count; ++i) {
-        ArenaMark mark = arena_mark(&memory->scratch);
-        project_load(out, memory, i);
-        arena_restore(mark);
+    // Projects: one coarse job each. Workers stage their results in chunked
+    // arenas carved from the shared arenas; the model arrays are only
+    // touched by the serial merge below.
+    stats.projects = ARENA_PUSH_ARRAY(&memory->model, ProjectLoadStats, out->project_count ? out->project_count : 1);
+    out->stats.projects = stats.projects;
+    ArenaMark scratch_mark = arena_mark(&memory->scratch);
+    LoadContext ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    u32 worker_count = jobs_worker_count();
+    ProjectJob* project_jobs = 0;
+    b32 ready = stats.projects && load_context_init(&ctx, out, memory, worker_count);
+    if (ready) {
+        ctx.start_ticks = start;
+        out->stats.projects = stats.projects;
+        project_jobs = ARENA_PUSH_ARRAY_NOZERO(&memory->scratch, ProjectJob, out->project_count ? out->project_count : 1);
+        ready = project_jobs != 0;
     }
+    if (ready) {
+        jobs_reset_stats();
+        JobCounter counter;
+        counter.pending = 0;
+        for (u32 i = 0; i < out->project_count; ++i) {
+            project_jobs[i].ctx = &ctx;
+            project_jobs[i].project_index = i;
+            jobs_submit(JOB_COARSE, project_job, &project_jobs[i], &counter, 0);
+        }
+        jobs_wait(&counter, 0, 0);
+        stats.scratch_peak = memory->scratch.used;
+        now = platform_ticks();
+        stats.phase_ticks[LOAD_PHASE_PROJECTS] = now - phase_start;
+        phase_start = now;
 
-    if (memory->files.overflowed || memory->strings.overflowed || memory->model.overflowed) out->truncated = 1;
+        for (u32 i = 0; i < out->project_count; ++i) project_merge(out, i, &ctx.outputs[i]);
+        stats.worker_count = worker_count;
+        for (u32 w = 0; w < worker_count && w < ARRAY_COUNT(stats.workers); ++w) {
+            JobWorkerStats* js = jobs_stats(w);
+            if (!js) continue;
+            stats.workers[w].busy_ticks = js->busy_ticks;
+            stats.workers[w].fine_jobs = js->jobs[JOB_FINE];
+            stats.workers[w].coarse_jobs = js->jobs[JOB_COARSE];
+            stats.workers[w].inline_jobs = js->inline_jobs;
+        }
+        for (u32 i = 0; i < out->project_count; ++i) {
+            ProjectLoadStats* ps = &stats.projects[i];
+            stats.files_read += ps->files_read;
+            stats.bytes_read += ps->bytes_read;
+            stats.dirs_scanned += ps->dirs;
+            stats.entries_scanned += ps->entries;
+        }
+    } else {
+        out->truncated = 1;
+    }
+    arena_restore(scratch_mark);
+    now = platform_ticks();
+    stats.phase_ticks[LOAD_PHASE_MERGE] = now - phase_start;
+
+    if (memory->files.overflowed || memory->strings.overflowed || memory->model.overflowed ||
+        memory->scratch.overflowed) {
+        out->truncated = 1;
+    }
     if (out->truncated) {
         solution_add_diagnostic(out, memory, STR("The solution is too large for the configured memory budget; "),
                                 STR("the explorer shows a partial view."), STR(""));
     }
-    out->load_ms = platform_ticks_to_ms(platform_ticks() - start);
+    stats.total_ticks = platform_ticks() - start;
+    out->stats = stats;
+    out->load_ms = platform_ticks_to_ms(stats.total_ticks);
     return 1;
 }

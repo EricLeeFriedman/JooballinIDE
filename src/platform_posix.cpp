@@ -5,7 +5,11 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
+#include <semaphore.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -116,6 +120,85 @@ u64 platform_ticks(void) {
 
 f64 platform_ticks_to_ms(u64 ticks) {
     return (f64)ticks / 1000000.0;
+}
+
+u32 platform_logical_processor_count(void) {
+    long count = sysconf(_SC_NPROCESSORS_ONLN);
+    return count > 0 ? (u32)count : 1;
+}
+
+static void* posix_thread_main(void* data) {
+    PlatformThread* thread = (PlatformThread*)data;
+    thread->fn(thread->data);
+    return 0;
+}
+
+b32 platform_thread_start(PlatformThread* thread, PlatformThreadFn fn, void* data) {
+    thread->fn = fn;
+    thread->data = data;
+    pthread_t handle;
+    if (pthread_create(&handle, 0, posix_thread_main, thread) != 0) { thread->handle = 0; return 0; }
+    thread->handle = (u64)handle;
+    return 1;
+}
+
+void platform_thread_join(PlatformThread* thread) {
+    if (!thread->handle) return;
+    pthread_join((pthread_t)thread->handle, 0);
+    thread->handle = 0;
+}
+
+// Semaphores live in a small static pool so that no heap memory is needed.
+static sem_t g_semaphores[16];
+static u32 g_semaphore_count;
+
+b32 platform_semaphore_init(PlatformSemaphore* semaphore) {
+    u32 index = atomic_add_u32(&g_semaphore_count, 1);
+    if (index >= ARRAY_COUNT(g_semaphores) || sem_init(&g_semaphores[index], 0, 0) != 0) {
+        semaphore->handle = 0;
+        return 0;
+    }
+    semaphore->handle = (u64)index + 1;
+    return 1;
+}
+
+void platform_semaphore_signal(PlatformSemaphore* semaphore, u32 count) {
+    if (!semaphore->handle) return;
+    for (u32 i = 0; i < count; ++i) sem_post(&g_semaphores[semaphore->handle - 1]);
+}
+
+void platform_semaphore_wait(PlatformSemaphore* semaphore) {
+    if (!semaphore->handle) return;
+    while (sem_wait(&g_semaphores[semaphore->handle - 1]) != 0) {}
+}
+
+void platform_semaphore_destroy(PlatformSemaphore* semaphore) {
+    if (semaphore->handle) sem_destroy(&g_semaphores[semaphore->handle - 1]);
+    semaphore->handle = 0;
+}
+
+void platform_yield(void) {
+    sched_yield();
+}
+
+void platform_memory_counters(PlatformMemoryCounters* out) {
+    memset(out, 0, sizeof(*out));
+    // /proc/self/statm: size resident shared text lib data dt (in pages).
+    int fd = open("/proc/self/statm", O_RDONLY);
+    if (fd < 0) return;
+    char buffer[256];
+    ssize_t n = read(fd, buffer, sizeof(buffer) - 1);
+    close(fd);
+    if (n <= 0) return;
+    buffer[n] = 0;
+    u64 fields[7] = {0};
+    u32 field = 0;
+    for (ssize_t i = 0; i < n && field < 7; ++i) {
+        char c = buffer[i];
+        if (c >= '0' && c <= '9') fields[field] = fields[field] * 10 + (u64)(c - '0');
+        else if (c == ' ') ++field;
+    }
+    out->private_bytes = fields[5] * (u64)sysconf(_SC_PAGESIZE);
 }
 
 #endif // !_WIN32

@@ -2,27 +2,72 @@
 #include "arena.h"
 
 void arena_init(Arena* arena, void* memory, u64 capacity, const char* name) {
+    memset(arena, 0, sizeof(*arena));
     arena->base = (u8*)memory;
     arena->capacity = memory ? capacity : 0;
-    arena->used = 0;
-    arena->high_water = 0;
     arena->name = name;
-    arena->overflowed = 0;
+}
+
+void arena_init_chunked(Arena* arena, Arena* backing, u64 chunk_size, const char* name) {
+    memset(arena, 0, sizeof(*arena));
+    arena->name = name;
+    arena->backing = backing;
+    arena->chunk_size = chunk_size;
+}
+
+// Header at the start of every chunk of a chunked arena. While the chunk is
+// in use `prev` is the chunk before it; on the free list it is the next free
+// chunk. All chunks of an arena have chunk_size bytes.
+struct ArenaChunk {
+    u8* prev;
+};
+
+static u64 arena_padding(u8* base, u64 used, u64 align) {
+    u64 address = (u64)(uintptr_t)(base + used);
+    return (align - (address & (align - 1))) & (align - 1);
+}
+
+static void arena_mark_overflow(Arena* arena) {
+    arena->overflowed = 1;
+    if (arena->backing) atomic_store_u32((volatile u32*)&arena->backing->overflowed, 1);
 }
 
 void* arena_push(Arena* arena, u64 size, u64 align) {
     if (align == 0) align = 1;
     ASSERT((align & (align - 1)) == 0);
-    u64 address = (u64)(uintptr_t)(arena->base + arena->used);
-    u64 padding = (align - (address & (align - 1))) & (align - 1);
+    u64 padding = arena_padding(arena->base, arena->used, align);
     if (size > arena->capacity || padding > arena->capacity - arena->used ||
         size > arena->capacity - arena->used - padding) {
-        arena->overflowed = 1;
-        return 0;
+        if (!arena->backing) {
+            arena->overflowed = 1;
+            return 0;
+        }
+        u64 need = size + align;
+        if (need > arena->chunk_size / 2) {
+            // Big blocks bypass the chunk so the current chunk stays usable.
+            void* direct = arena_push_atomic(arena->backing, size, align);
+            if (!direct) arena_mark_overflow(arena);
+            return direct;
+        }
+        u8* chunk = arena->free_chunks;
+        if (chunk) {
+            arena->free_chunks = ((ArenaChunk*)chunk)->prev;
+        } else {
+            chunk = (u8*)arena_push_atomic(arena->backing, arena->chunk_size, 64);
+            if (!chunk) {
+                arena_mark_overflow(arena);
+                return 0;
+            }
+        }
+        ((ArenaChunk*)chunk)->prev = arena->base;
+        arena->base = chunk;
+        arena->capacity = arena->chunk_size;
+        arena->used = sizeof(ArenaChunk);
+        padding = arena_padding(arena->base, arena->used, align);
     }
     void* result = arena->base + arena->used + padding;
     arena->used += padding + size;
-    if (arena->used > arena->high_water) arena->high_water = arena->used;
+    if (!arena->backing && arena->used > arena->high_water) arena->high_water = arena->used;
     return result;
 }
 
@@ -32,7 +77,35 @@ void* arena_push_zero(Arena* arena, u64 size, u64 align) {
     return result;
 }
 
+void* arena_push_atomic(Arena* arena, u64 size, u64 align) {
+    if (align == 0) align = 1;
+    ASSERT(!arena->backing);
+    for (;;) {
+        u64 used = atomic_load_u64(&arena->used);
+        u64 padding = arena_padding(arena->base, used, align);
+        if (size > arena->capacity || padding > arena->capacity - used || size > arena->capacity - used - padding) {
+            atomic_store_u32((volatile u32*)&arena->overflowed, 1);
+            return 0;
+        }
+        u64 next = used + padding + size;
+        if (atomic_cas_u64(&arena->used, used, next) != used) continue;
+        u64 high = atomic_load_u64(&arena->high_water);
+        while (high < next) {
+            u64 seen = atomic_cas_u64(&arena->high_water, high, next);
+            if (seen == high) break;
+            high = seen;
+        }
+        return arena->base + used + padding;
+    }
+}
+
 void arena_reset(Arena* arena) {
+    if (arena->backing) {
+        arena->base = 0;
+        arena->capacity = 0;
+        arena->free_chunks = 0;
+        arena->high_water = 0;
+    }
     arena->used = 0;
     arena->overflowed = 0;
 }
@@ -44,13 +117,32 @@ u64 arena_remaining(Arena* arena) {
 ArenaMark arena_mark(Arena* arena) {
     ArenaMark mark;
     mark.arena = arena;
+    mark.base = arena->base;
+    mark.capacity = arena->capacity;
     mark.used = arena->used;
     return mark;
 }
 
 void arena_restore(ArenaMark mark) {
-    ASSERT(mark.used <= mark.arena->used);
-    mark.arena->used = mark.used;
+    Arena* arena = mark.arena;
+    if (arena->base != mark.base) {
+        // A chunked arena moved on to new chunks since the mark; return all
+        // of them to the free list.
+        ASSERT(arena->backing);
+        u8* chunk = arena->base;
+        while (chunk && chunk != mark.base) {
+            ArenaChunk* header = (ArenaChunk*)chunk;
+            u8* prev = header->prev;
+            header->prev = arena->free_chunks;
+            arena->free_chunks = chunk;
+            chunk = prev;
+        }
+        ASSERT(chunk == mark.base);
+        arena->base = mark.base;
+        arena->capacity = mark.capacity;
+    }
+    ASSERT(arena->base != mark.base || mark.used <= arena->used);
+    arena->used = mark.used;
 }
 
 String str_copy(Arena* arena, String s) {

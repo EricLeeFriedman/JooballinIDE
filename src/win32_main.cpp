@@ -15,6 +15,8 @@
 #include <uxtheme.h>
 #include <stdio.h>
 
+#include "jobs.h"
+#include "jobs.h"
 #include "memory.h"
 #include "platform.h"
 #include "solution.h"
@@ -874,6 +876,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR command_line, int 
         MessageBoxW(0, L"Unable to reserve the memory required to start.", L"Jooballin IDE", MB_OK | MB_ICONERROR);
         return 1;
     }
+    // Loading fans out over every core but one; the UI thread stays free.
+    u32 cores = platform_logical_processor_count();
+    jobs_init(&g_app.memory.permanent, cores > 1 ? cores - 1 : 0);
     g_app.path_utf8 = (char*)arena_push_zero(&g_app.memory.permanent, PATH_CAPACITY, 1);
     g_app.worker_path = (char*)arena_push_zero(&g_app.memory.permanent, PATH_CAPACITY, 1);
     g_app.wide_buffer = (wchar_t*)arena_push_zero(&g_app.memory.permanent, PATH_CAPACITY * sizeof(wchar_t), sizeof(wchar_t));
@@ -906,6 +911,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR command_line, int 
     if (!window) return 1;
     if (!SetTimer(window, WORK_TIMER, WORK_INTERVAL_MS, 0)) {
         DestroyWindow(window);
+        jobs_shutdown();
         memory_shutdown(&g_app.memory);
         return 1;
     }
@@ -945,6 +951,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR command_line, int 
     if (g_app.accelerators) DestroyAcceleratorTable(g_app.accelerators);
     if (g_app.font) DeleteObject(g_app.font);
     CoUninitialize();
+    jobs_shutdown();
     memory_shutdown(&g_app.memory);
     return (int)msg.wParam;
 }

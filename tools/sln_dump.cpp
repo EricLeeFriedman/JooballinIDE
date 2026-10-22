@@ -1,53 +1,158 @@
 // sln_dump.cpp - console tool that loads a solution and prints the Solution
 // Explorer tree. Useful for diagnostics, benchmarking and CI.
 //
-// usage: jooballin_dump [--kinds] [--quiet] <file.sln|file.slnx>
+// usage: jooballin_dump [--kinds] [--quiet] [--profile] [--repeat N] [--threads N] <file.sln|file.slnx>
+//
+//   --profile    print where load time goes (phases, workers, slowest
+//                projects), arena usage and whether the process asked the OS
+//                for memory while loading
+//   --repeat N   load N times (warm file cache) and report min/avg/max
+//   --threads N  job worker threads (default: logical processors - 1; 0 runs
+//                everything on the main thread)
 #include <stdio.h>
+#include <stdlib.h>
 
+#include "../src/jobs.h"
 #include "../src/memory.h"
 #include "../src/platform.h"
 #include "../src/solution.h"
 #include "../src/tree.h"
-
 static const char* const kind_names[NODE_KIND_COUNT] = {
     "solution", "solution-folder", "solution-file", "project", "unavailable", "folder", "file",
     "group", "reference", "target", "configuration", "property", "diagnostic",
 };
 
+static f64 ms(u64 ticks) {
+    return platform_ticks_to_ms(ticks);
+}
+
+static void print_profile(Solution* sol, Memory* memory) {
+    LoadStats* s = &sol->stats;
+    static const char* const phase_names[LOAD_PHASE_COUNT] = {
+        "init model", "read solution", "parse solution", "projects (parallel)", "merge",
+    };
+    fprintf(stderr, "load profile: %.2f ms total, %u workers\n", ms(s->total_ticks), s->worker_count);
+    for (u32 i = 0; i < LOAD_PHASE_COUNT; ++i) {
+        fprintf(stderr, "  phase %-20s %9.2f ms\n", phase_names[i], ms(s->phase_ticks[i]));
+    }
+    fprintf(stderr, "  read %llu files, %.2f MB; scanned %llu directories, %llu entries\n",
+            (unsigned long long)s->files_read, (f64)s->bytes_read / (1024.0 * 1024.0),
+            (unsigned long long)s->dirs_scanned, (unsigned long long)s->entries_scanned);
+
+    f64 projects_ms = ms(s->phase_ticks[LOAD_PHASE_PROJECTS]);
+    f64 busy_total = 0;
+    for (u32 w = 0; w < s->worker_count && w < ARRAY_COUNT(s->workers); ++w) {
+        LoadWorkerStats* ws = &s->workers[w];
+        f64 busy = ms(ws->busy_ticks);
+        busy_total += busy;
+        fprintf(stderr, "  worker %2u busy %9.2f ms (%5.1f%%) fine %6u coarse %4u inline %u\n", w, busy,
+                projects_ms > 0 ? 100.0 * busy / projects_ms : 0.0, ws->fine_jobs, ws->coarse_jobs, ws->inline_jobs);
+    }
+    if (s->worker_count > 1 && projects_ms > 0) {
+        fprintf(stderr, "  parallel efficiency %.1f%% (job time / (workers * phase time))\n",
+                100.0 * busy_total / (projects_ms * s->worker_count));
+    }
+
+    // The ten slowest projects (wall time of their job).
+    if (s->projects && sol->project_count) {
+        u32 top[10];
+        u32 top_count = 0;
+        for (u32 i = 0; i < sol->project_count; ++i) {
+            u64 t = s->projects[i].end_ticks - s->projects[i].start_ticks;
+            u32 at = top_count < ARRAY_COUNT(top) ? top_count++ : ARRAY_COUNT(top);
+            while (at > 0) {
+                ProjectLoadStats* prev = &s->projects[top[at - 1]];
+                if (prev->end_ticks - prev->start_ticks >= t) break;
+                if (at < ARRAY_COUNT(top)) top[at] = top[at - 1];
+                --at;
+            }
+            if (at < ARRAY_COUNT(top)) top[at] = i;
+        }
+        u32 last = 0;
+        for (u32 i = 1; i < sol->project_count; ++i) {
+            if (s->projects[i].end_ticks > s->projects[last].end_ticks) last = i;
+        }
+        fprintf(stderr, "  slowest projects:        start     wall     read    parse     scan  filters  dirs    entries      KB  worker\n");
+        for (u32 k = 0; k < top_count; ++k) {
+            ProjectLoadStats* p = &s->projects[top[k]];
+            String name = sol->projects[top[k]].name;
+            fprintf(stderr, "    %-20.*s %8.2f %8.2f %8.2f %8.2f %8.2f %8.2f %5u %10u %7llu  %u\n",
+                    (int)(name.len > 20 ? 20 : name.len), name.data, ms(p->start_ticks),
+                    ms(p->end_ticks - p->start_ticks), ms(p->read_ticks), ms(p->parse_ticks), ms(p->scan_ticks),
+                    ms(p->filters_ticks), p->dirs, p->entries, (unsigned long long)(p->bytes_read / 1024), p->worker);
+        }
+        String name = sol->projects[last].name;
+        fprintf(stderr, "  last project to finish: %.*s at %.2f ms\n", (int)name.len, name.data,
+                ms(s->projects[last].end_ticks));
+    }
+    fprintf(stderr, "  global scratch at end of parallel phase: %.2f MB\n", (f64)s->scratch_peak / (1024.0 * 1024.0));
+    (void)memory;
+}
+
 int main(int argc, char** argv) {
     b32 show_kinds = 0;
     b32 quiet = 0;
+    b32 profile = 0;
+    u32 repeat = 1;
+    u32 threads = platform_logical_processor_count() - 1;
     const char* path = 0;
     for (int i = 1; i < argc; ++i) {
         String arg = str_cstr(argv[i]);
         if (arg == STR("--kinds")) show_kinds = 1;
         else if (arg == STR("--quiet")) quiet = 1;
+        else if (arg == STR("--profile")) profile = 1;
+        else if (arg == STR("--repeat") && i + 1 < argc) repeat = (u32)atoi(argv[++i]);
+        else if (arg == STR("--threads") && i + 1 < argc) threads = (u32)atoi(argv[++i]);
         else path = argv[i];
     }
     if (!path) {
-        fprintf(stderr, "usage: jooballin_dump [--kinds] [--quiet] <file.sln|file.slnx>\n");
+        fprintf(stderr, "usage: jooballin_dump [--kinds] [--quiet] [--profile] [--repeat N] [--threads N] <file.sln|file.slnx>\n");
         return 2;
     }
+    if (repeat == 0) repeat = 1;
 
     Memory memory;
     if (!memory_init(&memory, memory_default_budget())) {
         fprintf(stderr, "error: unable to allocate memory\n");
         return 1;
     }
+    jobs_init(&memory.permanent, threads);
+
+    // Everything the OS hands out from here on would be a bug: loading must
+    // only use the block allocated by memory_init.
+    PlatformMemoryCounters before, first, after;
+    platform_memory_counters(&before);
+    first = before;
     Solution sol;
-    if (!solution_load(&memory, str_cstr(path), solution_default_capacity(), &sol)) {
-        fprintf(stderr, "error: unable to load '%s'\n", path);
-        memory_shutdown(&memory);
-        return 1;
-    }
-    u64 start = platform_ticks();
     Tree tree;
-    if (!tree_build(&tree, &sol, &memory)) {
-        fprintf(stderr, "error: unable to build tree\n");
-        memory_shutdown(&memory);
-        return 1;
+    memset(&sol, 0, sizeof(sol));
+    memset(&tree, 0, sizeof(tree));
+    f64 load_min = 0, load_max = 0, load_sum = 0, tree_min = 0, tree_max = 0, tree_sum = 0;
+    for (u32 r = 0; r < repeat; ++r) {
+        memory_reset_solution(&memory);
+        if (!solution_load(&memory, str_cstr(path), solution_default_capacity(), &sol)) {
+            fprintf(stderr, "error: unable to load '%s'\n", path);
+            jobs_shutdown();
+            memory_shutdown(&memory);
+            return 1;
+        }
+        u64 start = platform_ticks();
+        if (!tree_build(&tree, &sol, &memory)) {
+            fprintf(stderr, "error: unable to build tree\n");
+            jobs_shutdown();
+            memory_shutdown(&memory);
+            return 1;
+        }
+        f64 tree_ms = platform_ticks_to_ms(platform_ticks() - start);
+        if (r == 0 || sol.load_ms < load_min) load_min = sol.load_ms;
+        if (r == 0 || sol.load_ms > load_max) load_max = sol.load_ms;
+        if (r == 0 || tree_ms < tree_min) tree_min = tree_ms;
+        if (r == 0 || tree_ms > tree_max) tree_max = tree_ms;
+        load_sum += sol.load_ms;
+        tree_sum += tree_ms;
+        if (r == 0) platform_memory_counters(&first);
     }
-    f64 tree_ms = platform_ticks_to_ms(platform_ticks() - start);
+    platform_memory_counters(&after);
 
     if (!quiet && tree.count) {
         // Iterative depth-first walk with an explicit stack.
@@ -80,13 +185,35 @@ int main(int argc, char** argv) {
         }
     }
 
-    fprintf(stderr, "%u projects, %u files, %u nodes; load %.2f ms, tree %.2f ms\n", sol.project_count, tree.file_count,
-            tree.count, sol.load_ms, tree_ms);
-    Arena* arenas[] = { &memory.files, &memory.strings, &memory.model, &memory.tree, &memory.scratch };
+    if (repeat == 1) {
+        fprintf(stderr, "%u projects, %u files, %u nodes; load %.2f ms, tree %.2f ms\n", sol.project_count,
+                tree.file_count, tree.count, sol.load_ms, tree_min);
+    } else {
+        fprintf(stderr, "%u projects, %u files, %u nodes; %u runs: load min %.2f avg %.2f max %.2f ms, tree min %.2f avg %.2f max %.2f ms\n",
+                sol.project_count, tree.file_count, tree.count, repeat, load_min, load_sum / repeat, load_max, tree_min,
+                tree_sum / repeat, tree_max);
+    }
+    if (profile) print_profile(&sol, &memory);
+    Arena* arenas[] = { &memory.permanent, &memory.files, &memory.strings, &memory.model, &memory.tree, &memory.scratch };
     for (u32 i = 0; i < ARRAY_COUNT(arenas); ++i) {
-        fprintf(stderr, "  arena %-8s %10llu / %10llu bytes (peak %llu)\n", arenas[i]->name, (unsigned long long)arenas[i]->used,
+        fprintf(stderr, "  arena %-9s %10llu / %10llu bytes (peak %llu)\n", arenas[i]->name, (unsigned long long)arenas[i]->used,
                 (unsigned long long)arenas[i]->capacity, (unsigned long long)arenas[i]->high_water);
     }
+    if (profile) {
+        // The first load also pays one-time OS costs on fresh worker threads
+        // (stack pages, per-thread file system state), so later loads are the
+        // ones that must not grow.
+        long long private_delta = (long long)first.private_bytes - (long long)before.private_bytes;
+        long long heap_delta = (long long)first.heap_bytes - (long long)before.heap_bytes;
+        fprintf(stderr, "  OS memory first load: private bytes %+lld, process heap %+lld bytes\n", private_delta, heap_delta);
+        if (repeat > 1) {
+            private_delta = (long long)after.private_bytes - (long long)first.private_bytes;
+            heap_delta = (long long)after.heap_bytes - (long long)first.heap_bytes;
+            fprintf(stderr, "  OS memory later loads: private bytes %+lld, process heap %+lld bytes%s\n", private_delta,
+                    heap_delta, (private_delta > 0 || heap_delta > 0) ? "  <-- loading allocated outside the arenas" : "");
+        }
+    }
+    jobs_shutdown();
     memory_shutdown(&memory);
     return 0;
 }

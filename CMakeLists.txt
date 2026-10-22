@@ -42,6 +42,7 @@ set(JOOBALLIN_CORE_SOURCES
     src/hash.cpp
     src/text.cpp
     src/memory.cpp
+    src/jobs.cpp
     src/xml.cpp
     src/solution.cpp
     src/solution_sln.cpp
@@ -60,6 +61,9 @@ target_include_directories(jooballin_core PUBLIC src)
 target_compile_options(jooballin_core PRIVATE ${JOOBALLIN_FLAGS})
 if(WIN32)
     target_compile_definitions(jooballin_core PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0601)
+else()
+    find_package(Threads REQUIRED)
+    target_link_libraries(jooballin_core PUBLIC Threads::Threads)
 endif()
 
 # The IDE itself (Windows only).

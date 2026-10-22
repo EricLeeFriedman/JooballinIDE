@@ -6,27 +6,75 @@
 // projects get their implicit default items.
 #include "solution.h"
 #include "hash.h"
+#include "jobs.h"
 #include "platform.h"
 #include "text.h"
 #include "xml.h"
 
 #define MAX_WALK_DEPTH 48
+#define MAX_GLOB_SEGMENTS 32
 
+// State of one project job. Everything it produces goes to `out` (in the
+// worker's stage arena) or the worker's strings/files arenas; the shared
+// model is only written by project_merge.
 struct ProjectParse {
-    Solution* sol;
-    Memory*   memory;
-    Project*  project;
-    u32       project_index;
-    b32       implicit_added;
-    b32       disable_default_compile;
-    b32       disable_default_none;
-    b32       disable_default_embedded;
-    String    configurations_property;
-    String    platforms_property;
-    u32*      config_slots;
-    u32       config_slot_count;
-    b32       normalized_dir;
+    Solution*         sol;
+    LoadContext*      ctx;
+    u32               worker;
+    Arena*            files;
+    Arena*            strings;
+    Arena*            scratch;
+    Arena*            stage;
+    Project*          project;
+    ProjectOutput*    out;
+    ProjectLoadStats* stats;
+    u32               project_index;
+    // Open addressing index over out->items by absolute path, used to
+    // de-duplicate files within the project.
+    u32*              item_slots;
+    u32*              item_slot_hashes;
+    u32               item_slot_count;
+    b32               implicit_added;
+    b32               disable_default_compile;
+    b32               disable_default_none;
+    b32               disable_default_embedded;
+    String            configurations_property;
+    String            platforms_property;
+    u32*              config_slots;
+    u32               config_slot_count;
+    b32               normalized_dir;
 };
+
+// Doubles a staged array. On failure the old array (and capacity) is kept.
+static void* stage_grow(Arena* stage, void* data, u32 count, u32* capacity, u64 size, u64 align, u32 minimum) {
+    u64 cap = *capacity ? (u64)*capacity * 2 : minimum;
+    if (cap > 0x7FFFFFFFull) return data;
+    void* fresh = arena_push(stage, cap * size, align);
+    if (!fresh) return data;
+    if (count) memcpy(fresh, data, (size_t)(count * size));
+    *capacity = (u32)cap;
+    return fresh;
+}
+
+// Appends one element to a staged array of pp->out, evaluating to a pointer
+// to it or null when the stage arena is exhausted.
+#define STAGE_PUSH(pp, array, count, capacity, Type, minimum)                                                    \
+    (((pp)->out->count < (pp)->out->capacity ||                                                                   \
+      ((pp)->out->array = (Type*)stage_grow((pp)->stage, (pp)->out->array, (pp)->out->count, &(pp)->out->capacity, \
+                                            sizeof(Type), alignof(Type), (minimum)),                              \
+       (pp)->out->count < (pp)->out->capacity))                                                                   \
+         ? &(pp)->out->array[(pp)->out->count++]                                                                  \
+         : (Type*)0)
+
+static void project_diagnostic(ProjectParse* pp, String a, String b, String c) {
+    if (pp->out->diagnostic_count >= pp->sol->capacity.diagnostics) {
+        pp->out->truncated = 1;
+        return;
+    }
+    String* slot = STAGE_PUSH(pp, diagnostics, diagnostic_count, diagnostic_capacity, String, 4);
+    if (!slot) { pp->out->truncated = 1; return; }
+    *slot = str_concat3(pp->strings, a, b, c);
+}
 
 struct ItemMetadata {
     String link;
@@ -138,22 +186,47 @@ b32 glob_match(String pattern, String text) {
 // ---------------------------------------------------------------------------
 // Item storage
 
-static u32 item_index_find(Solution* sol, String abs_path, u32 hash, u32* out_slot) {
-    u32 slot = hash & sol->item_slot_mask;
-    for (u32 probe = 0; probe <= sol->item_slot_mask; ++probe) {
-        u32 index = sol->item_slots[slot];
+static u32 item_index_find(ProjectParse* pp, String abs_path, u32 hash, u32* out_slot) {
+    u32 mask = pp->item_slot_count - 1;
+    u32 slot = hash & mask;
+    for (u32 probe = 0; probe <= mask; ++probe) {
+        u32 index = pp->item_slots[slot];
         if (index == INVALID_INDEX) {
             *out_slot = slot;
             return INVALID_INDEX;
         }
-        if (sol->item_slot_hashes[slot] == hash && index < sol->item_count && path_eq(sol->items[index].abs_path, abs_path)) {
+        if (pp->item_slot_hashes[slot] == hash && path_eq(pp->out->items[index].abs_path, abs_path)) {
             *out_slot = slot;
             return index;
         }
-        slot = (slot + 1) & sol->item_slot_mask;
+        slot = (slot + 1) & mask;
     }
     *out_slot = INVALID_INDEX;
     return INVALID_INDEX;
+}
+
+// Keeps the item index at most half full, rehashing into a table twice the
+// size when needed. Returns 0 when the stage arena is exhausted.
+static b32 item_index_reserve(ProjectParse* pp) {
+    if ((u64)(pp->out->item_count + 1) * 2 <= pp->item_slot_count) return 1;
+    u64 count = pp->item_slot_count ? (u64)pp->item_slot_count * 2 : 256;
+    if (count > 0x80000000ull) return 0;
+    u32* slots = ARENA_PUSH_ARRAY_NOZERO(pp->stage, u32, count);
+    u32* hashes = ARENA_PUSH_ARRAY_NOZERO(pp->stage, u32, count);
+    if (!slots || !hashes) return 0;
+    memset(slots, 0xFF, (size_t)(count * sizeof(u32)));
+    u32 mask = (u32)count - 1;
+    for (u32 i = 0; i < pp->item_slot_count; ++i) {
+        if (pp->item_slots[i] == INVALID_INDEX) continue;
+        u32 at = pp->item_slot_hashes[i] & mask;
+        while (slots[at] != INVALID_INDEX) at = (at + 1) & mask;
+        slots[at] = pp->item_slots[i];
+        hashes[at] = pp->item_slot_hashes[i];
+    }
+    pp->item_slots = slots;
+    pp->item_slot_hashes = hashes;
+    pp->item_slot_count = (u32)count;
+    return 1;
 }
 
 // Computes the folder a file appears in when the project shows the real
@@ -195,11 +268,11 @@ static String item_absolute_path(ProjectParse* pp, String include) {
             if (i == suffix.len) simple = 0;
         }
     }
-    if (!simple) return path_join_normalize(&pp->memory->strings, pp->project->dir, include, PATH_SEP);
+    if (!simple) return path_join_normalize(pp->strings, pp->project->dir, include, PATH_SEP);
     b32 separator = dir.len && !char_is_sep(dir.data[dir.len - 1]);
     u64 len = (u64)dir.len + separator + suffix.len;
     if (len >= 0xFFFFFFFFull) return str_make("", 0);
-    char* out = (char*)arena_push(&pp->memory->strings, len + 1, 1);
+    char* out = (char*)arena_push(pp->strings, len + 1, 1);
     if (!out) return str_make("", 0);
     if (dir.len) memcpy(out, dir.data, dir.len);
     u32 at = dir.len;
@@ -210,15 +283,19 @@ static String item_absolute_path(ProjectParse* pp, String include) {
 }
 
 static ProjectItem* add_item(ProjectParse* pp, String item_type, String include, String link, u32 flags) {
-    Solution* sol = pp->sol;
+    ProjectOutput* out = pp->out;
     if (include.len == 0) return 0;
+    if (!item_index_reserve(pp)) {
+        out->truncated = 1;
+        return 0;
+    }
     String abs_path = item_absolute_path(pp, include);
 
     u32 slot = INVALID_INDEX;
     u32 hash = (u32)(str_hash_nocase(abs_path) >> 16);
-    u32 existing = item_index_find(sol, abs_path, hash, &slot);
-    if (existing != INVALID_INDEX && existing >= pp->project->first_item) {
-        ProjectItem* item = &sol->items[existing];
+    u32 existing = item_index_find(pp, abs_path, hash, &slot);
+    if (existing != INVALID_INDEX) {
+        ProjectItem* item = &out->items[existing];
         if (!(item->flags & ITEM_FLAG_REMOVED)) return 0; // duplicate inside this project
         // Re-included after a Remove: reuse the slot with the new definition.
         item->item_type = item_type;
@@ -227,12 +304,15 @@ static ProjectItem* add_item(ProjectParse* pp, String item_type, String include,
         item->virtual_dir = (flags & ITEM_FLAG_FOLDER) ? include : directory_virtual_dir(include, link);
         return item;
     }
-    if (sol->item_count >= sol->capacity.items) {
-        sol->truncated = 1;
+    if (out->item_count >= pp->sol->capacity.items) {
+        out->truncated = 1;
         return 0;
     }
-    u32 index = sol->item_count++;
-    ProjectItem* item = &sol->items[index];
+    ProjectItem* item = STAGE_PUSH(pp, items, item_count, item_capacity, ProjectItem, 64);
+    if (!item) {
+        out->truncated = 1;
+        return 0;
+    }
     item->item_type = item_type;
     item->include = include;
     item->abs_path = abs_path;
@@ -245,35 +325,65 @@ static ProjectItem* add_item(ProjectParse* pp, String item_type, String include,
         item->virtual_dir = directory_virtual_dir(include, link);
     }
     if (slot != INVALID_INDEX) {
-        // Either an empty slot or one owned by an earlier project: (re)point it here.
-        sol->item_slots[slot] = index;
-        sol->item_slot_hashes[slot] = hash;
+        pp->item_slots[slot] = out->item_count - 1;
+        pp->item_slot_hashes[slot] = hash;
     }
     return item;
 }
 
 // ---------------------------------------------------------------------------
 // File system walking for wildcards and SDK default items
+//
+// A walk first takes a snapshot of the directory tree: every directory is
+// listed by its own FINE job, so a deep tree is listed by all workers at
+// once. The snapshot keeps the listing order, and the project then visits it
+// depth first exactly like a recursive walk would.
 
-typedef void (*WalkFileFn)(ProjectParse* pp, void* user, String rel_path);
+struct ScanRequest;
+struct ScanDir;
 
-struct WalkContext {
-    ProjectParse* pp;
-    WalkFileFn    on_file;
-    void*         user;
-    String        root;        // absolute directory being walked
-    String        rel;         // relative directory from the walk root ("" at root)
-    u32           depth;
-    u32           max_depth;
-    b32           default_excludes;
+struct ScanEntry {
+    String   name;
+    ScanDir* child;   // listed sub directory; null for files and skipped dirs
+    b32      is_dir;
 };
 
-static void walk_directory(WalkContext* ctx);
+struct ScanDir {
+    String       abs;
+    ScanEntry*   entries;
+    u32          count;
+    u32          depth;   // 0 = walk root
+    ScanRequest* request;
+};
 
-static b32 default_item_excluded(String rel, String name, b32 is_dir) {
+struct ScanRequest {
+    LoadContext* ctx;
+    JobCounter   counter;
+    u32          max_depth;
+    b32          default_excludes;
+    // Glob pattern split at separators. Directories that cannot lead to a
+    // match are not listed (unless a "**" segment came before them).
+    b32          prune;
+    String       segments[MAX_GLOB_SEGMENTS];
+    u32          segment_count;
+    u32          first_globstar;
+    volatile u32 dirs;
+    volatile u32 entries;
+};
+
+struct ScanCollect {
+    ScanDir*   dir;
+    Arena*     stage;
+    ScanEntry* entries;
+    u32        count;
+    u32        capacity;
+    b32        in_stage;
+};
+
+static b32 default_item_excluded(b32 at_root, String name, b32 is_dir) {
     if (name.len && name.data[0] == '.') return 1; // **/.*/** and dot files
     if (is_dir) {
-        if (rel.len == 0 && (str_eq_nocase(name, STR("bin")) || str_eq_nocase(name, STR("obj")))) return 1;
+        if (at_root && (str_eq_nocase(name, STR("bin")) || str_eq_nocase(name, STR("obj")))) return 1;
         if (str_eq_nocase(name, STR("node_modules"))) return 1;
         return 0;
     }
@@ -286,47 +396,155 @@ static b32 default_item_excluded(String rel, String name, b32 is_dir) {
     return 0;
 }
 
-static void walk_visit(void* user, String name, b32 is_dir) {
-    WalkContext* ctx = (WalkContext*)user;
-    ProjectParse* pp = ctx->pp;
-    if (ctx->default_excludes && default_item_excluded(ctx->rel, name, is_dir)) return;
-    if (pp->sol->item_count >= pp->sol->capacity.items) {
-        pp->sol->truncated = 1;
-        return;
+static void scan_visit(void* user, String name, b32 is_dir) {
+    ScanCollect* c = (ScanCollect*)user;
+    ScanRequest* req = c->dir->request;
+    if (req->default_excludes && default_item_excluded(c->dir->depth == 0, name, is_dir)) return;
+    if (c->count == c->capacity) {
+        // Rare: more entries than the temporary buffer holds.
+        u32 capacity = c->capacity;
+        ScanEntry* grown = (ScanEntry*)stage_grow(c->stage, c->entries, c->count, &capacity, sizeof(ScanEntry),
+                                                  alignof(ScanEntry), 1024);
+        if (capacity == c->capacity) return;
+        c->entries = grown;
+        c->capacity = capacity;
+        c->in_stage = 1;
     }
-    if (is_dir) {
-        if (ctx->depth + 1 >= ctx->max_depth) return;
-        ArenaMark mark = arena_mark(&pp->memory->scratch);
-        WalkContext child = *ctx;
-        child.root = str_concat3(&pp->memory->scratch, ctx->root, STR(PATH_SEP_STR), name);
-        child.rel = ctx->rel.len ? str_concat3(&pp->memory->scratch, ctx->rel, str_make("\\", 1), name)
-                                 : str_copy(&pp->memory->scratch, name);
-        child.depth = ctx->depth + 1;
-        if (child.root.len && child.rel.len) walk_directory(&child);
-        arena_restore(mark);
-    } else {
-        ArenaMark mark = arena_mark(&pp->memory->scratch);
-        String rel = ctx->rel.len ? str_concat3(&pp->memory->scratch, ctx->rel, str_make("\\", 1), name) : name;
-        ctx->on_file(pp, ctx->user, rel);
-        arena_restore(mark);
+    String copy = str_copy(c->stage, name);
+    if (copy.len != name.len) return;
+    ScanEntry* entry = &c->entries[c->count++];
+    entry->name = copy;
+    entry->child = 0;
+    entry->is_dir = is_dir;
+}
+
+static b32 scan_may_match(ScanRequest* req, u32 segment, String name) {
+    if (!req->prune || req->first_globstar <= segment) return 1;
+    if (segment + 1 >= req->segment_count) return 0; // the last segment names files
+    return glob_match(req->segments[segment], name);
+}
+
+static void scan_dir_job(void* data, u32 worker) {
+    ScanDir* dir = (ScanDir*)data;
+    ScanRequest* req = dir->request;
+    LoadWorker* w = &req->ctx->workers[worker];
+    ArenaMark mark = arena_mark(w->scratch);
+    ScanCollect c;
+    memset(&c, 0, sizeof(c));
+    c.dir = dir;
+    c.stage = w->stage;
+    c.capacity = 1024;
+    c.entries = ARENA_PUSH_ARRAY_NOZERO(w->scratch, ScanEntry, c.capacity);
+    if (!c.entries) c.capacity = 0;
+    platform_list_directory(w->scratch, dir->abs, scan_visit, &c);
+    ScanEntry* entries = c.entries;
+    if (!c.in_stage && c.count) {
+        entries = ARENA_PUSH_ARRAY_NOZERO(w->stage, ScanEntry, c.count);
+        if (entries) memcpy(entries, c.entries, (size_t)c.count * sizeof(ScanEntry));
+        else c.count = 0;
+    }
+    arena_restore(mark);
+    dir->entries = entries;
+    dir->count = c.count;
+    atomic_add_u32(&req->dirs, 1);
+    atomic_add_u32(&req->entries, c.count);
+
+    if (dir->depth + 1 >= req->max_depth) return;
+    for (u32 i = 0; i < dir->count; ++i) {
+        ScanEntry* entry = &dir->entries[i];
+        if (!entry->is_dir || !scan_may_match(req, dir->depth, entry->name)) continue;
+        ScanDir* child = ARENA_PUSH_STRUCT(w->stage, ScanDir);
+        if (!child) break;
+        child->abs = str_concat3(w->stage, dir->abs, STR(PATH_SEP_STR), entry->name);
+        if (!child->abs.len) break;
+        child->depth = dir->depth + 1;
+        child->request = req;
+        entry->child = child;
+        jobs_submit(JOB_FINE, scan_dir_job, child, &req->counter, worker);
     }
 }
 
-static void walk_directory(WalkContext* ctx) {
-    platform_list_directory(&ctx->pp->memory->scratch, ctx->root, walk_visit, ctx);
+// Lists `root` and everything below it (subject to the request's limits)
+// using all workers; returns when the snapshot is complete.
+static ScanDir* scan_tree(ProjectParse* pp, ScanRequest* req, String root) {
+    u64 start = platform_ticks();
+    req->ctx = pp->ctx;
+    req->counter.pending = 0;
+    req->dirs = 0;
+    req->entries = 0;
+    ScanDir* dir = ARENA_PUSH_STRUCT(pp->stage, ScanDir);
+    if (dir) {
+        dir->abs = root;
+        dir->request = req;
+        scan_dir_job(dir, pp->worker);
+        jobs_wait(&req->counter, pp->worker, 1);
+    }
+    pp->stats->scans += 1;
+    pp->stats->dirs += req->dirs;
+    pp->stats->entries += req->entries;
+    pp->stats->scan_ticks += platform_ticks() - start;
+    return dir;
+}
+
+typedef void (*WalkFileFn)(ProjectParse* pp, void* user, String rel_path, String name);
+
+// Visits the files of a snapshot in the order a recursive walk would, with
+// paths relative to the root separated by '\\'.
+static void walk_snapshot(ProjectParse* pp, ScanDir* root, WalkFileFn on_file, void* user) {
+    struct Frame {
+        ScanDir* dir;
+        u32      next;
+        u32      rel_len;
+    };
+    Frame stack[MAX_WALK_DEPTH + 1];
+    char rel[4096];
+    u32 top = 0;
+    stack[0].dir = root;
+    stack[0].next = 0;
+    stack[0].rel_len = 0;
+    for (;;) {
+        Frame* frame = &stack[top];
+        if (frame->next >= frame->dir->count) {
+            if (top == 0) return;
+            --top;
+            continue;
+        }
+        if (pp->out->item_count >= pp->sol->capacity.items) {
+            pp->out->truncated = 1;
+            return;
+        }
+        ScanEntry* entry = &frame->dir->entries[frame->next++];
+        u32 len = frame->rel_len;
+        if ((u64)len + 1 + entry->name.len > sizeof(rel)) continue;
+        if (len) rel[len++] = '\\';
+        memcpy(rel + len, entry->name.data, entry->name.len);
+        len += entry->name.len;
+        if (entry->is_dir) {
+            if (!entry->child || top + 1 >= ARRAY_COUNT(stack)) continue;
+            ++top;
+            stack[top].dir = entry->child;
+            stack[top].next = 0;
+            stack[top].rel_len = len;
+        } else {
+            on_file(pp, user, str_make(rel, len), entry->name);
+        }
+    }
 }
 
 struct GlobContext {
     String item_type;
-    String base_rel;  // directory part of the include before the first wildcard (with trailing '\\' or "")
-    String pattern;   // remaining pattern relative to base_rel
+    String base_rel;   // directory part of the include before the first wildcard (with trailing '\\' or "")
+    String pattern;    // remaining pattern relative to base_rel
+    String name_pattern; // last pattern segment when it cannot span directories
     u32    flags;
 };
 
-static void glob_on_file(ProjectParse* pp, void* user, String rel) {
+static void glob_on_file(ProjectParse* pp, void* user, String rel, String name) {
     GlobContext* glob = (GlobContext*)user;
+    // Reject on the file name alone first; most files fail here.
+    if (glob->name_pattern.len && !glob_match(glob->name_pattern, name)) return;
     if (!glob_match(glob->pattern, rel)) return;
-    String include = str_concat(&pp->memory->strings, glob->base_rel, rel);
+    String include = str_concat(pp->strings, glob->base_rel, rel);
     add_item(pp, glob->item_type, include, str_make("", 0), glob->flags);
 }
 
@@ -339,39 +557,52 @@ static void expand_wildcard(ProjectParse* pp, String item_type, String include, 
         if (char_is_sep(include.data[i])) split = i + 1;
     }
     GlobContext glob;
+    memset(&glob, 0, sizeof(glob));
     glob.item_type = item_type;
     glob.base_rel = str_prefix(include, split);
     glob.pattern = str_skip(include, split);
     glob.flags = flags;
 
-    u32 max_depth = MAX_WALK_DEPTH;
-    if (str_find(glob.pattern, STR("**"), 0) == INVALID_INDEX) {
-        max_depth = 1;
-        for (u32 i = 0; i < glob.pattern.len; ++i) {
-            if (char_is_sep(glob.pattern.data[i])) ++max_depth;
+    ScanRequest req;
+    memset(&req, 0, sizeof(req));
+    req.max_depth = MAX_WALK_DEPTH;
+    req.first_globstar = INVALID_INDEX;
+    req.prune = 1;
+    String rest = glob.pattern;
+    while (rest.len) {
+        u32 end = 0;
+        while (end < rest.len && !char_is_sep(rest.data[end])) ++end;
+        String segment = str_prefix(rest, end);
+        if (req.segment_count == MAX_GLOB_SEGMENTS) {
+            req.prune = 0;
+            break;
         }
+        if (str_find(segment, STR("**"), 0) != INVALID_INDEX && req.first_globstar == INVALID_INDEX) {
+            req.first_globstar = req.segment_count;
+        }
+        req.segments[req.segment_count++] = segment;
+        rest = str_skip(rest, end < rest.len ? end + 1 : end);
     }
+    if (req.segment_count == 0) return;
+    if (req.first_globstar == INVALID_INDEX) req.max_depth = req.segment_count;
+    String last = req.segments[req.segment_count - 1];
+    if (str_find(last, STR("**"), 0) == INVALID_INDEX) glob.name_pattern = last;
 
-    WalkContext ctx;
-    memset(&ctx, 0, sizeof(ctx));
-    ctx.pp = pp;
-    ctx.on_file = glob_on_file;
-    ctx.user = &glob;
-    ctx.root = path_join_normalize(&pp->memory->scratch, pp->project->dir, glob.base_rel, PATH_SEP);
-    ctx.rel = str_make("", 0);
-    ctx.max_depth = max_depth;
-    if (ctx.root.len) walk_directory(&ctx);
+    String root = path_join_normalize(pp->scratch, pp->project->dir, glob.base_rel, PATH_SEP);
+    if (!root.len) return;
+    ScanDir* snapshot = scan_tree(pp, &req, root);
+    if (snapshot) walk_snapshot(pp, snapshot, glob_on_file, &glob);
 }
 
-static void implicit_on_file(ProjectParse* pp, void* user, String rel) {
+static void implicit_on_file(ProjectParse* pp, void* user, String rel, String name) {
     (void)user;
-    String ext = path_extension(rel);
+    String ext = path_extension(name);
     String type = STR("None");
     b32 compile = (pp->project->kind == PROJECT_KIND_CSHARP && str_eq_nocase(ext, STR(".cs"))) ||
                   (pp->project->kind == PROJECT_KIND_VB && str_eq_nocase(ext, STR(".vb")));
     if (compile) type = STR("Compile");
     else if (str_eq_nocase(ext, STR(".resx"))) type = STR("EmbeddedResource");
-    String include = str_copy(&pp->memory->strings, rel);
+    String include = str_copy(pp->strings, rel);
     add_item(pp, type, include, str_make("", 0), ITEM_FLAG_IMPLICIT);
 }
 
@@ -380,22 +611,19 @@ static void implicit_on_file(ProjectParse* pp, void* user, String rel) {
 static void add_implicit_items(ProjectParse* pp) {
     if (pp->implicit_added) return;
     pp->implicit_added = 1;
-    WalkContext ctx;
-    memset(&ctx, 0, sizeof(ctx));
-    ctx.pp = pp;
-    ctx.on_file = implicit_on_file;
-    ctx.root = pp->project->dir;
-    ctx.rel = str_make("", 0);
-    ctx.max_depth = MAX_WALK_DEPTH;
-    ctx.default_excludes = 1;
-    walk_directory(&ctx);
+    ScanRequest req;
+    memset(&req, 0, sizeof(req));
+    req.max_depth = MAX_WALK_DEPTH;
+    req.default_excludes = 1;
+    ScanDir* snapshot = scan_tree(pp, &req, pp->project->dir);
+    if (snapshot) walk_snapshot(pp, snapshot, implicit_on_file, 0);
 }
 
 static void apply_remove(ProjectParse* pp, String item_type, String pattern, b32 implicit_only) {
-    Solution* sol = pp->sol;
+    ProjectOutput* out = pp->out;
     b32 wild = has_wildcard(pattern);
-    for (u32 i = pp->project->first_item; i < sol->item_count; ++i) {
-        ProjectItem* item = &sol->items[i];
+    for (u32 i = 0; i < out->item_count; ++i) {
+        ProjectItem* item = &out->items[i];
         if (item->flags & (ITEM_FLAG_REMOVED | ITEM_FLAG_FOLDER)) continue;
         if (implicit_only && !(item->flags & ITEM_FLAG_IMPLICIT)) continue;
         if (item_type.len && item->item_type != item_type) continue;
@@ -408,31 +636,32 @@ static void apply_remove(ProjectParse* pp, String item_type, String pattern, b32
 // Model helpers
 
 static void add_reference(ProjectParse* pp, ReferenceKind kind, String name, String detail) {
-    Solution* sol = pp->sol;
     if (name.len == 0) return;
-    if (sol->reference_count >= sol->capacity.references) {
-        sol->truncated = 1;
+    ProjectReference* ref = 0;
+    if (pp->out->reference_count < pp->sol->capacity.references) {
+        ref = STAGE_PUSH(pp, references, reference_count, reference_capacity, ProjectReference, 16);
+    }
+    if (!ref) {
+        pp->out->truncated = 1;
         return;
     }
-    ProjectReference* ref = &sol->references[sol->reference_count++];
     ref->kind = kind;
     ref->name = name;
     ref->detail = detail;
 }
 
 static void add_project_config(ProjectParse* pp, String configuration, String platform) {
-    Solution* sol = pp->sol;
+    ProjectOutput* out = pp->out;
     if (configuration.len == 0) return;
-    u32 first = pp->project->first_config;
-    u32 count = sol->project_config_count - first;
+    u32 count = out->config_count;
     u32 slot = INVALID_INDEX;
     if (count >= 32 && (u64)(count + 1) * 2 > pp->config_slot_count) {
         u32 size = pp->config_slot_count ? pp->config_slot_count * 2 : 128;
-        u32* slots = ARENA_PUSH_ARRAY_NOZERO(&pp->memory->scratch, u32, size);
+        u32* slots = ARENA_PUSH_ARRAY_NOZERO(pp->scratch, u32, size);
         if (slots) {
             memset(slots, 0xFF, (size_t)size * sizeof(u32));
-            for (u32 i = first; i < sol->project_config_count; ++i) {
-                ProjectConfig* c = &sol->project_configs[i];
+            for (u32 i = 0; i < out->config_count; ++i) {
+                ProjectConfig* c = &out->configs[i];
                 u64 hash = str_hash_nocase(c->configuration) ^ (str_hash_nocase(c->platform) * 0x9E3779B97F4A7C15ull);
                 u32 at = (u32)hash & (size - 1);
                 while (slots[at] != INVALID_INDEX) at = (at + 1) & (size - 1);
@@ -446,36 +675,42 @@ static void add_project_config(ProjectParse* pp, String configuration, String pl
         u64 hash = str_hash_nocase(configuration) ^ (str_hash_nocase(platform) * 0x9E3779B97F4A7C15ull);
         slot = (u32)hash & (pp->config_slot_count - 1);
         while (pp->config_slots[slot] != INVALID_INDEX) {
-            ProjectConfig* c = &sol->project_configs[pp->config_slots[slot]];
+            ProjectConfig* c = &out->configs[pp->config_slots[slot]];
             if (str_eq_nocase(c->configuration, configuration) && str_eq_nocase(c->platform, platform)) return;
             slot = (slot + 1) & (pp->config_slot_count - 1);
         }
     } else {
-        for (u32 i = first; i < sol->project_config_count; ++i) {
-            ProjectConfig* c = &sol->project_configs[i];
+        for (u32 i = 0; i < out->config_count; ++i) {
+            ProjectConfig* c = &out->configs[i];
             if (str_eq_nocase(c->configuration, configuration) && str_eq_nocase(c->platform, platform)) return;
         }
     }
-    if (sol->project_config_count >= sol->capacity.project_configs) {
-        sol->truncated = 1;
+    ProjectConfig* config = 0;
+    if (out->config_count < pp->sol->capacity.project_configs) {
+        config = STAGE_PUSH(pp, configs, config_count, config_capacity, ProjectConfig, 16);
+    }
+    if (!config) {
+        out->truncated = 1;
         return;
     }
-    ProjectConfig* config = &sol->project_configs[sol->project_config_count++];
     config->configuration = configuration;
     config->platform = platform;
-    if (slot != INVALID_INDEX) pp->config_slots[slot] = sol->project_config_count - 1;
+    if (slot != INVALID_INDEX) pp->config_slots[slot] = out->config_count - 1;
 }
 
 static void add_property(ProjectParse* pp, String name, String value) {
-    Solution* sol = pp->sol;
-    for (u32 i = pp->project->first_property; i < sol->property_count; ++i) {
-        if (sol->properties[i].name == name) return; // first definition wins
+    ProjectOutput* out = pp->out;
+    for (u32 i = 0; i < out->property_count; ++i) {
+        if (out->properties[i].name == name) return; // first definition wins
     }
-    if (sol->property_count >= sol->capacity.properties) {
-        sol->truncated = 1;
+    ProjectProperty* prop = 0;
+    if (out->property_count < pp->sol->capacity.properties) {
+        prop = STAGE_PUSH(pp, properties, property_count, property_capacity, ProjectProperty, 8);
+    }
+    if (!prop) {
+        out->truncated = 1;
         return;
     }
-    ProjectProperty* prop = &sol->properties[sol->property_count++];
     prop->name = name;
     prop->value = value;
 }
@@ -574,7 +809,7 @@ static void config_from_condition(ProjectParse* pp, String condition) {
 }
 
 static void handle_item(ProjectParse* pp, XmlParser* parser, const XmlToken* open) {
-    Arena* strings = &pp->memory->strings;
+    Arena* strings = pp->strings;
     String type = xml_local_name(open->name);
     ItemMetadata meta;
     memset(&meta, 0, sizeof(meta));
@@ -655,7 +890,7 @@ static void handle_item(ProjectParse* pp, XmlParser* parser, const XmlToken* ope
 
 static void handle_property(ProjectParse* pp, XmlParser* parser, const XmlToken* open) {
     String name = xml_local_name(open->name);
-    String value = read_element_text(parser, open, &pp->memory->strings);
+    String value = read_element_text(parser, open, pp->strings);
     if (name == STR("EnableDefaultItems")) {
         if (is_false(value)) {
             pp->disable_default_compile = pp->disable_default_none = pp->disable_default_embedded = 1;
@@ -683,15 +918,17 @@ static void mark_sdk_style(ProjectParse* pp, String sdk) {
 }
 
 static void add_target(ProjectParse* pp, const XmlToken* open) {
-    Solution* sol = pp->sol;
-    Arena* strings = &pp->memory->strings;
+    Arena* strings = pp->strings;
     String raw;
     if (!xml_attr(open->attrs, STR("Name"), &raw)) return;
-    if (sol->target_count >= sol->capacity.targets) {
-        sol->truncated = 1;
+    ProjectTarget* target = 0;
+    if (pp->out->target_count < pp->sol->capacity.targets) {
+        target = STAGE_PUSH(pp, targets, target_count, target_capacity, ProjectTarget, 16);
+    }
+    if (!target) {
+        pp->out->truncated = 1;
         return;
     }
-    ProjectTarget* target = &sol->targets[sol->target_count++];
     target->name = msbuild_value(strings, raw);
     target->depends_on = str_make("", 0);
     static const char* const relations[] = { "DependsOnTargets", "BeforeTargets", "AfterTargets" };
@@ -730,7 +967,7 @@ static b32 parse_project_xml(ProjectParse* pp, String text) {
         if (token.depth == 1) {
             if (name != STR("Project")) return 0;
             root_ok = 1;
-            if (xml_attr(token.attrs, STR("Sdk"), &raw)) mark_sdk_style(pp, msbuild_value(&pp->memory->strings, raw));
+            if (xml_attr(token.attrs, STR("Sdk"), &raw)) mark_sdk_style(pp, msbuild_value(pp->strings, raw));
             continue;
         }
         if (group != GROUP_NONE && token.depth == group_depth + 1) {
@@ -742,7 +979,7 @@ static b32 parse_project_xml(ProjectParse* pp, String text) {
             group = name == STR("ItemGroup") ? GROUP_ITEMS : GROUP_PROPERTIES;
             group_depth = token.depth;
             if (group == GROUP_PROPERTIES && xml_attr(token.attrs, STR("Condition"), &raw)) {
-                config_from_condition(pp, xml_decode(&pp->memory->strings, raw));
+                config_from_condition(pp, xml_decode(pp->strings, raw));
             }
             continue;
         }
@@ -750,9 +987,9 @@ static b32 parse_project_xml(ProjectParse* pp, String text) {
         if (token.depth == 2 && name == STR("Target")) {
             add_target(pp, &token);
         } else if (token.depth == 2 && name == STR("Sdk")) {
-            if (xml_attr(token.attrs, STR("Name"), &raw)) mark_sdk_style(pp, msbuild_value(&pp->memory->strings, raw));
+            if (xml_attr(token.attrs, STR("Name"), &raw)) mark_sdk_style(pp, msbuild_value(pp->strings, raw));
         } else if (token.depth == 2 && name == STR("Import")) {
-            if (xml_attr(token.attrs, STR("Sdk"), &raw)) mark_sdk_style(pp, msbuild_value(&pp->memory->strings, raw));
+            if (xml_attr(token.attrs, STR("Sdk"), &raw)) mark_sdk_style(pp, msbuild_value(pp->strings, raw));
         }
         xml_skip_element(&parser, &token);
     }
@@ -761,19 +998,45 @@ static b32 parse_project_xml(ProjectParse* pp, String text) {
 
 // ---------------------------------------------------------------------------
 // .filters files (Visual C++ virtual folders)
+//
+// A .filters file is read and parsed by a job on another worker while the
+// project itself is parsed, then applied once both are done. Everything the
+// job keeps lives in that worker's stage/strings/files arenas, which outlive
+// the load phase.
 
-static void apply_filters(ProjectParse* pp, String text) {
-    Solution* sol = pp->sol;
-    Arena* scratch = &pp->memory->scratch;
-    // Every entry in a .filters file takes well over 24 bytes of XML, which
-    // bounds the number of entries.
-    u32 max_entries = text.len / 24 + 64;
-    StrMap file_to_filter;
-    String* filter_values = ARENA_PUSH_ARRAY_NOZERO(scratch, String, max_entries);
-    String* declared = ARENA_PUSH_ARRAY_NOZERO(scratch, String, max_entries);
-    if (!filter_values || !declared || !strmap_init(&file_to_filter, scratch, max_entries)) return;
-    u32 value_count = 0;
-    u32 declared_count = 0;
+struct FilterPair {
+    String include;
+    String filter;
+};
+
+struct FiltersJob {
+    LoadContext* ctx;
+    String path;
+    FilterPair* pairs;
+    u32 pair_count, pair_capacity;
+    String* declared;
+    u32 declared_count, declared_capacity;
+    StrMap map; // include -> index into pairs, first one wins
+    b32 mapped;
+    b32 found;
+    u32 bytes_read;
+    u64 ticks;
+};
+
+static void filters_collect_job(void* data, u32 worker) {
+    FiltersJob* job = (FiltersJob*)data;
+    u64 start = platform_ticks();
+    LoadWorker* w = &job->ctx->workers[worker];
+    String raw;
+    ArenaMark mark = arena_mark(w->scratch);
+    job->found = platform_read_file(w->files, w->scratch, job->path, &raw);
+    arena_restore(mark);
+    if (!job->found) {
+        job->ticks = platform_ticks() - start;
+        return;
+    }
+    job->bytes_read = raw.len;
+    String text = text_decode_to_utf8(w->files, raw);
 
     XmlParser parser;
     xml_init(&parser, text);
@@ -791,96 +1054,167 @@ static void apply_filters(ProjectParse* pp, String text) {
             continue;
         }
         if (!in_items || token.depth != 3) continue;
-        String raw;
+        String raw_include;
         String include = str_make("", 0);
-        if (xml_attr(token.attrs, STR("Include"), &raw)) include = strip_directory_macros(msbuild_value(&pp->memory->strings, raw));
+        if (xml_attr(token.attrs, STR("Include"), &raw_include)) {
+            include = strip_directory_macros(msbuild_value(w->strings, raw_include));
+        }
         ItemMetadata meta;
         memset(&meta, 0, sizeof(meta));
-        read_item_metadata(&parser, &token, &pp->memory->strings, &meta);
+        read_item_metadata(&parser, &token, w->strings, &meta);
         if (include.len == 0) continue;
         if (xml_local_name(token.name) == STR("Filter")) {
-            if (declared_count < max_entries) declared[declared_count++] = include;
-        } else if (meta.filter.len && value_count < max_entries) {
-            if (strmap_insert(&file_to_filter, include, value_count)) filter_values[value_count++] = meta.filter;
+            if (job->declared_count == job->declared_capacity) {
+                job->declared = (String*)stage_grow(w->stage, job->declared, job->declared_count,
+                                                    &job->declared_capacity, sizeof(String), alignof(String), 64);
+                if (job->declared_count == job->declared_capacity) continue;
+            }
+            job->declared[job->declared_count++] = include;
+        } else if (meta.filter.len) {
+            if (job->pair_count == job->pair_capacity) {
+                job->pairs = (FilterPair*)stage_grow(w->stage, job->pairs, job->pair_count, &job->pair_capacity,
+                                                     sizeof(FilterPair), alignof(FilterPair), 256);
+                if (job->pair_count == job->pair_capacity) continue;
+            }
+            job->pairs[job->pair_count].include = include;
+            job->pairs[job->pair_count].filter = meta.filter;
+            ++job->pair_count;
         }
     }
+    job->mapped = strmap_init(&job->map, w->stage, job->pair_count + 1);
+    if (job->mapped) {
+        for (u32 i = 0; i < job->pair_count; ++i) strmap_insert(&job->map, job->pairs[i].include, i);
+    }
+    job->ticks = platform_ticks() - start;
+}
+
+static void apply_filters(ProjectParse* pp, FiltersJob* job) {
+    ProjectOutput* out = pp->out;
+    if (!job->mapped) return;
 
     pp->project->flags |= PROJECT_FLAG_HAS_FILTERS;
-    for (u32 i = pp->project->first_item; i < sol->item_count; ++i) {
-        ProjectItem* item = &sol->items[i];
+    for (u32 i = 0; i < out->item_count; ++i) {
+        ProjectItem* item = &out->items[i];
         if (item->flags & ITEM_FLAG_FOLDER) continue;
-        u32 value = strmap_get(&file_to_filter, item->include);
-        item->virtual_dir = value != INVALID_INDEX ? filter_values[value] : str_make("", 0);
+        u32 value = strmap_get(&job->map, item->include);
+        item->virtual_dir = value != INVALID_INDEX ? job->pairs[value].filter : str_make("", 0);
     }
     // Declared filters are shown even when they contain no files.
-    for (u32 f = 0; f < declared_count; ++f) {
-        if (sol->item_count >= sol->capacity.items) {
-            sol->truncated = 1;
+    for (u32 f = 0; f < job->declared_count; ++f) {
+        ProjectItem* item = 0;
+        if (out->item_count < pp->sol->capacity.items) {
+            item = STAGE_PUSH(pp, items, item_count, item_capacity, ProjectItem, 64);
+        }
+        if (!item) {
+            out->truncated = 1;
             break;
         }
-        ProjectItem* item = &sol->items[sol->item_count++];
         item->item_type = STR("Filter");
-        item->include = declared[f];
+        item->include = job->declared[f];
         item->abs_path = str_make("", 0);
-        item->virtual_dir = declared[f];
+        item->virtual_dir = job->declared[f];
         item->flags = ITEM_FLAG_FOLDER;
     }
 }
 
 // ---------------------------------------------------------------------------
+// Entry points
 
-void project_load(Solution* sol, Memory* memory, u32 project_index) {
+static ProjectLoadStats* project_stats(LoadContext* ctx, u32 project_index, ProjectLoadStats* fallback) {
+    return ctx->sol->stats.projects ? &ctx->sol->stats.projects[project_index] : fallback;
+}
+
+void project_load_staged(LoadContext* ctx, u32 project_index, u32 worker) {
+    Solution* sol = ctx->sol;
     Project* project = &sol->projects[project_index];
-    project->first_item = sol->item_count;
-    project->first_reference = sol->reference_count;
-    project->first_target = sol->target_count;
-    project->first_config = sol->project_config_count;
-    project->first_property = sol->property_count;
+    LoadWorker* w = &ctx->workers[worker];
+    ProjectLoadStats fallback;
+    memset(&fallback, 0, sizeof(fallback));
+    ProjectLoadStats* stats = project_stats(ctx, project_index, &fallback);
+    u64 start = platform_ticks();
+    stats->start_ticks = start - ctx->start_ticks;
+    stats->worker = worker;
 
     if (project->kind == PROJECT_KIND_WEBSITE || project->kind == PROJECT_KIND_UNKNOWN) {
         project->load_error = STR("This project type is not supported by JooballinIDE.");
+        stats->end_ticks = platform_ticks() - ctx->start_ticks;
         return;
     }
 
     String raw;
-    if (!platform_read_file(&memory->files, &memory->scratch, project->abs_path, &raw)) {
-        project->load_error = str_concat(&memory->strings, STR("The project file was not found: "), project->abs_path);
-        solution_add_diagnostic(sol, memory, STR("Project '"), project->name, STR("' could not be loaded (file not found)."));
+    ArenaMark mark = arena_mark(w->scratch);
+    b32 read = platform_read_file(w->files, w->scratch, project->abs_path, &raw);
+    arena_restore(mark);
+    if (!read) {
+        project->load_error = str_concat(w->strings, STR("The project file was not found: "), project->abs_path);
+        ProjectParse pp;
+        memset(&pp, 0, sizeof(pp));
+        pp.sol = sol;
+        pp.out = &ctx->outputs[project_index];
+        pp.stage = w->stage;
+        pp.strings = w->strings;
+        project_diagnostic(&pp, STR("Project '"), project->name, STR("' could not be loaded (file not found)."));
+        stats->end_ticks = platform_ticks() - ctx->start_ticks;
         return;
     }
-    project_parse(sol, memory, project_index, text_decode_to_utf8(&memory->files, raw));
+    String text = text_decode_to_utf8(w->files, raw);
+    stats->files_read += 1;
+    stats->bytes_read += raw.len;
+    stats->read_ticks += platform_ticks() - start;
+    project_parse_staged(ctx, project_index, worker, text);
+    stats->end_ticks = platform_ticks() - ctx->start_ticks;
 }
 
-void project_parse(Solution* sol, Memory* memory, u32 project_index, String text) {
+void project_parse_staged(LoadContext* ctx, u32 project_index, u32 worker, String text) {
+    Solution* sol = ctx->sol;
     Project* project = &sol->projects[project_index];
-    project->first_item = sol->item_count;
-    project->first_reference = sol->reference_count;
-    project->first_target = sol->target_count;
-    project->first_config = sol->project_config_count;
-    project->first_property = sol->property_count;
+    LoadWorker* w = &ctx->workers[worker];
+    ProjectLoadStats fallback;
+    memset(&fallback, 0, sizeof(fallback));
 
     ProjectParse pp;
     memset(&pp, 0, sizeof(pp));
     pp.sol = sol;
-    pp.memory = memory;
+    pp.ctx = ctx;
+    pp.worker = worker;
+    pp.files = w->files;
+    pp.strings = w->strings;
+    pp.scratch = w->scratch;
+    pp.stage = w->stage;
     pp.project = project;
+    pp.out = &ctx->outputs[project_index];
+    pp.stats = project_stats(ctx, project_index, &fallback);
     pp.project_index = project_index;
-    ArenaMark dir_mark = arena_mark(&memory->scratch);
-    String normalized_dir = path_join_normalize(&memory->scratch, STR(""), project->dir, PATH_SEP);
+    ProjectOutput* out = pp.out;
+
+    u64 parse_start = platform_ticks();
+    u64 scan_before = pp.stats->scan_ticks;
+
+    // Read and parse the .filters file on another worker meanwhile.
+    FiltersJob* filters = ARENA_PUSH_STRUCT(pp.stage, FiltersJob);
+    JobCounter filters_counter = {};
+    if (filters) {
+        filters->ctx = ctx;
+        filters->path = str_concat(pp.stage, project->abs_path, STR(".filters"));
+        jobs_submit(JOB_FINE, filters_collect_job, filters, &filters_counter, worker);
+    }
+
+    ArenaMark dir_mark = arena_mark(pp.scratch);
+    String normalized_dir = path_join_normalize(pp.scratch, STR(""), project->dir, PATH_SEP);
     pp.normalized_dir = normalized_dir == project->dir;
     arena_restore(dir_mark);
-    ArenaMark parse_mark = arena_mark(&memory->scratch);
+    ArenaMark parse_mark = arena_mark(pp.scratch);
 
     b32 ok = parse_project_xml(&pp, text);
     if (!ok) {
         project->load_error = STR("The project file could not be parsed as an MSBuild project.");
-        solution_add_diagnostic(sol, memory, STR("Project '"), project->name, STR("' is not a valid MSBuild project file."));
+        project_diagnostic(&pp, STR("Project '"), project->name, STR("' is not a valid MSBuild project file."));
     }
     project->flags |= PROJECT_FLAG_LOADED;
 
     if (pp.implicit_added) {
-        for (u32 i = project->first_item; i < sol->item_count; ++i) {
-            ProjectItem* item = &sol->items[i];
+        for (u32 i = 0; i < out->item_count; ++i) {
+            ProjectItem* item = &out->items[i];
             if (!(item->flags & ITEM_FLAG_IMPLICIT)) continue;
             b32 disabled = (item->item_type == STR("Compile") && pp.disable_default_compile) ||
                            (item->item_type == STR("None") && pp.disable_default_none) ||
@@ -890,7 +1224,7 @@ void project_parse(Solution* sol, Memory* memory, u32 project_index, String text
     }
 
     // SDK-style configurations come from properties (with defaults).
-    if ((project->flags & PROJECT_FLAG_SDK_STYLE) && sol->project_config_count == project->first_config) {
+    if ((project->flags & PROJECT_FLAG_SDK_STYLE) && out->config_count == 0) {
         String configs = pp.configurations_property.len ? pp.configurations_property : STR("Debug;Release");
         String platforms = pp.platforms_property.len ? pp.platforms_property : STR("AnyCPU");
         String config;
@@ -906,23 +1240,69 @@ void project_parse(Solution* sol, Memory* memory, u32 project_index, String text
         }
     }
     arena_restore(parse_mark);
+    u64 filters_start = platform_ticks();
+    pp.stats->parse_ticks += (filters_start - parse_start) - (pp.stats->scan_ticks - scan_before);
 
     // Visual C++ style projects use .filters files for their virtual folders;
     // without one, files are listed flat like Visual Studio does.
+    jobs_wait(&filters_counter, worker, 1);
     b32 cpp_like = project->kind == PROJECT_KIND_CPP || str_ends_with_nocase(project->abs_path, STR(".vcxitems"));
-    String filters_path = str_concat(&memory->strings, project->abs_path, STR(".filters"));
-    String filters_raw;
-    if (platform_read_file(&memory->files, &memory->scratch, filters_path, &filters_raw)) {
-        apply_filters(&pp, text_decode_to_utf8(&memory->files, filters_raw));
+    ArenaMark filters_mark = arena_mark(pp.scratch);
+    if (filters && filters->found) {
+        pp.stats->files_read += 1;
+        pp.stats->bytes_read += filters->bytes_read;
+        apply_filters(&pp, filters);
     } else if (cpp_like) {
-        for (u32 i = project->first_item; i < sol->item_count; ++i) {
-            if (!(sol->items[i].flags & ITEM_FLAG_FOLDER)) sol->items[i].virtual_dir = str_make("", 0);
+        for (u32 i = 0; i < out->item_count; ++i) {
+            if (!(out->items[i].flags & ITEM_FLAG_FOLDER)) out->items[i].virtual_dir = str_make("", 0);
         }
     }
+    arena_restore(filters_mark);
+    // Filter time is the parallel job's own time plus applying it here.
+    pp.stats->filters_ticks += platform_ticks() - filters_start + (filters ? filters->ticks : 0);
+}
 
-    project->item_count = sol->item_count - project->first_item;
-    project->reference_count = sol->reference_count - project->first_reference;
-    project->target_count = sol->target_count - project->first_target;
-    project->config_count = sol->project_config_count - project->first_config;
-    project->property_count = sol->property_count - project->first_property;
+static u32 merge_copy(Solution* sol, void* dst, u32* dst_count, u32 capacity, const void* src, u32 count, u64 size) {
+    u32 room = capacity > *dst_count ? capacity - *dst_count : 0;
+    if (count > room) {
+        sol->truncated = 1;
+        count = room;
+    }
+    if (count) memcpy((u8*)dst + (u64)*dst_count * size, src, (size_t)(count * size));
+    *dst_count += count;
+    return count;
+}
+
+void project_merge(Solution* sol, u32 project_index, ProjectOutput* o) {
+    Project* p = &sol->projects[project_index];
+    p->first_item = sol->item_count;
+    p->item_count = merge_copy(sol, sol->items, &sol->item_count, sol->capacity.items, o->items, o->item_count,
+                               sizeof(ProjectItem));
+    p->first_reference = sol->reference_count;
+    p->reference_count = merge_copy(sol, sol->references, &sol->reference_count, sol->capacity.references,
+                                    o->references, o->reference_count, sizeof(ProjectReference));
+    p->first_target = sol->target_count;
+    p->target_count = merge_copy(sol, sol->targets, &sol->target_count, sol->capacity.targets, o->targets,
+                                 o->target_count, sizeof(ProjectTarget));
+    p->first_config = sol->project_config_count;
+    p->config_count = merge_copy(sol, sol->project_configs, &sol->project_config_count, sol->capacity.project_configs,
+                                 o->configs, o->config_count, sizeof(ProjectConfig));
+    p->first_property = sol->property_count;
+    p->property_count = merge_copy(sol, sol->properties, &sol->property_count, sol->capacity.properties, o->properties,
+                                   o->property_count, sizeof(ProjectProperty));
+    merge_copy(sol, sol->diagnostics, &sol->diagnostic_count, sol->capacity.diagnostics, o->diagnostics,
+               o->diagnostic_count, sizeof(String));
+    if (o->truncated) sol->truncated = 1;
+}
+
+void project_parse(Solution* sol, Memory* memory, u32 project_index, String text) {
+    ArenaMark mark = arena_mark(&memory->scratch);
+    LoadContext ctx;
+    if (load_context_init(&ctx, sol, memory, jobs_worker_count())) {
+        project_parse_staged(&ctx, project_index, 0, text);
+        project_merge(sol, project_index, &ctx.outputs[project_index]);
+    } else {
+        sol->truncated = 1;
+    }
+    arena_restore(mark);
 }

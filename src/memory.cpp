@@ -4,12 +4,12 @@
 
 MemoryBudget memory_default_budget(void) {
     MemoryBudget budget;
-    budget.permanent = MB(1);
+    budget.permanent = MB(4);
     budget.files     = MB(160);
     budget.strings   = MB(48);
     budget.model     = MB(80);
     budget.tree      = MB(48);
-    budget.scratch   = MB(48);
+    budget.scratch   = MB(128);
     budget.ui        = MB(4);
     return budget;
 }

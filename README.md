@@ -24,8 +24,9 @@ properties, MSBuild targets and load warnings. It does not edit anything.
   Collapse All and removal of old tree items run in bounded UI slices, so a
   folder with thousands of children does not monopolize the message loop.
 
-`jooballin_dump [--kinds] [--quiet] file.sln` prints the same tree to the
-console (Windows and Linux); it is used for testing and benchmarking.
+`jooballin_dump [--kinds] [--quiet] [--profile] [--repeat N] [--threads N] file.sln`
+prints the same tree to the console (Windows and Linux); it is used for
+testing and benchmarking.
 
 ## Design
 
@@ -52,6 +53,17 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
   avoid repeated end-of-list scans. Large insertions and removals yield to the
   message loop between short batches. A single loader owns the solution arenas
   until its thread finishes; UI temporaries use a separate arena.
+* **Parallel loading** (`src/jobs.h`). A job pool started with the program
+  (one worker per logical processor, minus one) loads every project as a
+  coarse job. Directory scans for globs and implicit SDK items fan out as one
+  fine job per directory (pruned by the glob's literal segments), and each
+  `.filters` file is parsed on another worker while its project is parsed.
+  Workers write into their own chunked arenas, carved atomically out of the
+  global ones, and stage per-project results that are merged serially in
+  project order, so threaded and single-threaded loads produce identical
+  solutions. Windows file and directory access goes straight to ntdll
+  (`NtOpenFile`, `NtQueryDirectoryFile`) because the kernel32 wrappers allocate
+  from the process heap.
 
 | Path | Purpose |
 | --- | --- |
@@ -60,6 +72,7 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
 | `src/xml.*` | small non-allocating XML pull parser |
 | `src/solution*.cpp` | `.sln` and `.slnx` parsers, solution loading |
 | `src/project.cpp` | MSBuild project reader (items, globs, filters, references, targets, ...) |
+| `src/jobs.*` | job pool used by the loader |
 | `src/tree.*` | builds and sorts the Solution Explorer tree |
 | `src/platform_win32.cpp`, `src/platform_posix.cpp` | thin OS layer (POSIX is only for CI/tests) |
 | `src/win32_main.cpp` | the Windows application |
@@ -112,7 +125,31 @@ In the GUI, **ready** measures from the open request until the initial tree has
 been populated; **load** and **tree** isolate parsing/I/O and model-tree building.
 Remaining large folder populations continue incrementally.
 
-The target for a regular UE5 solution is below **500 ms**. Measure the actual
+For the load benchmark use:
+
+```
+build\Release\jooballin_dump.exe --quiet --profile --repeat 10 path\to\UE5.slnx
+```
+
+`--repeat` reports min/avg/max over warm loads. `--profile` breaks the last
+load down by phase, worker utilisation, and the slowest projects (read, parse,
+directory scan and `.filters` time, directories and entries scanned). It also
+shows peak arena use and whether the process obtained memory from the OS (private
+bytes or process-heap bytes) during the first and later loads; both must stay at
+`+0`. `--threads N` changes the worker count (`0` loads on one thread).
+
+The target for a regular UE5 solution is below **500 ms**. Reference results
+on a Ryzen 9 5900X (12 cores/24 threads), NVMe, warm cache, for a UE 5 `.slnx`
+with 204 projects, 102,612 files and 311 project/filter files (50 MB):
+
+| Version | load | tree |
+| --- | --- | --- |
+| single-threaded (before the job pool; it also dropped UE5's `.filters` when scratch overflowed) | ~1650 ms | ~50 ms |
+| job pool, 24 workers | ~210 ms | ~47 ms |
+
+The critical path is now `UE5.vcxproj` (23.7 MB, about 155 ms to parse) and
+the `Gauntlet.Automation` glob `Plugins/**/Build/Scripts/Gauntlet/**/*.cs`,
+which lists about 32,000 directories. Measure the actual
 generated solution, projects and filters on the target Windows machine; a
 synthetic fixture or responsive background loading alone does not prove that
 target. Compare both first-open (cold filesystem cache) and repeated-open

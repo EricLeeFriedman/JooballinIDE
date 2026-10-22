@@ -465,6 +465,8 @@ int main(void) {
     g_ui_thread = GetCurrentThreadId();
     g_app.instance = GetModuleHandleW(0);
     require(memory_init(&g_app.memory, memory_default_budget()));
+    // Exercise the threaded loader the app uses.
+    jobs_init(&g_app.memory.permanent, 3);
     g_app.path_utf8 = (char*)arena_push_zero(&g_app.memory.permanent, PATH_CAPACITY, 1);
     g_app.worker_path = (char*)arena_push_zero(&g_app.memory.permanent, PATH_CAPACITY, 1);
     g_app.wide_buffer = ARENA_PUSH_ARRAY(&g_app.memory.permanent, wchar_t, PATH_CAPACITY);
@@ -503,6 +505,7 @@ int main(void) {
     if (g_app.font) DeleteObject(g_app.font);
     UnregisterClassW(wc.lpszClassName, g_app.instance);
     CoUninitialize();
+    jobs_shutdown();
     memory_shutdown(&g_app.memory);
     printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures ? 1 : 0;

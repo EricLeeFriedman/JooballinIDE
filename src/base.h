@@ -43,6 +43,43 @@ typedef double   f64;
 #define ASSERT(x) ((void)0)
 #endif
 
+// Sequentially consistent atomics on naturally aligned integers. They return
+// the value *before* the operation.
+#if defined(_MSC_VER)
+#include <intrin.h>
+inline u32 atomic_add_u32(volatile u32* p, u32 v) { return (u32)_InterlockedExchangeAdd((volatile long*)p, (long)v); }
+inline u64 atomic_add_u64(volatile u64* p, u64 v) { return (u64)_InterlockedExchangeAdd64((volatile long long*)p, (long long)v); }
+inline u32 atomic_cas_u32(volatile u32* p, u32 expected, u32 desired) {
+    return (u32)_InterlockedCompareExchange((volatile long*)p, (long)desired, (long)expected);
+}
+inline u64 atomic_cas_u64(volatile u64* p, u64 expected, u64 desired) {
+    return (u64)_InterlockedCompareExchange64((volatile long long*)p, (long long)desired, (long long)expected);
+}
+inline u32 atomic_load_u32(volatile u32* p) { return (u32)_InterlockedOr((volatile long*)p, 0); }
+inline u64 atomic_load_u64(volatile u64* p) { return (u64)_InterlockedOr64((volatile long long*)p, 0); }
+inline void atomic_store_u32(volatile u32* p, u32 v) { _InterlockedExchange((volatile long*)p, (long)v); }
+inline void cpu_relax(void) { _mm_pause(); }
+#else
+inline u32 atomic_add_u32(volatile u32* p, u32 v) { return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST); }
+inline u64 atomic_add_u64(volatile u64* p, u64 v) { return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST); }
+inline u32 atomic_cas_u32(volatile u32* p, u32 expected, u32 desired) {
+    __atomic_compare_exchange_n(p, &expected, desired, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    return expected;
+}
+inline u64 atomic_cas_u64(volatile u64* p, u64 expected, u64 desired) {
+    __atomic_compare_exchange_n(p, &expected, desired, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    return expected;
+}
+inline u32 atomic_load_u32(volatile u32* p) { return __atomic_load_n(p, __ATOMIC_SEQ_CST); }
+inline u64 atomic_load_u64(volatile u64* p) { return __atomic_load_n(p, __ATOMIC_SEQ_CST); }
+inline void atomic_store_u32(volatile u32* p, u32 v) { __atomic_store_n(p, v, __ATOMIC_SEQ_CST); }
+#if defined(__x86_64__) || defined(__i386__)
+inline void cpu_relax(void) { __builtin_ia32_pause(); }
+#else
+inline void cpu_relax(void) {}
+#endif
+#endif
+
 // A non-owning, non-null-terminated UTF-8 byte slice. Most strings in the
 // program point directly into file buffers held in an arena (zero copy).
 struct String {

@@ -14,6 +14,7 @@
 
 #include "arena.h"
 #include "hash.h"
+#include "jobs.h"
 #include "memory.h"
 #include "platform.h"
 #include "solution.h"
@@ -111,6 +112,39 @@ static void test_arena_alignment_and_overflow(void) {
     arena_reset(&arena);
     CHECK(arena.used == 0 && !arena.overflowed);
     CHECK(arena.high_water > 0);
+}
+
+static void test_chunked_arena_restore_reuses_chunks(void) {
+    static u8 buffer[KB(64)];
+    Arena backing;
+    arena_init(&backing, buffer, sizeof(buffer), "backing");
+    Arena chunked;
+    arena_init_chunked(&chunked, &backing, KB(1), "chunked");
+
+    u8* kept = (u8*)arena_push(&chunked, 100, 1);
+    CHECK(kept != 0);
+    memset(kept, 0x5A, 100);
+
+    // A temporary region crossing several chunks must give all of them back,
+    // so repeating it does not keep consuming the shared backing arena.
+    u64 backing_after_first = 0;
+    for (u32 round = 0; round < 50; ++round) {
+        ArenaMark mark = arena_mark(&chunked);
+        for (u32 i = 0; i < 8; ++i) {
+            u8* temp = (u8*)arena_push(&chunked, 400, 8);
+            CHECK(temp != 0);
+            if (temp) memset(temp, 0xCD, 400);
+        }
+        arena_restore(mark);
+        CHECK(chunked.used == mark.used);
+        if (round == 0) backing_after_first = backing.used;
+    }
+    CHECK(!backing.overflowed);
+    CHECK(backing.used == backing_after_first);
+
+    b32 intact = 1;
+    for (u32 i = 0; i < 100; ++i) intact &= kept[i] == 0x5A;
+    CHECK(intact);
 }
 
 static void test_memory_is_one_block_split_into_disjoint_arenas(void) {
@@ -947,8 +981,62 @@ static void test_parsers_survive_corrupted_input(void) {
     memory_shutdown(&memory);
 }
 
+struct JobTestData {
+    volatile u32* hits;
+    u32 index;
+};
+
+static void test_job_counts_hit(void* data, u32 worker) {
+    (void)worker;
+    JobTestData* job = (JobTestData*)data;
+    atomic_add_u32(&job->hits[job->index], 1);
+}
+
+struct JobTestParent {
+    JobTestData* children;
+    u32 child_count;
+};
+
+static void test_job_spawns_children(void* data, u32 worker) {
+    JobTestParent* parent = (JobTestParent*)data;
+    JobCounter counter = {};
+    for (u32 i = 0; i < parent->child_count; ++i) {
+        jobs_submit(JOB_FINE, test_job_counts_hit, &parent->children[i], &counter, worker);
+    }
+    jobs_wait(&counter, worker, 1);
+}
+
+// Every submitted job, including jobs submitted by jobs, runs exactly once
+// before the wait for it returns.
+static void test_jobs_run_every_job_once(Arena* arena) {
+    const u32 parents = 64, children = 128;
+    ArenaMark mark = arena_mark(arena);
+    volatile u32* hits = (volatile u32*)ARENA_PUSH_ARRAY(arena, u32, parents * children);
+    JobTestData* data = ARENA_PUSH_ARRAY(arena, JobTestData, parents * children);
+    JobTestParent* parent = ARENA_PUSH_ARRAY(arena, JobTestParent, parents);
+    CHECK(hits && data && parent);
+    if (!hits || !data || !parent) return;
+    JobCounter counter = {};
+    for (u32 p = 0; p < parents; ++p) {
+        for (u32 c = 0; c < children; ++c) {
+            data[p * children + c].hits = hits;
+            data[p * children + c].index = p * children + c;
+        }
+        parent[p].children = &data[p * children];
+        parent[p].child_count = children;
+        jobs_submit(JOB_COARSE, test_job_spawns_children, &parent[p], &counter, 0);
+    }
+    jobs_wait(&counter, 0, 0);
+    CHECK(counter.pending == 0);
+    u32 wrong = 0;
+    for (u32 i = 0; i < parents * children; ++i) wrong += hits[i] != 1;
+    CHECK(wrong == 0);
+    arena_restore(mark);
+}
+
 int main(void) {
     test_arena_alignment_and_overflow();
+    test_chunked_arena_restore_reuses_chunks();
     test_memory_is_one_block_split_into_disjoint_arenas();
     test_string_and_path_helpers();
     test_natural_sort_order();
@@ -968,6 +1056,20 @@ int main(void) {
     test_project_item_paths_and_attribute_precedence();
     test_large_solution_keeps_all_files_filters_configs_and_implicit_items();
     test_parsers_survive_corrupted_input();
+
+    // Loading with worker threads must produce exactly the same solutions.
+    Memory jobs_memory;
+    MemoryBudget jobs_budget = test_budget();
+    jobs_budget.permanent = MB(4); // job queues
+    CHECK(memory_init(&jobs_memory, jobs_budget));
+    CHECK(jobs_init(&jobs_memory.permanent, 4) == 4);
+    test_jobs_run_every_job_once(&jobs_memory.scratch);
+    test_load_sample_sln();
+    test_load_sample_slnx();
+    test_project_item_paths_and_attribute_precedence();
+    test_large_solution_keeps_all_files_filters_configs_and_implicit_items();
+    jobs_shutdown();
+    memory_shutdown(&jobs_memory);
 
     printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
