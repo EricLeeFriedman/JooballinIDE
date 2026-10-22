@@ -17,11 +17,12 @@ be edited in the right pane and saved with **File > Save File** (`Ctrl+S`).
 * **View > Expand All / Collapse All**.
 * **View > Dark Mode** switches between dark and light appearance immediately.
   The app starts in dark mode each time.
-* **Edit > Find...** (`Ctrl+F`) finds literal, case-insensitive text in the
-  selected file. **Edit > Find in Files...** (`Ctrl+Shift+F`) searches text
-  across indexed solution text files. Choose a result and press `Enter` to
-  select its matching text in the preview; use the arrow keys to move between
-  matches.
+* **Edit > Find...** (`Ctrl+F`) opens a compact find bar for the active file.
+  It reports the occurrence count as you type or edit, and **Prev**/**Next**
+  wrap through matches in the current editor contents, including unsaved edits.
+  **Edit > Find in Files...** (`Ctrl+Shift+F`) previews matching filenames,
+  paths and line/column locations across indexed solution text files; choose a
+  result and press `Enter` to select its match in the preview.
 * Selecting text files opens them in tabs in the right-hand editor; each tab
   keeps its unsaved edits when you switch files. Use **File > Save File**
   (`Ctrl+S`) to save and **File > Close Tab** (`Ctrl+W`) to close the active tab.

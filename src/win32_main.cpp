@@ -37,6 +37,8 @@ enum {
     ID_FINDER_EDIT,
     ID_FINDER_LIST,
     ID_FINDER_STATUS,
+    ID_FINDER_PREV,
+    ID_FINDER_NEXT,
     ID_EDITOR_TABS,
     CMD_OPEN = 200,
     CMD_RELOAD,
@@ -167,6 +169,8 @@ struct App {
     HWND      finder_edit;
     HWND      finder_list;
     HWND      finder_status;
+    HWND      finder_prev;
+    HWND      finder_next;
     b32       finder_positioned;
     u32       finder_mode;      // SearchMode
     SearchResult finder_results[SEARCH_MAX_RESULTS];
@@ -185,6 +189,10 @@ struct App {
 };
 
 static App g_app;
+
+static void finder_update_current(void);
+static void finder_navigate_current(b32 forward);
+static void finder_update_status(void);
 
 static const char* const kind_display_names[NODE_KIND_COUNT] = {
     "Solution", "Solution Folder", "Solution Item", "Project", "Unavailable Project", "Folder",
@@ -1491,8 +1499,97 @@ static void finder_set_status(const char* text) {
     finder_layout();
 }
 
+static wchar_t finder_fold(wchar_t c) {
+    return c >= L'A' && c <= L'Z' ? (wchar_t)(c + (L'a' - L'A')) : c;
+}
+
+static u32 finder_scan_current(const wchar_t* query, u32 query_len, u32 threshold, b32 forward,
+                               u32* candidate, u32* first, u32* last) {
+    u32 prefix[SEARCH_MAX_QUERY];
+    *candidate = INVALID_INDEX;
+    *first = INVALID_INDEX;
+    *last = INVALID_INDEX;
+    if (!query_len || query_len > SEARCH_MAX_QUERY || g_app.editor_node == INVALID_INDEX) return 0;
+    g_app.syntax_length = (u32)GetWindowTextW(g_app.details, g_app.syntax_text, TEXT_PREVIEW_MAX_BYTES + 1);
+    g_app.syntax_dirty = 1;
+    prefix[0] = 0;
+    u32 matched = 0;
+    for (u32 i = 1; i < query_len; ++i) {
+        while (matched && finder_fold(query[matched]) != finder_fold(query[i])) matched = prefix[matched - 1];
+        if (finder_fold(query[matched]) == finder_fold(query[i])) ++matched;
+        prefix[i] = matched;
+    }
+    u32 count = 0;
+    matched = 0;
+    for (u32 i = 0; i < g_app.syntax_length; ++i) {
+        while (matched && finder_fold(query[matched]) != finder_fold(g_app.syntax_text[i])) {
+            matched = prefix[matched - 1];
+        }
+        if (finder_fold(query[matched]) == finder_fold(g_app.syntax_text[i])) ++matched;
+        if (matched == query_len) {
+            u32 start = i + 1 - query_len;
+            if (*first == INVALID_INDEX) *first = start;
+            *last = start;
+            if (forward) {
+                if (*candidate == INVALID_INDEX && start >= threshold) *candidate = start;
+            } else if (start < threshold) {
+                *candidate = start;
+            }
+            ++count;
+            matched = prefix[matched - 1];
+        }
+    }
+    return count;
+}
+
+static u32 finder_current_query(wchar_t* query) {
+    s32 length = GetWindowTextW(g_app.finder_edit, query, SEARCH_MAX_QUERY + 1);
+    return length > 0 ? (u32)length : 0;
+}
+
+static void finder_update_current(void) {
+    if (g_app.finder_mode != SEARCH_FIND_CURRENT) return;
+    wchar_t query[SEARCH_MAX_QUERY + 1];
+    u32 query_len = finder_current_query(query);
+    u32 candidate, first, last;
+    g_app.finder_count = finder_scan_current(query, query_len, INVALID_INDEX, 1,
+                                             &candidate, &first, &last);
+    (void)candidate;
+    (void)first;
+    (void)last;
+    finder_update_status();
+}
+
+static void finder_navigate_current(b32 forward) {
+    if (g_app.editor_node == INVALID_INDEX) return;
+    wchar_t query[SEARCH_MAX_QUERY + 1];
+    u32 query_len = finder_current_query(query);
+    if (!query_len) return;
+    DWORD selection_start = 0, selection_end = 0;
+    SendMessageW(g_app.details, EM_GETSEL, (WPARAM)&selection_start, (LPARAM)&selection_end);
+    u32 threshold = forward ? (u32)selection_end : (u32)selection_start;
+    u32 candidate, first, last;
+    g_app.finder_count = finder_scan_current(query, query_len, threshold, forward,
+                                             &candidate, &first, &last);
+    if (candidate == INVALID_INDEX) candidate = forward ? first : last;
+    finder_update_status();
+    if (candidate == INVALID_INDEX) return;
+    SendMessageW(g_app.details, EM_SETSEL, candidate, candidate + query_len);
+    SendMessageW(g_app.details, EM_SCROLLCARET, 0, 0);
+}
+
 static void finder_update_status(void) {
     char text[256];
+    if (g_app.finder_mode == SEARCH_FIND_CURRENT) {
+        if (!g_app.loaded || g_app.editor_node == INVALID_INDEX) {
+            finder_set_status("Open a file to search.");
+        } else {
+            snprintf(text, sizeof(text), "%u match%s", g_app.finder_count,
+                     g_app.finder_count == 1 ? "" : "es");
+            finder_set_status(text);
+        }
+        return;
+    }
     if (!g_app.loaded) {
         snprintf(text, sizeof(text), "%s", g_app.loader ? "Loading solution..." : "No solution is open.");
         finder_set_status(text);
@@ -1531,6 +1628,10 @@ static void finder_update_status(void) {
 
 static void finder_post_query(void) {
     if (!g_app.finder_edit) return;
+    if (g_app.finder_mode == SEARCH_FIND_CURRENT) {
+        finder_update_current();
+        return;
+    }
     Arena* ui = &g_app.memory.ui;
     ArenaMark mark = arena_mark(ui);
     s32 length = GetWindowTextLengthW(g_app.finder_edit);
@@ -1568,7 +1669,7 @@ static void finder_select(s32 index) {
 // Pulls new results from the search thread (called by the work timer).
 static void finder_poll(void) {
     if (!finder_visible()) return;
-    if (g_app.loaded) {
+    if (g_app.loaded && g_app.finder_mode != SEARCH_FIND_CURRENT) {
         u32 version = 0;
         b32 searching = 0;
         if (atomic_load_u32(&g_app.search.results_version) != g_app.finder_version || g_app.finder_searching) {
@@ -1633,6 +1734,25 @@ static void finder_layout(void) {
     if (old_font) SelectObject(dc, old_font);
     ReleaseDC(g_app.finder_status, dc);
     s32 edit_height = MAX(finder_pixels(34), metrics.tmHeight + finder_pixels(12));
+    if (g_app.finder_mode == SEARCH_FIND_CURRENT) {
+        s32 button_width = finder_pixels(72);
+        s32 button_height = MAX(finder_pixels(28), metrics.tmHeight + finder_pixels(8));
+        s32 row_top = pad + edit_height + gap;
+        MoveWindow(g_app.finder_edit, pad, pad, content_width, edit_height, TRUE);
+        MoveWindow(g_app.finder_prev, width - pad - 2 * button_width - gap, row_top,
+                   button_width, button_height, TRUE);
+        MoveWindow(g_app.finder_next, width - pad - button_width, row_top,
+                   button_width, button_height, TRUE);
+        MoveWindow(g_app.finder_status, pad, row_top, content_width - 2 * button_width - 2 * gap,
+                   button_height, TRUE);
+        ShowWindow(g_app.finder_list, SW_HIDE);
+        ShowWindow(g_app.finder_prev, SW_SHOW);
+        ShowWindow(g_app.finder_next, SW_SHOW);
+        return;
+    }
+    ShowWindow(g_app.finder_list, SW_SHOW);
+    ShowWindow(g_app.finder_prev, SW_HIDE);
+    ShowWindow(g_app.finder_next, SW_HIDE);
     s32 status_height = MAX(metrics.tmHeight, text.bottom);
     MoveWindow(g_app.finder_edit, pad, pad, content_width, edit_height, TRUE);
     s32 list_top = pad + edit_height + gap;
@@ -1644,7 +1764,8 @@ static void finder_layout(void) {
     GetClientRect(g_app.finder_list, &list_client);
     s32 list_width = MAX(0, list_client.right);
     s32 first_percent = g_app.finder_mode == SEARCH_FILES ? 28 : finder_text_mode() ? 25 : 38;
-    s32 second_percent = g_app.finder_mode == SEARCH_FILES ? 20 : 18;
+    s32 second_percent = g_app.finder_mode == SEARCH_FILES ? 20
+                         : g_app.finder_mode == SEARCH_FIND_ALL ? 55 : 18;
     s32 first = list_width * first_percent / 100;
     s32 second = list_width * second_percent / 100;
     ListView_SetColumnWidth(g_app.finder_list, 0, first);
@@ -1663,7 +1784,7 @@ static void show_finder(SearchMode mode) {
     SendMessageW(g_app.finder_edit, EM_SETCUEBANNER, TRUE,
                  (LPARAM)(mode == SEARCH_FILES ? L"Open any file: type a name or part of a path"
                    : mode == SEARCH_SYMBOLS ? L"Go to symbol: type a name, or Type::member"
-                   : mode == SEARCH_FIND_CURRENT ? L"Find in the selected file"
+                   : mode == SEARCH_FIND_CURRENT ? L"Find in the active file"
                                                  : L"Find in all solution files"));
     if (switched) SetWindowTextW(g_app.finder_edit, L""); // EN_CHANGE posts the (empty) query
     const wchar_t* title = mode == SEARCH_FILES ? L"Open Any File"
@@ -1673,8 +1794,9 @@ static void show_finder(SearchMode mode) {
     SetWindowTextW(g_app.finder, title);
     const wchar_t* labels[3] = {
         mode == SEARCH_FILES || finder_text_mode() ? L"File" : L"Symbol",
-        mode == SEARCH_FILES || finder_text_mode() ? L"Project" : L"Kind",
-        mode == SEARCH_FILES ? L"Folder" : L"Location",
+        mode == SEARCH_FIND_ALL ? L"Path" : mode == SEARCH_FILES ? L"Project"
+                                  : finder_text_mode() ? L"Location" : L"Kind",
+        mode == SEARCH_FIND_ALL ? L"Line:Column" : mode == SEARCH_FILES ? L"Folder" : L"Location",
     };
     for (s32 column = 0; column < 3; ++column) {
         LVCOLUMNW info;
@@ -1683,21 +1805,19 @@ static void show_finder(SearchMode mode) {
         info.pszText = (wchar_t*)labels[column];
         ListView_SetColumn(g_app.finder_list, column, &info);
     }
-    RECT frame;
-    GetWindowRect(g_app.window, &frame);
+    RECT owner_frame;
+    GetWindowRect(g_app.window, &owner_frame);
     RECT work = finder_work_area(g_app.window);
-    RECT desired = finder_frame(FINDER_WIDTH, FINDER_HEIGHT);
+    RECT desired = finder_frame(mode == SEARCH_FIND_CURRENT ? 520 : FINDER_WIDTH,
+                                mode == SEARCH_FIND_CURRENT ? 126 : FINDER_HEIGHT);
     s32 width = desired.right - desired.left;
     s32 height = desired.bottom - desired.top;
-    if (g_app.finder_positioned) {
-        GetWindowRect(g_app.finder, &frame);
-        width = frame.right - frame.left;
-        height = frame.bottom - frame.top;
-    }
+    RECT frame = owner_frame;
+    if (g_app.finder_positioned) GetWindowRect(g_app.finder, &frame);
+    s32 x = g_app.finder_positioned ? frame.left : owner_frame.left + (owner_frame.right - owner_frame.left - width) / 2;
+    s32 y = g_app.finder_positioned ? frame.top : owner_frame.top + finder_pixels(60);
     width = MIN(width, work.right - work.left);
     height = MIN(height, work.bottom - work.top);
-    s32 x = g_app.finder_positioned ? frame.left : frame.left + (frame.right - frame.left - width) / 2;
-    s32 y = g_app.finder_positioned ? frame.top : frame.top + finder_pixels(60);
     x = MAX(work.left, MIN(x, work.right - width));
     y = MAX(work.top, MIN(y, work.bottom - height));
     SetWindowPos(g_app.finder, HWND_TOP, x, y, width, height, SWP_SHOWWINDOW);
@@ -1825,17 +1945,19 @@ static void finder_display_text(u32 index, u32 column, wchar_t* out, int capacit
         if (column == 0) {
             utf8_to_wide(name, out, capacity);
         } else if (column == 1) {
-            utf8_to_wide(search_file_project(x, item), out, capacity);
-        } else {
-            String path = search_file_path(x, item);
-            String directory = path_directory(path);
-            if (g_app.finder_mode == SEARCH_FIND_CURRENT) {
-                snprintf(text, sizeof(text), "line %u", g_app.finder_results[index].line);
+                if (g_app.finder_mode == SEARCH_FIND_ALL) {
+                    utf8_to_wide(search_file_path(x, item), out, capacity);
+                } else {
+                    utf8_to_wide(search_file_project(x, item), out, capacity);
+                }
             } else {
-                snprintf(text, sizeof(text), "%.*s:%u", (int)directory.len, directory.data,
-                         g_app.finder_results[index].line);
-            }
-            utf8_to_wide(str_cstr(text), out, capacity);
+                if (g_app.finder_mode == SEARCH_FIND_CURRENT) {
+                    snprintf(text, sizeof(text), "line %u", g_app.finder_results[index].line);
+                } else {
+                    snprintf(text, sizeof(text), "%u:%u", g_app.finder_results[index].line,
+                             g_app.finder_results[index].column);
+                }
+                utf8_to_wide(str_cstr(text), out, capacity);
         }
         return;
     }
@@ -1868,16 +1990,29 @@ static LRESULT CALLBACK finder_edit_proc(HWND window, UINT message, WPARAM wpara
                                          UINT_PTR subclass_id, DWORD_PTR reference) {
     (void)reference;
     if (message == WM_KEYDOWN) {
-        s32 selected = ListView_GetNextItem(g_app.finder_list, -1, LVNI_SELECTED);
-        s32 page = ListView_GetCountPerPage(g_app.finder_list);
-        if (page < 1) page = 1;
-        switch (wparam) {
-            case VK_DOWN:  finder_select(selected + 1); return 0;
-            case VK_UP:    finder_select(selected - 1); return 0;
-            case VK_NEXT:  finder_select(selected + page); return 0;
-            case VK_PRIOR: finder_select(selected - page); return 0;
-            case VK_RETURN: finder_open(selected < 0 ? 0 : selected); return 0;
-            case VK_ESCAPE: finder_hide(); SetFocus(g_app.treeview); return 0;
+        if (g_app.finder_mode == SEARCH_FIND_CURRENT) {
+            if (wparam == VK_RETURN) {
+                finder_navigate_current(1);
+                return 0;
+            }
+            if (wparam == VK_ESCAPE) {
+                finder_hide();
+                SetFocus(g_app.details);
+                return 0;
+            }
+        }
+        if (g_app.finder_mode != SEARCH_FIND_CURRENT) {
+            s32 selected = ListView_GetNextItem(g_app.finder_list, -1, LVNI_SELECTED);
+            s32 page = ListView_GetCountPerPage(g_app.finder_list);
+            if (page < 1) page = 1;
+            switch (wparam) {
+                case VK_DOWN:  finder_select(selected + 1); return 0;
+                case VK_UP:    finder_select(selected - 1); return 0;
+                case VK_NEXT:  finder_select(selected + page); return 0;
+                case VK_PRIOR: finder_select(selected - page); return 0;
+                case VK_RETURN: finder_open(selected < 0 ? 0 : selected); return 0;
+                case VK_ESCAPE: finder_hide(); SetFocus(g_app.treeview); return 0;
+            }
         }
     }
     if (message == WM_CHAR && (wparam == '\r' || wparam == 27 || wparam == '\n')) return 0; // no beep
@@ -1921,7 +2056,8 @@ static LRESULT CALLBACK finder_list_proc(HWND window, UINT message, WPARAM wpara
 static LRESULT CALLBACK finder_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
     switch (message) {
         case WM_GETMINMAXINFO: {
-            RECT frame = finder_frame(720, 400);
+            RECT frame = g_app.finder_mode == SEARCH_FIND_CURRENT ? finder_frame(420, 110)
+                                                                  : finder_frame(720, 400);
             RECT work = finder_work_area(window);
             MINMAXINFO* info = (MINMAXINFO*)lparam;
             info->ptMinTrackSize.x = MIN(frame.right - frame.left, work.right - work.left);
@@ -1941,6 +2077,16 @@ static LRESULT CALLBACK finder_proc(HWND window, UINT message, WPARAM wparam, LP
         case WM_COMMAND:
             if (LOWORD(wparam) == ID_FINDER_EDIT && HIWORD(wparam) == EN_CHANGE) {
                 finder_post_query();
+                return 0;
+            }
+            if (LOWORD(wparam) == ID_FINDER_PREV && HIWORD(wparam) == BN_CLICKED) {
+                finder_navigate_current(0);
+                SetFocus(g_app.finder_edit);
+                return 0;
+            }
+            if (LOWORD(wparam) == ID_FINDER_NEXT && HIWORD(wparam) == BN_CLICKED) {
+                finder_navigate_current(1);
+                SetFocus(g_app.finder_edit);
                 return 0;
             }
             break;
@@ -2004,6 +2150,11 @@ static void create_finder(HWND owner) {
         0, 0, 0, 0, g_app.finder, (HMENU)(INT_PTR)ID_FINDER_LIST, g_app.instance, 0);
     g_app.finder_status = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
                                           0, 0, 0, 0, g_app.finder, (HMENU)(INT_PTR)ID_FINDER_STATUS, g_app.instance, 0);
+    g_app.finder_prev = CreateWindowExW(0, L"BUTTON", L"Prev", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
+                                        0, 0, 0, 0, g_app.finder, (HMENU)(INT_PTR)ID_FINDER_PREV, g_app.instance, 0);
+    g_app.finder_next = CreateWindowExW(0, L"BUTTON", L"Next", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
+                                        0, 0, 0, 0, g_app.finder, (HMENU)(INT_PTR)ID_FINDER_NEXT, g_app.instance, 0);
+    SendMessageW(g_app.finder_edit, EM_SETLIMITTEXT, SEARCH_MAX_QUERY, 0);
     ListView_SetExtendedListViewStyle(g_app.finder_list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
     for (int column = 0; column < 3; ++column) {
         LVCOLUMNW info;
@@ -2016,6 +2167,8 @@ static void create_finder(HWND owner) {
     set_font(g_app.finder_edit);
     set_font(g_app.finder_list);
     set_font(g_app.finder_status);
+    set_font(g_app.finder_prev);
+    set_font(g_app.finder_next);
     SetWindowSubclass(g_app.finder_edit, finder_edit_proc, 1, 0);
     SetWindowSubclass(g_app.finder_list, finder_list_proc, 1, 0);
     finder_layout();
@@ -2141,6 +2294,8 @@ static LRESULT on_notify(NMHDR* header) {
             if (selected >= 0 && !editor_select_tab((u32)selected) &&
                 g_app.active_editor_tab < g_app.editor_tab_count) {
                 TabCtrl_SetCurSel(g_app.editor_tabs, (int)g_app.active_editor_tab);
+            } else if (selected >= 0) {
+                finder_update_current();
             }
         } else if (header->code == NM_CLICK) {
             s32 selected = TabCtrl_GetCurSel(g_app.editor_tabs);
@@ -2188,6 +2343,7 @@ static LRESULT on_notify(NMHDR* header) {
             u32 node = (u32)tv->itemNew.lParam;
             select_search_file(node);
             update_details(node);
+            finder_update_current();
             return 0;
         }
     }
@@ -2321,6 +2477,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LP
                     g_app.editor_tab_list[g_app.active_editor_tab].dirty = 1;
                     editor_update_tab_label(g_app.active_editor_tab);
                 }
+                finder_update_current();
                 update_title();
                 return 0;
             }

@@ -1623,26 +1623,64 @@ static void test_find_in_current_and_all_files(void) {
     SendMessageW(g_app.window, WM_COMMAND, CMD_FIND_CURRENT, 0);
     CHECK(finder_visible());
     CHECK(g_app.finder_mode == SEARCH_FIND_CURRENT);
+    CHECK(!IsWindowVisible(g_app.finder_list));
+    CHECK(IsWindowVisible(g_app.finder_prev));
+    CHECK(IsWindowVisible(g_app.finder_next));
+    RECT find_frame;
+    GetWindowRect(g_app.finder, &find_frame);
+    CHECK(find_frame.bottom - find_frame.top < finder_frame(FINDER_WIDTH, FINDER_HEIGHT).bottom -
+                                                finder_frame(FINDER_WIDTH, FINDER_HEIGHT).top);
     finder_type(L"INT WIDTH;");
-    CHECK(wait_for_top(0, "Widget.h"));
     CHECK(g_app.finder_count == 1);
-    CHECK(g_app.finder_results[0].line == 6);
-    CHECK(g_app.finder_results[0].column == 4);
-    finder_key(VK_RETURN);
-    CHECK(!finder_visible());
-    wait_for_reveal();
+    CHECK(strcmp(g_app.finder_status_text, "1 match") == 0);
+    SendMessageW(g_app.finder, WM_COMMAND, MAKEWPARAM(ID_FINDER_NEXT, BN_CLICKED),
+                 (LPARAM)g_app.finder_next);
     DWORD begin = 0, end = 0;
     SendMessageW(g_app.details, EM_GETSEL, (WPARAM)&begin, (LPARAM)&end);
     CHECK((s32)SendMessageW(g_app.details, EM_LINEFROMCHAR, begin, 0) == 5);
     CHECK(end - begin == 10);
 
+    SendMessageW(g_app.details, EM_SETREADONLY, FALSE, 0);
+    s32 text_end = GetWindowTextLengthW(g_app.details);
+    SendMessageW(g_app.details, EM_SETSEL, text_end, text_end);
+    SendMessageW(g_app.details, EM_REPLACESEL, TRUE, (LPARAM)L"\r\nint width;");
+    SendMessageW(g_app.details, EM_SETREADONLY, TRUE, 0);
+    CHECK(g_app.finder_count == 2);
+    CHECK(strcmp(g_app.finder_status_text, "2 matches") == 0);
+    SendMessageW(g_app.finder, WM_COMMAND, MAKEWPARAM(ID_FINDER_NEXT, BN_CLICKED),
+                 (LPARAM)g_app.finder_next);
+    DWORD appended = 0;
+    SendMessageW(g_app.details, EM_GETSEL, (WPARAM)&appended, (LPARAM)&end);
+    CHECK(appended > begin);
+    SendMessageW(g_app.finder, WM_COMMAND, MAKEWPARAM(ID_FINDER_NEXT, BN_CLICKED),
+                 (LPARAM)g_app.finder_next);
+    DWORD wrapped = 0;
+    SendMessageW(g_app.details, EM_GETSEL, (WPARAM)&wrapped, (LPARAM)&end);
+    CHECK(wrapped == begin);
+    SendMessageW(g_app.finder, WM_COMMAND, MAKEWPARAM(ID_FINDER_PREV, BN_CLICKED),
+                 (LPARAM)g_app.finder_prev);
+    SendMessageW(g_app.details, EM_GETSEL, (WPARAM)&wrapped, (LPARAM)&end);
+    CHECK(wrapped == appended);
+
     SendMessageW(g_app.window, WM_COMMAND, CMD_FIND_ALL, 0);
     CHECK(g_app.finder_mode == SEARCH_FIND_ALL);
+    CHECK(IsWindowVisible(g_app.finder_list));
+    CHECK(!IsWindowVisible(g_app.finder_prev));
     finder_type(L"refresh_widgets");
     CHECK(wait_for_top(0, "Widget.cpp"));
     CHECK(g_app.finder_count == 1);
     CHECK(g_app.finder_results[0].item == source);
     CHECK(g_app.finder_results[0].line == 4);
+    String source_path = search_file_path(&g_app.search, source);
+    char path_text[1024];
+    finder_text(0, 1, path_text, sizeof(path_text));
+    CHECK(strlen(path_text) == source_path.len);
+    CHECK(memcmp(path_text, source_path.data, source_path.len) == 0);
+    char location[64];
+    snprintf(location, sizeof(location), "%u:%u", g_app.finder_results[0].line,
+             g_app.finder_results[0].column);
+    CHECK(finder_has_row(2, location));
+    CHECK(!finder_has_row(1, "Game"));
     finder_key(VK_RETURN);
     wait_for_reveal();
     CHECK(selected_tree_node() == g_app.search.file_node[source]);
@@ -1650,6 +1688,10 @@ static void test_find_in_current_and_all_files(void) {
     CHECK((s32)SendMessageW(g_app.details, EM_LINEFROMCHAR, begin, 0) == 3);
     CHECK(end - begin == 15);
 
+    g_app.editor_dirty = 0;
+    if (g_app.active_editor_tab < g_app.editor_tab_count) {
+        g_app.editor_tab_list[g_app.active_editor_tab].dirty = 0;
+    }
     clear_solution();
     ui_fixture_destroy(&fx);
     ShowWindow(g_app.window, SW_HIDE);
