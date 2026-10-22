@@ -1,7 +1,7 @@
 // win32_main.cpp - the Windows shell of the IDE.
 //
-// A main window with a menu, a Solution Explorer tree on the left, a read-only
-// details pane on the right and a status bar. The tree view never owns any
+// A main window with a menu, a Solution Explorer tree on the left, a text editor
+// and details pane on the right, and a status bar. The tree view never owns any
 // data: every item stores the index of its TreeNode in lParam, text and icons
 // are supplied on demand (LPSTR_TEXTCALLBACK / I_IMAGECALLBACK) and children
 // are inserted lazily in short batches when a node is expanded.
@@ -45,6 +45,7 @@ enum {
     CMD_DARK_MODE,
     CMD_GOTO_FILE,
     CMD_GOTO_SYMBOL,
+    CMD_SAVE,
 };
 
 #define PATH_CAPACITY 32768
@@ -101,6 +102,9 @@ struct App {
     HWND      header;
     HWND      treeview;
     HWND      details;
+    u32       editor_node;
+    b32       editor_dirty;
+    b32       updating_details;
     HWND      status;
     HFONT     font;
     HACCEL    accelerators;
@@ -398,7 +402,8 @@ static void update_title(void) {
     if (g_app.loaded) {
         Arena* ui = &g_app.memory.ui;
         ArenaMark mark = arena_mark(ui);
-        String title = str_concat(ui, path_file_name(g_app.sol.path), STR(" - Jooballin IDE"));
+        String title = str_concat(ui, path_file_name(g_app.sol.path),
+                                  g_app.editor_dirty ? STR(" * - Jooballin IDE") : STR(" - Jooballin IDE"));
         set_window_text_utf8(g_app.window, title);
         arena_restore(mark);
     } else {
@@ -435,7 +440,8 @@ static b32 is_text_file(String path) {
     return 0;
 }
 
-static String read_text_preview(Arena* arena, String path) {
+static String read_text_preview(Arena* arena, String path, b32* editable) {
+    *editable = 0;
     int path_len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.data, (int)path.len,
                                        g_app.wide_buffer, PATH_CAPACITY - 1);
     if (path_len <= 0) return STR("Unable to read this file.");
@@ -495,21 +501,35 @@ static String read_text_preview(Arena* arena, String path) {
             normalized[count++] = data[i];
         }
         normalized[count] = 0;
+        *editable = 1;
         return str_make(normalized, count);
     }
+    *editable = 1;
     return str_make(data + start, size - start);
 }
 
 static void update_details(u32 node_index) {
     Arena* ui = &g_app.memory.ui;
     ArenaMark mark = arena_mark(ui);
+    g_app.updating_details = 1;
+    g_app.editor_dirty = 0;
+    g_app.editor_node = INVALID_INDEX;
+    SendMessageW(g_app.details, EM_SETREADONLY, TRUE, 0);
     if (g_app.loaded && node_index < g_app.tree.count) {
         TreeNode* node = &g_app.tree.nodes[node_index];
         if ((node->kind == NODE_FILE || node->kind == NODE_SOLUTION_FILE)) {
             String path = tree_node_path(&g_app.tree, &g_app.sol, node_index);
             if (is_text_file(path)) {
-                set_window_text_utf8(g_app.details, read_text_preview(ui, path));
+                b32 editable = 0;
+                String text = read_text_preview(ui, path, &editable);
+                set_window_text_utf8(g_app.details, text);
+                if (editable) {
+                    SendMessageW(g_app.details, EM_SETREADONLY, FALSE, 0);
+                    g_app.editor_node = node_index;
+                }
+                g_app.updating_details = 0;
                 arena_restore(mark);
+                update_title();
                 return;
             }
         }
@@ -557,7 +577,81 @@ static void update_details(u32 node_index) {
     }
     char* end = (char*)arena_push(ui, 0, 1);
     set_window_text_utf8(g_app.details, str_make(start, (u32)(end - start)));
+    g_app.updating_details = 0;
     arena_restore(mark);
+    update_title();
+}
+
+static b32 editor_save(void) {
+    if (!g_app.loaded || g_app.editor_node >= g_app.tree.count) return 0;
+    String path = tree_node_path(&g_app.tree, &g_app.sol, g_app.editor_node);
+    int path_len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.data, (int)path.len,
+                                       g_app.wide_buffer, PATH_CAPACITY - 1);
+    if (path_len <= 0) return 0;
+    g_app.wide_buffer[path_len] = 0;
+
+    Arena* ui = &g_app.memory.ui;
+    ArenaMark mark = arena_mark(ui);
+    int length = GetWindowTextLengthW(g_app.details);
+    wchar_t* wide = ARENA_PUSH_ARRAY(ui, wchar_t, (u32)length + 1);
+    if (!wide) {
+        arena_restore(mark);
+        return 0;
+    }
+    GetWindowTextW(g_app.details, wide, length + 1);
+    int bytes = length ? WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, length,
+                                              0, 0, 0, 0) : 0;
+    if (length && bytes <= 0) {
+        arena_restore(mark);
+        return 0;
+    }
+    char* utf8 = (char*)arena_push(ui, (u64)bytes + 1, 1);
+    if (!utf8 || (bytes && WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, length,
+                                               utf8, bytes, 0, 0) != bytes)) {
+        arena_restore(mark);
+        return 0;
+    }
+
+    HANDLE file = CreateFileW(g_app.wide_buffer, GENERIC_WRITE, FILE_SHARE_READ,
+                              0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+    if (file == INVALID_HANDLE_VALUE) {
+        arena_restore(mark);
+        MessageBoxW(g_app.window, L"Unable to save the current file.", L"Jooballin IDE",
+                    MB_OK | MB_ICONERROR);
+        return 0;
+    }
+    u32 written_total = 0;
+    b32 success = 1;
+    while (written_total < (u32)bytes) {
+        DWORD written = 0;
+        if (!WriteFile(file, utf8 + written_total, (DWORD)((u32)bytes - written_total), &written, 0) ||
+            written == 0) {
+            success = 0;
+            break;
+        }
+        written_total += written;
+    }
+    if (!CloseHandle(file)) success = 0;
+    arena_restore(mark);
+    if (!success) {
+        MessageBoxW(g_app.window, L"Unable to save the current file.", L"Jooballin IDE",
+                    MB_OK | MB_ICONERROR);
+        return 0;
+    }
+    g_app.editor_dirty = 0;
+    update_title();
+    return 1;
+}
+
+static b32 editor_confirm_changes(void) {
+    if (!g_app.editor_dirty) return 1;
+    int choice = MessageBoxW(g_app.window, L"Save changes to the current file before continuing?",
+                             L"Unsaved Changes", MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON3);
+    if (choice == IDYES) return editor_save();
+    if (choice != IDNO) return 0;
+    g_app.editor_dirty = 0;
+    update_title();
+    return 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -566,6 +660,7 @@ static void update_details(u32 node_index) {
 static void finder_reset_results(void);
 
 static void close_solution(void) {
+    if (!editor_confirm_changes()) return;
     g_app.loaded = 0;
     g_app.reveal_node = INVALID_INDEX;
     search_index_cancel(&g_app.search);
@@ -651,6 +746,7 @@ static void start_load(void) {
 
 static void load_solution(String path) {
     if (!path.len || path.len >= PATH_CAPACITY) return;
+    if (!editor_confirm_changes()) return;
     g_app.request_start = platform_ticks();
     memmove(g_app.path_utf8, path.data, path.len);
     g_app.path_utf8[path.len] = 0;
@@ -1409,12 +1505,13 @@ static void apply_finder_theme(void) {
 }
 
 static HACCEL create_accelerators(void) {
-    ACCEL accels[5];
+    ACCEL accels[6];
     accels[0].fVirt = FVIRTKEY | FCONTROL; accels[0].key = 'O';    accels[0].cmd = CMD_OPEN;
     accels[1].fVirt = FVIRTKEY;            accels[1].key = VK_F5;  accels[1].cmd = CMD_RELOAD;
     accels[2].fVirt = FVIRTKEY | FCONTROL; accels[2].key = 'R';    accels[2].cmd = CMD_RELOAD;
     accels[3].fVirt = FVIRTKEY | FALT | FSHIFT; accels[3].key = 'O'; accels[3].cmd = CMD_GOTO_FILE;
     accels[4].fVirt = FVIRTKEY | FALT | FSHIFT; accels[4].key = 'S'; accels[4].cmd = CMD_GOTO_SYMBOL;
+    accels[5].fVirt = FVIRTKEY | FCONTROL; accels[5].key = 'S'; accels[5].cmd = CMD_SAVE;
     return CreateAcceleratorTableW(accels, ARRAY_COUNT(accels));
 }
 
@@ -1436,7 +1533,7 @@ static void create_children(HWND window) {
         0, 0, 0, 0, window, (HMENU)(INT_PTR)ID_TREE, g_app.instance, 0);
     g_app.details = CreateWindowExW(
         WS_EX_CLIENTEDGE, L"EDIT", L"",
-        WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE | ES_READONLY |
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE |
             ES_AUTOVSCROLL | ES_AUTOHSCROLL,
         0, 0, 0, 0, window, (HMENU)(INT_PTR)ID_DETAILS, g_app.instance, 0);
     SendMessageW(g_app.details, EM_SETLIMITTEXT, (WPARAM)TEXT_PREVIEW_MAX_BYTES, 0);
@@ -1457,6 +1554,7 @@ static void create_children(HWND window) {
     AppendMenuW(file_menu, MF_STRING, CMD_OPEN, L"&Open Solution...\tCtrl+O");
     AppendMenuW(file_menu, MF_STRING, CMD_RELOAD, L"&Reload Solution\tF5");
     AppendMenuW(file_menu, MF_STRING, CMD_CLOSE, L"&Close Solution");
+    AppendMenuW(file_menu, MF_STRING, CMD_SAVE, L"&Save File\tCtrl+S");
     AppendMenuW(file_menu, MF_SEPARATOR, 0, 0);
     AppendMenuW(file_menu, MF_STRING, CMD_GOTO_FILE, L"Open &Any File...\tAlt+Shift+O");
     AppendMenuW(file_menu, MF_STRING, CMD_GOTO_SYMBOL, L"Go To &Symbol...\tAlt+Shift+S");
@@ -1517,7 +1615,15 @@ static LRESULT on_notify(NMHDR* header) {
         }
         case TVN_SELCHANGEDW: {
             NMTREEVIEWW* tv = (NMTREEVIEWW*)header;
-            update_details((u32)tv->itemNew.lParam);
+            u32 node = (u32)tv->itemNew.lParam;
+            if (node == g_app.editor_node) return 0;
+            if (!editor_confirm_changes()) {
+                if (g_app.editor_node < g_app.tree.count && g_app.view_nodes[g_app.editor_node].item) {
+                    TreeView_SelectItem(g_app.treeview, g_app.view_nodes[g_app.editor_node].item);
+                }
+                return 0;
+            }
+            update_details(node);
             return 0;
         }
     }
@@ -1614,7 +1720,12 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LP
                     if (g_app.path_utf8[0]) load_solution(str_cstr(g_app.path_utf8));
                     return 0;
                 case CMD_CLOSE:  close_solution(); return 0;
-                case CMD_EXIT:   DestroyWindow(window); return 0;
+                case CMD_EXIT:
+                    if (editor_confirm_changes()) DestroyWindow(window);
+                    return 0;
+                case CMD_SAVE:
+                    if (g_app.editor_node != INVALID_INDEX) editor_save();
+                    return 0;
                 case CMD_DARK_MODE: apply_theme(!g_app.light_mode); return 0;
                 case CMD_GOTO_FILE: show_finder(SEARCH_FILES); return 0;
                 case CMD_GOTO_SYMBOL: show_finder(SEARCH_SYMBOLS); return 0;
@@ -1632,7 +1743,16 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LP
                                 L"About Jooballin IDE", MB_OK | MB_ICONINFORMATION);
                     return 0;
             }
+            if (LOWORD(wparam) == ID_DETAILS && HIWORD(wparam) == EN_CHANGE &&
+                !g_app.updating_details && g_app.editor_node != INVALID_INDEX) {
+                g_app.editor_dirty = 1;
+                update_title();
+                return 0;
+            }
             break;
+        case WM_CLOSE:
+            if (editor_confirm_changes()) DestroyWindow(window);
+            return 0;
         case WM_DESTROY:
             if (g_app.background_brush) DeleteObject(g_app.background_brush);
             if (g_app.surface_brush) DeleteObject(g_app.surface_brush);
