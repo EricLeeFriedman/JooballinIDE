@@ -108,6 +108,7 @@ static void clear_solution(void) {
     CHECK(!g_app.loader);
     CHECK(!g_app.retiring);
     CHECK(g_app.view_nodes == 0);
+    CHECK(g_app.inserted_nodes == 0);
     CHECK(g_app.inserted_count == 0);
     CHECK(TreeView_GetCount(g_app.treeview) == 0);
     CHECK(g_app.memory.scratch.used == 0);
@@ -362,6 +363,31 @@ static void test_collapse_interrupts_population(void) {
     clear_solution();
 }
 
+static void test_queued_folders_make_progress(void) {
+    make_wide_tree(3000, 1);
+    u32 nested = g_app.tree.nodes[1].last_child;
+    SendMessageW(g_app.window, WM_COMMAND, CMD_EXPAND_ALL, 0);
+    work_slice();
+    require(g_app.view_nodes[1].queued && g_app.view_nodes[nested].queued);
+    u32 outer_child = g_app.view_nodes[1].next_child;
+    u32 inner_child = g_app.view_nodes[nested].next_child;
+    require(outer_child != INVALID_INDEX && inner_child != INVALID_INDEX);
+    // Two bounded slices must advance both lists, not finish the first before
+    // servicing the second. Two calls also cover a slice yielding after one item.
+    populate_slice();
+    populate_slice();
+    CHECK(g_app.view_nodes[1].next_child != outer_child);
+    CHECK(g_app.view_nodes[nested].next_child != inner_child);
+    CHECK(g_app.view_nodes[1].next_child != INVALID_INDEX);
+    CHECK(g_app.view_nodes[nested].next_child != INVALID_INDEX);
+    u32 pings = g_pings;
+    CHECK(PostMessageW(g_app.window, TEST_PING, 0, 0));
+    pump_messages();
+    CHECK(g_pings == pings + 1);
+    CHECK(g_ping_inserted_count < g_app.tree.count);
+    clear_solution();
+}
+
 static void test_wide_population_and_retirement(void) {
     make_wide_tree(10000);
     u32 count = g_app.tree.count;
@@ -469,6 +495,7 @@ int main(void) {
     test_latest_open_and_close();
     test_wide_population_and_retirement();
     test_collapse_interrupts_population();
+    test_queued_folders_make_progress();
     test_open_during_retirement();
     CHECK(g_ui_shell_calls == 0);
     CHECK(g_dialogs == 0);
