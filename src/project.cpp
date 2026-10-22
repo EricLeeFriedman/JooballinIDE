@@ -23,6 +23,9 @@ struct ProjectParse {
     b32       disable_default_embedded;
     String    configurations_property;
     String    platforms_property;
+    u32*      config_slots;
+    u32       config_slot_count;
+    b32       normalized_dir;
 };
 
 struct ItemMetadata {
@@ -162,13 +165,54 @@ static String directory_virtual_dir(String include, String link) {
     return path_directory(shown);
 }
 
+static String item_absolute_path(ProjectParse* pp, String include) {
+    if (str_contains_char(include, '$')) return include;
+    String dir = pp->project->dir;
+    String suffix = include;
+    // Project directories are already normalized. Avoid normalizing the same
+    // absolute prefix again for every ordinary relative file name.
+    b32 simple = pp->normalized_dir && include == str_trim(include) && !path_is_absolute(include) &&
+                 !(dir.len == 2 && dir.data[1] == ':');
+    u32 root_len = 0;
+    if (dir.len >= 3 && dir.data[1] == ':' && char_is_sep(dir.data[2])) root_len = 3;
+    else if (dir.len && char_is_sep(dir.data[0]) && (dir.len == 1 || !char_is_sep(dir.data[1]))) root_len = 1;
+    while (simple && suffix.len >= 3 && suffix.data[0] == '.' && suffix.data[1] == '.' &&
+           char_is_sep(suffix.data[2])) {
+        // UNC and drive-relative roots retain the general normalizer's rules.
+        if (!root_len) { simple = 0; break; }
+        if (dir.len > root_len) dir = path_directory(dir);
+        suffix = str_skip(suffix, 3);
+    }
+    if (!suffix.len) simple = 0;
+    for (u32 i = 0; simple && i < suffix.len;) {
+        u32 start = i;
+        while (i < suffix.len && !char_is_sep(suffix.data[i])) ++i;
+        u32 len = i - start;
+        if (!len || (len <= 2 && suffix.data[start] == '.' &&
+                     (len == 1 || suffix.data[start + 1] == '.'))) simple = 0;
+        if (i < suffix.len) {
+            ++i;
+            if (i == suffix.len) simple = 0;
+        }
+    }
+    if (!simple) return path_join_normalize(&pp->memory->strings, pp->project->dir, include, PATH_SEP);
+    b32 separator = dir.len && !char_is_sep(dir.data[dir.len - 1]);
+    u64 len = (u64)dir.len + separator + suffix.len;
+    if (len >= 0xFFFFFFFFull) return str_make("", 0);
+    char* out = (char*)arena_push(&pp->memory->strings, len + 1, 1);
+    if (!out) return str_make("", 0);
+    if (dir.len) memcpy(out, dir.data, dir.len);
+    u32 at = dir.len;
+    if (separator) out[at++] = PATH_SEP;
+    for (u32 i = 0; i < suffix.len; ++i) out[at++] = char_is_sep(suffix.data[i]) ? PATH_SEP : suffix.data[i];
+    out[at] = 0;
+    return str_make(out, at);
+}
+
 static ProjectItem* add_item(ProjectParse* pp, String item_type, String include, String link, u32 flags) {
     Solution* sol = pp->sol;
-    Memory* memory = pp->memory;
     if (include.len == 0) return 0;
-    String abs_path = str_contains_char(include, '$')
-        ? include
-        : path_join_normalize(&memory->strings, pp->project->dir, include, PATH_SEP);
+    String abs_path = item_absolute_path(pp, include);
 
     u32 slot = INVALID_INDEX;
     u32 hash = (u32)(str_hash_nocase(abs_path) >> 16);
@@ -379,9 +423,38 @@ static void add_reference(ProjectParse* pp, ReferenceKind kind, String name, Str
 static void add_project_config(ProjectParse* pp, String configuration, String platform) {
     Solution* sol = pp->sol;
     if (configuration.len == 0) return;
-    for (u32 i = pp->project->first_config; i < sol->project_config_count; ++i) {
-        ProjectConfig* c = &sol->project_configs[i];
-        if (str_eq_nocase(c->configuration, configuration) && str_eq_nocase(c->platform, platform)) return;
+    u32 first = pp->project->first_config;
+    u32 count = sol->project_config_count - first;
+    u32 slot = INVALID_INDEX;
+    if (count >= 32 && (u64)(count + 1) * 2 > pp->config_slot_count) {
+        u32 size = pp->config_slot_count ? pp->config_slot_count * 2 : 128;
+        u32* slots = ARENA_PUSH_ARRAY_NOZERO(&pp->memory->scratch, u32, size);
+        if (slots) {
+            memset(slots, 0xFF, (size_t)size * sizeof(u32));
+            for (u32 i = first; i < sol->project_config_count; ++i) {
+                ProjectConfig* c = &sol->project_configs[i];
+                u64 hash = str_hash_nocase(c->configuration) ^ (str_hash_nocase(c->platform) * 0x9E3779B97F4A7C15ull);
+                u32 at = (u32)hash & (size - 1);
+                while (slots[at] != INVALID_INDEX) at = (at + 1) & (size - 1);
+                slots[at] = i;
+            }
+            pp->config_slots = slots;
+            pp->config_slot_count = size;
+        }
+    }
+    if (pp->config_slot_count && (u64)(count + 1) * 2 <= pp->config_slot_count) {
+        u64 hash = str_hash_nocase(configuration) ^ (str_hash_nocase(platform) * 0x9E3779B97F4A7C15ull);
+        slot = (u32)hash & (pp->config_slot_count - 1);
+        while (pp->config_slots[slot] != INVALID_INDEX) {
+            ProjectConfig* c = &sol->project_configs[pp->config_slots[slot]];
+            if (str_eq_nocase(c->configuration, configuration) && str_eq_nocase(c->platform, platform)) return;
+            slot = (slot + 1) & (pp->config_slot_count - 1);
+        }
+    } else {
+        for (u32 i = first; i < sol->project_config_count; ++i) {
+            ProjectConfig* c = &sol->project_configs[i];
+            if (str_eq_nocase(c->configuration, configuration) && str_eq_nocase(c->platform, platform)) return;
+        }
     }
     if (sol->project_config_count >= sol->capacity.project_configs) {
         sol->truncated = 1;
@@ -390,6 +463,7 @@ static void add_project_config(ProjectParse* pp, String configuration, String pl
     ProjectConfig* config = &sol->project_configs[sol->project_config_count++];
     config->configuration = configuration;
     config->platform = platform;
+    if (slot != INVALID_INDEX) pp->config_slots[slot] = sol->project_config_count - 1;
 }
 
 static void add_property(ProjectParse* pp, String name, String value) {
@@ -502,18 +576,31 @@ static void config_from_condition(ProjectParse* pp, String condition) {
 static void handle_item(ProjectParse* pp, XmlParser* parser, const XmlToken* open) {
     Arena* strings = &pp->memory->strings;
     String type = xml_local_name(open->name);
-    String raw;
     ItemMetadata meta;
     memset(&meta, 0, sizeof(meta));
     String include = str_make("", 0);
     String remove = str_make("", 0);
-    b32 has_include = xml_attr(open->attrs, STR("Include"), &raw);
-    if (has_include) include = msbuild_value(strings, raw);
-    b32 has_remove = xml_attr(open->attrs, STR("Remove"), &raw);
-    if (has_remove) remove = msbuild_value(strings, raw);
-    if (xml_attr(open->attrs, STR("Link"), &raw)) meta.link = msbuild_value(strings, raw);
-    if (xml_attr(open->attrs, STR("Version"), &raw)) meta.version = msbuild_value(strings, raw);
-    if (xml_attr(open->attrs, STR("VersionOverride"), &raw) && meta.version.len == 0) meta.version = msbuild_value(strings, raw);
+    String attrs = open->attrs;
+    String name, raw, values[5] = {};
+    u32 seen = 0;
+    while (xml_next_attr(&attrs, &name, &raw)) {
+        u32 field = INVALID_INDEX;
+        if (name == STR("Include")) field = 0;
+        else if (name == STR("Remove")) field = 1;
+        else if (name == STR("Link")) field = 2;
+        else if (name == STR("Version")) field = 3;
+        else if (name == STR("VersionOverride")) field = 4;
+        if (field == INVALID_INDEX || (seen & (1u << field))) continue;
+        seen |= 1u << field;
+        values[field] = raw;
+    }
+    b32 has_include = (seen & 1) != 0;
+    b32 has_remove = (seen & 2) != 0;
+    if (has_include) include = msbuild_value(strings, values[0]);
+    if (has_remove) remove = msbuild_value(strings, values[1]);
+    if (seen & 4) meta.link = msbuild_value(strings, values[2]);
+    if (seen & 8) meta.version = msbuild_value(strings, values[3]);
+    if ((seen & 16) && meta.version.len == 0) meta.version = msbuild_value(strings, values[4]);
     read_item_metadata(parser, open, strings, &meta);
 
     if (has_remove) {
@@ -778,6 +865,11 @@ void project_parse(Solution* sol, Memory* memory, u32 project_index, String text
     pp.memory = memory;
     pp.project = project;
     pp.project_index = project_index;
+    ArenaMark dir_mark = arena_mark(&memory->scratch);
+    String normalized_dir = path_join_normalize(&memory->scratch, STR(""), project->dir, PATH_SEP);
+    pp.normalized_dir = normalized_dir == project->dir;
+    arena_restore(dir_mark);
+    ArenaMark parse_mark = arena_mark(&memory->scratch);
 
     b32 ok = parse_project_xml(&pp, text);
     if (!ok) {
@@ -813,6 +905,7 @@ void project_parse(Solution* sol, Memory* memory, u32 project_index, String text
             }
         }
     }
+    arena_restore(parse_mark);
 
     // Visual C++ style projects use .filters files for their virtual folders;
     // without one, files are listed flat like Visual Studio does.

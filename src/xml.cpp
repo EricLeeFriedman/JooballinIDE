@@ -164,7 +164,9 @@ void xml_skip_element(XmlParser* parser, const XmlToken* open) {
     }
 }
 
-b32 xml_attr(String attrs, String name, String* out_raw_value) {
+b32 xml_next_attr(String* remaining, String* out_name, String* out_raw_value) {
+    String attrs = *remaining;
+    *remaining = str_make(0, 0);
     u32 i = 0;
     while (i < attrs.len) {
         while (i < attrs.len && char_is_space(attrs.data[i])) ++i;
@@ -186,10 +188,20 @@ b32 xml_attr(String attrs, String name, String* out_raw_value) {
         while (i < attrs.len && attrs.data[i] != quote) ++i;
         String value = str_make(attrs.data + value_start, i - value_start);
         ++i;
-        if (attr_name == name) {
-            *out_raw_value = value;
-            return 1;
-        }
+        *out_name = attr_name;
+        *out_raw_value = value;
+        if (i < attrs.len) *remaining = str_skip(attrs, i);
+        return 1;
+    }
+    return 0;
+}
+
+b32 xml_attr(String attrs, String name, String* out_raw_value) {
+    String attr_name, value;
+    while (xml_next_attr(&attrs, &attr_name, &value)) {
+        if (attr_name != name) continue;
+        *out_raw_value = value;
+        return 1;
     }
     return 0;
 }
