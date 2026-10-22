@@ -7,6 +7,11 @@
 // are inserted lazily in short batches when a node is expanded.
 //
 // Model loading runs on a worker; only the UI thread touches window handles.
+//
+// Alt+Shift+O ("Open Any File") and Alt+Shift+S ("Go To Symbol") open one
+// reusable finder popup. It appears instantly: queries go to the search
+// thread (search.h) and the work timer polls for new results, which keep
+// improving while the index is still being built in the background.
 #include <windows.h>
 #include <commctrl.h>
 #include <commdlg.h>
@@ -17,9 +22,9 @@
 #include <stdio.h>
 
 #include "jobs.h"
-#include "jobs.h"
 #include "memory.h"
 #include "platform.h"
+#include "search.h"
 #include "solution.h"
 #include "tree.h"
 
@@ -27,6 +32,9 @@ enum {
     ID_TREE = 100,
     ID_DETAILS,
     ID_STATUS,
+    ID_FINDER_EDIT,
+    ID_FINDER_LIST,
+    ID_FINDER_STATUS,
     CMD_OPEN = 200,
     CMD_RELOAD,
     CMD_CLOSE,
@@ -35,6 +43,8 @@ enum {
     CMD_COLLAPSE_ALL,
     CMD_ABOUT,
     CMD_DARK_MODE,
+    CMD_GOTO_FILE,
+    CMD_GOTO_SYMBOL,
 };
 
 #define PATH_CAPACITY 32768
@@ -44,6 +54,10 @@ enum {
 #define TEXT_PREVIEW_MAX_BYTES KB(512)
 #define WORK_TIMER 1
 #define WORK_INTERVAL_MS 10
+#define FINDER_WIDTH 760
+#define FINDER_HEIGHT 420
+#define FINDER_EDIT_HEIGHT 26
+#define FINDER_STATUS_HEIGHT 22
 
 struct ViewNode {
     HTREEITEM item;
@@ -116,6 +130,24 @@ struct App {
     s32 icon_item;
     s32 icon_info;
     IconCacheEntry* icon_cache;
+
+    // File/symbol search (search.h). The index copies what it needs from the
+    // tree, so it never touches the solution arenas.
+    SearchIndex search;
+    HWND      finder;
+    HWND      finder_edit;
+    HWND      finder_list;
+    HWND      finder_status;
+    u32       finder_mode;      // SearchMode
+    SearchResult finder_results[SEARCH_MAX_RESULTS];
+    u32       finder_count;
+    u32       finder_version;
+    b32       finder_searching;
+    b32       finder_fresh;     // select the first result when results arrive
+    char      finder_status_text[256];
+    u32       reveal_node;      // tree node to select once its item exists
+    u32       reveal_line;      // 1-based line to show in the preview, or 0
+    u64       reveal_start;
 };
 
 static App g_app;
@@ -517,8 +549,13 @@ static void update_details(u32 node_index) {
 // ---------------------------------------------------------------------------
 // Loading.
 
+static void finder_reset_results(void);
+
 static void close_solution(void) {
     g_app.loaded = 0;
+    g_app.reveal_node = INVALID_INDEX;
+    search_index_cancel(&g_app.search);
+    finder_reset_results();
     g_app.pending_head = g_app.pending_tail = INVALID_INDEX;
     g_app.expanding_all = g_app.collapsing_all = 0;
     g_app.pending_load = 0;
@@ -566,6 +603,19 @@ static DWORD WINAPI load_worker(void*) {
             }
         }
     }
+    if (g_app.load_ok) {
+        // Index files and symbols in the background; the cache lives next to
+        // the solution in a hidden .jooballin directory.
+        char cache[PATH_CAPACITY];
+        String sln = g_app.sol.path;
+        String dir = path_directory(sln);
+        String name = path_file_name(sln);
+        int written = snprintf(cache, sizeof(cache), "%.*s%c.jooballin%c%.*s.index", (int)dir.len, dir.data, PATH_SEP,
+                               PATH_SEP, (int)name.len, name.data);
+        String cache_path = written > 0 && written < (int)sizeof(cache) && dir.len ? str_make(cache, (u32)written)
+                                                                                   : str_make("", 0);
+        search_index_begin(&g_app.search, &g_app.tree, &g_app.sol, cache_path);
+    }
     if (SUCCEEDED(com)) CoUninitialize();
     return 0;
 }
@@ -591,6 +641,8 @@ static void load_solution(String path) {
     memmove(g_app.path_utf8, path.data, path.len);
     g_app.path_utf8[path.len] = 0;
     g_app.loaded = 0;
+    g_app.reveal_node = INVALID_INDEX;
+    finder_reset_results();
     g_app.pending_head = g_app.pending_tail = INVALID_INDEX;
     g_app.expanding_all = g_app.collapsing_all = 0;
     g_app.retiring = g_app.inserted_count != 0;
@@ -617,6 +669,7 @@ static void finish_load(void) {
     }
 
     if (g_app.discard_load) {
+        search_index_cancel(&g_app.search);
         g_app.view_nodes = 0;
         g_app.inserted_nodes = 0;
         memory_reset_solution(&g_app.memory);
@@ -640,7 +693,12 @@ static void finish_load(void) {
     }
 }
 
+static b32 reveal_step(void);
+static void finder_poll(void);
+static void apply_finder_theme(void);
+
 static void work_slice(void) {
+    finder_poll();
     if (g_app.retiring) {
         u64 start = platform_ticks();
         u32 operations = 0;
@@ -691,6 +749,7 @@ static void work_slice(void) {
         if (platform_ticks_to_ms(platform_ticks() - start) >= 3.0) break;
     }
     if (g_app.pending_head != INVALID_INDEX) populate_slice();
+    if (g_app.reveal_node != INVALID_INDEX) reveal_step();
 }
 
 static void load_solution_wide(const wchar_t* path) {
@@ -783,6 +842,7 @@ static b32 apply_theme(b32 light_mode) {
     CheckMenuItem(GetMenu(g_app.window), CMD_DARK_MODE,
                   MF_BYCOMMAND | (light_mode ? MF_UNCHECKED : MF_CHECKED));
     RedrawWindow(g_app.window, 0, 0, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
+    apply_finder_theme();
     if (old_background) DeleteObject(old_background);
     if (old_surface) DeleteObject(old_surface);
     return 1;
@@ -816,6 +876,420 @@ static LRESULT CALLBACK status_proc(HWND window, UINT message, WPARAM wparam, LP
     }
     if (message == WM_NCDESTROY) RemoveWindowSubclass(window, status_proc, subclass_id);
     return DefSubclassProc(window, message, wparam, lparam);
+}
+
+// ---------------------------------------------------------------------------
+// Open Any File / Go To Symbol.
+
+static b32 app_init_search(void) {
+    SearchConfig config = search_default_config(platform_logical_processor_count());
+    if (search_memory_required(config) > arena_remaining(&g_app.memory.search)) return 0;
+    return search_init(&g_app.search, &g_app.memory.search, config);
+}
+
+static void app_shutdown_search(void) {
+    search_shutdown(&g_app.search);
+}
+
+static b32 finder_visible(void) {
+    return g_app.finder && IsWindowVisible(g_app.finder);
+}
+
+static void finder_reset_results(void) {
+    g_app.finder_count = 0;
+    g_app.finder_fresh = 1;
+    if (g_app.finder_list) {
+        ListView_SetItemCountEx(g_app.finder_list, 0, 0);
+        InvalidateRect(g_app.finder_list, 0, TRUE);
+    }
+}
+
+static void finder_set_status(const char* text) {
+    if (!g_app.finder_status || strcmp(text, g_app.finder_status_text) == 0) return;
+    snprintf(g_app.finder_status_text, sizeof(g_app.finder_status_text), "%s", text);
+    set_window_text_utf8(g_app.finder_status, str_cstr(text));
+}
+
+static void finder_update_status(void) {
+    char text[256];
+    if (!g_app.loaded) {
+        snprintf(text, sizeof(text), "%s", g_app.loader ? "Loading solution..." : "No solution is open.");
+        finder_set_status(text);
+        return;
+    }
+    SearchProgress progress;
+    search_progress(&g_app.search, &progress);
+    char matches[64];
+    if (g_app.finder_count == SEARCH_MAX_RESULTS) snprintf(matches, sizeof(matches), "best %u matches", g_app.finder_count);
+    else snprintf(matches, sizeof(matches), "%u match%s", g_app.finder_count, g_app.finder_count == 1 ? "" : "es");
+    if (progress.state == SEARCH_STATE_INDEXING) {
+        snprintf(text, sizeof(text), "%s%s | indexing %u of %u source files | %u files, %u symbols",
+                 matches, g_app.finder_searching ? " so far" : "", progress.files_done, progress.source_files,
+                 progress.files, progress.symbols);
+    } else {
+        snprintf(text, sizeof(text), "%s%s | %u files, %u symbols indexed%s", matches,
+                 g_app.finder_searching ? " so far" : "", progress.files, progress.symbols,
+                 progress.truncated ? " | TRUNCATED: index capacity exhausted" : "");
+    }
+    finder_set_status(text);
+}
+
+static void finder_post_query(void) {
+    if (!g_app.finder_edit) return;
+    Arena* ui = &g_app.memory.ui;
+    ArenaMark mark = arena_mark(ui);
+    s32 length = GetWindowTextLengthW(g_app.finder_edit);
+    wchar_t* wide = ARENA_PUSH_ARRAY(ui, wchar_t, length + 1);
+    if (wide) {
+        GetWindowTextW(g_app.finder_edit, wide, length + 1);
+        String text = wide_to_utf8(ui, wide);
+        search_query(&g_app.search, (SearchMode)g_app.finder_mode, text);
+    }
+    arena_restore(mark);
+    g_app.finder_fresh = 1;
+}
+
+static void finder_select(s32 index) {
+    if (!g_app.finder_count) return;
+    if (index < 0) index = 0;
+    if (index >= (s32)g_app.finder_count) index = (s32)g_app.finder_count - 1;
+    ListView_SetItemState(g_app.finder_list, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+    ListView_SetItemState(g_app.finder_list, index, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+    ListView_EnsureVisible(g_app.finder_list, index, FALSE);
+}
+
+// Pulls new results from the search thread (called by the work timer).
+static void finder_poll(void) {
+    if (!finder_visible()) return;
+    if (g_app.loaded) {
+        u32 version = 0;
+        b32 searching = 0;
+        if (atomic_load_u32(&g_app.search.results_version) != g_app.finder_version || g_app.finder_searching) {
+            u32 count = search_results(&g_app.search, g_app.finder_results, SEARCH_MAX_RESULTS, &version, &searching);
+            if (version != g_app.finder_version) {
+                s32 selected = ListView_GetNextItem(g_app.finder_list, -1, LVNI_SELECTED);
+                g_app.finder_version = version;
+                g_app.finder_count = count;
+                ListView_SetItemCountEx(g_app.finder_list, count, LVSICF_NOSCROLL | LVSICF_NOINVALIDATEALL);
+                InvalidateRect(g_app.finder_list, 0, FALSE);
+                if (g_app.finder_fresh || selected < 0) {
+                    finder_select(0);
+                    if (count) g_app.finder_fresh = 0;
+                } else if (selected >= (s32)count) {
+                    finder_select((s32)count - 1);
+                }
+            }
+            g_app.finder_searching = searching;
+        }
+    }
+    finder_update_status();
+}
+
+static void finder_layout(void) {
+    if (!g_app.finder) return;
+    RECT client;
+    GetClientRect(g_app.finder, &client);
+    s32 width = client.right - client.left;
+    s32 height = client.bottom - client.top;
+    s32 pad = 6;
+    MoveWindow(g_app.finder_edit, pad, pad, width - 2 * pad, FINDER_EDIT_HEIGHT, TRUE);
+    s32 list_top = pad * 2 + FINDER_EDIT_HEIGHT;
+    s32 list_height = height - list_top - FINDER_STATUS_HEIGHT - pad;
+    if (list_height < 0) list_height = 0;
+    MoveWindow(g_app.finder_list, pad, list_top, width - 2 * pad, list_height, TRUE);
+    MoveWindow(g_app.finder_status, pad, list_top + list_height + 2, width - 2 * pad, FINDER_STATUS_HEIGHT, TRUE);
+    s32 list_width = width - 2 * pad - GetSystemMetrics(SM_CXVSCROLL) - 4;
+    s32 first = list_width * 36 / 100;
+    s32 second = list_width * 22 / 100;
+    ListView_SetColumnWidth(g_app.finder_list, 0, first);
+    ListView_SetColumnWidth(g_app.finder_list, 1, second);
+    ListView_SetColumnWidth(g_app.finder_list, 2, list_width - first - second);
+}
+
+static void finder_hide(void) {
+    if (finder_visible()) ShowWindow(g_app.finder, SW_HIDE);
+}
+
+static void show_finder(SearchMode mode) {
+    if (!g_app.finder) return;
+    b32 switched = g_app.finder_mode != (u32)mode;
+    g_app.finder_mode = (u32)mode;
+    SendMessageW(g_app.finder_edit, EM_SETCUEBANNER, TRUE,
+                 (LPARAM)(mode == SEARCH_FILES ? L"Open any file: type a name or part of a path"
+                                               : L"Go to symbol: type a name, or Type::member"));
+    if (switched) SetWindowTextW(g_app.finder_edit, L""); // EN_CHANGE posts the (empty) query
+    SetWindowTextW(g_app.finder, mode == SEARCH_FILES ? L"Open Any File" : L"Go To Symbol");
+    RECT frame;
+    GetWindowRect(g_app.window, &frame);
+    s32 frame_width = frame.right - frame.left;
+    s32 width = MIN(FINDER_WIDTH, frame_width - 40);
+    if (width < 300) width = 300;
+    s32 x = frame.left + (frame_width - width) / 2;
+    s32 y = frame.top + GetSystemMetrics(SM_CYCAPTION) + GetSystemMetrics(SM_CYMENU) + 40;
+    SetWindowPos(g_app.finder, HWND_TOP, x, y, width, FINDER_HEIGHT, SWP_SHOWWINDOW);
+    finder_layout();
+    SetForegroundWindow(g_app.finder);
+    SetFocus(g_app.finder_edit);
+    SendMessageW(g_app.finder_edit, EM_SETSEL, 0, -1);
+    finder_post_query();
+    finder_poll();
+}
+
+// Selects `node` in the tree, inserting its ancestors first when needed.
+// Returns 1 when done.
+static b32 reveal_step(void) {
+    u32 node = g_app.reveal_node;
+    if (node == INVALID_INDEX) return 1;
+    if (!g_app.loaded || node >= g_app.tree.count || !g_app.view_nodes) {
+        g_app.reveal_node = INVALID_INDEX;
+        return 1;
+    }
+    if (!g_app.view_nodes[node].item) {
+        // Find the closest ancestor that has a native item and expand it.
+        u32 missing = node;
+        u32 guard = 0;
+        while (missing != 0 && guard++ < g_app.tree.count) {
+            u32 parent = g_app.tree.nodes[missing].parent;
+            if (parent >= g_app.tree.count) break;
+            if (g_app.view_nodes[parent].item) {
+                // Expanding queues the children; populate_slice inserts them.
+                HTREEITEM item = g_app.view_nodes[parent].item;
+                if (!(TreeView_GetItemState(g_app.treeview, item, TVIS_EXPANDED) & TVIS_EXPANDED)) expand_item(item);
+                break;
+            }
+            missing = parent;
+        }
+        if (!g_app.view_nodes[node].item) {
+            // Give up instead of spinning if nothing can make progress.
+            if (platform_ticks_to_ms(platform_ticks() - g_app.reveal_start) > 10000.0) g_app.reveal_node = INVALID_INDEX;
+            return 0;
+        }
+    }
+    HTREEITEM item = g_app.view_nodes[node].item;
+    g_app.reveal_node = INVALID_INDEX;
+    for (u32 p = g_app.tree.nodes[node].parent; p < g_app.tree.count; p = g_app.tree.nodes[p].parent) {
+        if (g_app.view_nodes[p].item) expand_item(g_app.view_nodes[p].item);
+        if (p == 0) break;
+    }
+    TreeView_SelectItem(g_app.treeview, item);
+    TreeView_EnsureVisible(g_app.treeview, item);
+    if (g_app.reveal_line) {
+        // Show the declaration a few lines below the top of the preview.
+        s32 line = (s32)g_app.reveal_line - 1;
+        s32 lines = (s32)SendMessageW(g_app.details, EM_GETLINECOUNT, 0, 0);
+        if (line < lines) {
+            s32 start = (s32)SendMessageW(g_app.details, EM_LINEINDEX, (WPARAM)line, 0);
+            s32 length = (s32)SendMessageW(g_app.details, EM_LINELENGTH, (WPARAM)start, 0);
+            SetFocus(g_app.details);
+            SendMessageW(g_app.details, EM_SETSEL, (WPARAM)start, (LPARAM)(start + length));
+            s32 first = (s32)SendMessageW(g_app.details, EM_GETFIRSTVISIBLELINE, 0, 0);
+            s32 target = line > 5 ? line - 5 : 0;
+            SendMessageW(g_app.details, EM_LINESCROLL, 0, (LPARAM)(target - first));
+        }
+    } else {
+        SetFocus(g_app.treeview);
+    }
+    return 1;
+}
+
+static void finder_open(s32 index) {
+    if (!g_app.loaded || index < 0 || (u32)index >= g_app.finder_count) return;
+    SearchIndex* x = &g_app.search;
+    u32 item = g_app.finder_results[index].item;
+    u32 file = item;
+    u32 line = 0;
+    if (g_app.finder_mode == SEARCH_SYMBOLS) {
+        if (item >= atomic_load_u32(&x->symbol_count)) return;
+        file = x->symbol_file[item];
+        line = x->symbol_line[item];
+    }
+    if (file >= x->file_count) return;
+    finder_hide();
+    SetForegroundWindow(g_app.window);
+    g_app.reveal_node = x->file_node[file];
+    g_app.reveal_line = line;
+    g_app.reveal_start = platform_ticks();
+    reveal_step();
+}
+
+static void finder_display_text(u32 index, u32 column, wchar_t* out, int capacity) {
+    if (capacity <= 0) return;
+    out[0] = 0;
+    if (!g_app.loaded || index >= g_app.finder_count) return;
+    SearchIndex* x = &g_app.search;
+    u32 item = g_app.finder_results[index].item;
+    char text[1024];
+    text[0] = 0;
+    if (g_app.finder_mode == SEARCH_FILES) {
+        if (item >= x->file_count) return;
+        String value = column == 0 ? search_file_name(x, item)
+                     : column == 1 ? search_file_project(x, item)
+                                   : path_directory(search_file_path(x, item));
+        utf8_to_wide(value, out, capacity);
+        return;
+    }
+    if (item >= atomic_load_u32(&x->symbol_count)) return;
+    if (column == 0) {
+        String name = search_symbol_name(x, item);
+        u32 parent = x->symbol_parent[item];
+        String outer = parent < item ? search_symbol_name(x, parent) : str_make("", 0);
+        const char* sep = x->symbol_kind[item] == SYMBOL_NAMESPACE || !outer.len ? "" : "::";
+        if (x->symbol_kind[item] == SYMBOL_NAMESPACE) outer = str_make("", 0);
+        snprintf(text, sizeof(text), "%.*s%s%.*s", (int)outer.len, outer.data, sep, (int)name.len, name.data);
+    } else if (column == 1) {
+        u32 kind = x->symbol_kind[item];
+        u32 parent = x->symbol_parent[item];
+        u32 outer = parent < item ? (u32)x->symbol_kind[parent] : (u32)SYMBOL_KIND_COUNT;
+        b32 member = outer == SYMBOL_CLASS || outer == SYMBOL_STRUCT || outer == SYMBOL_UNION || outer == SYMBOL_INTERFACE;
+        if (member && kind == SYMBOL_VARIABLE) snprintf(text, sizeof(text), "member variable");
+        else if (member && kind == SYMBOL_FUNCTION) snprintf(text, sizeof(text), "member function");
+        else snprintf(text, sizeof(text), "%s", symbol_kind_name(kind));
+    } else {
+        String file = search_file_name(x, x->symbol_file[item]);
+        String project = search_file_project(x, x->symbol_file[item]);
+        snprintf(text, sizeof(text), "%.*s:%u%s%.*s", (int)file.len, file.data, x->symbol_line[item],
+                 project.len ? "  -  " : "", (int)project.len, project.data);
+    }
+    utf8_to_wide(str_cstr(text), out, capacity);
+}
+
+static LRESULT CALLBACK finder_edit_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam,
+                                         UINT_PTR subclass_id, DWORD_PTR reference) {
+    (void)reference;
+    if (message == WM_KEYDOWN) {
+        s32 selected = ListView_GetNextItem(g_app.finder_list, -1, LVNI_SELECTED);
+        s32 page = ListView_GetCountPerPage(g_app.finder_list);
+        if (page < 1) page = 1;
+        switch (wparam) {
+            case VK_DOWN:  finder_select(selected + 1); return 0;
+            case VK_UP:    finder_select(selected - 1); return 0;
+            case VK_NEXT:  finder_select(selected + page); return 0;
+            case VK_PRIOR: finder_select(selected - page); return 0;
+            case VK_RETURN: finder_open(selected < 0 ? 0 : selected); return 0;
+            case VK_ESCAPE: finder_hide(); SetFocus(g_app.treeview); return 0;
+        }
+    }
+    if (message == WM_CHAR && (wparam == '\r' || wparam == 27 || wparam == '\n')) return 0; // no beep
+    if (message == WM_NCDESTROY) RemoveWindowSubclass(window, finder_edit_proc, subclass_id);
+    return DefSubclassProc(window, message, wparam, lparam);
+}
+
+static LRESULT CALLBACK finder_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    switch (message) {
+        case WM_SIZE:
+            finder_layout();
+            return 0;
+        case WM_ACTIVATE:
+            if (LOWORD(wparam) == WA_INACTIVE) finder_hide();
+            else SetFocus(g_app.finder_edit);
+            return 0;
+        case WM_CLOSE:
+            finder_hide();
+            return 0;
+        case WM_COMMAND:
+            if (LOWORD(wparam) == ID_FINDER_EDIT && HIWORD(wparam) == EN_CHANGE) {
+                finder_post_query();
+                return 0;
+            }
+            break;
+        case WM_NOTIFY: {
+            NMHDR* header = (NMHDR*)lparam;
+            if (header->idFrom != ID_FINDER_LIST) break;
+            if (header->code == LVN_GETDISPINFOW) {
+                NMLVDISPINFOW* info = (NMLVDISPINFOW*)lparam;
+                if (info->item.mask & LVIF_TEXT) {
+                    finder_display_text((u32)info->item.iItem, (u32)info->item.iSubItem, info->item.pszText,
+                                        info->item.cchTextMax);
+                }
+                return 0;
+            }
+            if (header->code == LVN_ITEMACTIVATE) {
+                finder_open(((NMITEMACTIVATE*)lparam)->iItem);
+                return 0;
+            }
+            break;
+        }
+        case WM_CTLCOLOREDIT:
+        case WM_CTLCOLORSTATIC:
+            if (g_app.background_brush) {
+                HDC dc = (HDC)wparam;
+                b32 status = (HWND)lparam == g_app.finder_status;
+                SetTextColor(dc, g_app.text_color);
+                SetBkColor(dc, status ? g_app.surface_color : g_app.background_color);
+                return (LRESULT)(status ? g_app.surface_brush : g_app.background_brush);
+            }
+            break;
+        case WM_ERASEBKGND:
+            if (g_app.surface_brush) {
+                RECT rect;
+                GetClientRect(window, &rect);
+                FillRect((HDC)wparam, &rect, g_app.surface_brush);
+                return 1;
+            }
+            break;
+    }
+    return DefWindowProcW(window, message, wparam, lparam);
+}
+
+static void create_finder(HWND owner) {
+    WNDCLASSEXW wc;
+    ZeroMemory(&wc, sizeof(wc));
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = finder_proc;
+    wc.hInstance = g_app.instance;
+    wc.hCursor = LoadCursorW(0, IDC_ARROW);
+    wc.hbrBackground = GetSysColorBrush(COLOR_BTNFACE);
+    wc.lpszClassName = L"JooballinIDEFinder";
+    RegisterClassExW(&wc); // fails harmlessly when already registered
+    g_app.finder = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"", WS_POPUP | WS_CAPTION | WS_THICKFRAME,
+                                   0, 0, FINDER_WIDTH, FINDER_HEIGHT, owner, 0, g_app.instance, 0);
+    if (!g_app.finder) return;
+    g_app.finder_edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                                        0, 0, 0, 0, g_app.finder, (HMENU)(INT_PTR)ID_FINDER_EDIT, g_app.instance, 0);
+    g_app.finder_list = CreateWindowExW(
+        WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
+        WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_OWNERDATA | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOCOLUMNHEADER,
+        0, 0, 0, 0, g_app.finder, (HMENU)(INT_PTR)ID_FINDER_LIST, g_app.instance, 0);
+    g_app.finder_status = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE |
+                                          SS_ENDELLIPSIS | SS_NOPREFIX,
+                                          0, 0, 0, 0, g_app.finder, (HMENU)(INT_PTR)ID_FINDER_STATUS, g_app.instance, 0);
+    ListView_SetExtendedListViewStyle(g_app.finder_list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    for (int column = 0; column < 3; ++column) {
+        LVCOLUMNW info;
+        ZeroMemory(&info, sizeof(info));
+        info.mask = LVCF_WIDTH | LVCF_SUBITEM;
+        info.cx = 200;
+        info.iSubItem = column;
+        ListView_InsertColumn(g_app.finder_list, column, &info);
+    }
+    set_font(g_app.finder_edit);
+    set_font(g_app.finder_list);
+    set_font(g_app.finder_status);
+    SetWindowSubclass(g_app.finder_edit, finder_edit_proc, 1, 0);
+    finder_layout();
+}
+
+static void apply_finder_theme(void) {
+    if (!g_app.finder_list) return;
+    SetWindowTheme(g_app.finder_list, g_app.light_mode ? L"Explorer" : L"DarkMode_Explorer", 0);
+    ListView_SetBkColor(g_app.finder_list, g_app.background_color);
+    ListView_SetTextBkColor(g_app.finder_list, g_app.background_color);
+    ListView_SetTextColor(g_app.finder_list, g_app.text_color);
+    BOOL dark = !g_app.light_mode;
+    if (FAILED(DwmSetWindowAttribute(g_app.finder, 20, &dark, sizeof(dark)))) {
+        DwmSetWindowAttribute(g_app.finder, 19, &dark, sizeof(dark));
+    }
+    RedrawWindow(g_app.finder, 0, 0, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
+}
+
+static HACCEL create_accelerators(void) {
+    ACCEL accels[5];
+    accels[0].fVirt = FVIRTKEY | FCONTROL; accels[0].key = 'O';    accels[0].cmd = CMD_OPEN;
+    accels[1].fVirt = FVIRTKEY;            accels[1].key = VK_F5;  accels[1].cmd = CMD_RELOAD;
+    accels[2].fVirt = FVIRTKEY | FCONTROL; accels[2].key = 'R';    accels[2].cmd = CMD_RELOAD;
+    accels[3].fVirt = FVIRTKEY | FALT | FSHIFT; accels[3].key = 'O'; accels[3].cmd = CMD_GOTO_FILE;
+    accels[4].fVirt = FVIRTKEY | FALT | FSHIFT; accels[4].key = 'S'; accels[4].cmd = CMD_GOTO_SYMBOL;
+    return CreateAcceleratorTableW(accels, ARRAY_COUNT(accels));
 }
 
 static void create_children(HWND window) {
@@ -858,6 +1332,9 @@ static void create_children(HWND window) {
     AppendMenuW(file_menu, MF_STRING, CMD_RELOAD, L"&Reload Solution\tF5");
     AppendMenuW(file_menu, MF_STRING, CMD_CLOSE, L"&Close Solution");
     AppendMenuW(file_menu, MF_SEPARATOR, 0, 0);
+    AppendMenuW(file_menu, MF_STRING, CMD_GOTO_FILE, L"Open &Any File...\tAlt+Shift+O");
+    AppendMenuW(file_menu, MF_STRING, CMD_GOTO_SYMBOL, L"Go To &Symbol...\tAlt+Shift+S");
+    AppendMenuW(file_menu, MF_SEPARATOR, 0, 0);
     AppendMenuW(file_menu, MF_STRING, CMD_EXIT, L"E&xit\tAlt+F4");
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)file_menu, L"&File");
     HMENU view_menu = CreatePopupMenu();
@@ -870,6 +1347,7 @@ static void create_children(HWND window) {
     AppendMenuW(help_menu, MF_STRING, CMD_ABOUT, L"&About");
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)help_menu, L"&Help");
     SetMenu(window, menu);
+    create_finder(window);
     apply_theme(0);
 
     DragAcceptFiles(window, TRUE);
@@ -1012,6 +1490,8 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LP
                 case CMD_CLOSE:  close_solution(); return 0;
                 case CMD_EXIT:   DestroyWindow(window); return 0;
                 case CMD_DARK_MODE: apply_theme(!g_app.light_mode); return 0;
+                case CMD_GOTO_FILE: show_finder(SEARCH_FILES); return 0;
+                case CMD_GOTO_SYMBOL: show_finder(SEARCH_SYMBOLS); return 0;
                 case CMD_EXPAND_ALL:
                 case CMD_COLLAPSE_ALL: {
                     if (!g_app.loaded) return 0;
@@ -1059,11 +1539,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR command_line, int 
                                                         ICON_CACHE_SIZE * sizeof(IconCacheEntry), 8);
     if (!g_app.path_utf8 || !g_app.worker_path || !g_app.wide_buffer || !g_app.icon_cache) return 1;
     g_app.pending_head = g_app.pending_tail = INVALID_INDEX;
+    g_app.reveal_node = INVALID_INDEX;
+    // Without an index the finder still opens; it just never finds anything.
+    app_init_search();
 
     CoInitializeEx(0, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     INITCOMMONCONTROLSEX controls;
     controls.dwSize = sizeof(controls);
-    controls.dwICC = ICC_TREEVIEW_CLASSES | ICC_BAR_CLASSES | ICC_STANDARD_CLASSES;
+    controls.dwICC = ICC_TREEVIEW_CLASSES | ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_STANDARD_CLASSES;
     InitCommonControlsEx(&controls);
 
     WNDCLASSEXW wc;
@@ -1089,11 +1572,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR command_line, int 
         return 1;
     }
 
-    ACCEL accels[3];
-    accels[0].fVirt = FVIRTKEY | FCONTROL; accels[0].key = 'O';    accels[0].cmd = CMD_OPEN;
-    accels[1].fVirt = FVIRTKEY;            accels[1].key = VK_F5;  accels[1].cmd = CMD_RELOAD;
-    accels[2].fVirt = FVIRTKEY | FCONTROL; accels[2].key = 'R';    accels[2].cmd = CMD_RELOAD;
-    g_app.accelerators = CreateAcceleratorTableW(accels, 3);
+    g_app.accelerators = create_accelerators();
 
     ShowWindow(window, show);
     update_status();
@@ -1121,6 +1600,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR command_line, int 
         WaitForSingleObject(g_app.loader, INFINITE);
         CloseHandle(g_app.loader);
     }
+    // Indexing threads stop at the next file and save what they learned.
+    app_shutdown_search();
     if (g_app.accelerators) DestroyAcceleratorTable(g_app.accelerators);
     if (g_app.font) DeleteObject(g_app.font);
     CoUninitialize();
