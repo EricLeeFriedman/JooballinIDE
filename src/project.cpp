@@ -619,14 +619,14 @@ static void handle_item(ProjectParse* pp, XmlParser* parser, const XmlToken* ope
         piece = str_trim(piece);
         if (piece.len == 0) continue;
         if (type == STR("ProjectReference")) {
-            String name = meta.name.len ? meta.name : path_stem(piece);
-            add_reference(pp, REFERENCE_PROJECT, name, piece);
+            String project_name = meta.name.len ? meta.name : path_stem(piece);
+            add_reference(pp, REFERENCE_PROJECT, project_name, piece);
         } else if (type == STR("PackageReference") || type == STR("GlobalPackageReference")) {
             add_reference(pp, REFERENCE_PACKAGE, piece, meta.version);
         } else if (type == STR("Reference")) {
             u32 comma = str_find_char(piece, ',', 0);
-            String name = comma == INVALID_INDEX ? piece : str_trim(str_prefix(piece, comma));
-            add_reference(pp, REFERENCE_ASSEMBLY, name, meta.hint_path);
+            String assembly_name = comma == INVALID_INDEX ? piece : str_trim(str_prefix(piece, comma));
+            add_reference(pp, REFERENCE_ASSEMBLY, assembly_name, meta.hint_path);
         } else if (type == STR("COMReference")) {
             add_reference(pp, REFERENCE_COM, piece, str_make("", 0));
         } else if (type == STR("FrameworkReference")) {

@@ -216,10 +216,10 @@ static void test_text_decoding(void) {
     CHECK_STR(text_decode_to_utf8(&arena, str_make(utf8_bom, 8)), "hello");
     CHECK_STR(text_decode_to_utf8(&arena, STR("plain")), "plain");
     // UTF-16LE: BOM, "A", U+00E9, U+1F600 (surrogate pair)
-    const char utf16le[] = { (char)0xFF, (char)0xFE, 'A', 0, (char)0xE9, 0, (char)0x3D, (char)0xD8, (char)0x00, (char)0xDE };
-    CHECK_STR(text_decode_to_utf8(&arena, str_make(utf16le, sizeof(utf16le))), "A\xC3\xA9\xF0\x9F\x98\x80");
-    const char utf16be[] = { (char)0xFE, (char)0xFF, 0, '<', 0, 'P' };
-    CHECK_STR(text_decode_to_utf8(&arena, str_make(utf16be, sizeof(utf16be))), "<P");
+    const u8 utf16le[] = { 0xFF, 0xFE, 'A', 0, 0xE9, 0, 0x3D, 0xD8, 0x00, 0xDE };
+    CHECK_STR(text_decode_to_utf8(&arena, str_make((const char*)utf16le, sizeof(utf16le))), "A\xC3\xA9\xF0\x9F\x98\x80");
+    const u8 utf16be[] = { 0xFE, 0xFF, 0, '<', 0, 'P' };
+    CHECK_STR(text_decode_to_utf8(&arena, str_make((const char*)utf16be, sizeof(utf16be))), "<P");
 }
 
 // ---------------------------------------------------------------------------
