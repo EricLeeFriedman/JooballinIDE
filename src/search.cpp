@@ -1065,7 +1065,7 @@ static void search_thread(void* data) {
                     char c = q.text[i - 1];
                     if ((c == ':' && i >= 2 && q.text[i - 2] == ':') || c == '.') {
                         u32 sep = c == '.' ? 1 : 2;
-                        if (i < q.len && i - sep > 0) {
+                        if (i < q.len && i > sep) {
                             q.parent_len = i - sep;
                             memcpy(q.parent, q.text, q.parent_len);
                             memmove(q.text, q.text + i, q.len - i);
