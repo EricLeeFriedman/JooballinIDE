@@ -52,7 +52,17 @@ void solution_parse_sln(Solution* sol, Memory* memory, String text) {
     u32 nested_cap = 0;
     String rest = text;
     String line;
-    while (str_next_token(&rest, '\n', &line)) ++nested_cap;
+    b32 in_nested = 0;
+    while (str_next_token(&rest, '\n', &line)) {
+        line = str_trim(line);
+        if (str_starts_with(line, STR("GlobalSection("))) {
+            in_nested = str_starts_with(line, STR("GlobalSection(NestedProjects)"));
+        } else if (line == STR("EndGlobalSection")) {
+            in_nested = 0;
+        } else if (in_nested) {
+            ++nested_cap;
+        }
+    }
     String* nested = ARENA_PUSH_ARRAY_NOZERO(&memory->scratch, String, (u64)nested_cap * 2);
     u32 nested_count = 0;
 

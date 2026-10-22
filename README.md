@@ -16,7 +16,13 @@ properties, MSBuild targets and load warnings. It does not edit anything.
 * **View > Expand All / Collapse All**.
 * Selecting a node shows its details (full path, item type, project
   properties, ...) in the pane on the right; the status bar shows counts,
-  load/tree timings and memory use.
+  request-to-ready, load/tree timings and memory use.
+* Loading and shell file-icon lookup run in the background. Opening another
+  solution while loading queues the latest request; closing discards the
+  in-flight result. The window remains usable while loading.
+* Only the solution root opens automatically. Folder expansion, Expand All,
+  Collapse All and removal of old tree items run in bounded UI slices, so a
+  folder with thousands of children does not monopolize the message loop.
 
 `jooballin_dump [--kinds] [--quiet] file.sln` prints the same tree to the
 console (Windows and Linux); it is used for testing and benchmarking.
@@ -40,9 +46,12 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
   (projects, items, references, targets, ...) with index ranges per project.
   Strings are zero-copy slices into the loaded file buffers wherever possible.
   The explorer tree (`src/tree.h`) is one array of nodes linked by indices.
-* **Fast UI.** The Win32 tree view stores only node indices; labels and icons
-  are produced on demand and children are inserted lazily on first expansion,
-  so very large solutions open instantly.
+* **Fast UI.** The Win32 tree view stores only node indices; labels and cached
+  icons are produced on demand and children are inserted lazily on expansion.
+  Siblings are inserted in reverse order at the head of the native list to
+  avoid repeated end-of-list scans. Large insertions and removals yield to the
+  message loop between short batches. A single loader owns the solution arenas
+  until its thread finishes; UI temporaries use a separate arena.
 
 | Path | Purpose |
 | --- | --- |
@@ -61,8 +70,12 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
 
 Requires CMake 3.16+.
 
-`Release` is the shipping configuration. It uses the toolchain's optimized
-release flags and enables interprocedural optimization (LTO) when supported.
+`Release` is the shipping configuration (and the default for single-configuration
+generators). It explicitly enables speed optimization (`/O2`, inlining and
+intrinsics on MSVC; `-O3` on GCC/Clang), dead-code elimination, and interprocedural
+optimization (LTO) when supported. MSVC Release links are non-incremental with
+identical COMDAT folding. No machine-specific instruction set or relaxed
+floating-point semantics is required.
 For Visual Studio, build with `--config Release`; for single-configuration
 generators, configure with `-DCMAKE_BUILD_TYPE=Release`.
 
@@ -90,6 +103,20 @@ cmake -S . -B build-mingw -DCMAKE_SYSTEM_NAME=Windows \
   -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-g++ -DCMAKE_RC_COMPILER=x86_64-w64-mingw32-windres
 cmake --build build-mingw
 ```
+
+## Performance measurements
+
+Build `Release`, then run `jooballin_dump --quiet path/to/UE5.sln` to measure
+complete project loading and tree construction without console output overhead.
+In the GUI, **ready** measures from the open request until the initial tree has
+been populated; **load** and **tree** isolate parsing/I/O and model-tree building.
+Remaining large folder populations continue incrementally.
+
+The target for a regular UE5 solution is below **500 ms**. Measure the actual
+generated solution, projects and filters on the target Windows machine; a
+synthetic fixture or responsive background loading alone does not prove that
+target. Compare both first-open (cold filesystem cache) and repeated-open
+timings, keeping the same files, configuration and machine.
 
 ## Limitations
 

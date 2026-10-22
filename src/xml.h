@@ -43,6 +43,8 @@ b32  xml_next(XmlParser* parser, XmlToken* token);
 void xml_skip_element(XmlParser* parser, const XmlToken* open);
 // Looks up attribute `name` (case-sensitive) and returns its raw value.
 b32  xml_attr(String attrs, String name, String* out_raw_value);
+// Consumes one attribute from the block, returning its name and raw value.
+b32  xml_next_attr(String* attrs, String* out_name, String* out_raw_value);
 // Strips a namespace prefix: "x:Name" -> "Name".
 String xml_local_name(String name);
 // Decodes entity references. Returns `raw` unchanged (zero copy) when it

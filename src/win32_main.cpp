@@ -4,11 +4,9 @@
 // details pane on the right and a status bar. The tree view never owns any
 // data: every item stores the index of its TreeNode in lParam, text and icons
 // are supplied on demand (LPSTR_TEXTCALLBACK / I_IMAGECALLBACK) and children
-// are inserted lazily the first time a node is expanded, so even solutions
-// with hundreds of thousands of files open instantly.
+// are inserted lazily in short batches when a node is expanded.
 //
-// All state lives in one static App struct plus the arenas of Memory; nothing
-// is allocated after start-up.
+// Model loading runs on a worker; only the UI thread touches window handles.
 #include <windows.h>
 #include <commctrl.h>
 #include <commdlg.h>
@@ -39,6 +37,17 @@ enum {
 #define ICON_CACHE_SIZE 256 // power of two
 #define SPLITTER_WIDTH 5
 #define HEADER_HEIGHT 22
+#define WORK_TIMER 1
+#define WORK_INTERVAL_MS 10
+
+struct ViewNode {
+    HTREEITEM item;
+    u32 previous_sibling;
+    u32 next_child;
+    u32 next_pending;
+    b32 queued;
+    b32 expand_requested;
+};
 
 struct IconCacheEntry {
     u64 hash;
@@ -52,6 +61,24 @@ struct App {
     Tree     tree;
     b32      loaded;
     f64      tree_ms;
+    HANDLE   loader;
+    b32      load_ok;
+    b32      pending_load;
+    b32      discard_load;
+    char*    worker_path;
+    ViewNode* view_nodes;
+    u32      pending_head;
+    u32      pending_tail;
+    u32      expansion_cursor;
+    b32      expanding_all;
+    b32      collapsing_all;
+    b32      populating;
+    u32*     inserted_nodes;
+    u32      inserted_count;
+    b32      retiring;
+    HTREEITEM expanding_item;
+    u64      request_start;
+    f64      ready_ms;
 
     HINSTANCE instance;
     HWND      window;
@@ -134,7 +161,7 @@ static s32 stock_icon(SHSTOCKICONID id) {
     return 0;
 }
 
-static s32 file_icon(String path) {
+static s32 file_icon(String path, b32 resolve) {
     String ext = path_extension(path);
     u64 hash = str_hash_nocase(ext) | 1;
     u32 mask = ICON_CACHE_SIZE - 1;
@@ -145,6 +172,7 @@ static s32 file_icon(String path) {
         if (entry->hash == hash) return entry->image;
         slot = (slot + 1) & mask;
     }
+    if (!resolve || g_app.icon_cache[slot].used) return g_app.icon_item;
 
     // Ask the shell by extension only (no disk access).
     wchar_t name[64];
@@ -198,7 +226,7 @@ static s32 node_icon(u32 node_index, b32 expanded) {
         case NODE_DIAGNOSTIC:          return g_app.icon_warning;
         case NODE_REFERENCE:           return g_app.icon_reference;
         case NODE_SOLUTION_FILE:
-        case NODE_FILE:                return file_icon(node->label);
+        case NODE_FILE:                return file_icon(node->label, 0);
         default:                       return g_app.icon_info;
     }
 }
@@ -210,32 +238,34 @@ static HTREEITEM insert_node(HTREEITEM parent, u32 node_index) {
     TVINSERTSTRUCTW insert;
     ZeroMemory(&insert, sizeof(insert));
     insert.hParent = parent;
-    insert.hInsertAfter = TVI_LAST;
+    // TVI_LAST makes the native control walk all existing siblings per insert.
+    // Insert siblings in reverse order at the head instead.
+    insert.hInsertAfter = TVI_FIRST;
     insert.item.mask = TVIF_TEXT | TVIF_PARAM | TVIF_CHILDREN | TVIF_IMAGE | TVIF_SELECTEDIMAGE;
     insert.item.pszText = LPSTR_TEXTCALLBACKW;
     insert.item.iImage = I_IMAGECALLBACK;
     insert.item.iSelectedImage = I_IMAGECALLBACK;
     insert.item.cChildren = g_app.tree.nodes[node_index].child_count ? 1 : 0;
     insert.item.lParam = (LPARAM)node_index;
-    return (HTREEITEM)SendMessageW(g_app.treeview, TVM_INSERTITEMW, 0, (LPARAM)&insert);
-}
-
-static u32 item_node(HTREEITEM item) {
-    TVITEMW tv;
-    ZeroMemory(&tv, sizeof(tv));
-    tv.mask = TVIF_PARAM;
-    tv.hItem = item;
-    if (!item || !TreeView_GetItem(g_app.treeview, &tv)) return INVALID_INDEX;
-    return (u32)tv.lParam;
+    HTREEITEM item = (HTREEITEM)SendMessageW(g_app.treeview, TVM_INSERTITEMW, 0, (LPARAM)&insert);
+    g_app.view_nodes[node_index].item = item;
+    if (item) g_app.inserted_nodes[g_app.inserted_count++] = node_index;
+    return item;
 }
 
 static void populate_children(HTREEITEM item, u32 node_index) {
+    (void)item;
     if (node_index >= g_app.tree.count) return;
-    if (TreeView_GetChild(g_app.treeview, item)) return; // already populated
-    for (u32 c = g_app.tree.nodes[node_index].first_child; c != INVALID_INDEX;
-         c = g_app.tree.nodes[c].next_sibling) {
-        insert_node(item, c);
+    ViewNode* view = &g_app.view_nodes[node_index];
+    if (view->queued || view->next_child == INVALID_INDEX) return;
+    view->queued = 1;
+    view->next_pending = INVALID_INDEX;
+    if (g_app.pending_tail != INVALID_INDEX) {
+        g_app.view_nodes[g_app.pending_tail].next_pending = node_index;
+    } else {
+        g_app.pending_head = node_index;
     }
+    g_app.pending_tail = node_index;
 }
 
 static void expand_item(HTREEITEM item) {
@@ -243,17 +273,39 @@ static void expand_item(HTREEITEM item) {
     TreeView_Expand(g_app.treeview, item, TVE_EXPAND);
 }
 
-static void set_tree_expansion(HTREEITEM item, b32 expand, u32 depth) {
-    // Iterative walk would need a stack; depth is bounded by the model's
-    // folder nesting, so recursion over the *populated* view is fine. Cap it
-    // anyway for stability.
-    if (!item || depth > 256) return;
-    if (expand) expand_item(item);
-    for (HTREEITEM child = TreeView_GetChild(g_app.treeview, item); child;
-         child = TreeView_GetNextSibling(g_app.treeview, child)) {
-        set_tree_expansion(child, expand, depth + 1);
+static void populate_slice(void) {
+    if (g_app.populating) return;
+    g_app.populating = 1;
+    u64 start = platform_ticks();
+    u32 operations = 0;
+    SendMessageW(g_app.treeview, WM_SETREDRAW, FALSE, 0);
+    while (g_app.pending_head != INVALID_INDEX && operations < 512) {
+        u32 parent = g_app.pending_head;
+        ViewNode* view = &g_app.view_nodes[parent];
+        u32 child = view->next_child;
+        if (child != INVALID_INDEX) {
+            if (!insert_node(view->item, child)) break;
+            view->next_child = g_app.view_nodes[child].previous_sibling;
+            ++operations;
+            if (g_app.expanding_all) expand_item(g_app.view_nodes[child].item);
+        }
+        if (view->next_child == INVALID_INDEX) {
+            g_app.pending_head = view->next_pending;
+            if (g_app.pending_head == INVALID_INDEX) g_app.pending_tail = INVALID_INDEX;
+            view->queued = 0;
+            if (view->expand_requested && view->item != g_app.expanding_item) expand_item(view->item);
+        } else if (view->next_pending != INVALID_INDEX) {
+            // A wide folder must not starve another folder the user just opened.
+            g_app.pending_head = view->next_pending;
+            view->next_pending = INVALID_INDEX;
+            g_app.view_nodes[g_app.pending_tail].next_pending = parent;
+            g_app.pending_tail = parent;
+        }
+        if (platform_ticks_to_ms(platform_ticks() - start) >= 3.0) break;
     }
-    if (!expand) TreeView_Expand(g_app.treeview, item, TVE_COLLAPSE);
+    SendMessageW(g_app.treeview, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(g_app.treeview, 0, FALSE);
+    g_app.populating = 0;
 }
 
 static void show_tree(void) {
@@ -262,14 +314,6 @@ static void show_tree(void) {
     if (g_app.loaded && g_app.tree.count) {
         HTREEITEM root = insert_node(TVI_ROOT, 0);
         expand_item(root);
-        // Like Visual Studio: show solution folders and projects one level deep.
-        for (HTREEITEM child = TreeView_GetChild(g_app.treeview, root); child;
-             child = TreeView_GetNextSibling(g_app.treeview, child)) {
-            u32 node = item_node(child);
-            if (node == INVALID_INDEX) continue;
-            u8 kind = g_app.tree.nodes[node].kind;
-            if (kind == NODE_SOLUTION_FOLDER || kind == NODE_PROJECT) expand_item(child);
-        }
         TreeView_SelectItem(g_app.treeview, root);
         TreeView_EnsureVisible(g_app.treeview, root);
     }
@@ -289,11 +333,13 @@ static void update_status(void) {
     char text[512];
     if (g_app.loaded) {
         snprintf(text, sizeof(text),
-                 "%u of %u projects loaded | %u files | %u nodes | load %.1f ms, tree %.1f ms | %.1f MB in use of %.0f MB%s",
+                 "%u of %u projects loaded | %u files | %u nodes | ready %.1f ms (load %.1f, tree %.1f) | %.1f MB of %.0f MB%s",
                  g_app.tree.loaded_projects, g_app.sol.project_count, g_app.tree.file_count, g_app.tree.count,
-                 g_app.sol.load_ms, g_app.tree_ms, (double)arena_used_total() / (1024.0 * 1024.0),
+                 g_app.ready_ms, g_app.sol.load_ms, g_app.tree_ms, (double)arena_used_total() / (1024.0 * 1024.0),
                  (double)g_app.memory.block_size / (1024.0 * 1024.0),
                  (g_app.sol.truncated || g_app.tree.truncated) ? " | TRUNCATED: capacity exhausted" : "");
+    } else if (g_app.loader && !g_app.discard_load) {
+        snprintf(text, sizeof(text), "Loading solution in background...");
     } else {
         snprintf(text, sizeof(text), "Ready - open a .sln or .slnx file (Ctrl+O) or drop one on the window");
     }
@@ -386,50 +432,178 @@ static void update_details(u32 node_index) {
 
 static void close_solution(void) {
     g_app.loaded = 0;
-    memory_reset_solution(&g_app.memory);
-    show_tree();
+    g_app.pending_head = g_app.pending_tail = INVALID_INDEX;
+    g_app.expanding_all = g_app.collapsing_all = 0;
+    g_app.pending_load = 0;
+    g_app.discard_load = 1;
+    g_app.path_utf8[0] = 0;
+    g_app.retiring = g_app.inserted_count != 0;
+    if (!g_app.loader && !g_app.retiring) {
+        g_app.view_nodes = 0;
+        g_app.inserted_nodes = 0;
+        memory_reset_solution(&g_app.memory);
+    }
     update_details(INVALID_INDEX);
     update_status();
     update_title();
 }
 
-static void load_solution(String path) {
-    if (!path.len || path.len >= PATH_CAPACITY) return;
-    // Copy first: `path` may live in an arena that is about to be reset.
-    char* stable = g_app.path_utf8;
-    if (path.data != stable) {
-        memmove(stable, path.data, path.len);
-        stable[path.len] = 0;
-    }
-    String stable_path = str_make(stable, path.len);
-
-    HCURSOR old_cursor = SetCursor(LoadCursorW(0, IDC_WAIT));
-    g_app.loaded = 0;
-    TreeView_DeleteAllItems(g_app.treeview); // drop references into old data
-    memory_reset_solution(&g_app.memory);
-
-    b32 ok = solution_load(&g_app.memory, stable_path, solution_default_capacity(), &g_app.sol);
-    if (ok) {
+static DWORD WINAPI load_worker(void*) {
+    HRESULT com = CoInitializeEx(0, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    g_app.load_ok = solution_load(&g_app.memory, str_cstr(g_app.worker_path),
+                                 solution_default_capacity(), &g_app.sol);
+    if (g_app.load_ok) {
         u64 start = platform_ticks();
-        ok = tree_build(&g_app.tree, &g_app.sol, &g_app.memory);
+        g_app.load_ok = tree_build(&g_app.tree, &g_app.sol, &g_app.memory);
         g_app.tree_ms = platform_ticks_to_ms(platform_ticks() - start);
     }
-    g_app.loaded = ok;
+    if (g_app.load_ok) {
+        g_app.view_nodes = ARENA_PUSH_ARRAY_NOZERO(&g_app.memory.scratch, ViewNode, g_app.tree.count);
+        g_app.inserted_nodes = ARENA_PUSH_ARRAY_NOZERO(&g_app.memory.scratch, u32, g_app.tree.count);
+        g_app.load_ok = g_app.view_nodes != 0 && g_app.inserted_nodes != 0;
+        if (g_app.load_ok) {
+            for (u32 i = 0; i < g_app.tree.count; ++i) {
+                ViewNode* view = &g_app.view_nodes[i];
+                view->item = 0;
+                view->previous_sibling = INVALID_INDEX;
+                view->next_child = g_app.tree.nodes[i].last_child;
+                view->next_pending = INVALID_INDEX;
+                view->queued = 0;
+                view->expand_requested = 0;
+                u8 kind = g_app.tree.nodes[i].kind;
+                if (kind == NODE_FILE || kind == NODE_SOLUTION_FILE) file_icon(g_app.tree.nodes[i].label, 1);
+            }
+            for (u32 i = 0; i < g_app.tree.count; ++i) {
+                u32 next = g_app.tree.nodes[i].next_sibling;
+                if (next != INVALID_INDEX) g_app.view_nodes[next].previous_sibling = i;
+            }
+        }
+    }
+    if (SUCCEEDED(com)) CoUninitialize();
+    return 0;
+}
+
+static void start_load(void) {
+    memcpy(g_app.worker_path, g_app.path_utf8, strlen(g_app.path_utf8) + 1);
+    g_app.pending_load = 0;
+    g_app.discard_load = 0;
+    g_app.load_ok = 0;
+    g_app.view_nodes = 0;
+    g_app.inserted_nodes = 0;
+    memory_reset_solution(&g_app.memory);
+    g_app.loader = CreateThread(0, 0, load_worker, 0, 0, 0);
+    if (!g_app.loader) {
+        MessageBoxW(g_app.window, L"Unable to start the solution loader.", L"Jooballin IDE", MB_OK | MB_ICONERROR);
+    }
+    update_status();
+}
+
+static void load_solution(String path) {
+    if (!path.len || path.len >= PATH_CAPACITY) return;
+    g_app.request_start = platform_ticks();
+    memmove(g_app.path_utf8, path.data, path.len);
+    g_app.path_utf8[path.len] = 0;
+    g_app.loaded = 0;
+    g_app.pending_head = g_app.pending_tail = INVALID_INDEX;
+    g_app.expanding_all = g_app.collapsing_all = 0;
+    g_app.retiring = g_app.inserted_count != 0;
+    update_details(INVALID_INDEX);
+    update_title();
+    if (g_app.loader || g_app.retiring) {
+        // The worker owns all solution arenas until its handle is signaled.
+        // Coalesce repeated opens/reloads to the latest requested path.
+        g_app.pending_load = 1;
+        g_app.discard_load = 1;
+        set_window_text_utf8(g_app.status, STR("Waiting for the previous load; latest solution queued..."));
+    } else {
+        start_load();
+    }
+}
+
+static void finish_load(void) {
+    if (!g_app.loader || WaitForSingleObject(g_app.loader, 0) != WAIT_OBJECT_0) return;
+    CloseHandle(g_app.loader);
+    g_app.loader = 0;
+    if (g_app.pending_load) {
+        start_load();
+        return;
+    }
+
+    if (g_app.discard_load) {
+        g_app.view_nodes = 0;
+        g_app.inserted_nodes = 0;
+        memory_reset_solution(&g_app.memory);
+        return;
+    }
+    g_app.loaded = g_app.load_ok;
     show_tree();
-    update_details(ok ? 0 : INVALID_INDEX);
+    g_app.ready_ms = platform_ticks_to_ms(platform_ticks() - g_app.request_start);
+    update_details(g_app.loaded ? 0 : INVALID_INDEX);
     update_status();
     update_title();
-    SetCursor(old_cursor);
 
-    if (!ok) {
+    if (!g_app.loaded) {
         wchar_t message[1024];
         Arena* ui = &g_app.memory.ui;
         ArenaMark mark = arena_mark(ui);
-        String text = str_concat(ui, STR("Unable to open solution:\n"), stable_path);
+        String text = str_concat(ui, STR("Unable to open solution:\n"), str_cstr(g_app.path_utf8));
         utf8_to_wide(text, message, 1024);
         arena_restore(mark);
         MessageBoxW(g_app.window, message, L"Jooballin IDE", MB_OK | MB_ICONERROR);
     }
+}
+
+static void work_slice(void) {
+    if (g_app.retiring) {
+        u64 start = platform_ticks();
+        u32 operations = 0;
+        SendMessageW(g_app.treeview, WM_SETREDRAW, FALSE, 0);
+        // Reverse insertion order guarantees children are deleted before their
+        // parents, avoiding an unbounded recursive native DeleteAllItems.
+        while (g_app.inserted_count && operations++ < 512) {
+            u32 node = g_app.inserted_nodes[--g_app.inserted_count];
+            TreeView_DeleteItem(g_app.treeview, g_app.view_nodes[node].item);
+            if (platform_ticks_to_ms(platform_ticks() - start) >= 3.0) break;
+        }
+        SendMessageW(g_app.treeview, WM_SETREDRAW, TRUE, 0);
+        InvalidateRect(g_app.treeview, 0, FALSE);
+        if (!g_app.inserted_count) {
+            g_app.retiring = 0;
+            if (g_app.pending_load) start_load();
+            else {
+                g_app.view_nodes = 0;
+                g_app.inserted_nodes = 0;
+                memory_reset_solution(&g_app.memory);
+            }
+        }
+        return;
+    }
+    finish_load();
+    if (!g_app.loaded) return;
+    u64 start = platform_ticks();
+    u32 operations = 0;
+    while ((g_app.expanding_all || g_app.collapsing_all) && operations++ < 512) {
+        if (g_app.expansion_cursor >= g_app.tree.count) {
+            g_app.collapsing_all = 0;
+            if (g_app.pending_head == INVALID_INDEX) g_app.expanding_all = 0;
+            break;
+        }
+        u32 node = g_app.collapsing_all
+                       ? g_app.tree.count - 1 - g_app.expansion_cursor++
+                       : g_app.expansion_cursor++;
+        if (g_app.collapsing_all) g_app.view_nodes[node].expand_requested = node == 0;
+        HTREEITEM item = g_app.view_nodes[node].item;
+        if (item) {
+            if (g_app.collapsing_all) {
+                if (node != 0) TreeView_Expand(g_app.treeview, item, TVE_COLLAPSE);
+                else expand_item(item);
+            } else {
+                expand_item(item);
+            }
+        }
+        if (platform_ticks_to_ms(platform_ticks() - start) >= 3.0) break;
+    }
+    if (g_app.pending_head != INVALID_INDEX) populate_slice();
 }
 
 static void load_solution_wide(const wchar_t* path) {
@@ -563,11 +737,16 @@ static LRESULT on_notify(NMHDR* header) {
         }
         case TVN_ITEMEXPANDINGW: {
             NMTREEVIEWW* tv = (NMTREEVIEWW*)header;
+            if (!g_app.loaded) return 0;
+            u32 node = (u32)tv->itemNew.lParam;
+            if (node >= g_app.tree.count) return 0;
+            g_app.view_nodes[node].expand_requested = (tv->action & TVE_EXPAND) != 0;
             if (tv->action & TVE_EXPAND) {
-                u32 node = (u32)tv->itemNew.lParam;
-                SendMessageW(g_app.treeview, WM_SETREDRAW, FALSE, 0);
+                HTREEITEM previous = g_app.expanding_item;
+                g_app.expanding_item = tv->itemNew.hItem;
                 populate_children(tv->itemNew.hItem, node);
-                SendMessageW(g_app.treeview, WM_SETREDRAW, TRUE, 0);
+                populate_slice();
+                g_app.expanding_item = previous;
             }
             return 0;
         }
@@ -588,6 +767,9 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LP
             return 0;
         case WM_SIZE:
             layout();
+            return 0;
+        case WM_TIMER:
+            if (wparam == WORK_TIMER) work_slice();
             return 0;
         case WM_GETMINMAXINFO: {
             MINMAXINFO* info = (MINMAXINFO*)lparam;
@@ -660,20 +842,10 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LP
                 case CMD_EXIT:   DestroyWindow(window); return 0;
                 case CMD_EXPAND_ALL:
                 case CMD_COLLAPSE_ALL: {
-                    HTREEITEM root = TreeView_GetRoot(g_app.treeview);
-                    if (!root) return 0;
-                    b32 expand = LOWORD(wparam) == CMD_EXPAND_ALL;
-                    SendMessageW(g_app.treeview, WM_SETREDRAW, FALSE, 0);
-                    if (expand) {
-                        // Expanding populates lazily; walk the whole view.
-                        set_tree_expansion(root, 1, 0);
-                    } else {
-                        set_tree_expansion(root, 0, 0);
-                        expand_item(root);
-                    }
-                    SendMessageW(g_app.treeview, WM_SETREDRAW, TRUE, 0);
-                    InvalidateRect(g_app.treeview, 0, TRUE);
-                    TreeView_EnsureVisible(g_app.treeview, TreeView_GetSelection(g_app.treeview));
+                    if (!g_app.loaded) return 0;
+                    g_app.expanding_all = LOWORD(wparam) == CMD_EXPAND_ALL;
+                    g_app.collapsing_all = !g_app.expanding_all;
+                    g_app.expansion_cursor = 0;
                     return 0;
                 }
                 case CMD_ABOUT:
@@ -703,10 +875,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR command_line, int 
         return 1;
     }
     g_app.path_utf8 = (char*)arena_push_zero(&g_app.memory.permanent, PATH_CAPACITY, 1);
+    g_app.worker_path = (char*)arena_push_zero(&g_app.memory.permanent, PATH_CAPACITY, 1);
     g_app.wide_buffer = (wchar_t*)arena_push_zero(&g_app.memory.permanent, PATH_CAPACITY * sizeof(wchar_t), sizeof(wchar_t));
     g_app.icon_cache = (IconCacheEntry*)arena_push_zero(&g_app.memory.permanent,
                                                         ICON_CACHE_SIZE * sizeof(IconCacheEntry), 8);
-    if (!g_app.path_utf8 || !g_app.wide_buffer || !g_app.icon_cache) return 1;
+    if (!g_app.path_utf8 || !g_app.worker_path || !g_app.wide_buffer || !g_app.icon_cache) return 1;
+    g_app.pending_head = g_app.pending_tail = INVALID_INDEX;
 
     CoInitializeEx(0, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     INITCOMMONCONTROLSEX controls;
@@ -730,6 +904,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR command_line, int 
     HWND window = CreateWindowExW(0, wc.lpszClassName, L"Jooballin IDE", WS_OVERLAPPEDWINDOW,
                                   CW_USEDEFAULT, CW_USEDEFAULT, 1200, 800, 0, 0, instance, 0);
     if (!window) return 1;
+    if (!SetTimer(window, WORK_TIMER, WORK_INTERVAL_MS, 0)) {
+        DestroyWindow(window);
+        memory_shutdown(&g_app.memory);
+        return 1;
+    }
 
     ACCEL accels[3];
     accels[0].fVirt = FVIRTKEY | FCONTROL; accels[0].key = 'O';    accels[0].cmd = CMD_OPEN;
@@ -757,6 +936,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR command_line, int 
         }
     }
 
+    // No windows remain, so waiting here cannot freeze the UI. Never release
+    // the arenas while the worker may still be reading or writing them.
+    if (g_app.loader) {
+        WaitForSingleObject(g_app.loader, INFINITE);
+        CloseHandle(g_app.loader);
+    }
     if (g_app.accelerators) DestroyAcceleratorTable(g_app.accelerators);
     if (g_app.font) DeleteObject(g_app.font);
     CoUninitialize();

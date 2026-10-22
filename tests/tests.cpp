@@ -5,6 +5,12 @@
 // never crash on bad input), not how the current code happens to work.
 #include <stdio.h>
 #include <stdlib.h>
+#if defined(_WIN32)
+#include <direct.h>
+#else
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include "arena.h"
 #include "hash.h"
@@ -274,6 +280,22 @@ static void test_xml_malformed_input_reports_error(void) {
         CHECK(t.kind == XML_TOKEN_ERROR);
         CHECK(guard < 100);
     }
+}
+
+static void test_xml_attribute_iteration_preserves_lookup(void) {
+    String attrs = STR("  Include = 'a&amp;b.cpp' Unused=\"x > y\" Include='ignored' Link = \"shown.cpp\"  ");
+    String rest = attrs;
+    String name, value;
+    CHECK(xml_next_attr(&rest, &name, &value) && name == STR("Include") && value == STR("a&amp;b.cpp"));
+    CHECK(xml_next_attr(&rest, &name, &value) && name == STR("Unused") && value == STR("x > y"));
+    CHECK(xml_next_attr(&rest, &name, &value) && name == STR("Include") && value == STR("ignored"));
+    CHECK(xml_next_attr(&rest, &name, &value) && name == STR("Link") && value == STR("shown.cpp"));
+    CHECK(!xml_next_attr(&rest, &name, &value));
+    CHECK(!xml_next_attr(&rest, &name, &value));
+    CHECK(xml_attr(attrs, STR("Include"), &value) && value == STR("a&amp;b.cpp"));
+    CHECK(!xml_attr(attrs, STR("include"), &value));
+    rest = STR("Missing Unquoted=x Include='unreachable'");
+    CHECK(!xml_next_attr(&rest, &name, &value));
 }
 
 static void test_glob_matching(void) {
@@ -609,6 +631,265 @@ static void test_missing_solution_file(void) {
     memory_shutdown(&memory);
 }
 
+static void test_project_item_paths_and_attribute_precedence(void) {
+    Fixture f;
+    CHECK(fixture_begin(&f, test_capacity()));
+    String dirs[] = { STR("/base/src"), STR("/"), STR("C:"), STR("C:\\src"),
+                      STR("//server/share"), STR("relative/../src"),
+                      STR(PATH_SEP_STR "base" PATH_SEP_STR "src"),
+                      STR("C:" PATH_SEP_STR "src" PATH_SEP_STR "nested"),
+                      STR("\\\\server\\share\\Intermediate\\ProjectFiles"), STR("relative/src/nested") };
+    String paths[] = { STR("Source\\File.cpp"), STR("./Local.cpp"), STR("../Shared.cpp"),
+                       STR("a//Repeated.cpp"), STR("Trailing/"), STR("a/../Other.cpp"),
+                       STR("/absolute/File.cpp"), STR("D:\\elsewhere\\File.cpp"),
+                       STR("nested/./File.cpp"), STR("dots.../File.cpp"),
+                       STR("../../Source/Runtime/Parent.cpp"), STR("../../../Engine/Source/Deep.cpp"),
+                       STR("../../../../../../AboveRoot.cpp"), STR(".././Complex.cpp"),
+                       STR("../a/../Nested.cpp"), STR("..//RepeatedParent.cpp"), STR("../"),
+                       STR("../../Drive:C.cpp"), STR("../../..hidden/Hidden.cpp") };
+    for (u32 d = 0; d < ARRAY_COUNT(dirs); ++d) {
+        u32 p = solution_add_project(&f.sol, &f.memory, STR("Paths"), STR("Paths.csproj"),
+                                     STR(""), STR(""), INVALID_INDEX);
+        f.sol.projects[p].dir = dirs[d];
+        String xml = STR("<Project><ItemGroup>");
+        for (u32 i = 0; i < ARRAY_COUNT(paths); ++i) {
+            char item[256];
+            int len = snprintf(item, sizeof(item), "<None Include='%.*s'/>", (int)paths[i].len, paths[i].data);
+            CHECK(len > 0 && (u32)len < sizeof(item));
+            xml = str_concat(&f.memory.files, xml, str_cstr(item));
+        }
+        xml = str_concat(&f.memory.files, xml, STR(
+            "<None Link='Linked/First.cpp' Include='Encoded%20&amp;Name.cpp' Include='ignored.cpp'/>"
+            "<PackageReference VersionOverride='fallback' Include='PackageA' Version='primary'/>"
+            "<PackageReference Version='' Include='PackageB' VersionOverride='fallback'/>"
+            "<PackageReference Include='PackageC' Version='attribute'><Version>child</Version></PackageReference>"
+            "</ItemGroup></Project>"));
+        project_parse(&f.sol, &f.memory, p, xml);
+        Project* project = &f.sol.projects[p];
+        CHECK(project->load_error.len == 0);
+        CHECK(project->item_count == ARRAY_COUNT(paths) + 1);
+        for (u32 i = 0; i < ARRAY_COUNT(paths) && i < project->item_count; ++i) {
+            ArenaMark mark = arena_mark(&f.memory.scratch);
+            String expected = path_join_normalize(&f.memory.scratch, dirs[d], paths[i], PATH_SEP);
+            ProjectItem* item = &f.sol.items[project->first_item + i];
+            CHECK(item->include == paths[i]);
+            CHECK(item->abs_path == expected);
+            CHECK(item->abs_path.data[item->abs_path.len] == 0);
+            arena_restore(mark);
+        }
+        CHECK_STR(f.sol.items[project->first_item + ARRAY_COUNT(paths)].include, "Encoded &Name.cpp");
+        CHECK_STR(f.sol.items[project->first_item + ARRAY_COUNT(paths)].virtual_dir, "Linked");
+        CHECK(project->reference_count == 3);
+        CHECK_STR(f.sol.references[project->first_reference].detail, "primary");
+        CHECK_STR(f.sol.references[project->first_reference + 1].detail, "fallback");
+        CHECK_STR(f.sol.references[project->first_reference + 2].detail, "child");
+    }
+    CHECK(!f.sol.truncated);
+    memory_shutdown(&f.memory);
+}
+
+static b32 test_make_directory(const char* path) {
+#if defined(_WIN32)
+    return _mkdir(path) == 0;
+#else
+    return mkdir(path, 0700) == 0;
+#endif
+}
+
+static void test_remove_directory(const char* path) {
+#if defined(_WIN32)
+    CHECK(_rmdir(path) == 0);
+#else
+    CHECK(rmdir(path) == 0);
+#endif
+}
+
+static void test_large_solution_keeps_all_files_filters_configs_and_implicit_items(void) {
+    const u32 projects = 8;
+    const u32 files = 2048;
+    const u32 configs = 128;
+    const u32 implicit_files = 256;
+    const char* platforms[] = { "x64", "Win64", "ARM64" };
+    const char* upper_platforms[] = { "X64", "WIN64", "ARM64" };
+    char dir[128], path[256];
+    snprintf(dir, sizeof(dir), "jooballin_core_test_%llu", (unsigned long long)platform_ticks());
+    CHECK(test_make_directory(dir));
+    const char* native_dirs[] = { "Engine", "Engine/Intermediate", "Engine/Intermediate/ProjectFiles" };
+    for (u32 i = 0; i < ARRAY_COUNT(native_dirs); ++i) {
+        snprintf(path, sizeof(path), "%s/%s", dir, native_dirs[i]);
+        CHECK(test_make_directory(path));
+    }
+    snprintf(path, sizeof(path), "%s/Engine/Intermediate/ProjectFiles/Core.vcxproj", dir);
+    FILE* file = fopen(path, "wb");
+    CHECK(file != 0);
+    if (!file) { test_remove_directory(dir); return; }
+    fputs("<Project><ItemGroup>\n", file);
+    for (u32 c = 0; c < configs; ++c) {
+        fprintf(file, "<ProjectConfiguration Include='Config%u|%s'/>\n", c, platforms[c % 3]);
+    }
+    for (u32 i = 0; i < files; ++i) {
+        const char* prefix = i % 2 ? "..\\..\\Source" : "..\\..\\..\\Engine\\Source";
+        fprintf(file, "<ClCompile Include='%s\\Module%u\\File%u.cpp' Ignored='a &gt; b'/>\n", prefix, i % 16, i);
+    }
+    fputs("</ItemGroup>\n", file);
+    // Conditions rediscover the same configurations with different casing.
+    for (u32 repeat = 0; repeat < 4; ++repeat) {
+        for (u32 c = 0; c < configs; ++c) {
+            fprintf(file, "<PropertyGroup Condition=\"'$(Configuration)|$(Platform)'=='CONFIG%u|%s'\">"
+                          "<NMakeOutput>unused</NMakeOutput></PropertyGroup>\n", c, upper_platforms[c % 3]);
+        }
+    }
+    fputs("<Target Name='BuildAll'/></Project>", file);
+    CHECK(fclose(file) == 0);
+    snprintf(path, sizeof(path), "%s/Engine/Intermediate/ProjectFiles/Core.vcxproj.filters", dir);
+    file = fopen(path, "wb");
+    CHECK(file != 0);
+    if (!file) return;
+    fputs("<Project><ItemGroup>", file);
+    for (u32 i = 0; i < files; ++i) {
+        const char* prefix = i % 2 ? "../../source" : "../../../engine/source";
+        fprintf(file, "<ClCompile Include='%s/Module%u/File%u.CPP'><Filter>Source Files\\Module%u</Filter></ClCompile>\n",
+                prefix, i % 16, i, i % 16);
+    }
+    fputs("<ClCompile Include='..\\..\\..\\Engine\\Source\\Module0\\File0.cpp'><Filter>Ignored duplicate</Filter></ClCompile>"
+          "<Filter Include='Empty Filter'/></ItemGroup></Project>", file);
+    CHECK(fclose(file) == 0);
+    snprintf(path, sizeof(path), "%s/Managed", dir);
+    CHECK(test_make_directory(path));
+    snprintf(path, sizeof(path), "%s/Managed/Files", dir);
+    CHECK(test_make_directory(path));
+    for (u32 i = 0; i < implicit_files; ++i) {
+        snprintf(path, sizeof(path), "%s/Managed/Files/File%u.%s", dir, i, i % 2 ? "cs" : "txt");
+        file = fopen(path, "wb");
+        CHECK(file != 0);
+        if (file) CHECK(fclose(file) == 0);
+    }
+    snprintf(path, sizeof(path), "%s/Managed/Managed.csproj", dir);
+    file = fopen(path, "wb");
+    CHECK(file != 0);
+    if (!file) return;
+    fputs("<Project Sdk='Microsoft.NET.Sdk'><ItemGroup>"
+          "<Compile Remove='Files\\File1.cs'/><Compile Include='Files\\File1.cs'/>"
+          "</ItemGroup></Project>", file);
+    CHECK(fclose(file) == 0);
+    snprintf(path, sizeof(path), "%s/Large.sln", dir);
+    file = fopen(path, "wb");
+    CHECK(file != 0);
+    if (!file) return;
+    fputs("Microsoft Visual Studio Solution File, Format Version 12.00\n"
+          "Project(\"{2150E333-8FDC-42A3-9474-1A3956D46DE8}\") = \"Native\", \"Native\", \"{F}\"\nEndProject\n", file);
+    for (u32 p = 0; p < projects; ++p) {
+        fprintf(file, "Project(\"{TYPE}\") = \"Native%u\", \"Engine/Intermediate/ProjectFiles/Core.vcxproj\", \"{P%u}\"\nEndProject\n", p, p);
+    }
+    fputs("Project(\"{TYPE}\") = \"Managed\", \"Managed/Managed.csproj\", \"{M}\"\nEndProject\n"
+          "Global\nGlobalSection(SolutionConfigurationPlatforms) = preSolution\n", file);
+    for (u32 c = 0; c < configs; ++c) fprintf(file, "Config%u|%s = Config%u|%s\n", c, platforms[c % 3], c, platforms[c % 3]);
+    fputs("EndGlobalSection\nGlobalSection(ProjectConfigurationPlatforms) = postSolution\n", file);
+    for (u32 p = 0; p < projects; ++p) {
+        for (u32 c = 0; c < configs; ++c) {
+            fprintf(file, "{P%u}.Config%u|x64.ActiveCfg = Config%u|x64\n"
+                          "{P%u}.Config%u|x64.Build.0 = Config%u|x64\n", p, c, c, p, c, c);
+        }
+    }
+    fputs("EndGlobalSection\nGlobalSection(NestedProjects) = preSolution\n", file);
+    for (u32 p = 0; p < projects; ++p) fprintf(file, "{P%u} = {F}\n", p);
+    fputs("EndGlobalSection\nEndGlobal\n", file);
+    CHECK(fclose(file) == 0);
+
+    Memory memory;
+    CHECK(memory_init(&memory, test_budget()));
+    SolutionCapacity capacity = test_capacity();
+    capacity.items = projects * (files + 1) + implicit_files;
+    capacity.configs = configs;
+    capacity.project_configs = projects * configs + 2;
+    String solution_path = platform_absolute_path(&memory.permanent, &memory.scratch, str_cstr(path));
+    Solution sol;
+    CHECK(solution_load(&memory, solution_path, capacity, &sol));
+    CHECK(!sol.truncated && sol.diagnostic_count == 0);
+    CHECK(!memory.files.overflowed && !memory.strings.overflowed && !memory.scratch.overflowed);
+    CHECK(sol.project_count == projects + 1);
+    CHECK(sol.config_count == configs);
+    CHECK(sol.item_count == capacity.items);
+    for (u32 p = 0; p < projects; ++p) {
+        Project* project = &sol.projects[p];
+        CHECK(project->load_error.len == 0 && (project->flags & PROJECT_FLAG_HAS_FILTERS));
+        CHECK(project->parent_folder == 0);
+        CHECK(project->item_count == files + 1);
+        CHECK(project->config_count == configs && project->target_count == 1);
+        for (u32 c = 0; c < configs; ++c) {
+            char config[32];
+            snprintf(config, sizeof(config), "Config%u", c);
+            CHECK(sol.project_configs[project->first_config + c].configuration == str_cstr(config));
+            CHECK(sol.project_configs[project->first_config + c].platform == str_cstr(platforms[c % 3]));
+        }
+        for (u32 i = 0; i < files; ++i) {
+            char include[96], filter[64];
+            const char* prefix = i % 2 ? "..\\..\\Source" : "..\\..\\..\\Engine\\Source";
+            snprintf(include, sizeof(include), "%s\\Module%u\\File%u.cpp", prefix, i % 16, i);
+            snprintf(filter, sizeof(filter), "Source Files\\Module%u", i % 16);
+            ProjectItem* item = &sol.items[project->first_item + i];
+            CHECK(item->include == str_cstr(include));
+            CHECK(item->virtual_dir == str_cstr(filter));
+            CHECK(item->flags == 0);
+        }
+        CHECK_STR(sol.items[project->first_item + files].virtual_dir, "Empty Filter");
+        CHECK(sol.items[project->first_item + files].flags & ITEM_FLAG_FOLDER);
+    }
+    Project* managed = &sol.projects[projects];
+    CHECK(managed->item_count == implicit_files);
+    u32 compile = 0, none = 0;
+    for (u32 i = managed->first_item; i < managed->first_item + managed->item_count; ++i) {
+        CHECK(!(sol.items[i].flags & ITEM_FLAG_REMOVED));
+        CHECK_STR(sol.items[i].virtual_dir, "Files");
+        compile += sol.items[i].item_type == STR("Compile");
+        none += sol.items[i].item_type == STR("None");
+    }
+    CHECK(compile == implicit_files / 2 && none == implicit_files / 2);
+    Tree tree;
+    CHECK(tree_build(&tree, &sol, &memory));
+    CHECK(tree.file_count == projects * files + implicit_files);
+    CHECK(tree.loaded_projects == projects + 1);
+    for (u32 p = 0; p < projects; ++p) {
+        char name[32];
+        snprintf(name, sizeof(name), "Native%u", p);
+        u32 node = child(&tree, child(&tree, 0, "Native"), name);
+        CHECK(node != INVALID_INDEX);
+        CHECK(child(&tree, node, "Empty Filter") != INVALID_INDEX);
+    }
+    memory_reset_solution(&memory);
+    CHECK(solution_init(&sol, &memory.model, capacity));
+    String text;
+    CHECK(platform_read_file(&memory.files, &memory.scratch, solution_path, &text));
+    // Thousands of build mappings must not consume the nesting-pair budget.
+    memory.scratch.capacity = KB(16);
+    solution_parse_sln(&sol, &memory, text);
+    CHECK(!memory.scratch.overflowed);
+    CHECK(sol.project_count == projects + 1 && sol.config_count == configs);
+    for (u32 p = 0; p < projects; ++p) CHECK(sol.projects[p].parent_folder == 0);
+    memory_shutdown(&memory);
+
+    const char* generated[] = { "Engine/Intermediate/ProjectFiles/Core.vcxproj",
+                               "Engine/Intermediate/ProjectFiles/Core.vcxproj.filters",
+                               "Large.sln", "Managed/Managed.csproj" };
+    for (u32 i = 0; i < ARRAY_COUNT(generated); ++i) {
+        snprintf(path, sizeof(path), "%s/%s", dir, generated[i]);
+        CHECK(remove(path) == 0);
+    }
+    for (u32 i = 0; i < implicit_files; ++i) {
+        snprintf(path, sizeof(path), "%s/Managed/Files/File%u.%s", dir, i, i % 2 ? "cs" : "txt");
+        CHECK(remove(path) == 0);
+    }
+    snprintf(path, sizeof(path), "%s/Managed/Files", dir);
+    test_remove_directory(path);
+    snprintf(path, sizeof(path), "%s/Managed", dir);
+    test_remove_directory(path);
+    for (u32 i = ARRAY_COUNT(native_dirs); i > 0; --i) {
+        snprintf(path, sizeof(path), "%s/%s", dir, native_dirs[i - 1]);
+        test_remove_directory(path);
+    }
+    test_remove_directory(dir);
+}
+
 // Feeds truncated and corrupted variants of real files to every parser. The
 // requirement is stability: no crash, no hang, no out-of-bounds access.
 static void test_parsers_survive_corrupted_input(void) {
@@ -675,6 +956,7 @@ int main(void) {
     test_text_decoding();
     test_xml_tokens();
     test_xml_malformed_input_reports_error();
+    test_xml_attribute_iteration_preserves_lookup();
     test_glob_matching();
     test_sln_parsing();
     test_slnx_parsing();
@@ -683,6 +965,8 @@ int main(void) {
     test_load_sample_slnx();
     test_reloading_reuses_the_same_memory();
     test_missing_solution_file();
+    test_project_item_paths_and_attribute_precedence();
+    test_large_solution_keeps_all_files_filters_configs_and_implicit_items();
     test_parsers_survive_corrupted_input();
 
     printf("%d checks, %d failures\n", g_checks, g_failures);

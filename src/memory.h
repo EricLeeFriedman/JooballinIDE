@@ -6,7 +6,7 @@
 //   strings   - strings constructed during loading (absolute paths, labels)
 //   model     - the parsed solution model (flat arrays of projects/items/...)
 //   tree      - the flattened solution explorer tree
-//   scratch   - temporary memory, reset after each load step
+//   scratch   - load temporaries, then native tree bookkeeping until close
 //   ui        - per-frame / per-message UI temporaries
 // Loading a new solution resets files/strings/model/tree/scratch; nothing is
 // ever freed individually.
