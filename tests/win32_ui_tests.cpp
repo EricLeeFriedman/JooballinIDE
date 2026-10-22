@@ -678,14 +678,21 @@ static void test_finder_shortcuts(void) {
     require(table != 0);
     ACCEL accels[16];
     int count = CopyAcceleratorTableW(table, accels, ARRAY_COUNT(accels));
-    b32 files = 0, symbols = 0;
+    b32 files = 0, symbols = 0, find_current = 0, find_all = 0;
     for (int i = 0; i < count; ++i) {
         b32 alt_shift = (accels[i].fVirt & (FVIRTKEY | FALT | FSHIFT | FCONTROL)) == (FVIRTKEY | FALT | FSHIFT);
+        b32 control = (accels[i].fVirt & (FVIRTKEY | FCONTROL | FSHIFT)) == (FVIRTKEY | FCONTROL);
+        b32 control_shift = (accels[i].fVirt & (FVIRTKEY | FCONTROL | FSHIFT)) ==
+                            (FVIRTKEY | FCONTROL | FSHIFT);
         if (alt_shift && accels[i].key == 'O' && accels[i].cmd == CMD_GOTO_FILE) files = 1;
         if (alt_shift && accels[i].key == 'S' && accels[i].cmd == CMD_GOTO_SYMBOL) symbols = 1;
+        if (control && accels[i].key == 'F' && accels[i].cmd == CMD_FIND_CURRENT) find_current = 1;
+        if (control_shift && accels[i].key == 'F' && accels[i].cmd == CMD_FIND_ALL) find_all = 1;
     }
     CHECK(files);
     CHECK(symbols);
+    CHECK(find_current);
+    CHECK(find_all);
     DestroyAcceleratorTable(table);
 }
 
@@ -1071,6 +1078,63 @@ static void test_go_to_symbol(void) {
     ShowWindow(g_app.window, SW_HIDE);
 }
 
+static void test_find_in_current_and_all_files(void) {
+    UiFixture fx;
+    require(ui_fixture_create(&fx));
+    ShowWindow(g_app.window, SW_SHOWNORMAL);
+    SetForegroundWindow(g_app.window);
+    load_solution(str_cstr(fx.sln));
+    settle();
+    wait_for_index();
+
+    u32 header = INVALID_INDEX;
+    u32 source = INVALID_INDEX;
+    for (u32 i = 0; i < g_app.search.file_count; ++i) {
+        String name = search_file_name(&g_app.search, i);
+        if (name == STR("Widget.h")) header = i;
+        if (name == STR("Widget.cpp")) source = i;
+    }
+    require(header != INVALID_INDEX && source != INVALID_INDEX);
+    g_app.reveal_node = g_app.search.file_node[header];
+    g_app.reveal_start = platform_ticks();
+    wait_for_reveal();
+    CHECK(g_app.current_file == header);
+
+    SendMessageW(g_app.window, WM_COMMAND, CMD_FIND_CURRENT, 0);
+    CHECK(finder_visible());
+    CHECK(g_app.finder_mode == SEARCH_FIND_CURRENT);
+    finder_type(L"INT WIDTH;");
+    CHECK(wait_for_top(0, "Widget.h"));
+    CHECK(g_app.finder_count == 1);
+    CHECK(g_app.finder_results[0].line == 6);
+    CHECK(g_app.finder_results[0].column == 4);
+    finder_key(VK_RETURN);
+    CHECK(!finder_visible());
+    wait_for_reveal();
+    DWORD begin = 0, end = 0;
+    SendMessageW(g_app.details, EM_GETSEL, (WPARAM)&begin, (LPARAM)&end);
+    CHECK((s32)SendMessageW(g_app.details, EM_LINEFROMCHAR, begin, 0) == 5);
+    CHECK(end - begin == 10);
+
+    SendMessageW(g_app.window, WM_COMMAND, CMD_FIND_ALL, 0);
+    CHECK(g_app.finder_mode == SEARCH_FIND_ALL);
+    finder_type(L"refresh_widgets");
+    CHECK(wait_for_top(0, "Widget.cpp"));
+    CHECK(g_app.finder_count == 1);
+    CHECK(g_app.finder_results[0].item == source);
+    CHECK(g_app.finder_results[0].line == 4);
+    finder_key(VK_RETURN);
+    wait_for_reveal();
+    CHECK(selected_tree_node() == g_app.search.file_node[source]);
+    SendMessageW(g_app.details, EM_GETSEL, (WPARAM)&begin, (LPARAM)&end);
+    CHECK((s32)SendMessageW(g_app.details, EM_LINEFROMCHAR, begin, 0) == 3);
+    CHECK(end - begin == 15);
+
+    clear_solution();
+    ui_fixture_destroy(&fx);
+    ShowWindow(g_app.window, SW_HIDE);
+}
+
 int main(void) {
     g_ui_thread = GetCurrentThreadId();
     g_app.instance = GetModuleHandleW(0);
@@ -1084,6 +1148,7 @@ int main(void) {
     require(g_app.path_utf8 && g_app.worker_path && g_app.wide_buffer && g_app.icon_cache);
     g_app.pending_head = g_app.pending_tail = INVALID_INDEX;
     g_app.reveal_node = INVALID_INDEX;
+    g_app.current_file = INVALID_INDEX;
     require(app_init_search());
     HRESULT com = CoInitializeEx(0, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     require(SUCCEEDED(com));
@@ -1117,6 +1182,7 @@ int main(void) {
     test_finder_shortcuts();
     test_finder_layout();
     test_finder_opens_instantly();
+    test_find_in_current_and_all_files();
     test_go_to_symbol();
     CHECK(g_ui_shell_calls == 0);
     CHECK(g_dialogs == 0);

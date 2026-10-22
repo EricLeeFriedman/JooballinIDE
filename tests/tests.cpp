@@ -1275,7 +1275,7 @@ static void remove_test_file(const char* dir, const char* rel) {
 }
 
 static const char* const k_search_fixture_files[] = { "Game.vcxproj", "Game.slnx", "Widget.h", "Widget.cpp",
-                                                      "WidgetManager.h", "notes.txt", "Tools.cs" };
+                                                      "WidgetManager.h", "notes.txt", "Tools.cs", "Large.txt" };
 
 static b32 search_fixture_create(SearchFixture* fx) {
     snprintf(fx->dir, sizeof(fx->dir), "jooballin_search_test_%llu", (unsigned long long)platform_ticks());
@@ -1287,7 +1287,7 @@ static b32 search_fixture_create(SearchFixture* fx) {
                           "<Project><ItemGroup>"
                           "<ClInclude Include=\"Widget.h\" /><ClCompile Include=\"Widget.cpp\" />"
                           "<ClInclude Include=\"WidgetManager.h\" /><None Include=\"notes.txt\" />"
-                          "<None Include=\"Tools.cs\" />"
+                          "<None Include=\"Tools.cs\" /><None Include=\"Large.txt\" />"
                           "</ItemGroup></Project>");
     ok &= write_test_file(fx->dir, "Widget.h",
                           "#pragma once\n"
@@ -1307,6 +1307,17 @@ static b32 search_fixture_create(SearchFixture* fx) {
                           "};\n");
     ok &= write_test_file(fx->dir, "notes.txt", "class NotCode {};\n");
     ok &= write_test_file(fx->dir, "Tools.cs", "namespace Tools { public class ToolRunner { public int Speed { get; set; } } }\n");
+    char large[70 * 1024];
+    memset(large, 'x', sizeof(large) - 1);
+    large[65530] = '\n';
+    memcpy(large + 65535, "BoundaryMatch", 13);
+    large[sizeof(large) - 1] = 0;
+    char large_path[512];
+    snprintf(large_path, sizeof(large_path), "%s/Large.txt", fx->dir);
+    FILE* large_file = fopen(large_path, "wb");
+    if (!large_file) return 0;
+    ok &= fputs(large, large_file) >= 0;
+    ok &= fclose(large_file) == 0;
     return ok;
 }
 
@@ -1445,6 +1456,34 @@ static void test_search_index_finds_files_and_symbols(void) {
         }
         n = search_now(index, SEARCH_SYMBOLS, "WidgetManager::update", r, ARRAY_COUNT(r));
         CHECK(n == 0);
+
+        u32 header = INVALID_INDEX;
+        for (u32 f = 0; f < index->file_count; ++f) {
+            if (search_file_name(index, f) == STR("Widget.h")) header = f;
+        }
+        CHECK(header != INVALID_INDEX);
+        u64 search_used = s.memory.search.used;
+        search_find_query(index, SEARCH_FIND_CURRENT, header, STR("INT WIDTH;"));
+        search_wait_results(index);
+        n = search_results(index, r, ARRAY_COUNT(r), 0, 0);
+        CHECK(n == 1 && r[0].item == header && r[0].line == 3 && r[0].column == 4);
+        search_find_query(index, SEARCH_FIND_ALL, INVALID_INDEX, STR("int width;"));
+        search_wait_results(index);
+        n = search_results(index, r, ARRAY_COUNT(r), 0, 0);
+        CHECK(n == 1 && r[0].item == header && r[0].line == 3);
+        u32 large_file = INVALID_INDEX;
+        for (u32 f = 0; f < index->file_count; ++f) {
+            if (search_file_name(index, f) == STR("Large.txt")) large_file = f;
+        }
+        CHECK(large_file != INVALID_INDEX);
+        search_find_query(index, SEARCH_FIND_CURRENT, large_file, STR("boundarymatch"));
+        search_wait_results(index);
+        n = search_results(index, r, ARRAY_COUNT(r), 0, 0);
+        CHECK(n == 1 && r[0].item == large_file && r[0].line == 2 && r[0].column == 4);
+        search_find_query(index, SEARCH_FIND_ALL, INVALID_INDEX, STR("intwidth"));
+        search_wait_results(index);
+        CHECK(search_results(index, r, ARRAY_COUNT(r), 0, 0) == 0); // literal matches preserve spaces
+        CHECK(s.memory.search.used == search_used); // queries use only fixed thread buffers
 
         platform_memory_counters(&after);
         CHECK(after.private_bytes == before.private_bytes); // indexing and searching never ask the OS for memory

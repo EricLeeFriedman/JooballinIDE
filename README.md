@@ -16,6 +16,11 @@ properties, MSBuild targets and load warnings. It does not edit anything.
 * **View > Expand All / Collapse All**.
 * **View > Dark Mode** switches between dark and light appearance immediately.
   The app starts in dark mode each time.
+* **Edit > Find...** (`Ctrl+F`) finds literal, case-insensitive text in the
+  selected file. **Edit > Find in Files...** (`Ctrl+Shift+F`) searches text
+  across indexed solution text files. Choose a result and press `Enter` to
+  select its matching text in the preview; use the arrow keys to move between
+  matches.
 * Selecting a node shows its details (full path, item type, project
   properties, ...) in the pane on the right; the status bar shows counts,
   request-to-ready, load/tree timings and memory use.

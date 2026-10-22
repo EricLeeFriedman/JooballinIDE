@@ -855,6 +855,7 @@ void search_find_query(SearchIndex* x, SearchMode mode, u32 file, String text) {
     if (!x->initialized || (mode != SEARCH_FIND_CURRENT && mode != SEARCH_FIND_ALL)) return;
     spin_lock(&x->query_lock);
     u32 len = MIN(text.len, (u32)SEARCH_MAX_QUERY);
+    while (len && len < text.len && ((u8)text.data[len] & 0xC0) == 0x80) --len;
     for (u32 i = 0; i < len; ++i) {
         char c = text.data[i];
         x->query_text[i] = c >= 'A' && c <= 'Z' ? (char)(c + ('a' - 'A')) : c;
@@ -911,7 +912,7 @@ static inline b32 better(SearchResult a, SearchResult b) {
 }
 
 static void top_insert(SearchIndex* x, u32 item, s32 score) {
-    SearchResult r = { item, score, 0 };
+    SearchResult r = { item, score, 0, 0 };
     u32 n = x->top_count;
     if (n == SEARCH_MAX_RESULTS) {
         if (!better(r, x->top[n - 1])) return;
@@ -966,7 +967,7 @@ static b32 scan_files(SearchIndex* x, Query* q, u32 begin, u32 end) {
         }
         if (score < 0) continue;
         u32 before = x->top_count;
-        SearchResult last = before ? x->top[before - 1] : SearchResult{ 0, 0, 0 };
+        SearchResult last = before ? x->top[before - 1] : SearchResult{ 0, 0, 0, 0 };
         top_insert(x, f, score);
         changed |= x->top_count != before || x->top[x->top_count - 1].item != last.item ||
                    x->top[x->top_count - 1].score != last.score;
@@ -991,7 +992,7 @@ static b32 scan_symbols(SearchIndex* x, Query* q, u32 begin, u32 end) {
         }
         score += kind_bonus(x->symbol_kind[s]);
         if (x->top_count == SEARCH_MAX_RESULTS) {
-            SearchResult r = { s, score, 0 };
+            SearchResult r = { s, score, 0, 0 };
             if (!better(r, x->top[SEARCH_MAX_RESULTS - 1])) continue;
         }
         top_insert(x, s, score);
@@ -1020,10 +1021,19 @@ static b32 searchable_text_path(String path) {
     return 0;
 }
 
-static void find_insert(SearchIndex* x, u32 file, u32 line) {
+static void find_insert(SearchIndex* x, u32 file, u32 line, u32 column) {
     if (x->top_count >= SEARCH_MAX_RESULTS) return;
-    SearchResult result = { file, 0, line };
+    SearchResult result = { file, 0, line, column };
     x->top[x->top_count++] = result;
+}
+
+static void find_advance_position(char c, u32* line, u32* column) {
+    if (c == '\n') {
+        ++*line;
+        *column = 0;
+    } else if (((u8)c & 0xC0) != 0x80) {
+        *column += ((u8)c & 0xF8) == 0xF0 ? 2 : 1;
+    }
 }
 
 static b32 scan_find_file(SearchIndex* x, Query* q, u32 file_index, Arena* scratch, u8* buffer) {
@@ -1046,10 +1056,10 @@ static b32 scan_find_file(SearchIndex* x, Query* q, u32 file_index, Arena* scrat
 
     u64 bytes_read = 0;
     u32 carry = 0;
-    u32 lines_read = 0;
+    u32 carry_line = 1;
+    u32 carry_column = 0;
     b32 first_chunk = 1;
     while (bytes_read < info.size) {
-        u32 old_carry = carry;
         u32 amount = (u32)MIN((u64)SEARCH_CHUNK, info.size - bytes_read);
         if (!platform_file_read(&file, buffer + carry, amount)) break;
         u32 length = carry + amount;
@@ -1066,9 +1076,8 @@ static b32 scan_find_file(SearchIndex* x, Query* q, u32 file_index, Arena* scrat
             }
         }
 
-        u32 carry_lines = 0;
-        for (u32 i = 0; i < old_carry; ++i) carry_lines += buffer[i] == '\n';
-        u32 line = lines_read - carry_lines + 1;
+        u32 line = carry_line;
+        u32 column = carry_column;
         u32 line_cursor = 0;
 
         u32 last = length >= q->len ? length - q->len : 0;
@@ -1076,7 +1085,7 @@ static b32 scan_find_file(SearchIndex* x, Query* q, u32 file_index, Arena* scrat
         u32 results_before = x->top_count;
         for (u32 i = 0; has_candidate && i <= last;) {
             while (line_cursor < i) {
-                if (buffer[line_cursor] == '\n') ++line;
+                find_advance_position((char)buffer[line_cursor], &line, &column);
                 ++line_cursor;
             }
             u32 matched = 0;
@@ -1085,7 +1094,7 @@ static b32 scan_find_file(SearchIndex* x, Query* q, u32 file_index, Arena* scrat
                 ++matched;
             }
             if (matched == q->len) {
-                find_insert(x, file_index, line);
+                find_insert(x, file_index, line, column);
                 if (x->top_count == SEARCH_MAX_RESULTS) break;
                 ++i;
             } else {
@@ -1094,9 +1103,6 @@ static b32 scan_find_file(SearchIndex* x, Query* q, u32 file_index, Arena* scrat
             }
         }
 
-        u32 newlines = 0;
-        for (u32 i = carry; i < length; ++i) newlines += buffer[i] == '\n';
-        lines_read += newlines;
         bytes_read += amount;
         if (x->top_count != results_before) publish_results(x, q->seq, 1);
         if (x->top_count == SEARCH_MAX_RESULTS || interrupted(x, q->seq)) {
@@ -1105,6 +1111,12 @@ static b32 scan_find_file(SearchIndex* x, Query* q, u32 file_index, Arena* scrat
         }
 
         carry = MIN(q->len - 1, length);
+        u32 tail_start = length - carry;
+        for (u32 i = line_cursor; i < tail_start; ++i) {
+            find_advance_position((char)buffer[i], &line, &column);
+        }
+        carry_line = line;
+        carry_column = column;
         if (carry) memmove(buffer, buffer + length - carry, carry);
     }
     platform_file_close(&file);

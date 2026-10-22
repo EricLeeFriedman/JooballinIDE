@@ -68,6 +68,7 @@ struct SearchResult {
     u32 item;           // file index or symbol index
     s32 score;
     u32 line;           // 1-based text-search line; zero for file/symbol results
+    u32 column;         // 0-based UTF-16 column for text-search results
 };
 
 struct SearchProgress {
