@@ -17,10 +17,12 @@ be edited in the right pane and saved with **File > Save File** (`Ctrl+S`).
 * **View > Expand All / Collapse All**.
 * **View > Dark Mode** switches between dark and light appearance immediately.
   The app starts in dark mode each time.
-* Selecting a text file opens it in the right-hand editor. Other nodes show
-  read-only details (full path, item type, project properties, ...). Unsaved
-  edits are marked in the title and prompted before changing files or closing.
-  The status bar shows counts, request-to-ready, load/tree timings and memory use.
+* Selecting text files opens them in tabs in the right-hand editor; each tab
+  keeps its unsaved edits when you switch files. Use **File > Save File**
+  (`Ctrl+S`) to save and **File > Close Tab** (`Ctrl+W`) to close the active tab.
+  Other nodes show read-only details (full path, item type, project properties,
+  ...). Unsaved edits are marked in the title and prompted before closing tabs,
+  changing solutions or exiting. The status bar shows counts, timings and memory use.
 * Loading and shell file-icon lookup run in the background. Opening another
   solution while loading queues the latest request; closing discards the
   in-flight result. The window remains usable while loading.
