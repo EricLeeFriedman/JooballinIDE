@@ -61,6 +61,11 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
 
 Requires CMake 3.16+.
 
+`Release` is the shipping configuration. It uses the toolchain's optimized
+release flags and enables interprocedural optimization (LTO) when supported.
+For Visual Studio, build with `--config Release`; for single-configuration
+generators, configure with `-DCMAKE_BUILD_TYPE=Release`.
+
 Windows (Visual Studio 2022):
 
 ```
