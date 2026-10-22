@@ -556,6 +556,18 @@ static void editor_update_tab_labels(void) {
     for (u32 i = 0; i < g_app.editor_tab_count; ++i) editor_update_tab_label(i);
 }
 
+static b32 editor_init_buffers(void) {
+    u64 buffer_chars = (u64)TEXT_PREVIEW_MAX_BYTES + 1;
+    wchar_t* buffers = (wchar_t*)arena_push(&g_app.memory.ui,
+                                            buffer_chars * EDITOR_TAB_CAPACITY * sizeof(wchar_t),
+                                            sizeof(wchar_t));
+    if (!buffers) return 0;
+    for (u32 i = 0; i < EDITOR_TAB_CAPACITY; ++i) {
+        g_app.editor_buffers[i] = buffers + i * buffer_chars;
+    }
+    return 1;
+}
+
 static b32 editor_capture_active(void) {
     if (!g_app.editor_dirty || g_app.active_editor_tab >= g_app.editor_tab_count ||
         g_app.editor_node == INVALID_INDEX) return 1;
@@ -570,10 +582,6 @@ static b32 editor_capture_active(void) {
         }
         if (slot == INVALID_INDEX) return 0;
         tab->snapshot = g_app.editor_buffers[slot];
-        if (!tab->snapshot) {
-            tab->snapshot = ARENA_PUSH_ARRAY(&g_app.memory.ui, wchar_t, TEXT_PREVIEW_MAX_BYTES + 1);
-            if (tab->snapshot) g_app.editor_buffers[slot] = tab->snapshot;
-        }
         if (!tab->snapshot) return 0;
         tab->buffer_slot = slot;
         g_app.editor_buffer_used[slot] = 1;
@@ -1998,6 +2006,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR command_line, int 
     g_app.instance = instance;
 
     if (!memory_init(&g_app.memory, memory_default_budget())) {
+        MessageBoxW(0, L"Unable to reserve the memory required to start.", L"Jooballin IDE", MB_OK | MB_ICONERROR);
+        return 1;
+    }
+    if (!editor_init_buffers()) {
+        memory_shutdown(&g_app.memory);
         MessageBoxW(0, L"Unable to reserve the memory required to start.", L"Jooballin IDE", MB_OK | MB_ICONERROR);
         return 1;
     }

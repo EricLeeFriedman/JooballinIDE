@@ -987,6 +987,7 @@ static void test_text_editor_save(void) {
     require(source != INVALID_INDEX && second != INVALID_INDEX);
     update_details(source);
     CHECK(g_app.editor_tab_count == 1);
+    u64 editor_memory_used = g_app.memory.ui.used;
     SendMessageW(g_app.details, EM_SETSEL, 0, -1);
     SendMessageW(g_app.details, EM_REPLACESEL, TRUE, (LPARAM)L"// editable\r\n");
     wchar_t text[64];
@@ -995,6 +996,7 @@ static void test_text_editor_save(void) {
     SetWindowTextW(g_app.details, L"// saved caf\u00E9\r\n");
     CHECK(g_app.editor_dirty);
     update_details(second);
+    CHECK(g_app.memory.ui.used == editor_memory_used);
     CHECK(g_app.editor_tab_count == 2);
     CHECK(TabCtrl_GetItemCount(g_app.editor_tabs) == 2);
     CHECK(g_app.editor_node == second);
@@ -1003,6 +1005,7 @@ static void test_text_editor_save(void) {
     SendMessageW(g_app.details, EM_REPLACESEL, TRUE, (LPARAM)L"// second file\r\n");
     CHECK(g_app.editor_dirty);
     update_details(source);
+    CHECK(g_app.memory.ui.used == editor_memory_used);
     CHECK(g_app.editor_tab_list[1].dirty);
     CHECK(g_app.editor_tab_list[1].snapshot != 0);
     CHECK(lstrcmpW(g_app.editor_tab_list[1].snapshot, L"// second file\r\n") == 0);
@@ -1155,6 +1158,14 @@ int main(void) {
     g_ui_thread = GetCurrentThreadId();
     g_app.instance = GetModuleHandleW(0);
     require(memory_init(&g_app.memory, memory_default_budget()));
+    require(editor_init_buffers());
+    for (u32 i = 0; i < EDITOR_TAB_CAPACITY; ++i) {
+        require(g_app.editor_buffers[i] != 0);
+        if (i) require(g_app.editor_buffers[i] ==
+                       g_app.editor_buffers[i - 1] + TEXT_PREVIEW_MAX_BYTES + 1);
+    }
+    CHECK(g_app.memory.ui.used ==
+          (u64)EDITOR_TAB_CAPACITY * (TEXT_PREVIEW_MAX_BYTES + 1) * sizeof(wchar_t));
     // Exercise the threaded loader the app uses.
     jobs_init(&g_app.memory.permanent, 3);
     g_app.path_utf8 = (char*)arena_push_zero(&g_app.memory.permanent, PATH_CAPACITY, 1);
