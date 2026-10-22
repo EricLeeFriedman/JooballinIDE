@@ -7,6 +7,7 @@
 #define SEARCH_MAX_PATH        4096u
 #define SEARCH_PATH_ARENA      KB(256)
 #define SEARCH_CHUNK           65536u
+#define SEARCH_FIND_BUFFER     (SEARCH_CHUNK + SEARCH_MAX_QUERY)
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -153,7 +154,7 @@ u64 search_memory_required(SearchConfig c) {
     u64 per_file = 8 * sizeof(u32) + 1 + sizeof(u32) + 3 * sizeof(u64);
     u64 per_symbol = 5 * sizeof(u32) + 2;
     return (u64)c.max_files * per_file + map_bytes(c.max_files) + c.file_chars + (u64)c.max_symbols * per_symbol +
-           c.name_chars + (u64)c.threads * c.worker_memory + 64 * 32;
+           c.name_chars + (u64)c.threads * c.worker_memory + SEARCH_FIND_BUFFER + SEARCH_PATH_ARENA + 64 * 32;
 }
 
 static void index_thread(void* data);
@@ -203,6 +204,9 @@ b32 search_init(SearchIndex* x, Arena* arena, SearchConfig config) {
         w->memory_size = config.worker_memory;
         ok = w->memory != 0;
     }
+    x->find_buffer = (u8*)arena_push(arena, SEARCH_FIND_BUFFER, 16);
+    x->find_path_memory = (u8*)arena_push(arena, SEARCH_PATH_ARENA, 16);
+    ok = ok && x->find_buffer && x->find_path_memory;
     if (!ok) {
         memset(x, 0, sizeof(*x));
         return 0;
@@ -1124,6 +1128,10 @@ static b32 scan_find_file(SearchIndex* x, Query* q, u32 file_index, Arena* scrat
 }
 
 static b32 scan_find_files(SearchIndex* x, Query* q, Arena* scratch, u8* buffer) {
+    if (!scratch || !buffer) {
+        publish_results(x, q->seq, 0);
+        return 1;
+    }
     u32 begin = 0;
     u32 end = x->file_count;
     if (q->mode == SEARCH_FIND_CURRENT) {
@@ -1196,10 +1204,8 @@ static void search_thread(void* data) {
     SearchIndex* x = (SearchIndex*)data;
     u32 answered = 0;
     Query q;
-    u8 file_buffer[SEARCH_CHUNK + SEARCH_MAX_QUERY];
-    u8 scratch_memory[SEARCH_PATH_ARENA];
     Arena scratch;
-    arena_init(&scratch, scratch_memory, sizeof(scratch_memory), "search text paths");
+    arena_init(&scratch, x->find_path_memory, SEARCH_PATH_ARENA, "search text paths");
     for (;;) {
         platform_semaphore_wait(&x->search_wake);
         if (atomic_load_u32(&x->shutdown)) break;
@@ -1246,7 +1252,7 @@ static void search_thread(void* data) {
                 }
             }
             q.mask = search_char_mask(q.text, q.len);
-            if (run_query(x, &q, &scratch, file_buffer)) answered = q.seq;
+            if (run_query(x, &q, &scratch, x->find_buffer)) answered = q.seq;
             atomic_store_u32(&x->search_busy, 0);
         }
     }

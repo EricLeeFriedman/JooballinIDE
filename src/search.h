@@ -174,6 +174,8 @@ struct SearchIndex {
     // Owned by the search thread.
     SearchResult top[SEARCH_MAX_RESULTS];
     u32          top_count;
+    u8*          find_buffer;
+    u8*          find_path_memory;
 };
 
 // Defaults sized for memory_default_budget's search arena.
