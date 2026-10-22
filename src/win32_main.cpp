@@ -13,6 +13,7 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <uxtheme.h>
+#include <dwmapi.h>
 #include <stdio.h>
 
 #include "jobs.h"
@@ -33,6 +34,7 @@ enum {
     CMD_EXPAND_ALL,
     CMD_COLLAPSE_ALL,
     CMD_ABOUT,
+    CMD_DARK_MODE,
 };
 
 #define PATH_CAPACITY 32768
@@ -92,6 +94,12 @@ struct App {
     HACCEL    accelerators;
     s32       splitter_x;
     b32       dragging_splitter;
+    b32       light_mode;
+    COLORREF  background_color;
+    COLORREF  surface_color;
+    COLORREF  text_color;
+    HBRUSH    background_brush;
+    HBRUSH    surface_brush;
 
     char*     path_utf8;   // current solution path (permanent arena)
     wchar_t*  wide_buffer; // PATH_CAPACITY wide chars for conversions
@@ -664,6 +672,75 @@ static void set_font(HWND window) {
     if (g_app.font) SendMessageW(window, WM_SETFONT, (WPARAM)g_app.font, TRUE);
 }
 
+static b32 apply_theme(b32 light_mode) {
+    COLORREF background = light_mode ? GetSysColor(COLOR_WINDOW) : RGB(30, 30, 30);
+    COLORREF surface = light_mode ? GetSysColor(COLOR_BTNFACE) : RGB(45, 45, 48);
+    HBRUSH background_brush = CreateSolidBrush(background);
+    HBRUSH surface_brush = CreateSolidBrush(surface);
+    if (!background_brush || !surface_brush) {
+        if (background_brush) DeleteObject(background_brush);
+        if (surface_brush) DeleteObject(surface_brush);
+        return 0;
+    }
+    HBRUSH old_background = g_app.background_brush;
+    HBRUSH old_surface = g_app.surface_brush;
+    g_app.light_mode = light_mode;
+    g_app.background_color = background;
+    g_app.surface_color = surface;
+    g_app.text_color = light_mode ? GetSysColor(COLOR_WINDOWTEXT) : RGB(230, 230, 230);
+    g_app.background_brush = background_brush;
+    g_app.surface_brush = surface_brush;
+
+    SetWindowTheme(g_app.treeview, light_mode ? L"Explorer" : L"DarkMode_Explorer", 0);
+    TreeView_SetBkColor(g_app.treeview, background);
+    TreeView_SetTextColor(g_app.treeview, g_app.text_color);
+    TreeView_SetLineColor(g_app.treeview, light_mode ? GetSysColor(COLOR_GRAYTEXT) : RGB(128, 128, 128));
+    SetWindowTheme(g_app.details, light_mode ? 0 : L"DarkMode_Explorer", 0);
+    SetWindowTheme(g_app.status, light_mode ? 0 : L"", light_mode ? 0 : L"");
+    SendMessageW(g_app.status, SB_SETBKCOLOR, 0, surface);
+    BOOL dark = !light_mode;
+    // Older Windows versions simply reject these optional title-bar attributes.
+    if (FAILED(DwmSetWindowAttribute(g_app.window, 20, &dark, sizeof(dark)))) {
+        DwmSetWindowAttribute(g_app.window, 19, &dark, sizeof(dark));
+    }
+    CheckMenuItem(GetMenu(g_app.window), CMD_DARK_MODE,
+                  MF_BYCOMMAND | (light_mode ? MF_UNCHECKED : MF_CHECKED));
+    RedrawWindow(g_app.window, 0, 0, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
+    if (old_background) DeleteObject(old_background);
+    if (old_surface) DeleteObject(old_surface);
+    return 1;
+}
+
+static LRESULT CALLBACK status_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam,
+                                    UINT_PTR subclass_id, DWORD_PTR reference) {
+    (void)reference;
+    if (message == WM_PAINT && !g_app.light_mode && g_app.surface_brush) {
+        PAINTSTRUCT paint;
+        HDC dc = BeginPaint(window, &paint);
+        RECT rect;
+        GetClientRect(window, &rect);
+        FillRect(dc, &rect, g_app.surface_brush);
+        ArenaMark mark = arena_mark(&g_app.memory.ui);
+        u32 length = LOWORD(SendMessageW(window, SB_GETTEXTLENGTHW, 0, 0));
+        wchar_t* text = ARENA_PUSH_ARRAY(&g_app.memory.ui, wchar_t, length + 1);
+        if (text) {
+            SendMessageW(window, SB_GETTEXTW, 0, (LPARAM)text);
+            HGDIOBJ old_font = g_app.font ? SelectObject(dc, g_app.font) : 0;
+            SetTextColor(dc, g_app.text_color);
+            SetBkMode(dc, TRANSPARENT);
+            rect.left += 4;
+            rect.right -= GetSystemMetrics(SM_CXVSCROLL);
+            DrawTextW(dc, text, -1, &rect, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+            if (old_font) SelectObject(dc, old_font);
+        }
+        arena_restore(mark);
+        EndPaint(window, &paint);
+        return 0;
+    }
+    if (message == WM_NCDESTROY) RemoveWindowSubclass(window, status_proc, subclass_id);
+    return DefSubclassProc(window, message, wparam, lparam);
+}
+
 static void create_children(HWND window) {
     NONCLIENTMETRICSW metrics;
     ZeroMemory(&metrics, sizeof(metrics));
@@ -694,6 +771,7 @@ static void create_children(HWND window) {
     set_font(g_app.treeview);
     set_font(g_app.details);
     set_font(g_app.status);
+    SetWindowSubclass(g_app.status, status_proc, 1, 0);
     init_icons();
 
     HMENU menu = CreateMenu();
@@ -707,11 +785,14 @@ static void create_children(HWND window) {
     HMENU view_menu = CreatePopupMenu();
     AppendMenuW(view_menu, MF_STRING, CMD_EXPAND_ALL, L"&Expand All");
     AppendMenuW(view_menu, MF_STRING, CMD_COLLAPSE_ALL, L"&Collapse All");
+    AppendMenuW(view_menu, MF_SEPARATOR, 0, 0);
+    AppendMenuW(view_menu, MF_STRING, CMD_DARK_MODE, L"&Dark Mode");
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)view_menu, L"&View");
     HMENU help_menu = CreatePopupMenu();
     AppendMenuW(help_menu, MF_STRING, CMD_ABOUT, L"&About");
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)help_menu, L"&Help");
     SetMenu(window, menu);
+    apply_theme(0);
 
     DragAcceptFiles(window, TRUE);
 }
@@ -812,16 +893,26 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LP
             return 0;
         case WM_NOTIFY:
             return on_notify((NMHDR*)lparam);
+        case WM_ERASEBKGND: {
+            if (!g_app.surface_brush) break;
+            RECT rect;
+            GetClientRect(window, &rect);
+            FillRect((HDC)wparam, &rect, g_app.surface_brush);
+            return 1;
+        }
+        case WM_SYSCOLORCHANGE:
+        case WM_THEMECHANGED:
+            if (g_app.background_brush) apply_theme(g_app.light_mode);
+            break;
+        case WM_CTLCOLOREDIT:
         case WM_CTLCOLORSTATIC:
-            if ((HWND)lparam == g_app.header) {
+            if (g_app.background_brush &&
+                ((HWND)lparam == g_app.header || (HWND)lparam == g_app.details)) {
                 HDC dc = (HDC)wparam;
-                SetBkColor(dc, GetSysColor(COLOR_BTNFACE));
-                return (LRESULT)GetSysColorBrush(COLOR_BTNFACE);
-            }
-            if ((HWND)lparam == g_app.details) {
-                HDC dc = (HDC)wparam;
-                SetBkColor(dc, GetSysColor(COLOR_WINDOW));
-                return (LRESULT)GetSysColorBrush(COLOR_WINDOW);
+                b32 header = (HWND)lparam == g_app.header;
+                SetTextColor(dc, g_app.text_color);
+                SetBkColor(dc, header ? g_app.surface_color : g_app.background_color);
+                return (LRESULT)(header ? g_app.surface_brush : g_app.background_brush);
             }
             break;
         case WM_DROPFILES: {
@@ -842,6 +933,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LP
                     return 0;
                 case CMD_CLOSE:  close_solution(); return 0;
                 case CMD_EXIT:   DestroyWindow(window); return 0;
+                case CMD_DARK_MODE: apply_theme(!g_app.light_mode); return 0;
                 case CMD_EXPAND_ALL:
                 case CMD_COLLAPSE_ALL: {
                     if (!g_app.loaded) return 0;
@@ -858,6 +950,9 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LP
             }
             break;
         case WM_DESTROY:
+            if (g_app.background_brush) DeleteObject(g_app.background_brush);
+            if (g_app.surface_brush) DeleteObject(g_app.surface_brush);
+            g_app.background_brush = g_app.surface_brush = 0;
             PostQuitMessage(0);
             return 0;
     }

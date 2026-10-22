@@ -14,6 +14,8 @@ properties, MSBuild targets and load warnings. It does not edit anything.
   window, or pass the path on the command line: `JooballinIDE.exe path\to\My.sln`.
 * **File > Reload Solution** (`F5` / `Ctrl+R`) re-reads everything from disk.
 * **View > Expand All / Collapse All**.
+* **View > Dark Mode** switches between dark and light appearance immediately.
+  The app starts in dark mode each time.
 * Selecting a node shows its details (full path, item type, project
   properties, ...) in the pane on the right; the status bar shows counts,
   request-to-ready, load/tree timings and memory use.
