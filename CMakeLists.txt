@@ -49,6 +49,8 @@ set(JOOBALLIN_CORE_SOURCES
     src/solution_slnx.cpp
     src/project.cpp
     src/tree.cpp
+    src/symbols.cpp
+    src/search.cpp
 )
 if(WIN32)
     list(APPEND JOOBALLIN_CORE_SOURCES src/platform_win32.cpp)

@@ -22,6 +22,28 @@ void  platform_free_block(void* block, u64 size);
 b32 platform_read_file(Arena* dest, Arena* scratch, String path, String* out_contents);
 b32 platform_file_exists(Arena* scratch, String path);
 
+// File size and an opaque last-write timestamp (equal timestamps mean the
+// file was not modified, nothing more).
+struct PlatformFileInfo {
+    u64 size;
+    u64 modified;
+};
+b32 platform_file_info(Arena* scratch, String path, PlatformFileInfo* out);
+
+// Streaming file access for files that are read or written in pieces (the
+// symbol cache). Reads and writes transfer exactly `size` bytes or fail.
+struct PlatformFile { u64 handle; };
+b32  platform_file_open_read(Arena* scratch, String path, PlatformFile* out, PlatformFileInfo* info);
+// Creates or truncates `path` for writing.
+b32  platform_file_create(Arena* scratch, String path, PlatformFile* out);
+b32  platform_file_read(PlatformFile* file, void* dest, u64 size);
+b32  platform_file_write(PlatformFile* file, const void* data, u64 size);
+void platform_file_close(PlatformFile* file);
+// Creates a directory (hidden on Windows); succeeds if it already exists.
+b32  platform_create_directory(Arena* scratch, String path);
+// Renames `from` to `to`, replacing `to` if it exists.
+b32  platform_replace_file(Arena* scratch, String from, String to);
+
 typedef void (*PlatformDirVisitFn)(void* user, String name, b32 is_directory);
 // Calls `visit` for every entry of `dir` except "." and "..". The `name`
 // passed to `visit` is only valid during the call. All temporary memory
@@ -49,6 +71,9 @@ void platform_semaphore_signal(PlatformSemaphore* semaphore, u32 count);
 void platform_semaphore_wait(PlatformSemaphore* semaphore);
 void platform_semaphore_destroy(PlatformSemaphore* semaphore);
 void platform_yield(void);
+void platform_sleep_ms(u32 ms);
+// Lowers the priority of the calling thread (background indexing).
+void platform_thread_lower_priority(void);
 
 // Process memory counters used to verify that loading never asks the OS for
 // memory: committed private bytes and the number of process heap bytes.

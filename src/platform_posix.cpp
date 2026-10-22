@@ -8,6 +8,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <semaphore.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -75,6 +76,100 @@ b32 platform_file_exists(Arena* scratch, String path) {
     b32 exists = cpath && stat(cpath, &st) == 0 && S_ISREG(st.st_mode);
     arena_restore(mark);
     return exists;
+}
+
+static void posix_info(struct stat* st, PlatformFileInfo* out) {
+    out->size = (u64)st->st_size;
+    out->modified = (u64)st->st_mtim.tv_sec * 1000000000ull + (u64)st->st_mtim.tv_nsec;
+}
+
+b32 platform_file_info(Arena* scratch, String path, PlatformFileInfo* out) {
+    memset(out, 0, sizeof(*out));
+    ArenaMark mark = arena_mark(scratch);
+    char* cpath = posix_path(scratch, path);
+    struct stat st;
+    b32 ok = cpath && stat(cpath, &st) == 0 && S_ISREG(st.st_mode);
+    arena_restore(mark);
+    if (ok) posix_info(&st, out);
+    return ok;
+}
+
+b32 platform_file_open_read(Arena* scratch, String path, PlatformFile* out, PlatformFileInfo* info) {
+    out->handle = 0;
+    ArenaMark mark = arena_mark(scratch);
+    char* cpath = posix_path(scratch, path);
+    int fd = cpath ? open(cpath, O_RDONLY) : -1;
+    arena_restore(mark);
+    if (fd < 0) return 0;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return 0;
+    }
+    if (info) posix_info(&st, info);
+    out->handle = (u64)fd + 1;
+    return 1;
+}
+
+b32 platform_file_create(Arena* scratch, String path, PlatformFile* out) {
+    out->handle = 0;
+    ArenaMark mark = arena_mark(scratch);
+    char* cpath = posix_path(scratch, path);
+    int fd = cpath ? open(cpath, O_WRONLY | O_CREAT | O_TRUNC, 0644) : -1;
+    arena_restore(mark);
+    if (fd < 0) return 0;
+    out->handle = (u64)fd + 1;
+    return 1;
+}
+
+b32 platform_file_read(PlatformFile* file, void* dest, u64 size) {
+    if (!file->handle) return 0;
+    u8* at = (u8*)dest;
+    while (size) {
+        ssize_t got = read((int)(file->handle - 1), at, size > MB(256) ? MB(256) : (size_t)size);
+        if (got <= 0) return 0;
+        at += got;
+        size -= (u64)got;
+    }
+    return 1;
+}
+
+b32 platform_file_write(PlatformFile* file, const void* data, u64 size) {
+    if (!file->handle) return 0;
+    const u8* at = (const u8*)data;
+    while (size) {
+        ssize_t put = write((int)(file->handle - 1), at, size > MB(256) ? MB(256) : (size_t)size);
+        if (put <= 0) return 0;
+        at += put;
+        size -= (u64)put;
+    }
+    return 1;
+}
+
+void platform_file_close(PlatformFile* file) {
+    if (file->handle) close((int)(file->handle - 1));
+    file->handle = 0;
+}
+
+b32 platform_create_directory(Arena* scratch, String path) {
+    ArenaMark mark = arena_mark(scratch);
+    char* cpath = posix_path(scratch, path);
+    b32 ok = 0;
+    if (cpath) {
+        struct stat st;
+        ok = mkdir(cpath, 0755) == 0 || (stat(cpath, &st) == 0 && S_ISDIR(st.st_mode));
+    }
+    arena_restore(mark);
+    return ok;
+}
+
+b32 platform_replace_file(Arena* scratch, String from, String to) {
+    ArenaMark mark = arena_mark(scratch);
+    char* cfrom = posix_path(scratch, from);
+    char* cto = posix_path(scratch, to);
+    b32 ok = cfrom && cto && rename(cfrom, cto) == 0;
+    arena_restore(mark);
+    return ok;
 }
 
 b32 platform_list_directory(Arena* scratch, String dir, PlatformDirVisitFn visit, void* user) {
@@ -179,6 +274,17 @@ void platform_semaphore_destroy(PlatformSemaphore* semaphore) {
 
 void platform_yield(void) {
     sched_yield();
+}
+
+void platform_sleep_ms(u32 ms) {
+    struct timespec ts;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+    while (nanosleep(&ts, &ts) != 0) {}
+}
+
+void platform_thread_lower_priority(void) {
+    // Only the Windows build ships; CI threads keep the default priority.
 }
 
 void platform_memory_counters(PlatformMemoryCounters* out) {

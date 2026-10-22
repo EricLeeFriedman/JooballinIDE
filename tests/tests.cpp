@@ -55,6 +55,7 @@ static MemoryBudget test_budget(void) {
     b.tree = MB(8);
     b.scratch = MB(16);
     b.ui = MB(1);
+    b.search = MB(64);
     return b;
 }
 
@@ -151,7 +152,7 @@ static void test_memory_is_one_block_split_into_disjoint_arenas(void) {
     Memory memory;
     CHECK(memory_init(&memory, test_budget()));
     Arena* arenas[] = { &memory.permanent, &memory.files, &memory.strings, &memory.model,
-                        &memory.tree, &memory.scratch, &memory.ui };
+                        &memory.tree, &memory.scratch, &memory.ui, &memory.search };
     u8* block_begin = (u8*)memory.block;
     u8* block_end = block_begin + memory.block_size;
     u64 total = 0;

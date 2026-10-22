@@ -54,36 +54,67 @@ static WCHAR* win32_wide_path(Arena* scratch, String path, b32 allow_prefix) {
 // DOS-to-NT path conversion allocates from the process heap, which would make
 // every load grow the process outside our single memory block.
 typedef LONG(NTAPI* Win32NtOpenFileFn)(HANDLE*, ACCESS_MASK, OBJECT_ATTRIBUTES*, IO_STATUS_BLOCK*, ULONG, ULONG);
+typedef LONG(NTAPI* Win32NtCreateFileFn)(HANDLE*, ACCESS_MASK, OBJECT_ATTRIBUTES*, IO_STATUS_BLOCK*, LARGE_INTEGER*,
+                                         ULONG, ULONG, ULONG, ULONG, void*, ULONG);
 typedef LONG(NTAPI* Win32NtQueryDirectoryFileFn)(HANDLE, HANDLE, void*, void*, IO_STATUS_BLOCK*, void*, ULONG, int,
                                                  BOOLEAN, UNICODE_STRING*, BOOLEAN);
+typedef LONG(NTAPI* Win32NtQueryFullAttributesFileFn)(OBJECT_ATTRIBUTES*, void*);
+typedef LONG(NTAPI* Win32NtSetInformationFileFn)(HANDLE, IO_STATUS_BLOCK*, void*, ULONG, int);
 struct Win32Nt {
     Win32NtOpenFileFn open_file;
+    Win32NtCreateFileFn create_file;
     Win32NtQueryDirectoryFileFn query_directory;
+    Win32NtQueryFullAttributesFileFn query_attributes;
+    Win32NtSetInformationFileFn set_information;
 };
 static Win32Nt win32_nt;
 
 #define WIN32_FILE_ID_BOTH_DIRECTORY_INFORMATION 37
+#define WIN32_FILE_RENAME_INFORMATION 10
 #define WIN32_FILE_DIRECTORY_FILE 0x00000001
 #define WIN32_FILE_SEQUENTIAL_ONLY 0x00000004
 #define WIN32_FILE_SYNCHRONOUS_IO_NONALERT 0x00000020
 #define WIN32_FILE_NON_DIRECTORY_FILE 0x00000040
 #define WIN32_FILE_OPEN_FOR_BACKUP_INTENT 0x00004000
+#define WIN32_FILE_OPEN_IF 3
+#define WIN32_FILE_OVERWRITE_IF 5
+
+struct Win32NetworkOpenInformation {
+    LARGE_INTEGER creation_time;
+    LARGE_INTEGER last_access_time;
+    LARGE_INTEGER last_write_time;
+    LARGE_INTEGER change_time;
+    LARGE_INTEGER allocation_size;
+    LARGE_INTEGER end_of_file;
+    ULONG         attributes;
+};
+
+struct Win32RenameInformation {
+    BOOLEAN replace_if_exists;
+    HANDLE  root_directory;
+    ULONG   name_length;
+    WCHAR   name[1];
+};
 
 static b32 win32_nt_resolve(void) {
     // Racing threads store identical values, so no synchronisation is needed.
-    if (!win32_nt.query_directory) {
+    if (!win32_nt.set_information) {
         HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
         if (!ntdll) return 0;
         win32_nt.open_file = (Win32NtOpenFileFn)(void*)GetProcAddress(ntdll, "NtOpenFile");
+        win32_nt.create_file = (Win32NtCreateFileFn)(void*)GetProcAddress(ntdll, "NtCreateFile");
         win32_nt.query_directory = (Win32NtQueryDirectoryFileFn)(void*)GetProcAddress(ntdll, "NtQueryDirectoryFile");
+        win32_nt.query_attributes =
+            (Win32NtQueryFullAttributesFileFn)(void*)GetProcAddress(ntdll, "NtQueryFullAttributesFile");
+        win32_nt.set_information = (Win32NtSetInformationFileFn)(void*)GetProcAddress(ntdll, "NtSetInformationFile");
     }
-    return win32_nt.open_file && win32_nt.query_directory;
+    return win32_nt.open_file && win32_nt.create_file && win32_nt.query_directory && win32_nt.query_attributes &&
+           win32_nt.set_information;
 }
 
-// Opens `path` for reading (or listing when `directory`) and returns 0 on
-// failure. The path is made absolute and normalised by GetFullPathNameW, which
-// works in caller buffers, then given the "\??\" NT prefix.
-static HANDLE win32_nt_open(Arena* scratch, String path, b32 directory) {
+// Builds the NT name ("\??\C:\...") of `path` in `scratch`. The path is made
+// absolute and normalised by GetFullPathNameW, which works in caller buffers.
+static b32 win32_nt_name(Arena* scratch, String path, UNICODE_STRING* name) {
     if (!win32_nt_resolve()) return 0;
     WCHAR* wpath = win32_wide_path(scratch, path, 0);
     if (!wpath) return 0;
@@ -107,20 +138,48 @@ static HANDLE win32_nt_open(Arena* scratch, String path, b32 directory) {
     }
     u32 len = (u32)(body + got - start);
     if (len * sizeof(WCHAR) > 0xFFFF) return 0;
+    name->Buffer = start;
+    name->Length = (USHORT)(len * sizeof(WCHAR));
+    name->MaximumLength = name->Length;
+    return 1;
+}
+
+static HANDLE win32_nt_open_access(Arena* scratch, String path, ACCESS_MASK access, ULONG options) {
     UNICODE_STRING name;
-    name.Buffer = start;
-    name.Length = (USHORT)(len * sizeof(WCHAR));
-    name.MaximumLength = name.Length;
+    if (!win32_nt_name(scratch, path, &name)) return 0;
     OBJECT_ATTRIBUTES attributes;
     InitializeObjectAttributes(&attributes, &name, OBJ_CASE_INSENSITIVE, 0, 0);
     IO_STATUS_BLOCK io;
     HANDLE handle = 0;
-    ACCESS_MASK access = (directory ? FILE_LIST_DIRECTORY : FILE_READ_DATA) | SYNCHRONIZE;
+    LONG status = win32_nt.open_file(&handle, access | SYNCHRONIZE, &attributes, &io,
+                                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                     options | WIN32_FILE_SYNCHRONOUS_IO_NONALERT);
+    return status < 0 ? 0 : handle;
+}
+
+// Opens `path` for reading (or listing when `directory`) and returns 0 on
+// failure.
+static HANDLE win32_nt_open(Arena* scratch, String path, b32 directory) {
+    return directory ? win32_nt_open_access(scratch, path, FILE_LIST_DIRECTORY,
+                                            WIN32_FILE_DIRECTORY_FILE | WIN32_FILE_OPEN_FOR_BACKUP_INTENT)
+                     : win32_nt_open_access(scratch, path, FILE_READ_DATA | FILE_READ_ATTRIBUTES,
+                                            WIN32_FILE_NON_DIRECTORY_FILE | WIN32_FILE_SEQUENTIAL_ONLY);
+}
+
+static HANDLE win32_nt_create(Arena* scratch, String path, b32 directory) {
+    UNICODE_STRING name;
+    if (!win32_nt_name(scratch, path, &name)) return 0;
+    OBJECT_ATTRIBUTES attributes;
+    InitializeObjectAttributes(&attributes, &name, OBJ_CASE_INSENSITIVE, 0, 0);
+    IO_STATUS_BLOCK io;
+    HANDLE handle = 0;
+    ACCESS_MASK access = (directory ? FILE_LIST_DIRECTORY : FILE_GENERIC_WRITE) | SYNCHRONIZE;
     ULONG options = WIN32_FILE_SYNCHRONOUS_IO_NONALERT |
-                    (directory ? WIN32_FILE_DIRECTORY_FILE | WIN32_FILE_OPEN_FOR_BACKUP_INTENT
-                               : WIN32_FILE_NON_DIRECTORY_FILE | WIN32_FILE_SEQUENTIAL_ONLY);
-    LONG status = win32_nt.open_file(&handle, access, &attributes, &io,
-                                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, options);
+                    (directory ? WIN32_FILE_DIRECTORY_FILE : WIN32_FILE_NON_DIRECTORY_FILE | WIN32_FILE_SEQUENTIAL_ONLY);
+    LONG status = win32_nt.create_file(&handle, access, &attributes, &io, 0,
+                                       directory ? FILE_ATTRIBUTE_HIDDEN : FILE_ATTRIBUTE_NORMAL,
+                                       FILE_SHARE_READ | (directory ? FILE_SHARE_WRITE | FILE_SHARE_DELETE : 0),
+                                       directory ? WIN32_FILE_OPEN_IF : WIN32_FILE_OVERWRITE_IF, options, 0, 0);
     return status < 0 ? 0 : handle;
 }
 
@@ -162,6 +221,113 @@ b32 platform_file_exists(Arena* scratch, String path) {
     DWORD attributes = wpath ? GetFileAttributesW(wpath) : INVALID_FILE_ATTRIBUTES;
     arena_restore(mark);
     return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+b32 platform_file_info(Arena* scratch, String path, PlatformFileInfo* out) {
+    memset(out, 0, sizeof(*out));
+    ArenaMark mark = arena_mark(scratch);
+    UNICODE_STRING name;
+    b32 ok = 0;
+    if (win32_nt_name(scratch, path, &name)) {
+        OBJECT_ATTRIBUTES attributes;
+        InitializeObjectAttributes(&attributes, &name, OBJ_CASE_INSENSITIVE, 0, 0);
+        Win32NetworkOpenInformation info;
+        if (win32_nt.query_attributes(&attributes, &info) >= 0 && !(info.attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            out->size = (u64)info.end_of_file.QuadPart;
+            out->modified = (u64)info.last_write_time.QuadPart;
+            ok = 1;
+        }
+    }
+    arena_restore(mark);
+    return ok;
+}
+
+b32 platform_file_open_read(Arena* scratch, String path, PlatformFile* out, PlatformFileInfo* info) {
+    out->handle = 0;
+    ArenaMark mark = arena_mark(scratch);
+    HANDLE file = win32_nt_open(scratch, path, 0);
+    arena_restore(mark);
+    if (!file) return 0;
+    if (info) {
+        BY_HANDLE_FILE_INFORMATION by_handle;
+        if (!GetFileInformationByHandle(file, &by_handle)) {
+            CloseHandle(file);
+            return 0;
+        }
+        info->size = ((u64)by_handle.nFileSizeHigh << 32) | by_handle.nFileSizeLow;
+        info->modified = ((u64)by_handle.ftLastWriteTime.dwHighDateTime << 32) | by_handle.ftLastWriteTime.dwLowDateTime;
+    }
+    out->handle = (u64)(uintptr_t)file;
+    return 1;
+}
+
+b32 platform_file_create(Arena* scratch, String path, PlatformFile* out) {
+    ArenaMark mark = arena_mark(scratch);
+    HANDLE file = win32_nt_create(scratch, path, 0);
+    arena_restore(mark);
+    out->handle = (u64)(uintptr_t)file;
+    return file != 0;
+}
+
+b32 platform_file_read(PlatformFile* file, void* dest, u64 size) {
+    if (!file->handle) return 0;
+    u8* at = (u8*)dest;
+    while (size) {
+        DWORD chunk = size > MB(256) ? (DWORD)MB(256) : (DWORD)size;
+        DWORD got = 0;
+        if (!ReadFile((HANDLE)(uintptr_t)file->handle, at, chunk, &got, 0) || got == 0) return 0;
+        at += got;
+        size -= got;
+    }
+    return 1;
+}
+
+b32 platform_file_write(PlatformFile* file, const void* data, u64 size) {
+    if (!file->handle) return 0;
+    const u8* at = (const u8*)data;
+    while (size) {
+        DWORD chunk = size > MB(256) ? (DWORD)MB(256) : (DWORD)size;
+        DWORD put = 0;
+        if (!WriteFile((HANDLE)(uintptr_t)file->handle, at, chunk, &put, 0) || put == 0) return 0;
+        at += put;
+        size -= put;
+    }
+    return 1;
+}
+
+void platform_file_close(PlatformFile* file) {
+    if (file->handle) CloseHandle((HANDLE)(uintptr_t)file->handle);
+    file->handle = 0;
+}
+
+b32 platform_create_directory(Arena* scratch, String path) {
+    ArenaMark mark = arena_mark(scratch);
+    HANDLE dir = win32_nt_create(scratch, path, 1);
+    arena_restore(mark);
+    if (dir) CloseHandle(dir);
+    return dir != 0;
+}
+
+b32 platform_replace_file(Arena* scratch, String from, String to) {
+    ArenaMark mark = arena_mark(scratch);
+    b32 ok = 0;
+    HANDLE file = win32_nt_open_access(scratch, from, DELETE, WIN32_FILE_NON_DIRECTORY_FILE);
+    UNICODE_STRING target;
+    if (file && win32_nt_name(scratch, to, &target)) {
+        u64 size = sizeof(Win32RenameInformation) + target.Length;
+        Win32RenameInformation* info = (Win32RenameInformation*)arena_push_zero(scratch, size, 8);
+        if (info) {
+            info->replace_if_exists = TRUE;
+            info->root_directory = 0;
+            info->name_length = target.Length;
+            memcpy(info->name, target.Buffer, target.Length);
+            IO_STATUS_BLOCK io;
+            ok = win32_nt.set_information(file, &io, info, (ULONG)size, WIN32_FILE_RENAME_INFORMATION) >= 0;
+        }
+    }
+    if (file) CloseHandle(file);
+    arena_restore(mark);
+    return ok;
 }
 
 b32 platform_list_directory(Arena* scratch, String dir, PlatformDirVisitFn visit, void* user) {
@@ -291,6 +457,14 @@ void platform_semaphore_destroy(PlatformSemaphore* semaphore) {
 
 void platform_yield(void) {
     SwitchToThread();
+}
+
+void platform_sleep_ms(u32 ms) {
+    Sleep(ms);
+}
+
+void platform_thread_lower_priority(void) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 }
 
 void platform_memory_counters(PlatformMemoryCounters* out) {
