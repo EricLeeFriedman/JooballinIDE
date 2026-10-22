@@ -6,7 +6,8 @@ JooballinIDE is the shell of a Visual Studio–like IDE for Windows. It opens a
 tree: solution folders, solution items, projects, the files of each project
 (using `.vcxproj.filters` filters, `Link` metadata and SDK-style implicit
 globbing), references, package references, configurations, key project
-properties, MSBuild targets and load warnings. It does not edit anything.
+properties, MSBuild targets and load warnings. Recognized UTF-8 text files can
+be edited in the right pane and saved with **File > Save File** (`Ctrl+S`).
 
 ## Using it
 
@@ -16,9 +17,12 @@ properties, MSBuild targets and load warnings. It does not edit anything.
 * **View > Expand All / Collapse All**.
 * **View > Dark Mode** switches between dark and light appearance immediately.
   The app starts in dark mode each time.
-* Selecting a node shows its details (full path, item type, project
-  properties, ...) in the pane on the right; the status bar shows counts,
-  request-to-ready, load/tree timings and memory use.
+* Selecting text files opens them in tabs in the right-hand editor; each tab
+  keeps its unsaved edits when you switch files. Use **File > Save File**
+  (`Ctrl+S`) to save and **File > Close Tab** (`Ctrl+W`) to close the active tab.
+  Other nodes show read-only details (full path, item type, project properties,
+  ...). Unsaved edits are marked in the title and prompted before closing tabs,
+  changing solutions or exiting. The status bar shows counts, timings and memory use.
 * Loading and shell file-icon lookup run in the background. Opening another
   solution while loading queues the latest request; closing discards the
   in-flight result. The window remains usable while loading.

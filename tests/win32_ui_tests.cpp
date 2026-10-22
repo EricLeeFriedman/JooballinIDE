@@ -110,6 +110,7 @@ static void clear_solution(void) {
     CHECK(g_app.view_nodes == 0);
     CHECK(g_app.inserted_nodes == 0);
     CHECK(g_app.inserted_count == 0);
+    CHECK(g_app.editor_tab_count == 0);
     CHECK(TreeView_GetCount(g_app.treeview) == 0);
     CHECK(g_app.memory.scratch.used == 0);
     CHECK(g_app.memory.model.used == 0);
@@ -954,7 +955,10 @@ static void test_preview_line_endings(void) {
     for (u32 i = 0; i < ARRAY_COUNT(contents); ++i) {
         require(ui_write(&fx, "src\\deep\\Widget.h", contents[i]));
         ArenaMark mark = arena_mark(&g_app.memory.ui);
-        set_window_text_utf8(g_app.details, read_text_preview(&g_app.memory.ui, str_cstr(path)));
+        b32 editable = 0;
+        String preview = read_text_preview(&g_app.memory.ui, str_cstr(path), &editable);
+        CHECK(editable);
+        set_window_text_utf8(g_app.details, preview);
         arena_restore(mark);
         wchar_t text[128];
         GetWindowTextW(g_app.details, text, ARRAY_COUNT(text));
@@ -965,6 +969,85 @@ static void test_preview_line_endings(void) {
         CHECK(SendMessageW(g_app.details, EM_LINELENGTH, (WPARAM)begin, 0) == 10);
         CHECK(SendMessageW(g_app.details, EM_LINEFROMCHAR, (WPARAM)begin, 0) == 2);
     }
+    ui_fixture_destroy(&fx);
+}
+
+static void test_text_editor_save(void) {
+    UiFixture fx;
+    require(ui_fixture_create(&fx));
+    load_solution(str_cstr(fx.sln));
+    settle();
+
+    u32 source = INVALID_INDEX;
+    u32 second = INVALID_INDEX;
+    for (u32 i = 0; i < g_app.tree.count; ++i) {
+        if (g_app.tree.nodes[i].label == STR("Widget.h")) source = i;
+        if (g_app.tree.nodes[i].label == STR("Widget.cpp")) second = i;
+    }
+    require(source != INVALID_INDEX && second != INVALID_INDEX);
+    update_details(source);
+    CHECK(g_app.editor_tab_count == 1);
+    u64 editor_memory_used = g_app.memory.ui.used;
+    SendMessageW(g_app.details, EM_SETSEL, 0, -1);
+    SendMessageW(g_app.details, EM_REPLACESEL, TRUE, (LPARAM)L"// editable\r\n");
+    wchar_t text[64];
+    GetWindowTextW(g_app.details, text, ARRAY_COUNT(text));
+    CHECK(lstrcmpW(text, L"// editable\r\n") == 0);
+    SetWindowTextW(g_app.details, L"// saved caf\u00E9\r\n");
+    CHECK(g_app.editor_dirty);
+    update_details(second);
+    CHECK(g_app.memory.ui.used == editor_memory_used);
+    CHECK(g_app.editor_tab_count == 2);
+    CHECK(TabCtrl_GetItemCount(g_app.editor_tabs) == 2);
+    CHECK(g_app.editor_node == second);
+    CHECK(!g_app.updating_details);
+    SendMessageW(g_app.details, EM_SETSEL, 0, -1);
+    SendMessageW(g_app.details, EM_REPLACESEL, TRUE, (LPARAM)L"// second file\r\n");
+    CHECK(g_app.editor_dirty);
+    update_details(source);
+    CHECK(g_app.memory.ui.used == editor_memory_used);
+    CHECK(g_app.editor_tab_list[1].dirty);
+    CHECK(g_app.editor_tab_list[1].snapshot != 0);
+    CHECK(lstrcmpW(g_app.editor_tab_list[1].snapshot, L"// second file\r\n") == 0);
+    GetWindowTextW(g_app.details, text, ARRAY_COUNT(text));
+    CHECK(lstrcmpW(text, L"// saved caf\u00E9\r\n") == 0);
+    update_details(second);
+    GetWindowTextW(g_app.details, text, ARRAY_COUNT(text));
+    CHECK(lstrcmpW(text, L"// second file\r\n") == 0);
+    SendMessageW(g_app.window, WM_COMMAND, CMD_SAVE, 0);
+    CHECK(!g_app.editor_dirty);
+    update_details(source);
+    SendMessageW(g_app.window, WM_COMMAND, CMD_SAVE, 0);
+    CHECK(!g_app.editor_dirty);
+
+    char path[MAX_PATH + 64];
+    snprintf(path, sizeof(path), "%s\\src\\deep\\Widget.h", fx.dir);
+    FILE* file = fopen(path, "rb");
+    require(file != 0);
+    char saved[64];
+    size_t length = fread(saved, 1, sizeof(saved) - 1, file);
+    CHECK(fclose(file) == 0);
+    saved[length] = 0;
+    CHECK(strcmp(saved, "// saved caf\xC3\xA9\r\n") == 0);
+    snprintf(path, sizeof(path), "%s\\src\\deep\\Widget.cpp", fx.dir);
+    file = fopen(path, "rb");
+    require(file != 0);
+    length = fread(saved, 1, sizeof(saved) - 1, file);
+    CHECK(fclose(file) == 0);
+    saved[length] = 0;
+    CHECK(strcmp(saved, "// second file\r\n") == 0);
+
+    update_details(source);
+    GetWindowTextW(g_app.details, text, ARRAY_COUNT(text));
+    CHECK(lstrcmpW(text, L"// saved caf\u00E9\r\n") == 0);
+    update_details(0);
+    GetWindowTextW(g_app.details, text, ARRAY_COUNT(text));
+    SendMessageW(g_app.details, EM_SETSEL, 0, 0);
+    SendMessageW(g_app.details, WM_CHAR, 'x', 0);
+    wchar_t after[64];
+    GetWindowTextW(g_app.details, after, ARRAY_COUNT(after));
+    CHECK(lstrcmpW(text, after) == 0);
+    clear_solution();
     ui_fixture_destroy(&fx);
 }
 
@@ -1075,6 +1158,14 @@ int main(void) {
     g_ui_thread = GetCurrentThreadId();
     g_app.instance = GetModuleHandleW(0);
     require(memory_init(&g_app.memory, memory_default_budget()));
+    require(editor_init_buffers());
+    for (u32 i = 0; i < EDITOR_TAB_CAPACITY; ++i) {
+        require(g_app.editor_buffers[i] != 0);
+        if (i) require(g_app.editor_buffers[i] ==
+                       g_app.editor_buffers[i - 1] + TEXT_PREVIEW_MAX_BYTES + 1);
+    }
+    CHECK(g_app.memory.ui.used ==
+          (u64)EDITOR_TAB_CAPACITY * (TEXT_PREVIEW_MAX_BYTES + 1) * sizeof(wchar_t));
     // Exercise the threaded loader the app uses.
     jobs_init(&g_app.memory.permanent, 3);
     g_app.path_utf8 = (char*)arena_push_zero(&g_app.memory.permanent, PATH_CAPACITY, 1);
@@ -1083,13 +1174,16 @@ int main(void) {
     g_app.icon_cache = ARENA_PUSH_ARRAY(&g_app.memory.permanent, IconCacheEntry, ICON_CACHE_SIZE);
     require(g_app.path_utf8 && g_app.worker_path && g_app.wide_buffer && g_app.icon_cache);
     g_app.pending_head = g_app.pending_tail = INVALID_INDEX;
+    g_app.active_editor_tab = INVALID_INDEX;
+    g_app.editor_node = INVALID_INDEX;
     g_app.reveal_node = INVALID_INDEX;
     require(app_init_search());
     HRESULT com = CoInitializeEx(0, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     require(SUCCEEDED(com));
     INITCOMMONCONTROLSEX controls;
     controls.dwSize = sizeof(controls);
-    controls.dwICC = ICC_TREEVIEW_CLASSES | ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_STANDARD_CLASSES;
+    controls.dwICC = ICC_TREEVIEW_CLASSES | ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES |
+                     ICC_STANDARD_CLASSES | ICC_TAB_CLASSES;
     require(InitCommonControlsEx(&controls));
     WNDCLASSEXW wc;
     ZeroMemory(&wc, sizeof(wc));
@@ -1101,9 +1195,10 @@ int main(void) {
     g_app.splitter_x = 380;
     HWND window = CreateWindowExW(0, wc.lpszClassName, L"UI tests", WS_OVERLAPPEDWINDOW,
                                   0, 0, 900, 600, 0, 0, g_app.instance, 0);
-    require(window != 0 && g_app.treeview && g_app.details && g_app.status);
+    require(window != 0 && g_app.treeview && g_app.editor_tabs && g_app.details && g_app.status);
     CHECK(!IsWindowVisible(window));
     test_preview_line_endings();
+    test_text_editor_save();
     // Startup icon-list setup is allowed; subsequent model/display work is not.
     InterlockedExchange(&g_ui_shell_calls, 0);
     test_theme_switch();
