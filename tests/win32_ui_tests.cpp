@@ -197,6 +197,29 @@ static void check_sample(void) {
     expand_all();
 }
 
+static void check_text_preview(void) {
+    u32 source = INVALID_INDEX;
+    u32 image = INVALID_INDEX;
+    for (u32 i = 0; i < g_app.tree.count; ++i) {
+        TreeNode* node = &g_app.tree.nodes[i];
+        if (node->kind != NODE_FILE) continue;
+        if (node->label == STR("Engine.cpp")) source = i;
+        if (node->label == STR("a.png")) image = i;
+    }
+    require(source != INVALID_INDEX && image != INVALID_INDEX);
+
+    wchar_t text[256];
+    update_details(source);
+    CHECK(GetWindowTextW(g_app.details, text, ARRAY_COUNT(text)) > 0);
+    CHECK(text[0] == L'/' && text[1] == L'/');
+
+    update_details(image);
+    CHECK(GetWindowTextW(g_app.details, text, ARRAY_COUNT(text)) > 0);
+    CHECK(text[0] == L'N' && text[1] == L'a' && text[2] == L'm' &&
+          text[3] == L'e' && text[4] == L':');
+    update_details(0);
+}
+
 static void test_background_open(void) {
     const char* names[] = { "Sample.sln", "Sample.slnx" };
     for (u32 i = 0; i < ARRAY_COUNT(names); ++i) {
@@ -215,6 +238,7 @@ static void test_background_open(void) {
         CHECK(g_worker_shell_calls > 0);
         CHECK(g_ui_shell_calls == 0);
         check_sample();
+        if (i == 0) check_text_preview();
         CHECK(g_ui_shell_calls == 0);
         clear_solution();
     }
