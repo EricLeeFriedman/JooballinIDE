@@ -197,6 +197,78 @@ static void check_sample(void) {
     expand_all();
 }
 
+static void check_theme(b32 light_mode) {
+    CHECK(g_app.light_mode == light_mode);
+    UINT menu_state = GetMenuState(GetMenu(g_app.window), CMD_DARK_MODE, MF_BYCOMMAND);
+    CHECK(menu_state != (UINT)-1);
+    CHECK((menu_state & MF_CHECKED) == (light_mode ? 0u : (UINT)MF_CHECKED));
+    COLORREF background = TreeView_GetBkColor(g_app.treeview);
+    COLORREF text = TreeView_GetTextColor(g_app.treeview);
+    if (light_mode) {
+        CHECK(background == GetSysColor(COLOR_WINDOW));
+        CHECK(text == GetSysColor(COLOR_WINDOWTEXT));
+    } else {
+        CHECK(GetRValue(background) < 64 && GetGValue(background) < 64 && GetBValue(background) < 64);
+        CHECK(GetRValue(text) > 192 && GetGValue(text) > 192 && GetBValue(text) > 192);
+    }
+    HWND panes[] = { g_app.header, g_app.details };
+    for (u32 i = 0; i < ARRAY_COUNT(panes); ++i) {
+        HDC dc = GetDC(panes[i]);
+        require(dc != 0);
+        HBRUSH brush = (HBRUSH)SendMessageW(g_app.window, WM_CTLCOLORSTATIC,
+                                           (WPARAM)dc, (LPARAM)panes[i]);
+        LOGBRUSH info;
+        ZeroMemory(&info, sizeof(info));
+        CHECK(GetObjectW(brush, (int)sizeof(info), &info) == (int)sizeof(info));
+        CHECK(info.lbColor == GetBkColor(dc));
+        CHECK(GetTextColor(dc) == text);
+        if (panes[i] == g_app.details) CHECK(info.lbColor == background);
+        else if (!light_mode) {
+            CHECK(GetRValue(info.lbColor) < 64 && GetGValue(info.lbColor) < 64 && GetBValue(info.lbColor) < 64);
+        }
+        ReleaseDC(panes[i], dc);
+    }
+}
+
+static void test_theme_switch(void) {
+    check_theme(0);
+    char path[PATH_CAPACITY];
+    fixture_path(path, sizeof(path), "Sample.sln");
+    load_solution(str_cstr(path));
+    CHECK(g_app.loader != 0);
+    SendMessageW(g_app.window, WM_COMMAND, CMD_DARK_MODE, 0);
+    check_theme(1);
+    settle();
+    check_sample();
+    HTREEITEM selected = TreeView_GetSelection(g_app.treeview);
+    UINT count = TreeView_GetCount(g_app.treeview);
+    wchar_t before[4096];
+    wchar_t after[4096];
+    GetWindowTextW(g_app.details, before, (int)ARRAY_COUNT(before));
+    require(before[0] != 0);
+    wchar_t status_before[1024];
+    wchar_t status_after[1024];
+    require(LOWORD(SendMessageW(g_app.status, SB_GETTEXTLENGTHW, 0, 0)) < ARRAY_COUNT(status_before));
+    SendMessageW(g_app.status, SB_GETTEXTW, 0, (LPARAM)status_before);
+    for (u32 i = 0; i < 20; ++i) {
+        SendMessageW(g_app.window, WM_COMMAND, CMD_DARK_MODE, 0);
+        check_theme((i & 1) != 0);
+        CHECK(TreeView_GetCount(g_app.treeview) == count);
+        CHECK(TreeView_GetSelection(g_app.treeview) == selected);
+        GetWindowTextW(g_app.details, after, (int)ARRAY_COUNT(after));
+        CHECK(lstrcmpW(before, after) == 0);
+        SendMessageW(g_app.status, SB_GETTEXTW, 0, (LPARAM)status_after);
+        CHECK(lstrcmpW(status_before, status_after) == 0);
+        CHECK(g_app.loaded);
+    }
+    SendMessageW(g_app.window, WM_COMMAND, CMD_DARK_MODE, 0);
+    check_theme(0);
+    SendMessageW(g_app.window, WM_THEMECHANGED, 0, 0);
+    check_theme(0);
+    clear_solution();
+    check_theme(0);
+}
+
 static void check_text_preview(void) {
     u32 source = INVALID_INDEX;
     u32 image = INVALID_INDEX;
@@ -517,6 +589,7 @@ int main(void) {
     CHECK(!IsWindowVisible(window));
     // Startup icon-list setup is allowed; subsequent model/display work is not.
     InterlockedExchange(&g_ui_shell_calls, 0);
+    test_theme_switch();
     test_background_open();
     test_latest_open_and_close();
     test_wide_population_and_retirement();
@@ -526,6 +599,8 @@ int main(void) {
     CHECK(g_ui_shell_calls == 0);
     CHECK(g_dialogs == 0);
     DestroyWindow(window);
+    CHECK(g_app.background_brush == 0);
+    CHECK(g_app.surface_brush == 0);
     if (g_app.font) DeleteObject(g_app.font);
     UnregisterClassW(wc.lpszClassName, g_app.instance);
     CoUninitialize();
