@@ -201,6 +201,7 @@ static void executor_test(void) {
         CHECK(build_executor_submit(executor, &sol, &target, 1));
         wait_executor(executor, 0, "invalid evaluated output properties");
         p.kind = PROJECT_KIND_CPP;
+        target.platform = STR("x64");
         target.configuration = STR("Native");
         CHECK(build_executor_submit(executor, &sol, &target, 1));
         wait_executor(executor, 1, "Program exited successfully");

@@ -473,6 +473,9 @@ BuildExecutor* build_executor_init(Arena* permanent) {
         CloseHandle(e->ready);
         e->ready = 0;
     }
+    if (e->msbuild[0]) message(e, "MSBuild discovered at startup.\r\n");
+    else if (e->dotnet[0]) message(e, ".NET SDK driver discovered; native C++ builds require MSBuild.\r\n");
+    else message(e, "No MSBuild or dotnet found at startup. Install build tools and restart the IDE.\r\n");
     return e;
 fail:
     build_executor_shutdown(e);
