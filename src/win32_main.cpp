@@ -93,6 +93,9 @@ struct App {
     Tree     tree;
     b32      loaded;
     f64      tree_ms;
+    f64      view_ms;
+    f64      index_setup_ms;
+    f64      icons_ms;
     HANDLE   loader;
     b32      load_ok;
     b32      pending_load;
@@ -240,22 +243,26 @@ static s32 stock_icon(SHSTOCKICONID id) {
     return 0;
 }
 
-static s32 file_icon(String path, b32 resolve) {
+static IconCacheEntry* file_icon_entry(String path) {
     String ext = path_extension(path);
     u64 hash = str_hash_nocase(ext) | 1;
     u32 mask = ICON_CACHE_SIZE - 1;
     u32 slot = (u32)hash & mask;
     for (u32 probe = 0; probe < ICON_CACHE_SIZE; ++probe) {
         IconCacheEntry* entry = &g_app.icon_cache[slot];
-        if (!entry->used) break;
-        if (entry->hash == hash) return entry->image;
+        if (!entry->used || entry->hash == hash) return entry;
         slot = (slot + 1) & mask;
     }
-    if (!resolve || g_app.icon_cache[slot].used) return g_app.icon_item;
+    return 0;
+}
 
+static void cache_file_icon(String path) {
+    IconCacheEntry* entry = file_icon_entry(path);
+    if (!entry || entry->used) return;
     // Ask the shell by extension only (no disk access).
     wchar_t name[64];
     name[0] = L'x';
+    String ext = path_extension(path);
     utf8_to_wide(ext.len < 60 ? ext : str_make(0, 0), name + 1, 63);
     SHFILEINFOW info;
     ZeroMemory(&info, sizeof(info));
@@ -265,13 +272,28 @@ static s32 file_icon(String path, b32 resolve) {
         image = info.iIcon;
     }
 
-    IconCacheEntry* entry = &g_app.icon_cache[slot];
-    if (!entry->used) {
-        entry->used = 1;
-        entry->hash = hash;
-        entry->image = image;
+    entry->used = 1;
+    entry->hash = str_hash_nocase(ext) | 1;
+    entry->image = image;
+}
+
+static void load_file_icons(void*, u32 worker) {
+    (void)worker;
+    u64 start = platform_ticks();
+    HRESULT com = CoInitializeEx(0, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    Solution* sol = &g_app.sol;
+    for (u32 i = 0; i < sol->file_count; ++i) cache_file_icon(sol->files[i].path);
+    for (u32 i = 0; i < sol->item_count; ++i) {
+        ProjectItem* item = &sol->items[i];
+        if (!(item->flags & (ITEM_FLAG_FOLDER | ITEM_FLAG_REMOVED))) cache_file_icon(item->include);
     }
-    return image;
+    if (SUCCEEDED(com)) CoUninitialize();
+    g_app.icons_ms = platform_ticks_to_ms(platform_ticks() - start);
+}
+
+static s32 file_icon(String path) {
+    IconCacheEntry* entry = file_icon_entry(path);
+    return entry && entry->used ? entry->image : g_app.icon_item;
 }
 
 static void init_icons(void) {
@@ -305,7 +327,7 @@ static s32 node_icon(u32 node_index, b32 expanded) {
         case NODE_DIAGNOSTIC:          return g_app.icon_warning;
         case NODE_REFERENCE:           return g_app.icon_reference;
         case NODE_SOLUTION_FILE:
-        case NODE_FILE:                return file_icon(node->label, 0);
+        case NODE_FILE:                return file_icon(node->label);
         default:                       return g_app.icon_info;
     }
 }
@@ -1132,12 +1154,19 @@ static DWORD WINAPI load_worker(void*) {
     HRESULT com = CoInitializeEx(0, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     g_app.load_ok = solution_load(&g_app.memory, str_cstr(g_app.worker_path),
                                  solution_default_capacity(), &g_app.sol);
+    JobCounter icons = {};
+    if (g_app.load_ok) {
+        // Shell extension lookups can serialize internally. Overlap one batch
+        // with tree/index setup, without exposing a partially filled cache.
+        jobs_submit(JOB_FINE, load_file_icons, 0, &icons, 0);
+    }
     if (g_app.load_ok) {
         u64 start = platform_ticks();
         g_app.load_ok = tree_build(&g_app.tree, &g_app.sol, &g_app.memory);
         g_app.tree_ms = platform_ticks_to_ms(platform_ticks() - start);
     }
     if (g_app.load_ok) {
+        u64 start = platform_ticks();
         g_app.view_nodes = ARENA_PUSH_ARRAY_NOZERO(&g_app.memory.scratch, ViewNode, g_app.tree.count);
         g_app.inserted_nodes = ARENA_PUSH_ARRAY_NOZERO(&g_app.memory.scratch, u32, g_app.tree.count);
         g_app.load_ok = g_app.view_nodes != 0 && g_app.inserted_nodes != 0;
@@ -1150,14 +1179,13 @@ static DWORD WINAPI load_worker(void*) {
                 view->next_pending = INVALID_INDEX;
                 view->queued = 0;
                 view->expand_requested = 0;
-                u8 kind = g_app.tree.nodes[i].kind;
-                if (kind == NODE_FILE || kind == NODE_SOLUTION_FILE) file_icon(g_app.tree.nodes[i].label, 1);
             }
             for (u32 i = 0; i < g_app.tree.count; ++i) {
                 u32 next = g_app.tree.nodes[i].next_sibling;
                 if (next != INVALID_INDEX) g_app.view_nodes[next].previous_sibling = i;
             }
         }
+        g_app.view_ms = platform_ticks_to_ms(platform_ticks() - start);
     }
     if (g_app.load_ok) {
         // Index files and symbols in the background; the cache lives next to
@@ -1170,8 +1198,11 @@ static DWORD WINAPI load_worker(void*) {
                                PATH_SEP, (int)name.len, name.data);
         String cache_path = written > 0 && written < (int)sizeof(cache) && dir.len ? str_make(cache, (u32)written)
                                                                                    : str_make("", 0);
+        u64 start = platform_ticks();
         search_index_begin(&g_app.search, &g_app.tree, &g_app.sol, cache_path);
+        g_app.index_setup_ms = platform_ticks_to_ms(platform_ticks() - start);
     }
+    jobs_wait(&icons, 0, 1);
     if (SUCCEEDED(com)) CoUninitialize();
     return 0;
 }

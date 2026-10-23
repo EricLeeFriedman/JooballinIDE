@@ -61,6 +61,19 @@ b32 strmap_insert(StrMap* map, String key, u32 value) {
     return 1;
 }
 
+u32 strmap_get_or_insert(StrMap* map, String key, u32 value) {
+    u64 hash = strmap_hash(key);
+    u32 slot = strmap_find_slot(map, key, hash);
+    if (slot == INVALID_INDEX) return INVALID_INDEX;
+    if (map->hashes[slot]) return map->values[slot];
+    if ((u64)(map->count + 1) * 4 > (u64)map->capacity * 3) return INVALID_INDEX;
+    map->hashes[slot] = hash;
+    map->keys[slot] = key;
+    map->values[slot] = value;
+    ++map->count;
+    return value;
+}
+
 u32 strmap_get(StrMap* map, String key) {
     u64 hash = strmap_hash(key);
     u32 slot = strmap_find_slot(map, key, hash);

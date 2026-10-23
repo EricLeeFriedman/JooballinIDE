@@ -779,7 +779,24 @@ void search_index_begin(SearchIndex* x, Tree* tree, Solution* sol, String cache_
             atomic_store_u32(&x->truncated, 1);
             break;
         }
-        if (strmap_get(&x->file_map, path) != INVALID_INDEX) continue;
+        u32 f = x->file_count;
+        u64 chars_before = x->file_chars_used;
+        u32 offset;
+        if (!push_chars(x, path, &offset)) {
+            if (strmap_get(&x->file_map, path) != INVALID_INDEX) continue;
+            atomic_store_u32(&x->truncated, 1);
+            break;
+        }
+        String stored = str_make(x->file_chars + offset, path.len);
+        u32 existing = strmap_get_or_insert(&x->file_map, stored, f);
+        if (existing != f) {
+            x->file_chars_used = chars_before;
+            if (existing == INVALID_INDEX) {
+                atomic_store_u32(&x->truncated, 1);
+                break;
+            }
+            continue;
+        }
         u32 owner = INVALID_INDEX;
         for (u32 p = n->kind == NODE_PROJECT ? node : n->parent; p < tree->count; p = tree->nodes[p].parent) {
             if (tree->nodes[p].kind == NODE_PROJECT) {
@@ -788,12 +805,6 @@ void search_index_begin(SearchIndex* x, Tree* tree, Solution* sol, String cache_
             }
             if (p == 0) break;
         }
-        u32 f = x->file_count;
-        u32 offset;
-        if (!push_chars(x, path, &offset)) {
-            atomic_store_u32(&x->truncated, 1);
-            break;
-        }
         if (owner != project_node) {
             project_node = owner;
             project_len = 0;
@@ -801,7 +812,6 @@ void search_index_begin(SearchIndex* x, Tree* tree, Solution* sol, String cache_
                 project_len = tree->nodes[owner].label.len;
             }
         }
-        String stored = str_make(x->file_chars + offset, path.len);
         String name = path_file_name(stored);
         x->file_path[f] = offset;
         x->file_path_len[f] = path.len;
@@ -816,7 +826,6 @@ void search_index_begin(SearchIndex* x, Tree* tree, Solution* sol, String cache_
         x->file_symbols[f] = 0;
         x->file_size[f] = 0;
         x->file_modified[f] = 0;
-        strmap_insert(&x->file_map, stored, f);
         x->source_file_count += x->file_lang[f] != SOURCE_NONE;
         x->file_count = f + 1;
     }

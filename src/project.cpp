@@ -767,6 +767,7 @@ static void read_item_metadata(XmlParser* parser, const XmlToken* open, Arena* a
             else if (name == STR("Configuration")) field = &meta->configuration;
             else if (name == STR("Platform")) field = &meta->platform;
             else if (name == STR("HintPath")) field = &meta->hint_path;
+            if (!field) xml_skip_element(parser, &token);
         } else if (token.kind == XML_TOKEN_TEXT && field && token.depth == open->depth + 1) {
             *field = token.is_cdata ? str_trim(token.text) : msbuild_value(arena, token.text);
             field = 0;
@@ -890,6 +891,13 @@ static void handle_item(ProjectParse* pp, XmlParser* parser, const XmlToken* ope
 
 static void handle_property(ProjectParse* pp, XmlParser* parser, const XmlToken* open) {
     String name = xml_local_name(open->name);
+    b32 shown = is_shown_property(name);
+    if (!shown && name != STR("EnableDefaultItems") && name != STR("EnableDefaultCompileItems") &&
+        name != STR("EnableDefaultNoneItems") && name != STR("EnableDefaultEmbeddedResourceItems") &&
+        name != STR("Configurations") && name != STR("Platforms")) {
+        xml_skip_element(parser, open);
+        return;
+    }
     String value = read_element_text(parser, open, pp->strings);
     if (name == STR("EnableDefaultItems")) {
         if (is_false(value)) {
@@ -906,7 +914,7 @@ static void handle_property(ProjectParse* pp, XmlParser* parser, const XmlToken*
     } else if (name == STR("Platforms")) {
         if (!pp->platforms_property.len) pp->platforms_property = value;
     }
-    if (value.len && is_shown_property(name)) add_property(pp, name, value);
+    if (value.len && shown) add_property(pp, name, value);
 }
 
 static void mark_sdk_style(ProjectParse* pp, String sdk) {

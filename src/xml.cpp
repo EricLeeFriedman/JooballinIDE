@@ -59,7 +59,8 @@ b32 xml_next(XmlParser* p, XmlToken* token) {
         }
         if (*p->at != '<') {
             const char* start = p->at;
-            while (p->at < p->end && *p->at != '<') ++p->at;
+            const char* next = (const char*)memchr(p->at, '<', (size_t)(p->end - p->at));
+            p->at = next ? next : p->end;
             String text = str_make(start, (u32)(p->at - start));
             if (str_trim(text).len == 0 || p->depth == 0) continue; // ignorable whitespace
             token->kind = XML_TOKEN_TEXT;
@@ -125,13 +126,13 @@ b32 xml_next(XmlParser* p, XmlToken* token) {
         String name = str_make(name_start, (u32)(p->at - name_start));
         if (name.len == 0) return xml_fail(p, token);
         const char* attrs_start = p->at;
-        char quote = 0;
         while (p->at < p->end) {
             char c = *p->at;
-            if (quote) {
-                if (c == quote) quote = 0;
-            } else if (c == '"' || c == '\'') {
-                quote = c;
+            if (c == '"' || c == '\'') {
+                ++p->at;
+                const char* close = (const char*)memchr(p->at, c, (size_t)(p->end - p->at));
+                if (!close) return xml_fail(p, token);
+                p->at = close;
             } else if (c == '>' || c == '<') {
                 break;
             }
@@ -159,7 +160,12 @@ b32 xml_next(XmlParser* p, XmlToken* token) {
 
 void xml_skip_element(XmlParser* parser, const XmlToken* open) {
     XmlToken token;
-    while (xml_next(parser, &token)) {
+    for (;;) {
+        if (!parser->pending_close && parser->at < parser->end && *parser->at != '<') {
+            const char* next = (const char*)memchr(parser->at, '<', (size_t)(parser->end - parser->at));
+            parser->at = next ? next : parser->end;
+        }
+        if (!xml_next(parser, &token)) return;
         if (token.kind == XML_TOKEN_CLOSE && token.depth == open->depth) return;
     }
 }

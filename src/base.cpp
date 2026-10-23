@@ -49,10 +49,9 @@ String str_prefix(String s, u32 count) {
 }
 
 u32 str_find_char(String s, char c, u32 start) {
-    for (u32 i = start; i < s.len; ++i) {
-        if (s.data[i] == c) return i;
-    }
-    return INVALID_INDEX;
+    if (start >= s.len) return INVALID_INDEX;
+    const char* found = (const char*)memchr(s.data + start, (u8)c, s.len - start);
+    return found ? (u32)(found - s.data) : INVALID_INDEX;
 }
 
 u32 str_find_last_char(String s, char c) {
