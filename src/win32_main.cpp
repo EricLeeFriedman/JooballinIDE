@@ -50,9 +50,11 @@ enum {
     CMD_GOTO_SYMBOL,
     CMD_SAVE,
     CMD_CLOSE_TAB,
+    CMD_RECENT_BASE = 300,
 };
 
 #define PATH_CAPACITY 32768
+#define RECENT_CAPACITY 8
 #define ICON_CACHE_SIZE 256 // power of two
 #define SPLITTER_WIDTH 5
 #define TEXT_PREVIEW_MAX_BYTES KB(512)
@@ -144,6 +146,12 @@ struct App {
     HBRUSH    surface_brush;
 
     char*     path_utf8;   // current solution path (permanent arena)
+    char*     recent_paths;
+    wchar_t*  recent_file_path;
+    u32       recent_count;
+    b32       recent_storage_ready;
+    b32       recent_storage_error;
+    HMENU     recent_menu;
     wchar_t*  wide_buffer; // PATH_CAPACITY wide chars for conversions
 
     // System image list indices.
@@ -1095,6 +1103,7 @@ static void update_details(u32 node_index) {
 // Loading.
 
 static void finder_reset_results(void);
+static void recent_add(String path);
 
 static void close_solution(void) {
     if (!editor_confirm_changes()) return;
@@ -1240,6 +1249,8 @@ static void finish_load(void) {
         utf8_to_wide(text, message, 1024);
         arena_restore(mark);
         MessageBoxW(g_app.window, message, L"Jooballin IDE", MB_OK | MB_ICONERROR);
+    } else {
+        recent_add(str_cstr(g_app.path_utf8));
     }
 }
 
@@ -1326,6 +1337,154 @@ static void open_dialog(void) {
     ofn.lpstrTitle = L"Open Solution";
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_EXPLORER;
     if (GetOpenFileNameW(&ofn)) load_solution_wide(file);
+}
+
+static b32 recent_path_to_wide(const char* path) {
+    int needed = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, 0, 0);
+    if (needed <= 0 || needed > PATH_CAPACITY) return 0;
+    return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1,
+                               g_app.wide_buffer, PATH_CAPACITY) == needed;
+}
+
+static void update_recent_menu(void) {
+    if (!g_app.recent_menu) return;
+    MENUITEMINFOW item;
+    ZeroMemory(&item, sizeof(item));
+    item.cbSize = sizeof(item);
+    item.fMask = MIIM_STATE | MIIM_STRING;
+
+    item.dwTypeData = (wchar_t*)L"No Recent Solutions";
+    item.fState = MFS_DISABLED | (g_app.recent_count ? MFS_HIDDEN : 0);
+    SetMenuItemInfoW(g_app.recent_menu, CMD_RECENT_BASE + RECENT_CAPACITY, FALSE, &item);
+
+    for (u32 i = 0; i < RECENT_CAPACITY; ++i) {
+        item.wID = CMD_RECENT_BASE + i;
+        item.fState = i < g_app.recent_count ? MFS_ENABLED : MFS_DISABLED | MFS_HIDDEN;
+        item.dwTypeData = (wchar_t*)L"";
+        if (i < g_app.recent_count && recent_path_to_wide(g_app.recent_paths + (u64)i * PATH_CAPACITY)) {
+            item.dwTypeData = g_app.wide_buffer;
+        } else if (i < g_app.recent_count) {
+            item.fState = MFS_DISABLED | MFS_HIDDEN;
+        }
+        SetMenuItemInfoW(g_app.recent_menu, item.wID, FALSE, &item);
+    }
+    DrawMenuBar(g_app.window);
+}
+
+static void recent_insert(String path) {
+    if (!g_app.recent_paths || !path.len || path.len >= PATH_CAPACITY) return;
+    u32 found = g_app.recent_count;
+    for (u32 i = 0; i < g_app.recent_count; ++i) {
+        if (strlen(g_app.recent_paths + (u64)i * PATH_CAPACITY) == path.len &&
+            memcmp(g_app.recent_paths + (u64)i * PATH_CAPACITY, path.data, path.len) == 0) {
+            found = i;
+            break;
+        }
+    }
+    if (found < RECENT_CAPACITY) {
+        for (u32 i = found; i > 0; --i) {
+            memmove(g_app.recent_paths + (u64)i * PATH_CAPACITY,
+                    g_app.recent_paths + (u64)(i - 1) * PATH_CAPACITY,
+                    strlen(g_app.recent_paths + (u64)(i - 1) * PATH_CAPACITY) + 1);
+        }
+    } else if (g_app.recent_count < RECENT_CAPACITY) {
+        ++g_app.recent_count;
+        for (u32 i = g_app.recent_count - 1; i > 0; --i) {
+            memmove(g_app.recent_paths + (u64)i * PATH_CAPACITY,
+                    g_app.recent_paths + (u64)(i - 1) * PATH_CAPACITY,
+                    strlen(g_app.recent_paths + (u64)(i - 1) * PATH_CAPACITY) + 1);
+        }
+    } else {
+        for (u32 i = RECENT_CAPACITY - 1; i > 0; --i) {
+            memmove(g_app.recent_paths + (u64)i * PATH_CAPACITY,
+                    g_app.recent_paths + (u64)(i - 1) * PATH_CAPACITY,
+                    strlen(g_app.recent_paths + (u64)(i - 1) * PATH_CAPACITY) + 1);
+        }
+    }
+    char* first = g_app.recent_paths;
+    memmove(first, path.data, path.len);
+    first[path.len] = 0;
+    update_recent_menu();
+}
+
+static void save_recent_solutions(void) {
+    if (!g_app.recent_storage_ready) return;
+    for (u32 i = 0; i < RECENT_CAPACITY; ++i) {
+        wchar_t key[] = L"Recent0";
+        key[6] = (wchar_t)(L'0' + i);
+        const wchar_t* value = 0;
+        if (i < g_app.recent_count &&
+            recent_path_to_wide(g_app.recent_paths + (u64)i * PATH_CAPACITY)) {
+            value = g_app.wide_buffer;
+        } else if (i < g_app.recent_count) {
+            g_app.recent_storage_ready = 0;
+            g_app.recent_storage_error = 1;
+            SetWindowTextW(g_app.status, L"Unable to save recent solutions.");
+            return;
+        }
+        if (!WritePrivateProfileStringW(L"Recent", key, value, g_app.recent_file_path)) {
+            g_app.recent_storage_ready = 0;
+            g_app.recent_storage_error = 1;
+            SetWindowTextW(g_app.status, L"Unable to save recent solutions.");
+            return;
+        }
+    }
+    if (!WritePrivateProfileStringW(0, 0, 0, g_app.recent_file_path)) {
+        g_app.recent_storage_ready = 0;
+        g_app.recent_storage_error = 1;
+        SetWindowTextW(g_app.status, L"Unable to save recent solutions.");
+    }
+}
+
+static void recent_add(String path) {
+    recent_insert(path);
+    save_recent_solutions();
+}
+
+static void load_recent_solutions(void) {
+    g_app.recent_paths = (char*)arena_push_zero(&g_app.memory.permanent,
+                                                (u64)RECENT_CAPACITY * PATH_CAPACITY, 1);
+    g_app.recent_file_path = ARENA_PUSH_ARRAY(&g_app.memory.permanent, wchar_t, PATH_CAPACITY);
+    if (!g_app.recent_paths || !g_app.recent_file_path) {
+        g_app.recent_storage_error = 1;
+        return;
+    }
+
+    if (FAILED(SHGetFolderPathW(0, CSIDL_LOCAL_APPDATA | CSIDL_FLAG_CREATE, 0,
+                                SHGFP_TYPE_CURRENT, g_app.wide_buffer))) {
+        g_app.recent_storage_error = 1;
+        return;
+    }
+    u32 base_len = (u32)wcslen(g_app.wide_buffer);
+    if (base_len + (u32)wcslen(L"\\JooballinIDE\\recent.ini") >= PATH_CAPACITY) {
+        g_app.recent_storage_error = 1;
+        return;
+    }
+    memcpy(g_app.recent_file_path, g_app.wide_buffer, (base_len + 1) * sizeof(wchar_t));
+    memcpy(g_app.recent_file_path + base_len, L"\\JooballinIDE", sizeof(L"\\JooballinIDE"));
+    if (!CreateDirectoryW(g_app.recent_file_path, 0) && GetLastError() != ERROR_ALREADY_EXISTS) {
+        g_app.recent_storage_error = 1;
+        return;
+    }
+    base_len = (u32)wcslen(g_app.recent_file_path);
+    memcpy(g_app.recent_file_path + base_len, L"\\recent.ini", sizeof(L"\\recent.ini"));
+    g_app.recent_storage_ready = 1;
+
+    for (u32 n = RECENT_CAPACITY; n > 0; --n) {
+        u32 i = n - 1;
+        wchar_t key[] = L"Recent0";
+        key[6] = (wchar_t)(L'0' + i);
+        DWORD length = GetPrivateProfileStringW(L"Recent", key, L"", g_app.wide_buffer,
+                                                PATH_CAPACITY, g_app.recent_file_path);
+        int bytes = length && length < (DWORD)(PATH_CAPACITY - 1)
+                        ? WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, g_app.wide_buffer,
+                                              (int)length + 1, g_app.path_utf8, PATH_CAPACITY,
+                                              0, 0)
+                        : 0;
+        if (bytes > 0) {
+            recent_insert(str_cstr(g_app.path_utf8));
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2008,6 +2167,19 @@ static void create_children(HWND window) {
     HMENU menu = CreateMenu();
     HMENU file_menu = CreatePopupMenu();
     AppendMenuW(file_menu, MF_STRING, CMD_OPEN, L"&Open Solution...\tCtrl+O");
+    g_app.recent_menu = CreatePopupMenu();
+    AppendMenuW(g_app.recent_menu, MF_STRING | MF_GRAYED, CMD_RECENT_BASE + RECENT_CAPACITY,
+                L"No Recent Solutions");
+    for (u32 i = 0; i < RECENT_CAPACITY; ++i) {
+        AppendMenuW(g_app.recent_menu, MF_STRING, CMD_RECENT_BASE + i, L"");
+        MENUITEMINFOW item;
+        ZeroMemory(&item, sizeof(item));
+        item.cbSize = sizeof(item);
+        item.fMask = MIIM_STATE;
+        item.fState = MFS_DISABLED | MFS_HIDDEN;
+        SetMenuItemInfoW(g_app.recent_menu, CMD_RECENT_BASE + i, FALSE, &item);
+    }
+    AppendMenuW(file_menu, MF_POPUP, (UINT_PTR)g_app.recent_menu, L"Open &Recent");
     AppendMenuW(file_menu, MF_STRING, CMD_RELOAD, L"&Reload Solution\tF5");
     AppendMenuW(file_menu, MF_STRING, CMD_CLOSE, L"&Close Solution");
     AppendMenuW(file_menu, MF_STRING, CMD_SAVE, L"&Save File\tCtrl+S");
@@ -2028,6 +2200,10 @@ static void create_children(HWND window) {
     AppendMenuW(help_menu, MF_STRING, CMD_ABOUT, L"&About");
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)help_menu, L"&Help");
     SetMenu(window, menu);
+    update_recent_menu();
+    if (g_app.recent_storage_error) {
+        SetWindowTextW(g_app.status, L"Recent solutions could not be loaded or saved.");
+    }
     create_finder(window);
     apply_theme(0);
 
@@ -2212,6 +2388,14 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LP
                                 L"About Jooballin IDE", MB_OK | MB_ICONINFORMATION);
                     return 0;
             }
+            if (LOWORD(wparam) >= CMD_RECENT_BASE &&
+                LOWORD(wparam) < CMD_RECENT_BASE + RECENT_CAPACITY) {
+                u32 index = (u32)(LOWORD(wparam) - CMD_RECENT_BASE);
+                if (index < g_app.recent_count) {
+                    load_solution(str_cstr(g_app.recent_paths + (u64)index * PATH_CAPACITY));
+                }
+                return 0;
+            }
             if (LOWORD(wparam) == ID_DETAILS && HIWORD(wparam) == EN_CHANGE &&
                 !g_app.updating_details && g_app.editor_node != INVALID_INDEX) {
                 g_app.syntax_dirty = 1;
@@ -2265,6 +2449,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR command_line, int 
     g_app.icon_cache = (IconCacheEntry*)arena_push_zero(&g_app.memory.permanent,
                                                         ICON_CACHE_SIZE * sizeof(IconCacheEntry), 8);
     if (!g_app.path_utf8 || !g_app.worker_path || !g_app.wide_buffer || !g_app.icon_cache) return 1;
+    load_recent_solutions();
     g_app.pending_head = g_app.pending_tail = INVALID_INDEX;
     g_app.active_editor_tab = INVALID_INDEX;
     g_app.editor_node = INVALID_INDEX;

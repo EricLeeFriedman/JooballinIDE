@@ -13,6 +13,8 @@ be edited in the right pane and saved with **File > Save File** (`Ctrl+S`).
 
 * **File > Open Solution...** (`Ctrl+O`), drag and drop a solution on the
   window, or pass the path on the command line: `JooballinIDE.exe path\to\My.sln`.
+* **File > Open Recent** lists the eight most recently opened solutions and
+  persists them between runs in the user's local app-data directory.
 * **File > Reload Solution** (`F5` / `Ctrl+R`) re-reads everything from disk.
 * **View > Expand All / Collapse All**.
 * **View > Dark Mode** switches between dark and light appearance immediately.
