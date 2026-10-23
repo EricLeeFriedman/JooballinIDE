@@ -1348,25 +1348,20 @@ static b32 recent_path_to_wide(const char* path) {
 
 static void update_recent_menu(void) {
     if (!g_app.recent_menu) return;
-    MENUITEMINFOW item;
-    ZeroMemory(&item, sizeof(item));
-    item.cbSize = sizeof(item);
-    item.fMask = MIIM_STATE | MIIM_STRING;
-
-    item.dwTypeData = (wchar_t*)L"No Recent Solutions";
-    item.fState = MFS_DISABLED | (g_app.recent_count ? MFS_HIDDEN : 0);
-    SetMenuItemInfoW(g_app.recent_menu, CMD_RECENT_BASE + RECENT_CAPACITY, FALSE, &item);
-
+    RemoveMenu(g_app.recent_menu, CMD_RECENT_BASE + RECENT_CAPACITY, MF_BYCOMMAND);
     for (u32 i = 0; i < RECENT_CAPACITY; ++i) {
-        item.wID = CMD_RECENT_BASE + i;
-        item.fState = i < g_app.recent_count ? MFS_ENABLED : MFS_DISABLED | MFS_HIDDEN;
-        item.dwTypeData = (wchar_t*)L"";
-        if (i < g_app.recent_count && recent_path_to_wide(g_app.recent_paths + (u64)i * PATH_CAPACITY)) {
-            item.dwTypeData = g_app.wide_buffer;
-        } else if (i < g_app.recent_count) {
-            item.fState = MFS_DISABLED | MFS_HIDDEN;
-        }
-        SetMenuItemInfoW(g_app.recent_menu, item.wID, FALSE, &item);
+        RemoveMenu(g_app.recent_menu, CMD_RECENT_BASE + i, MF_BYCOMMAND);
+    }
+
+    u32 visible_count = 0;
+    for (u32 i = 0; i < g_app.recent_count; ++i) {
+        if (!recent_path_to_wide(g_app.recent_paths + (u64)i * PATH_CAPACITY)) continue;
+        AppendMenuW(g_app.recent_menu, MF_STRING, CMD_RECENT_BASE + i, g_app.wide_buffer);
+        ++visible_count;
+    }
+    if (!visible_count) {
+        AppendMenuW(g_app.recent_menu, MF_STRING | MF_GRAYED,
+                    CMD_RECENT_BASE + RECENT_CAPACITY, L"No Recent Solutions");
     }
     DrawMenuBar(g_app.window);
 }
@@ -1381,7 +1376,7 @@ static void recent_insert(String path) {
             break;
         }
     }
-    if (found < RECENT_CAPACITY) {
+    if (found < g_app.recent_count) {
         for (u32 i = found; i > 0; --i) {
             memmove(g_app.recent_paths + (u64)i * PATH_CAPACITY,
                     g_app.recent_paths + (u64)(i - 1) * PATH_CAPACITY,
@@ -1429,11 +1424,8 @@ static void save_recent_solutions(void) {
             return;
         }
     }
-    if (!WritePrivateProfileStringW(0, 0, 0, g_app.recent_file_path)) {
-        g_app.recent_storage_ready = 0;
-        g_app.recent_storage_error = 1;
-        SetWindowTextW(g_app.status, L"Unable to save recent solutions.");
-    }
+    // Flushing the profile cache returns zero even on success.
+    WritePrivateProfileStringW(0, 0, 0, g_app.recent_file_path);
 }
 
 static void recent_add(String path) {
@@ -2168,17 +2160,6 @@ static void create_children(HWND window) {
     HMENU file_menu = CreatePopupMenu();
     AppendMenuW(file_menu, MF_STRING, CMD_OPEN, L"&Open Solution...\tCtrl+O");
     g_app.recent_menu = CreatePopupMenu();
-    AppendMenuW(g_app.recent_menu, MF_STRING | MF_GRAYED, CMD_RECENT_BASE + RECENT_CAPACITY,
-                L"No Recent Solutions");
-    for (u32 i = 0; i < RECENT_CAPACITY; ++i) {
-        AppendMenuW(g_app.recent_menu, MF_STRING, CMD_RECENT_BASE + i, L"");
-        MENUITEMINFOW item;
-        ZeroMemory(&item, sizeof(item));
-        item.cbSize = sizeof(item);
-        item.fMask = MIIM_STATE;
-        item.fState = MFS_DISABLED | MFS_HIDDEN;
-        SetMenuItemInfoW(g_app.recent_menu, CMD_RECENT_BASE + i, FALSE, &item);
-    }
     AppendMenuW(file_menu, MF_POPUP, (UINT_PTR)g_app.recent_menu, L"Open &Recent");
     AppendMenuW(file_menu, MF_STRING, CMD_RELOAD, L"&Reload Solution\tF5");
     AppendMenuW(file_menu, MF_STRING, CMD_CLOSE, L"&Close Solution");
