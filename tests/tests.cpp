@@ -1549,8 +1549,6 @@ static void test_find_all_prioritizes_code(void) {
         }
         CHECK(code_after_metadata);
         u64 search_used = s.memory.search.used;
-        PlatformMemoryCounters before, after;
-        platform_memory_counters(&before);
         SearchResult results[SEARCH_MAX_RESULTS];
         search_find_query(index, SEARCH_FIND_ALL, INVALID_INDEX, STR("priorityneedle"));
         search_wait_results(index);
@@ -1594,6 +1592,25 @@ static void test_find_all_prioritizes_code(void) {
         CHECK(count == SEARCH_MAX_RESULTS);
         for (u32 i = 0; i < code_count * 2 && i < count; ++i) {
             CHECK(results[i].item == expected[i / 2]);
+        }
+
+        // Exclude CRT fixture writes and first-use OS work from the allocation
+        // sample. Warm every measured query, then repeat without changing files.
+        PlatformMemoryCounters before = {}, after = {};
+        for (u32 pass = 0; pass < 5; ++pass) {
+            search_find_query(index, SEARCH_FIND_ALL, INVALID_INDEX, STR("priorityneedle"));
+            search_wait_results(index);
+            CHECK(search_results(index, results, ARRAY_COUNT(results), 0, 0) == SEARCH_MAX_RESULTS);
+            search_find_query(index, SEARCH_FIND_ALL, INVALID_INDEX, STR("legacyonly"));
+            search_wait_results(index);
+            CHECK(search_results(index, results, ARRAY_COUNT(results), 0, 0) == 2);
+            search_find_query(index, SEARCH_FIND_CURRENT, legacy, STR("priorityneedle"));
+            search_wait_results(index);
+            CHECK(search_results(index, results, ARRAY_COUNT(results), 0, 0) == SEARCH_MAX_RESULTS);
+            search_find_query(index, SEARCH_FIND_ALL, INVALID_INDEX, STR("absentneedle"));
+            search_wait_results(index);
+            CHECK(search_results(index, results, ARRAY_COUNT(results), 0, 0) == 0);
+            if (!pass) platform_memory_counters(&before);
         }
         platform_memory_counters(&after);
         CHECK(s.memory.search.used == search_used);
