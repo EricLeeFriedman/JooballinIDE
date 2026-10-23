@@ -1598,6 +1598,42 @@ static void test_go_to_symbol(void) {
     ShowWindow(g_app.window, SW_HIDE);
 }
 
+static void check_find_selection_pixels(u32 first, u32 end, b32 visible) {
+    // Paint the real editor window, not just the native EDIT selection state.
+    UpdateWindow(g_app.details);
+    HDC dc = GetDC(g_app.details);
+    require(dc != 0);
+    HFONT font = (HFONT)SendMessageW(g_app.details, WM_GETFONT, 0, 0);
+    HGDIOBJ previous = SelectObject(dc, font);
+    TEXTMETRICW metrics;
+    require(GetTextMetricsW(dc, &metrics));
+    SIZE extent;
+    require(GetTextExtentPoint32W(dc, L"a", 1, &extent));
+    CHECK(GetSysColor(COLOR_HIGHLIGHT) != g_app.background_color);
+    for (u32 at = 0; at < 4; ++at) {
+        DWORD position = (DWORD)SendMessageW(g_app.details, EM_POSFROMCHAR, at, 0);
+        int x = (s16)LOWORD(position), y = (s16)HIWORD(position);
+        int width = extent.cx;
+        require(width > 0);
+        COLORREF expected = (visible && at >= first && at < end)
+                            ? GetSysColor(COLOR_HIGHLIGHT) : g_app.background_color;
+        COLORREF opposite = expected == g_app.background_color
+                            ? GetSysColor(COLOR_HIGHLIGHT) : g_app.background_color;
+        u32 matching = 0, opposing = 0;
+        for (int row = y; row < y + metrics.tmHeight; ++row) {
+            for (int column = x; column < x + width; ++column) {
+                COLORREF pixel = GetPixel(dc, column, row);
+                if (pixel == expected) ++matching;
+                if (pixel == opposite) ++opposing;
+            }
+        }
+        CHECK(matching > (u32)(width * metrics.tmHeight) / 4);
+        CHECK(matching > opposing);
+    }
+    SelectObject(dc, previous);
+    ReleaseDC(g_app.details, dc);
+}
+
 static void test_find_in_current_and_all_files(void) {
     UiFixture fx;
     require(ui_fixture_create(&fx));
@@ -1686,6 +1722,58 @@ static void test_find_in_current_and_all_files(void) {
         SendMessageW(g_app.details, EM_GETSEL, (WPARAM)&begin, (LPARAM)&end);
         CHECK(begin == prev_positions[i] && end == begin + 2);
     }
+    // Keep the modeless dialog away from the first editor line being sampled.
+    RECT owner;
+    GetWindowRect(g_app.window, &owner);
+    SetWindowPos(g_app.finder, 0, owner.left, owner.bottom - 160, 0, 0,
+                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    b32 original_light = g_app.light_mode;
+    for (u32 theme = 0; theme < 2; ++theme) {
+        if (theme) SendMessageW(g_app.window, WM_COMMAND, CMD_DARK_MODE, 0);
+        SetActiveWindow(g_app.finder);
+        SetFocus(g_app.finder_edit);
+        SendMessageW(g_app.details, EM_SETSEL, 0, 0);
+        finder_key(VK_RETURN);
+        CHECK(GetFocus() == g_app.finder_edit);
+        check_find_selection_pixels(0, 2, 1);
+        SendMessageW(g_app.finder, WM_COMMAND, MAKEWPARAM(ID_FINDER_PREV, BN_CLICKED),
+                     (LPARAM)g_app.finder_prev);
+        CHECK(GetFocus() == g_app.finder_edit);
+        check_find_selection_pixels(2, 4, 1);
+        finder_key(VK_RETURN);
+        CHECK(GetFocus() == g_app.finder_edit);
+        check_find_selection_pixels(0, 2, 1);
+
+        SetFocus(g_app.finder_next);
+        SendMessageW(g_app.finder, WM_COMMAND, MAKEWPARAM(ID_FINDER_NEXT, BN_CLICKED),
+                     (LPARAM)g_app.finder_next);
+        CHECK(GetFocus() == g_app.finder_edit);
+        check_find_selection_pixels(1, 3, 1);
+        SetFocus(g_app.finder_next);
+        CHECK(GetFocus() == g_app.finder_next);
+        check_find_selection_pixels(1, 3, 1);
+        SetFocus(g_app.finder_prev);
+        SendMessageW(g_app.finder, WM_COMMAND, MAKEWPARAM(ID_FINDER_PREV, BN_CLICKED),
+                     (LPARAM)g_app.finder_prev);
+        CHECK(GetFocus() == g_app.finder_edit);
+        check_find_selection_pixels(0, 2, 1);
+        SetFocus(g_app.finder_prev);
+        CHECK(GetFocus() == g_app.finder_prev);
+        check_find_selection_pixels(0, 2, 1);
+
+        finder_hide();
+        SetActiveWindow(g_app.window);
+        SetFocus(g_app.treeview);
+        check_find_selection_pixels(0, 2, 0); // Ordinary unfocused selections stay hidden.
+        show_finder(SEARCH_FIND_CURRENT);
+        check_find_selection_pixels(0, 2, 1);
+        show_finder(SEARCH_FILES);
+        CHECK(GetFocus() == g_app.finder_edit);
+        check_find_selection_pixels(0, 2, 0); // Switching finder modes repaints too.
+        show_finder(SEARCH_FIND_CURRENT);
+        finder_type(L"aa");
+    }
+    if (g_app.light_mode != original_light) SendMessageW(g_app.window, WM_COMMAND, CMD_DARK_MODE, 0);
     SetActiveWindow(g_app.window);
     SetFocus(g_app.details);
     SendMessageW(g_app.details, EM_SETSEL, 0, -1);

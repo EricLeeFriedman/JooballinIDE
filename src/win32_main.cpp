@@ -716,7 +716,8 @@ static void editor_paint(HWND window) {
     GetTextMetricsW(dc, &metrics);
     DWORD selection_start = 0, selection_end = 0;
     SendMessageW(window, EM_GETSEL, (WPARAM)&selection_start, (LPARAM)&selection_end);
-    b32 focused = GetFocus() == window;
+    b32 show_selection = GetFocus() == window ||
+        (g_app.finder_mode == SEARCH_FIND_CURRENT && g_app.finder && IsWindowVisible(g_app.finder));
     int scroll_x = GetScrollPos(window, SB_HORZ);
     u32 line = (u32)SendMessageW(window, EM_GETFIRSTVISIBLELINE, 0, 0);
     u32 lines = (u32)SendMessageW(window, EM_GETLINECOUNT, 0, 0);
@@ -737,19 +738,19 @@ static void editor_paint(HWND window) {
         int x = origin + (s16)((u16)LOWORD(position) - (u16)origin);
         while (at < end) {
             if (x >= format.right) break;
-            b32 selected = focused && at >= selection_start && at < selection_end;
+            b32 selected = show_selection && at >= selection_start && at < selection_end;
             u8 kind = g_app.syntax_kinds[at];
             u32 next = at + 1;
             if (g_app.syntax_text[at] != L'\t') {
                 while (next < end && next - at < 128 && g_app.syntax_text[next] != L'\t' &&
                        g_app.syntax_kinds[next] == kind &&
-                       (focused && next >= selection_start && next < selection_end) == selected) ++next;
+                       (show_selection && next >= selection_start && next < selection_end) == selected) ++next;
                 // Do not split a UTF-16 surrogate pair at the drawing batch limit.
                 if (next < end && g_app.syntax_text[next - 1] >= 0xD800 &&
                     g_app.syntax_text[next - 1] <= 0xDBFF &&
                     g_app.syntax_text[next] >= 0xDC00 && g_app.syntax_text[next] <= 0xDFFF &&
                     g_app.syntax_kinds[next] == kind &&
-                    (focused && next >= selection_start && next < selection_end) == selected) ++next;
+                    (show_selection && next >= selection_start && next < selection_end) == selected) ++next;
             }
             DWORD after = 0;
             int next_x;
@@ -778,7 +779,7 @@ static void editor_paint(HWND window) {
             position = after;
             at = next;
         }
-        if (at == end && focused && end >= selection_start && end < selection_end) {
+        if (at == end && show_selection && end >= selection_start && end < selection_end) {
             RECT newline = { x, y, x + metrics.tmAveCharWidth,
                              y + metrics.tmHeight };
             FillRect(dc, &newline, GetSysColorBrush(COLOR_HIGHLIGHT));
@@ -1771,7 +1772,10 @@ static void finder_layout(void) {
 }
 
 static void finder_hide(void) {
-    if (finder_visible()) ShowWindow(g_app.finder, SW_HIDE);
+    if (finder_visible()) {
+        ShowWindow(g_app.finder, SW_HIDE);
+        InvalidateRect(g_app.details, 0, FALSE);
+    }
 }
 
 static void show_finder(SearchMode mode) {
@@ -1832,6 +1836,7 @@ static void show_finder(SearchMode mode) {
     SendMessageW(g_app.finder_edit, EM_SETSEL, 0, -1);
     finder_post_query();
     finder_poll();
+    InvalidateRect(g_app.details, 0, FALSE);
 }
 
 // Selects `node` in the tree, inserting its ancestors first when needed.

@@ -1496,6 +1496,114 @@ static void test_search_index_finds_files_and_symbols(void) {
     search_fixture_destroy(&fx);
 }
 
+static void test_find_all_prioritizes_code(void) {
+    SearchFixture fx;
+    CHECK(search_fixture_create(&fx));
+    static const char* const files[] = {
+        "Legacy.VcPrOj", "notes.JsOn", "Zulu.Rs", "Alpha.CpP", "view.TsX",
+        "script.Py", "readme.TxT", "build.PrOpS", "page.HtMl", "query.SqL",
+        "app.Vb", "app.Fs", "module.Go", "style.CsS", "run.Ps1", "other.SlN",
+        "inline.INL", "template.IpP", "module.CppM", "kernel.Cu", "shader.HlSl",
+    };
+    static const u32 tiers[] = { 2, 1, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0 };
+    char project[4096];
+    static const char prefix[] = "<Project><ItemGroup>";
+    memcpy(project, prefix, sizeof(prefix));
+    u32 used = sizeof(prefix) - 1;
+    for (u32 i = 0; i < ARRAY_COUNT(files); ++i) {
+        CHECK(write_test_file(fx.dir, files[i], "priorityneedle\npriorityneedle metadataonly\n"));
+        u32 remaining = (u32)sizeof(project) - used;
+        int written = snprintf(project + used, remaining, "<None Include=\"%s\" />", files[i]);
+        CHECK(written > 0 && (u32)written < remaining);
+        if (written <= 0 || (u32)written >= remaining) break;
+        used += (u32)written;
+    }
+    snprintf(project + used, sizeof(project) - used, "</ItemGroup></Project>");
+    CHECK(write_test_file(fx.dir, "Game.vcxproj", project));
+    SearchSession s;
+    search_session_open(&s, &fx);
+    if (s.ok) {
+        SearchIndex* index = &s.index;
+        search_index_begin(index, &s.tree, &s.sol, str_cstr(fx.cache));
+        search_index_wait(index);
+        u32 expected[ARRAY_COUNT(files)];
+        u32 expected_count = 0;
+        u32 legacy = INVALID_INDEX;
+        u32 code_count = 0;
+        for (u32 tier = 0; tier < 3; ++tier) {
+            for (u32 f = 0; f < index->file_count; ++f) {
+                for (u32 i = 0; i < ARRAY_COUNT(files); ++i) {
+                    if (search_file_name(index, f) != str_cstr(files[i])) continue;
+                    if (!i) legacy = f;
+                    if (tiers[i] != tier) continue;
+                    if (expected_count < ARRAY_COUNT(expected)) expected[expected_count++] = f;
+                    if (!tier) ++code_count;
+                }
+            }
+        }
+        CHECK(expected_count == ARRAY_COUNT(files));
+        CHECK(legacy != INVALID_INDEX);
+        b32 code_after_metadata = 0;
+        for (u32 i = 0; i < code_count && i < expected_count; ++i) {
+            if (expected[i] > legacy) code_after_metadata = 1;
+        }
+        CHECK(code_after_metadata);
+        u64 search_used = s.memory.search.used;
+        PlatformMemoryCounters before, after;
+        platform_memory_counters(&before);
+        SearchResult results[SEARCH_MAX_RESULTS];
+        search_find_query(index, SEARCH_FIND_ALL, INVALID_INDEX, STR("priorityneedle"));
+        search_wait_results(index);
+        u32 count = search_results(index, results, ARRAY_COUNT(results), 0, 0);
+        CHECK(count == expected_count * 2);
+        for (u32 i = 0; i < count && i / 2 < expected_count; ++i) {
+            CHECK(results[i].item == expected[i / 2]);
+            CHECK(results[i].line == i % 2 + 1 && results[i].column == 0);
+        }
+
+        // Project metadata alone can fill the cap, but must not crowd out code
+        // or ordinary text that appears later in the solution's file order.
+        char flood[8192];
+        used = 0;
+        for (u32 i = 0; i < SEARCH_MAX_RESULTS + 10; ++i) {
+            memcpy(flood + used, "priorityneedle\n", 15);
+            used += 15;
+        }
+        memcpy(flood + used, "legacyonly\n", 12);
+        CHECK(write_test_file(fx.dir, files[0], flood));
+        search_find_query(index, SEARCH_FIND_ALL, INVALID_INDEX, STR("priorityneedle"));
+        search_wait_results(index);
+        count = search_results(index, results, ARRAY_COUNT(results), 0, 0);
+        CHECK(count == SEARCH_MAX_RESULTS);
+        for (u32 i = 0; i < (code_count + 2) * 2 && i < count; ++i) {
+            CHECK(results[i].item == expected[i / 2]);
+        }
+        search_find_query(index, SEARCH_FIND_ALL, INVALID_INDEX, STR("legacyonly"));
+        search_wait_results(index);
+        count = search_results(index, results, ARRAY_COUNT(results), 0, 0);
+        CHECK(count == 1 && results[0].item == legacy);
+        search_find_query(index, SEARCH_FIND_CURRENT, legacy, STR("priorityneedle"));
+        search_wait_results(index);
+        count = search_results(index, results, ARRAY_COUNT(results), 0, 0);
+        CHECK(count == SEARCH_MAX_RESULTS);
+        CHECK(count && results[0].item == legacy && results[0].line == 1);
+        CHECK(write_test_file(fx.dir, files[1], flood));
+        search_find_query(index, SEARCH_FIND_ALL, INVALID_INDEX, STR("priorityneedle"));
+        search_wait_results(index);
+        count = search_results(index, results, ARRAY_COUNT(results), 0, 0);
+        CHECK(count == SEARCH_MAX_RESULTS);
+        for (u32 i = 0; i < code_count * 2 && i < count; ++i) {
+            CHECK(results[i].item == expected[i / 2]);
+        }
+        platform_memory_counters(&after);
+        CHECK(s.memory.search.used == search_used);
+        CHECK(after.private_bytes == before.private_bytes && after.heap_bytes == before.heap_bytes);
+    }
+    search_session_close(&s);
+    for (u32 i = 0; i < ARRAY_COUNT(files); ++i) remove_test_file(fx.dir, files[i]);
+    search_fixture_destroy(&fx);
+}
+
 static void test_search_source_previews(void) {
     SearchFixture fx;
     CHECK(search_fixture_create(&fx));
@@ -2151,6 +2259,7 @@ int main(void) {
     test_search_score_ranks_like_a_fuzzy_finder();
     test_search_default_config_fits_default_budget();
     test_search_index_finds_files_and_symbols();
+    test_find_all_prioritizes_code();
     test_search_source_previews();
     test_search_index_cache_is_reused_and_invalidated();
 

@@ -1010,20 +1010,40 @@ static inline char find_lower(char c) {
     return c >= 'A' && c <= 'Z' ? (char)(c + ('a' - 'A')) : c;
 }
 
-static b32 searchable_text_path(String path) {
-    static const char* const extensions[] = {
-        ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".m", ".mm",
-        ".cs", ".vb", ".fs", ".java", ".js", ".jsx", ".ts", ".tsx", ".py", ".rs", ".go",
-        ".html", ".htm", ".css", ".xml", ".xaml", ".resx", ".json", ".yaml", ".yml", ".toml",
-        ".ini", ".cfg", ".conf", ".cmake", ".md", ".txt", ".sql", ".sh", ".bat", ".ps1",
-        ".sln", ".slnx", ".vcxproj", ".vcxitems", ".csproj", ".vbproj", ".fsproj", ".props",
-        ".targets", ".filters", ".editorconfig", ".gradle",
+enum FindFileTier {
+    FIND_FILE_CODE,
+    FIND_FILE_TEXT,
+    FIND_FILE_METADATA,
+    FIND_FILE_UNSEARCHABLE,
+};
+
+static FindFileTier find_file_tier(String path) {
+    // Include every language/extension known to the symbol parser, as well as
+    // code in languages that only text search supports.
+    if (source_language_from_path(path) != SOURCE_NONE) return FIND_FILE_CODE;
+    static const char* const code[] = {
+        ".vb", ".fs", ".java", ".js", ".jsx", ".ts", ".tsx", ".py", ".rs", ".go",
+        ".html", ".htm", ".css", ".xaml", ".cmake", ".sql", ".sh", ".bat", ".ps1", ".gradle",
+    };
+    static const char* const text[] = {
+        ".xml", ".resx", ".json", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf",
+        ".md", ".txt", ".editorconfig",
+    };
+    static const char* const metadata[] = {
+        ".sln", ".slnx", ".vcproj", ".vcxproj", ".vcxitems", ".csproj", ".vbproj", ".fsproj",
+        ".props", ".targets", ".filters",
     };
     String ext = path_extension(path);
-    for (u32 i = 0; i < ARRAY_COUNT(extensions); ++i) {
-        if (str_eq_nocase(ext, str_cstr(extensions[i]))) return 1;
+    for (u32 i = 0; i < ARRAY_COUNT(code); ++i) {
+        if (str_eq_nocase(ext, str_cstr(code[i]))) return FIND_FILE_CODE;
     }
-    return 0;
+    for (u32 i = 0; i < ARRAY_COUNT(text); ++i) {
+        if (str_eq_nocase(ext, str_cstr(text[i]))) return FIND_FILE_TEXT;
+    }
+    for (u32 i = 0; i < ARRAY_COUNT(metadata); ++i) {
+        if (str_eq_nocase(ext, str_cstr(metadata[i]))) return FIND_FILE_METADATA;
+    }
+    return FIND_FILE_UNSEARCHABLE;
 }
 
 static void find_insert(SearchIndex* x, u32 file, u32 line, u32 column,
@@ -1060,7 +1080,6 @@ static void find_advance_position(char c, u32* line, u32* column) {
 
 static b32 scan_find_file(SearchIndex* x, Query* q, u32 file_index, Arena* scratch, u8* buffer) {
     String path = search_file_path(x, file_index);
-    if (!searchable_text_path(path)) return 1;
 
     PlatformFile file;
     PlatformFileInfo info;
@@ -1164,10 +1183,16 @@ static b32 scan_find_files(SearchIndex* x, Query* q, Arena* scratch, u8* buffer)
         begin = q->file;
         end = q->file < x->file_count ? q->file + 1 : q->file;
     }
-    for (u32 f = begin; f < end; ++f) {
-        if (!scan_find_file(x, q, f, scratch, buffer)) return 0;
+    // Stable passes let code consume the result budget before text or project
+    // metadata, without allocating a sorted file list.
+    for (u32 tier = FIND_FILE_CODE; tier <= FIND_FILE_METADATA; ++tier) {
+        for (u32 f = begin; f < end; ++f) {
+            if (interrupted(x, q->seq)) return 0;
+            if ((u32)find_file_tier(search_file_path(x, f)) != tier) continue;
+            if (!scan_find_file(x, q, f, scratch, buffer)) return 0;
+            if (x->top_count == SEARCH_MAX_RESULTS) break;
+        }
         if (x->top_count == SEARCH_MAX_RESULTS) break;
-        if (interrupted(x, q->seq)) return 0;
     }
     publish_results(x, q->seq, 0);
     return 1;

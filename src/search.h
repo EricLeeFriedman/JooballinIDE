@@ -206,7 +206,9 @@ void search_progress(SearchIndex* index, SearchProgress* out);
 void search_query(SearchIndex* index, SearchMode mode, String text);
 // Searches UTF-8 text contents on the existing search thread. Current-file
 // queries target one indexed file; all-file queries scan every indexed text
-// file. Results are literal, ASCII-case-insensitive matches in file/line order.
+// file. Results are literal, ASCII-case-insensitive matches: code first, then
+// ordinary text, then solution/project metadata, in stable file/line order
+// within each tier.
 void search_find_query(SearchIndex* index, SearchMode mode, u32 file, String text);
 // Copies the newest results. Returns their count; *version changes whenever
 // they change, *searching is set while they may still improve.
