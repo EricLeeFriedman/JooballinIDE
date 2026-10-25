@@ -6,11 +6,14 @@
 #include <shlobj.h>
 #include <uxtheme.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 static DWORD g_ui_thread;
 static volatile LONG g_ui_shell_calls;
 static volatile LONG g_worker_shell_calls;
 static int g_dialogs;
+static HANDLE g_shell_blocked;
+static HANDLE g_shell_release;
 
 static void record_shell_call(void) {
     if (GetCurrentThreadId() == g_ui_thread) InterlockedIncrement(&g_ui_shell_calls);
@@ -20,6 +23,10 @@ static void record_shell_call(void) {
 static DWORD_PTR test_file_info(LPCWSTR path, DWORD attributes, SHFILEINFOW* info,
                                UINT size, UINT flags) {
     record_shell_call();
+    if (g_shell_blocked && g_shell_release) {
+        SetEvent(g_shell_blocked);
+        WaitForSingleObject(g_shell_release, 15000);
+    }
     return SHGetFileInfoW(path, attributes, info, size, flags);
 }
 
@@ -317,6 +324,56 @@ static void test_background_open(void) {
     }
 }
 
+static void test_slow_icons_do_not_serialize_index_setup(void) {
+    clear_solution();
+    search_index_clear(&g_app.search);
+    memset(g_app.icon_cache, 0, ICON_CACHE_SIZE * sizeof(IconCacheEntry));
+    g_shell_blocked = CreateEventW(0, TRUE, FALSE, 0);
+    g_shell_release = CreateEventW(0, TRUE, FALSE, 0);
+    require(g_shell_blocked != 0 && g_shell_release != 0);
+    char path[PATH_CAPACITY];
+    fixture_path(path, sizeof(path), "Sample.sln");
+    load_solution(str_cstr(path));
+    ULONGLONG deadline = GetTickCount64() + 5000;
+    while (WaitForSingleObject(g_shell_blocked, 0) != WAIT_OBJECT_0 && GetTickCount64() < deadline) {
+        pump_messages();
+        work_slice();
+        Sleep(1);
+    }
+    CHECK(WaitForSingleObject(g_shell_blocked, 0) == WAIT_OBJECT_0);
+    deadline = GetTickCount64() + 5000;
+    while (atomic_load_u32(&g_app.search.state) == SEARCH_STATE_EMPTY && GetTickCount64() < deadline) {
+        pump_messages();
+        work_slice();
+        Sleep(1);
+    }
+    CHECK(atomic_load_u32(&g_app.search.state) != SEARCH_STATE_EMPTY);
+    CHECK(!g_app.loaded && g_app.loader != 0);
+    CHECK(TreeView_GetCount(g_app.treeview) == 0);
+    u32 pings = g_pings;
+    CHECK(PostMessageW(g_app.window, TEST_PING, 0, 0));
+    pump_messages();
+    CHECK(g_pings == pings + 1);
+    SetEvent(g_shell_release);
+    settle();
+    require(g_app.loaded);
+    for (u32 i = 0; i < g_app.tree.count; ++i) {
+        TreeNode* node = &g_app.tree.nodes[i];
+        if (node->kind != NODE_FILE && node->kind != NODE_SOLUTION_FILE) continue;
+        IconCacheEntry* entry = file_icon_entry(node->label);
+        CHECK(entry && entry->used);
+        if (entry) CHECK(file_icon(node->label) == entry->image);
+    }
+    CloseHandle(g_shell_blocked);
+    CloseHandle(g_shell_release);
+    g_shell_blocked = g_shell_release = 0;
+    LONG calls = g_worker_shell_calls;
+    load_solution(str_cstr(path));
+    settle();
+    CHECK(g_worker_shell_calls == calls);
+    clear_solution();
+}
+
 static void test_latest_open_and_close(void) {
     char sln[PATH_CAPACITY];
     char slnx[PATH_CAPACITY];
@@ -528,6 +585,87 @@ static void test_wide_population_and_retirement(void) {
     settle();
     clear_solution();
     CHECK(g_ui_shell_calls == 0);
+}
+
+static void test_recent_solution_menu(void) {
+    char path[PATH_CAPACITY];
+    fixture_path(path, sizeof(path), "Sample.slnx");
+    u64 permanent_used = g_app.memory.permanent.used;
+    g_app.recent_count = 0;
+    memset(g_app.recent_paths, 0, (u64)RECENT_CAPACITY * PATH_CAPACITY);
+    update_recent_menu();
+    char recent_path[32];
+    for (u32 i = 1; i <= RECENT_CAPACITY + 1; ++i) {
+        snprintf(recent_path, sizeof(recent_path), "solution-%u", i);
+        recent_insert(str_cstr(recent_path));
+    }
+    CHECK(g_app.recent_count == RECENT_CAPACITY);
+    CHECK(strcmp(g_app.recent_paths, "solution-9") == 0);
+    CHECK(strcmp(g_app.recent_paths + (u64)(RECENT_CAPACITY - 1) * PATH_CAPACITY,
+                 "solution-2") == 0);
+    recent_insert(STR("solution-5"));
+    CHECK(strcmp(g_app.recent_paths, "solution-5") == 0);
+    CHECK(strcmp(g_app.recent_paths + PATH_CAPACITY, "solution-9") == 0);
+    g_app.recent_count = 0;
+    memset(g_app.recent_paths, 0, (u64)RECENT_CAPACITY * PATH_CAPACITY);
+    update_recent_menu();
+    UINT state = GetMenuState(g_app.recent_menu, CMD_RECENT_BASE + RECENT_CAPACITY, MF_BYCOMMAND);
+    CHECK(state != (UINT)-1);
+    CHECK(state & (MF_DISABLED | MF_GRAYED));
+    CHECK(GetMenuState(g_app.recent_menu, CMD_RECENT_BASE, MF_BYCOMMAND) == (UINT)-1);
+
+    recent_insert(str_cstr(path));
+    CHECK(g_app.memory.permanent.used == permanent_used);
+    CHECK(g_app.recent_count == 1);
+    CHECK(strcmp(g_app.recent_paths, path) == 0);
+    CHECK(GetMenuState(g_app.recent_menu, CMD_RECENT_BASE + RECENT_CAPACITY, MF_BYCOMMAND) == (UINT)-1);
+    state = GetMenuState(g_app.recent_menu, CMD_RECENT_BASE, MF_BYCOMMAND);
+    CHECK(state != (UINT)-1);
+    CHECK((state & (MF_DISABLED | MF_GRAYED)) == 0);
+
+    SendMessageW(g_app.window, WM_COMMAND, CMD_RECENT_BASE, 0);
+    settle();
+    CHECK(g_app.loaded);
+    CHECK(strcmp(g_app.path_utf8, path) == 0);
+    CHECK(g_app.memory.permanent.used == permanent_used);
+    clear_solution();
+}
+
+static void test_recent_solution_save(void) {
+    wchar_t temp[MAX_PATH];
+    wchar_t file[MAX_PATH];
+    require(GetTempPathW(ARRAY_COUNT(temp), temp) != 0);
+    require(GetTempFileNameW(temp, L"jbr", 0, file) != 0);
+    wchar_t* previous_file = g_app.recent_file_path;
+    g_app.recent_file_path = file;
+    g_app.recent_storage_ready = 1;
+    g_app.recent_storage_error = 0;
+    g_app.recent_count = 0;
+    SetWindowTextW(g_app.status, L"Ready");
+
+    recent_add(STR("first.sln"));
+    CHECK(g_app.recent_storage_ready);
+    CHECK(!g_app.recent_storage_error);
+    wchar_t saved[64];
+    CHECK(GetPrivateProfileStringW(L"Recent", L"Recent0", L"", saved,
+                                  ARRAY_COUNT(saved), file) != 0);
+    CHECK(wcscmp(saved, L"first.sln") == 0);
+    GetWindowTextW(g_app.status, saved, ARRAY_COUNT(saved));
+    CHECK(wcscmp(saved, L"Ready") == 0);
+
+    recent_add(STR("second.slnx"));
+    CHECK(g_app.recent_storage_ready);
+    CHECK(!g_app.recent_storage_error);
+    CHECK(GetPrivateProfileStringW(L"Recent", L"Recent0", L"", saved,
+                                  ARRAY_COUNT(saved), file) != 0);
+    CHECK(wcscmp(saved, L"second.slnx") == 0);
+    CHECK(GetPrivateProfileStringW(L"Recent", L"Recent1", L"", saved,
+                                  ARRAY_COUNT(saved), file) != 0);
+    CHECK(wcscmp(saved, L"first.sln") == 0);
+
+    g_app.recent_file_path = previous_file;
+    g_app.recent_storage_ready = 0;
+    CHECK(DeleteFileW(file));
 }
 
 static void test_open_during_retirement(void) {
@@ -1874,7 +2012,54 @@ static void test_find_in_current_and_all_files(void) {
     ShowWindow(g_app.window, SW_HIDE);
 }
 
-int main(void) {
+static void benchmark_solution(const char* path, u32 runs) {
+    f64 sum = 0, minimum = 0, maximum = 0;
+    ShowWindow(g_app.window, SW_SHOW);
+    UpdateWindow(g_app.window);
+    for (u32 i = 0; i < runs; ++i) {
+        if (i) search_index_wait(&g_app.search);
+        // Leave native tree retirement inside the measured recent-menu open.
+        recent_insert(str_cstr(path));
+        SendMessageW(g_app.window, WM_COMMAND, CMD_RECENT_BASE, 0);
+        ULONGLONG deadline = GetTickCount64() + 30000;
+        while ((g_app.loader || g_app.pending_load || g_app.retiring) && GetTickCount64() < deadline) {
+            pump_messages();
+            Sleep(1);
+        }
+        require(g_app.loaded && !g_app.loader && !g_app.pending_load && !g_app.retiring);
+        CHECK(!g_app.sol.truncated && !g_app.tree.truncated);
+        f64 ready = g_app.ready_ms;
+        if (!i || ready < minimum) minimum = ready;
+        if (!i || ready > maximum) maximum = ready;
+        sum += ready;
+        printf("open %u: ready %.2f ms (load %.2f, tree %.2f, view %.2f, index setup %.2f; parallel icons %.2f)\n",
+               i + 1, ready, g_app.sol.load_ms, g_app.tree_ms, g_app.view_ms, g_app.index_setup_ms, g_app.icons_ms);
+        fflush(stdout);
+        CHECK(ready < 500.0);
+    }
+    printf("%u recent-menu opens: ready min %.2f avg %.2f max %.2f ms (budget <500 ms)\n",
+           runs, minimum, sum / runs, maximum);
+    clear_solution();
+}
+
+int main(int argc, char** argv) {
+    b32 benchmark = argc > 1 && str_cstr(argv[1]) == STR("--benchmark");
+    u32 runs = 10;
+    if (argc > 1) {
+        if (!benchmark || argc < 3 || argc > 4) {
+            fprintf(stderr, "usage: jooballin_ui_tests [--benchmark solution [runs]]\n");
+            return 2;
+        }
+        if (argc == 4) {
+            char* end = 0;
+            unsigned long count = strtoul(argv[3], &end, 10);
+            if (!count || count > 10000 || *end) {
+                fprintf(stderr, "error: runs must be between 1 and 10000\n");
+                return 2;
+            }
+            runs = (u32)count;
+        }
+    }
     g_ui_thread = GetCurrentThreadId();
     g_app.instance = GetModuleHandleW(0);
     require(memory_init(&g_app.memory, memory_default_budget()));
@@ -1888,12 +2073,16 @@ int main(void) {
     CHECK(g_app.memory.ui.used >=
           (u64)EDITOR_TAB_CAPACITY * (TEXT_PREVIEW_MAX_BYTES + 1) * sizeof(wchar_t));
     // Exercise the threaded loader the app uses.
-    jobs_init(&g_app.memory.permanent, 3);
+    u32 cores = platform_logical_processor_count();
+    jobs_init(&g_app.memory.permanent, benchmark && cores > 1 ? cores - 1 : 3);
     g_app.path_utf8 = (char*)arena_push_zero(&g_app.memory.permanent, PATH_CAPACITY, 1);
     g_app.worker_path = (char*)arena_push_zero(&g_app.memory.permanent, PATH_CAPACITY, 1);
     g_app.wide_buffer = ARENA_PUSH_ARRAY(&g_app.memory.permanent, wchar_t, PATH_CAPACITY);
     g_app.icon_cache = ARENA_PUSH_ARRAY(&g_app.memory.permanent, IconCacheEntry, ICON_CACHE_SIZE);
-    require(g_app.path_utf8 && g_app.worker_path && g_app.wide_buffer && g_app.icon_cache);
+    g_app.recent_paths = (char*)arena_push_zero(&g_app.memory.permanent,
+                                                (u64)RECENT_CAPACITY * PATH_CAPACITY, 1);
+    require(g_app.path_utf8 && g_app.worker_path && g_app.wide_buffer && g_app.icon_cache &&
+            g_app.recent_paths);
     g_app.pending_head = g_app.pending_tail = INVALID_INDEX;
     g_app.active_editor_tab = INVALID_INDEX;
     g_app.editor_node = INVALID_INDEX;
@@ -1919,25 +2108,34 @@ int main(void) {
                                   0, 0, 900, 600, 0, 0, g_app.instance, 0);
     require(window != 0 && g_app.treeview && g_app.editor_tabs && g_app.details && g_app.status);
     CHECK(!IsWindowVisible(window));
-    test_preview_line_endings();
-    test_text_editor_save();
-    test_editor_highlighting();
-    test_editor_large_text_paint();
-    // Startup icon-list setup is allowed; subsequent model/display work is not.
-    InterlockedExchange(&g_ui_shell_calls, 0);
-    test_theme_switch();
-    test_explorer_header_layout();
-    test_background_open();
-    test_latest_open_and_close();
-    test_wide_population_and_retirement();
-    test_collapse_interrupts_population();
-    test_queued_folders_make_progress();
-    test_open_during_retirement();
-    test_finder_shortcuts();
-    test_finder_layout();
-    test_finder_opens_instantly();
-    test_find_in_current_and_all_files();
-    test_go_to_symbol();
+    if (benchmark) {
+        require(SetTimer(window, WORK_TIMER, WORK_INTERVAL_MS, 0) != 0);
+        InterlockedExchange(&g_ui_shell_calls, 0);
+        benchmark_solution(argv[2], runs);
+    } else {
+        test_preview_line_endings();
+        test_text_editor_save();
+        test_editor_highlighting();
+        test_editor_large_text_paint();
+        test_recent_solution_menu();
+        test_recent_solution_save();
+        // Startup icon-list setup is allowed; subsequent model/display work is not.
+        InterlockedExchange(&g_ui_shell_calls, 0);
+        test_slow_icons_do_not_serialize_index_setup();
+        test_theme_switch();
+        test_explorer_header_layout();
+        test_background_open();
+        test_latest_open_and_close();
+        test_wide_population_and_retirement();
+        test_collapse_interrupts_population();
+        test_queued_folders_make_progress();
+        test_open_during_retirement();
+        test_finder_shortcuts();
+        test_finder_layout();
+        test_finder_opens_instantly();
+        test_find_in_current_and_all_files();
+        test_go_to_symbol();
+    }
     CHECK(g_ui_shell_calls == 0);
     CHECK(g_dialogs == 0);
     DestroyWindow(window);

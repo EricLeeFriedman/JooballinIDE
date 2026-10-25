@@ -13,6 +13,8 @@ be edited in the right pane and saved with **File > Save File** (`Ctrl+S`).
 
 * **File > Open Solution...** (`Ctrl+O`), drag and drop a solution on the
   window, or pass the path on the command line: `JooballinIDE.exe path\to\My.sln`.
+* **File > Open Recent** lists the eight most recently opened solutions and
+  persists them between runs in the user's local app-data directory.
 * **File > Reload Solution** (`F5` / `Ctrl+R`) re-reads everything from disk.
 * **View > Expand All / Collapse All**.
 * **View > Dark Mode** switches between dark and light appearance immediately.
@@ -241,6 +243,21 @@ generated solution, projects and filters on the target Windows machine; a
 synthetic fixture or responsive background loading alone does not prove that
 target. Compare both first-open (cold filesystem cache) and repeated-open
 timings, keeping the same files, configuration and machine.
+
+To measure the complete Windows recent-menu open, including native tree
+retirement, tree construction, icons, search-index setup and UI publication:
+
+```
+build\Release\jooballin_ui_tests.exe --benchmark path\to\UE5.slnx 20
+```
+
+This optional benchmark opens a visible test window and fails if any open takes
+500 ms or more. It does not change your saved recent list. It reports each
+open's phases and min/average/max; the first open includes a fresh application
+icon cache, while later opens reuse it and wait for background indexing between
+runs. Run it in a fresh process to repeat first-open measurements (this does not
+flush the OS file cache). Icon lookups run on the existing job pool alongside
+tree/index setup; the solution is not published until all icons are ready.
 
 For the search index benchmark add `--index`:
 

@@ -198,6 +198,15 @@ static void test_string_and_path_helpers(void) {
     CHECK(path_is_absolute(STR("C:\\x")));
     CHECK(path_is_absolute(STR("/x")));
     CHECK(!path_is_absolute(STR("x\\y")));
+    const char bytes[] = { 'a', 0, 'b', '\xFF', 'z' };
+    String slice = str_make(bytes, 4);
+    CHECK(str_find_char(slice, 0, 0) == 1);
+    CHECK(str_find_char(slice, 'b', 0) == 2);
+    CHECK(str_find_char(slice, '\xFF', 0) == 3);
+    CHECK(str_find_char(slice, 'z', 0) == INVALID_INDEX);
+    CHECK(str_find_char(slice, 'a', 1) == INVALID_INDEX);
+    CHECK(str_find_char(slice, 'a', ~0u) == INVALID_INDEX);
+    CHECK(str_find_char(str_make(0, 0), 'a', 0) == INVALID_INDEX);
 
     static u8 buffer[4096];
     Arena arena;
@@ -233,6 +242,10 @@ static void test_strmap_matches_paths_like_windows(void) {
     CHECK(strmap_get(&map, STR("src\\other.cpp")) == INVALID_INDEX);
     CHECK(strmap_set(&map, STR("src/main.cpp"), 7));
     CHECK(strmap_get(&map, STR("Src\\Main.cpp")) == 7);
+    CHECK(strmap_get_or_insert(&map, STR("SRC/main.cpp"), 9) == 7);
+    CHECK(strmap_get_or_insert(&map, STR("src\\new.cpp"), 11) == 11);
+    CHECK(strmap_get_or_insert(&map, STR("SRC/new.cpp"), 12) == 11);
+    CHECK(map.count == 2);
 
     // A full table refuses inserts instead of corrupting memory.
     u32 inserted = 0;
@@ -244,6 +257,8 @@ static void test_strmap_matches_paths_like_windows(void) {
     }
     CHECK(inserted < 1000);
     CHECK(map.count <= map.capacity);
+    CHECK(strmap_get_or_insert(&map, STR("overflow"), 1001) == INVALID_INDEX);
+    CHECK(strmap_get_or_insert(&map, STR("src/main.cpp"), 9) == 7);
 }
 
 static void test_text_decoding(void) {
@@ -299,6 +314,17 @@ static void test_xml_tokens(void) {
 
     CHECK_STR(xml_decode(&arena, STR("&#65;&#x42;&bogus;&")), "AB&bogus;&");
     CHECK_STR(xml_local_name(STR("ms:Project")), "Project");
+
+    xml_init(&p, STR("<Root><Skip>ignored<Child attr='>'/>text<!-- <fake/> -->"
+                     "<![CDATA[</Skip>]]></Skip><Keep/>tail</Root>"));
+    CHECK(xml_next(&p, &t) && t.name == STR("Root"));
+    CHECK(xml_next(&p, &t) && t.name == STR("Skip"));
+    xml_skip_element(&p, &t);
+    CHECK(xml_next(&p, &t) && t.kind == XML_TOKEN_OPEN && t.name == STR("Keep"));
+    xml_skip_element(&p, &t);
+    CHECK(xml_next(&p, &t) && t.kind == XML_TOKEN_TEXT && t.text == STR("tail"));
+    CHECK(xml_next(&p, &t) && t.kind == XML_TOKEN_CLOSE && t.name == STR("Root"));
+    CHECK(!xml_next(&p, &t) && !p.error);
 }
 
 static void test_xml_malformed_input_reports_error(void) {
@@ -317,6 +343,17 @@ static void test_xml_malformed_input_reports_error(void) {
         while (xml_next(&p, &t) && guard < 100) ++guard;
         CHECK(t.kind == XML_TOKEN_ERROR);
         CHECK(guard < 100);
+    }
+    String doc = STR("<Root attr='text > value'>content</Root>");
+    for (u32 length = 1; length < doc.len; ++length) {
+        XmlParser p;
+        xml_init(&p, str_prefix(doc, length));
+        XmlToken t;
+        while (xml_next(&p, &t)) {}
+        CHECK(t.kind == XML_TOKEN_ERROR);
+        xml_init(&p, str_prefix(doc, length));
+        if (xml_next(&p, &t)) xml_skip_element(&p, &t);
+        CHECK(p.error);
     }
 }
 
