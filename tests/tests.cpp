@@ -1761,7 +1761,10 @@ static void test_content_search_streams_cancels_and_reuses_workers(void) {
     for (u32 i = 0; i < files; ++i) {
         char name[64], path[512];
         snprintf(name, sizeof(name), "Stream%02u.txt", i);
-        used += (u32)snprintf(project + used, sizeof(project) - used, "<None Include=\"%s\" />", name);
+        int written = snprintf(project + used, sizeof(project) - used, "<None Include=\"%s\" />", name);
+        CHECK(written > 0 && (u32)written < sizeof(project) - used);
+        if (written <= 0 || (u32)written >= sizeof(project) - used) break;
+        used += (u32)written;
         snprintf(path, sizeof(path), "%s/%s", fx.dir, name);
         FILE* file = fopen(path, "wb");
         CHECK(file != 0);

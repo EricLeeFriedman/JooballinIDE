@@ -8,6 +8,7 @@
 #define SEARCH_PATH_ARENA      KB(256)
 #define SEARCH_CHUNK           65536u
 #define SEARCH_FIND_BUFFER     (SEARCH_CHUNK + SEARCH_MAX_QUERY + 2 * SEARCH_MAX_PREVIEW)
+#define SEARCH_FIND_BATCH      32u
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -160,7 +161,7 @@ u64 search_memory_required(SearchConfig c) {
     u64 fixed = (u64)c.max_files * per_file + map_bytes(c.max_files) + c.file_chars +
                 (u64)c.max_symbols * per_symbol + c.name_chars + 64 * 64 +
                 (u64)c.threads * (SEARCH_FIND_BUFFER + SEARCH_PATH_ARENA +
-                                  SEARCH_MAX_RESULTS * sizeof(SearchResult));
+                                  SEARCH_FIND_BATCH * sizeof(SearchResult));
     if (c.worker_memory > (~(u64)0 - fixed) / c.threads) return ~(u64)0;
     return fixed + (u64)c.threads * c.worker_memory;
 }
@@ -220,7 +221,7 @@ b32 search_init(SearchIndex* x, Arena* arena, SearchConfig config) {
         f->index = x;
         f->buffer = (u8*)arena_push(arena, SEARCH_FIND_BUFFER, 16);
         f->path_memory = (u8*)arena_push(arena, SEARCH_PATH_ARENA, 16);
-        f->results = ARENA_PUSH_ARRAY_NOZERO(arena, SearchResult, SEARCH_MAX_RESULTS);
+        f->results = ARENA_PUSH_ARRAY_NOZERO(arena, SearchResult, SEARCH_FIND_BATCH);
         ok = ok && f->buffer && f->path_memory && f->results;
     }
     if (!ok) {
@@ -1108,7 +1109,7 @@ static u32 find_file_tier(String path) {
 
 static void find_insert(SearchFindWorker* w, u32 file, u32 line, u32 column,
                         const u8* buffer, u32 length, u32 match) {
-    if (w->count >= SEARCH_MAX_RESULTS) return;
+    if (w->count >= SEARCH_FIND_BATCH) return;
     SearchResult* result = &w->results[w->count++];
     memset(result, 0, sizeof(*result));
     result->item = file;
@@ -1173,7 +1174,7 @@ static void find_publish_pending(SearchIndex* x, Query* q) {
 static void find_flush(SearchFindWorker* w, Query* q, b32 force) {
     if (!w->count) return;
     u64 now = platform_ticks();
-    if (!force && w->count < SEARCH_MAX_RESULTS && w->last_flush_ticks &&
+    if (!force && w->count < SEARCH_FIND_BATCH && w->last_flush_ticks &&
         platform_ticks_to_ms(now - w->last_flush_ticks) < 16) return;
     SearchIndex* x = w->index;
     spin_lock(&x->find_merge_lock);
@@ -1281,7 +1282,7 @@ static b32 scan_find_file(SearchFindWorker* w, Query* q, u32 file_index, Arena* 
                 line_cursor = i;
                 find_insert(w, file_index, line, column, buffer, length, i);
                 ++file_hits;
-                if (w->count == SEARCH_MAX_RESULTS) find_flush(w, q, 1);
+                if (w->count == SEARCH_FIND_BATCH) find_flush(w, q, 1);
                 if (file_hits == SEARCH_MAX_RESULTS) break;
                 ++i;
             } else {

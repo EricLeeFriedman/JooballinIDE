@@ -134,7 +134,7 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
   files from those ranges and use disjoint fixed I/O, path and result buffers;
   contents are streamed, not cached in memory. The first partial batch is
   published immediately, further updates at most every 16 ms (plus completion).
-  Sorted worker batches merge linearly into the capped result set; cancellation
+  Sorted 32-match worker batches merge linearly into the capped result set; cancellation
   is checked within each chunk as well as between reads and files.
   Query generations cancel obsolete work and hide stale results immediately.
   The UI never waits for a complete content scan; workers drain before a
@@ -278,8 +278,8 @@ A synthetic Linux Release run on 100,000 distinct generated C++ files
 (395.39 MiB, warm filesystem) reduced an absent-query scan from 1.08–1.18 s
 on the old serial scanner to 0.53–0.60 s with four content workers (the new
 single-worker scanner took 0.85–0.86 s). A two-match sparse query streamed its
-first result in 1.7–4.3 ms and completed in 0.54–0.58 s; a common query reached
-the 256-result cap in 2.5–3.6 ms. Repeated queries reported zero private/heap
+first result in 0.1–4.3 ms and completed in 0.53–0.58 s; a common query reached
+the 256-result cap in 2.5–4.0 ms. Repeated queries reported zero private/heap
 growth. These are generated-source measurements, not an Unreal/MSVC benchmark.
 
 ## Limitations
