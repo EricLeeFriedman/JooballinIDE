@@ -1615,6 +1615,30 @@ static void test_find_all_prioritizes_code(void) {
         platform_memory_counters(&after);
         CHECK(s.memory.search.used == search_used);
         CHECK(after.private_bytes == before.private_bytes && after.heap_bytes == before.heap_bytes);
+        // A fast later code file may fill provisional results before a slower
+        // earlier file. Completion must still keep the earliest 256 matches.
+        if (expected_count >= 2) {
+            static char delayed[80 * 1024];
+            memset(delayed, 'x', 70 * 1024);
+            delayed[70 * 1024 - 1] = '\n';
+            memcpy(delayed + 70 * 1024, flood, strlen(flood) + 1);
+            for (u32 i = 0; i < 2; ++i) {
+                char name[256];
+                String file_name = search_file_name(index, expected[i]);
+                snprintf(name, sizeof(name), "%.*s", (int)file_name.len, file_name.data);
+                CHECK(write_test_file(fx.dir, name, i ? flood : delayed));
+            }
+            for (u32 pass = 0; pass < 8; ++pass) {
+                search_find_query(index, SEARCH_FIND_ALL, INVALID_INDEX, STR("priorityneedle"));
+                search_wait_results(index);
+                count = search_results(index, results, ARRAY_COUNT(results), 0, 0);
+                CHECK(count == SEARCH_MAX_RESULTS);
+                for (u32 i = 0; i < count; ++i) {
+                    CHECK(results[i].item == expected[0]);
+                    CHECK(results[i].line == i + 2 && results[i].column == 0);
+                }
+            }
+        }
     }
     search_session_close(&s);
     for (u32 i = 0; i < ARRAY_COUNT(files); ++i) remove_test_file(fx.dir, files[i]);
@@ -1716,6 +1740,135 @@ static void test_search_source_previews(void) {
         }
     }
     search_session_close(&s);
+    search_fixture_destroy(&fx);
+}
+
+static void wait_for_content_workers(SearchIndex* index) {
+    u64 start = platform_ticks();
+    while (!atomic_load_u32(&index->find_pending) &&
+           platform_ticks_to_ms(platform_ticks() - start) < 10000) platform_sleep_ms(1);
+    CHECK(atomic_load_u32(&index->find_pending) != 0);
+}
+
+static void test_content_search_streams_cancels_and_reuses_workers(void) {
+    SearchFixture fx;
+    CHECK(search_fixture_create(&fx));
+    const u32 files = 24;
+    char project[4096];
+    u32 used = (u32)snprintf(project, sizeof(project), "<Project><ItemGroup>");
+    static char block[64 * 1024];
+    memset(block, 'x', sizeof(block));
+    for (u32 i = 0; i < files; ++i) {
+        char name[64], path[512];
+        snprintf(name, sizeof(name), "Stream%02u.txt", i);
+        used += (u32)snprintf(project + used, sizeof(project) - used, "<None Include=\"%s\" />", name);
+        snprintf(path, sizeof(path), "%s/%s", fx.dir, name);
+        FILE* file = fopen(path, "wb");
+        CHECK(file != 0);
+        if (file) {
+            CHECK(fputs("StreamNeedle\n", file) >= 0);
+            for (u32 j = 0; j < 64; ++j) CHECK(fwrite(block, 1, sizeof(block), file) == sizeof(block));
+            CHECK(fclose(file) == 0);
+        }
+    }
+    snprintf(project + used, sizeof(project) - used, "</ItemGroup></Project>");
+    CHECK(write_test_file(fx.dir, "Game.vcxproj", project));
+    SearchSession s;
+    search_session_open(&s, &fx);
+    if (s.ok) {
+        SearchIndex* x = &s.index;
+        search_index_begin(x, &s.tree, &s.sol, str_cstr(fx.cache));
+        search_index_wait(x);
+        u64 arena_used = s.memory.search.used;
+        SearchResult results[SEARCH_MAX_RESULTS];
+        PlatformThread threads[SEARCH_MAX_THREADS];
+        for (u32 i = 0; i < x->find_thread_count; ++i) {
+            threads[i] = x->find_workers[i].thread;
+            for (u32 j = 0; j < i; ++j) {
+                CHECK(x->find_workers[i].buffer != x->find_workers[j].buffer);
+                CHECK(x->find_workers[i].path_memory != x->find_workers[j].path_memory);
+                CHECK(x->find_workers[i].results != x->find_workers[j].results);
+            }
+        }
+        search_find_query(x, SEARCH_FIND_ALL, INVALID_INDEX, STR("StreamNeedle"));
+        b32 partial = 0;
+        u64 start = platform_ticks();
+        for (;;) {
+            b32 searching = 0;
+            u32 count = search_results(x, results, ARRAY_COUNT(results), 0, &searching);
+            if (count && searching) partial = 1;
+            if (!searching || platform_ticks_to_ms(platform_ticks() - start) > 10000) break;
+            platform_sleep_ms(1);
+        }
+        CHECK(partial); // useful matches arrive before the remaining 96 MiB finish
+        search_wait_results(x);
+        u32 count = search_results(x, results, ARRAY_COUNT(results), 0, 0);
+        CHECK(count == files);
+        for (u32 i = 0; i < count; ++i) {
+            CHECK(results[i].line == 1 && results[i].column == 0);
+            CHECK(strcmp(results[i].preview, "StreamNeedle") == 0);
+            if (i) CHECK(results[i - 1].item < results[i].item);
+        }
+        u32 participating = 0, scanned = 0;
+        for (u32 i = 0; i < x->find_thread_count; ++i) {
+            participating += x->find_workers[i].files_scanned != 0;
+            scanned += x->find_workers[i].files_scanned;
+        }
+        CHECK(participating > 1 && scanned == x->file_count);
+
+        PlatformMemoryCounters before, after;
+        platform_memory_counters(&before);
+        for (u32 pass = 0; pass < 3; ++pass) {
+            search_find_query(x, SEARCH_FIND_ALL, INVALID_INDEX, STR("StreamNeedle"));
+            search_wait_results(x);
+            CHECK(search_results(x, results, ARRAY_COUNT(results), 0, 0) == files);
+        }
+        platform_memory_counters(&after);
+        CHECK(after.private_bytes == before.private_bytes && after.heap_bytes == before.heap_bytes);
+        CHECK(s.memory.search.used == arena_used);
+        for (u32 i = 0; i < x->find_thread_count; ++i)
+            CHECK(threads[i].handle == x->find_workers[i].thread.handle);
+
+        // A superseding query must never expose the previous query's matches.
+        u32 old_version = 0, new_version = 0;
+        b32 searching = 0;
+        CHECK(search_results(x, results, ARRAY_COUNT(results), &old_version, 0) == files);
+        atomic_store_u32(&x->search_hold, 1);
+        while (atomic_load_u32(&x->search_busy)) platform_yield();
+        search_find_query(x, SEARCH_FIND_ALL, INVALID_INDEX, STR("not-present-anywhere"));
+        CHECK(search_results(x, results, ARRAY_COUNT(results), &new_version, &searching) == 0);
+        CHECK(new_version != old_version && searching);
+        atomic_store_u32(&x->search_hold, 0);
+        platform_semaphore_signal(&x->search_wake, 1);
+        wait_for_content_workers(x);
+        search_find_query(x, SEARCH_FIND_ALL, INVALID_INDEX, STR(""));
+        CHECK(search_results(x, results, ARRAY_COUNT(results), 0, 0) == 0);
+        search_wait_results(x);
+        CHECK(search_results(x, results, ARRAY_COUNT(results), 0, 0) == 0);
+
+        // Clear/reload must drain in-flight readers before replacing file arrays.
+        search_find_query(x, SEARCH_FIND_ALL, INVALID_INDEX, STR("not-present-anywhere"));
+        wait_for_content_workers(x);
+        search_index_clear(x);
+        search_wait_results(x);
+        CHECK(search_results(x, results, ARRAY_COUNT(results), 0, 0) == 0);
+        search_index_begin(x, &s.tree, &s.sol, str_cstr(fx.cache));
+        search_index_wait(x);
+        search_find_query(x, SEARCH_FIND_ALL, INVALID_INDEX, STR("StreamNeedle"));
+        wait_for_content_workers(x);
+        search_index_begin(x, &s.tree, &s.sol, str_cstr(fx.cache));
+        search_wait_results(x);
+        CHECK(search_results(x, results, ARRAY_COUNT(results), 0, 0) == files);
+        search_find_query(x, SEARCH_FIND_ALL, INVALID_INDEX, STR("not-present-anywhere"));
+        wait_for_content_workers(x);
+        // Closing below also cancels and joins an active content query.
+    }
+    search_session_close(&s);
+    for (u32 i = 0; i < files; ++i) {
+        char name[64];
+        snprintf(name, sizeof(name), "Stream%02u.txt", i);
+        remove_test_file(fx.dir, name);
+    }
     search_fixture_destroy(&fx);
 }
 
@@ -1835,6 +1988,45 @@ static void test_search_index_cache_is_reused_and_invalidated(void) {
 static void test_search_default_config_fits_default_budget(void) {
     CHECK(search_memory_required(search_default_config(64)) <= memory_default_budget().search);
     CHECK(search_default_config(1).threads >= 1);
+    SearchConfig config = test_search_config();
+    config.threads = SEARCH_MAX_THREADS;
+    u64 required = search_memory_required(config);
+    config.threads = SEARCH_MAX_THREADS + 1;
+    CHECK(search_memory_required(config) == required);
+    void* block = platform_alloc_block(required);
+    CHECK(block != 0);
+    if (block) {
+        Arena arena;
+        arena_init(&arena, block, required, "exact search budget");
+        SearchIndex index;
+        CHECK(search_init(&index, &arena, config));
+        CHECK(index.find_thread_count == SEARCH_MAX_THREADS);
+        CHECK(!arena.overflowed && arena.used <= required);
+        search_shutdown(&index);
+        arena_reset(&arena);
+        config.worker_memory = ~(u64)0;
+        CHECK(search_memory_required(config) == ~(u64)0);
+        CHECK(!search_init(&index, &arena, config));
+        CHECK(arena.used == 0 && !index.initialized);
+        config = test_search_config();
+        config.file_chars = 0x100000000ull;
+        CHECK(search_memory_required(config) == ~(u64)0);
+        CHECK(!search_init(&index, &arena, config));
+        config = test_search_config();
+        config.max_files = 0x40000001u;
+        CHECK(search_memory_required(config) == ~(u64)0);
+        CHECK(!search_init(&index, &arena, config));
+        config = test_search_config();
+        arena.capacity = 1024;
+        CHECK(!search_init(&index, &arena, config));
+        CHECK(!index.initialized);
+        search_shutdown(&index);
+        arena_reset(&arena);
+        arena.capacity = required;
+        CHECK(search_init(&index, &arena, config));
+        search_shutdown(&index);
+        platform_free_block(block, required);
+    }
 }
 
 struct JobTestData {
@@ -2278,6 +2470,7 @@ int main(void) {
     test_search_index_finds_files_and_symbols();
     test_find_all_prioritizes_code();
     test_search_source_previews();
+    test_content_search_streams_cancels_and_reuses_workers();
     test_search_index_cache_is_reused_and_invalidated();
 
     // Loading with worker threads must produce exactly the same solutions.

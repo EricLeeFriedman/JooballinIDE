@@ -151,20 +151,31 @@ static u64 map_bytes(u32 entries) {
 }
 
 u64 search_memory_required(SearchConfig c) {
-    u64 per_file = 8 * sizeof(u32) + 1 + sizeof(u32) + 3 * sizeof(u64);
+    if (!c.threads) c.threads = 1;
+    c.threads = MIN(c.threads, (u32)SEARCH_MAX_THREADS);
+    if (c.max_files > 0x40000000u || c.file_chars > 0xFFFFFFFFull || c.name_chars > 0xFFFFFFFFull)
+        return ~(u64)0;
+    u64 per_file = 9 * sizeof(u32) + 2 + sizeof(u32) + 3 * sizeof(u64);
     u64 per_symbol = 5 * sizeof(u32) + 2;
-    return (u64)c.max_files * per_file + map_bytes(c.max_files) + c.file_chars + (u64)c.max_symbols * per_symbol +
-           c.name_chars + (u64)c.threads * c.worker_memory + SEARCH_FIND_BUFFER + SEARCH_PATH_ARENA + 64 * 32;
+    u64 fixed = (u64)c.max_files * per_file + map_bytes(c.max_files) + c.file_chars +
+                (u64)c.max_symbols * per_symbol + c.name_chars + 64 * 64 +
+                (u64)c.threads * (SEARCH_FIND_BUFFER + SEARCH_PATH_ARENA +
+                                  SEARCH_MAX_RESULTS * sizeof(SearchResult));
+    if (c.worker_memory > (~(u64)0 - fixed) / c.threads) return ~(u64)0;
+    return fixed + (u64)c.threads * c.worker_memory;
 }
 
 static void index_thread(void* data);
 static void search_thread(void* data);
+static void find_thread(void* data);
+static u32 find_file_tier(String path);
 
 b32 search_init(SearchIndex* x, Arena* arena, SearchConfig config) {
     memset(x, 0, sizeof(*x));
     if (config.threads == 0) config.threads = 1;
     if (config.threads > SEARCH_MAX_THREADS) config.threads = SEARCH_MAX_THREADS;
     if (config.worker_memory < KB(512)) return 0;
+    if (search_memory_required(config) == ~(u64)0) return 0;
     x->config = config;
     u32 nf = config.max_files;
     u32 ns = config.max_symbols;
@@ -177,6 +188,8 @@ b32 search_init(SearchIndex* x, Arena* arena, SearchConfig config) {
     x->file_name_mask = ARENA_PUSH_ARRAY_NOZERO(arena, u32, nf);
     x->file_path_mask = ARENA_PUSH_ARRAY_NOZERO(arena, u32, nf);
     x->file_lang = ARENA_PUSH_ARRAY_NOZERO(arena, u8, nf);
+    x->file_tier = ARENA_PUSH_ARRAY_NOZERO(arena, u8, nf);
+    x->find_order = ARENA_PUSH_ARRAY_NOZERO(arena, u32, nf);
     x->file_state = ARENA_PUSH_ARRAY_NOZERO(arena, u32, nf);
     x->file_symbols = ARENA_PUSH_ARRAY_NOZERO(arena, u64, nf);
     x->file_size = ARENA_PUSH_ARRAY_NOZERO(arena, u64, nf);
@@ -195,7 +208,7 @@ b32 search_init(SearchIndex* x, Arena* arena, SearchConfig config) {
              x->file_node && x->file_name_mask && x->file_path_mask && x->file_lang && x->file_state &&
              x->file_symbols && x->file_size && x->file_modified && x->file_chars && x->symbol_name &&
              x->symbol_name_len && x->symbol_kind && x->symbol_file && x->symbol_line && x->symbol_parent &&
-             x->symbol_mask && x->name_chars;
+             x->symbol_mask && x->name_chars && x->file_tier && x->find_order;
     for (u32 i = 0; ok && i < config.threads; ++i) {
         SearchWorker* w = &x->workers[i];
         w->index = x;
@@ -203,19 +216,27 @@ b32 search_init(SearchIndex* x, Arena* arena, SearchConfig config) {
         w->memory = (u8*)arena_push(arena, config.worker_memory, 64);
         w->memory_size = config.worker_memory;
         ok = w->memory != 0;
+        SearchFindWorker* f = &x->find_workers[i];
+        f->index = x;
+        f->buffer = (u8*)arena_push(arena, SEARCH_FIND_BUFFER, 16);
+        f->path_memory = (u8*)arena_push(arena, SEARCH_PATH_ARENA, 16);
+        f->results = ARENA_PUSH_ARRAY_NOZERO(arena, SearchResult, SEARCH_MAX_RESULTS);
+        ok = ok && f->buffer && f->path_memory && f->results;
     }
-    x->find_buffer = (u8*)arena_push(arena, SEARCH_FIND_BUFFER, 16);
-    x->find_path_memory = (u8*)arena_push(arena, SEARCH_PATH_ARENA, 16);
-    ok = ok && x->find_buffer && x->find_path_memory;
     if (!ok) {
         memset(x, 0, sizeof(*x));
         return 0;
     }
-    if (!platform_semaphore_init(&x->start_main) || !platform_semaphore_init(&x->start_others) ||
-        !platform_semaphore_init(&x->search_wake)) {
+    ok = platform_semaphore_init(&x->start_main) && platform_semaphore_init(&x->start_others) &&
+         platform_semaphore_init(&x->search_wake);
+    for (u32 i = 0; ok && i < config.threads; ++i)
+        ok = platform_semaphore_init(&x->find_workers[i].wake);
+    if (!ok) {
         platform_semaphore_destroy(&x->start_main);
         platform_semaphore_destroy(&x->start_others);
         platform_semaphore_destroy(&x->search_wake);
+        for (u32 i = 0; i < config.threads; ++i)
+            platform_semaphore_destroy(&x->find_workers[i].wake);
         memset(x, 0, sizeof(*x));
         return 0;
     }
@@ -223,10 +244,17 @@ b32 search_init(SearchIndex* x, Arena* arena, SearchConfig config) {
     for (; started < config.threads; ++started) {
         if (!platform_thread_start(&x->workers[started].thread, index_thread, &x->workers[started])) break;
     }
-    b32 search_started = started == config.threads && platform_thread_start(&x->search_thread, search_thread, x);
+    if (started == config.threads) {
+        for (u32 i = 0; i < config.threads; ++i) {
+            if (!platform_thread_start(&x->find_workers[i].thread, find_thread, &x->find_workers[i])) break;
+            ++x->find_thread_count;
+        }
+    }
+    b32 search_started = started == config.threads && x->find_thread_count == config.threads &&
+                         platform_thread_start(&x->search_thread, search_thread, x);
     x->initialized = 1;
     if (!search_started) {
-        x->config.threads = started;
+        // Empty handles are safe to join; retain the configured semaphore count.
         search_shutdown(x);
         memset(x, 0, sizeof(*x));
         return 0;
@@ -238,6 +266,8 @@ void search_shutdown(SearchIndex* x) {
     if (!x->initialized) return;
     search_index_cancel(x);
     search_index_wait(x);
+    atomic_store_u32(&x->search_hold, 1);
+    while (atomic_load_u32(&x->search_busy)) platform_yield();
     atomic_store_u32(&x->shutdown, 1);
     u32 threads = x->config.threads;
     if (threads) {
@@ -245,7 +275,13 @@ void search_shutdown(SearchIndex* x) {
         if (threads > 1) platform_semaphore_signal(&x->start_others, threads - 1);
     }
     platform_semaphore_signal(&x->search_wake, 1);
-    for (u32 i = 0; i < threads; ++i) platform_thread_join(&x->workers[i].thread);
+    for (u32 i = 0; i < x->find_thread_count; ++i)
+        platform_semaphore_signal(&x->find_workers[i].wake, 1);
+    for (u32 i = 0; i < threads; ++i) {
+        if (x->workers[i].thread.handle) platform_thread_join(&x->workers[i].thread);
+        if (x->find_workers[i].thread.handle) platform_thread_join(&x->find_workers[i].thread);
+        platform_semaphore_destroy(&x->find_workers[i].wake);
+    }
     if (x->search_thread.handle) platform_thread_join(&x->search_thread);
     platform_semaphore_destroy(&x->start_main);
     platform_semaphore_destroy(&x->start_others);
@@ -703,6 +739,7 @@ static void hold_search_thread(SearchIndex* x) {
 static void reset_index(SearchIndex* x, u32 state) {
     x->file_count = 0;
     x->source_file_count = 0;
+    memset(x->find_tier_begin, 0, sizeof(x->find_tier_begin));
     x->file_chars_used = 0;
     memset(x->file_map.hashes, 0, (u64)x->file_map.capacity * sizeof(u64));
     x->file_map.count = 0;
@@ -735,11 +772,20 @@ static b32 push_chars(SearchIndex* x, String s, u32* out_offset) {
     return 1;
 }
 
+static void replace_query_results(SearchIndex* x) {
+    spin_lock(&x->results_lock);
+    x->result_seq = atomic_add_u32(&x->query_seq, 1) + 1;
+    x->result_count = 0;
+    x->searching = 1;
+    ++x->results_version;
+    spin_unlock(&x->results_lock);
+}
+
 static void release_search_thread(SearchIndex* x) {
     atomic_store_u32(&x->search_hold, 0);
     spin_lock(&x->query_lock);
     b32 rerun = x->query_len > 0;
-    if (rerun) atomic_add_u32(&x->query_seq, 1);
+    if (rerun) replace_query_results(x);
     spin_unlock(&x->query_lock);
     if (rerun) platform_semaphore_signal(&x->search_wake, 1);
 }
@@ -816,6 +862,8 @@ void search_index_begin(SearchIndex* x, Tree* tree, Solution* sol, String cache_
         x->file_name_mask[f] = search_char_mask(name.data, name.len);
         x->file_path_mask[f] = search_char_mask(stored.data, stored.len);
         x->file_lang[f] = (u8)source_language_from_path(stored);
+        x->file_tier[f] = (u8)find_file_tier(stored);
+        if (x->file_tier[f] < 3) ++x->find_tier_begin[x->file_tier[f] + 1];
         x->file_state[f] = SEARCH_FILE_PENDING;
         x->file_symbols[f] = 0;
         x->file_size[f] = 0;
@@ -825,6 +873,14 @@ void search_index_begin(SearchIndex* x, Tree* tree, Solution* sol, String cache_
         x->file_count = f + 1;
     }
 
+    for (u32 i = 1; i < ARRAY_COUNT(x->find_tier_begin); ++i)
+        x->find_tier_begin[i] += x->find_tier_begin[i - 1];
+    u32 next[3];
+    memcpy(next, x->find_tier_begin, sizeof(next));
+    for (u32 f = 0; f < x->file_count; ++f) {
+        u32 tier = x->file_tier[f];
+        if (tier < 3) x->find_order[next[tier]++] = f;
+    }
     if (x->config.threads) {
         atomic_store_u32(&x->busy, 1);
         atomic_store_u32(&x->active, x->config.threads);
@@ -850,7 +906,7 @@ void search_query(SearchIndex* x, SearchMode mode, String text) {
     x->query_len = len;
     x->query_mode = (u32)mode;
     x->query_file = INVALID_INDEX;
-    atomic_add_u32(&x->query_seq, 1);
+    replace_query_results(x);
     spin_unlock(&x->query_lock);
     platform_semaphore_signal(&x->search_wake, 1);
 }
@@ -867,7 +923,7 @@ void search_find_query(SearchIndex* x, SearchMode mode, u32 file, String text) {
     x->query_len = len;
     x->query_mode = (u32)mode;
     x->query_file = file;
-    atomic_add_u32(&x->query_seq, 1);
+    replace_query_results(x);
     spin_unlock(&x->query_lock);
     platform_semaphore_signal(&x->search_wake, 1);
 }
@@ -879,10 +935,11 @@ u32 search_results(SearchIndex* x, SearchResult* out, u32 capacity, u32* version
         return 0;
     }
     spin_lock(&x->results_lock);
-    u32 n = MIN(x->result_count, capacity);
+    u32 seq = atomic_load_u32(&x->query_seq);
+    u32 n = x->result_seq == seq ? MIN(x->result_count, capacity) : 0;
     memcpy(out, x->results, n * sizeof(SearchResult));
     if (version) *version = x->results_version;
-    if (searching) *searching = x->searching || x->result_seq != atomic_load_u32(&x->query_seq);
+    if (searching) *searching = x->searching || x->result_seq != seq;
     spin_unlock(&x->results_lock);
     return n;
 }
@@ -909,6 +966,7 @@ struct Query {
     u32  file;
     b32  match_path;
     u32  seq;
+    u32  skip[256];
 };
 
 static inline b32 better(const SearchResult& a, const SearchResult& b) {
@@ -933,11 +991,13 @@ static void top_insert(SearchIndex* x, u32 item, s32 score) {
 
 static void publish_results(SearchIndex* x, u32 seq, b32 searching) {
     spin_lock(&x->results_lock);
-    memcpy(x->results, x->top, x->top_count * sizeof(SearchResult));
-    x->result_count = x->top_count;
-    x->result_seq = seq;
-    x->searching = searching;
-    ++x->results_version;
+    if (seq == atomic_load_u32(&x->query_seq)) {
+        memcpy(x->results, x->top, x->top_count * sizeof(SearchResult));
+        x->result_count = x->top_count;
+        x->result_seq = seq;
+        x->searching = searching;
+        ++x->results_version;
+    }
     spin_unlock(&x->results_lock);
 }
 
@@ -1017,7 +1077,7 @@ enum FindFileTier {
     FIND_FILE_UNSEARCHABLE,
 };
 
-static FindFileTier find_file_tier(String path) {
+static u32 find_file_tier(String path) {
     // Include every language/extension known to the symbol parser, as well as
     // code in languages that only text search supports.
     if (source_language_from_path(path) != SOURCE_NONE) return FIND_FILE_CODE;
@@ -1046,10 +1106,10 @@ static FindFileTier find_file_tier(String path) {
     return FIND_FILE_UNSEARCHABLE;
 }
 
-static void find_insert(SearchIndex* x, u32 file, u32 line, u32 column,
+static void find_insert(SearchFindWorker* w, u32 file, u32 line, u32 column,
                         const u8* buffer, u32 length, u32 match) {
-    if (x->top_count >= SEARCH_MAX_RESULTS) return;
-    SearchResult* result = &x->top[x->top_count++];
+    if (w->count >= SEARCH_MAX_RESULTS) return;
+    SearchResult* result = &w->results[w->count++];
     memset(result, 0, sizeof(*result));
     result->item = file;
     result->line = line;
@@ -1069,18 +1129,92 @@ static void find_insert(SearchIndex* x, u32 file, u32 line, u32 column,
     }
 }
 
-static void find_advance_position(char c, u32* line, u32* column) {
-    if (c == '\n') {
+static void find_advance_position(const u8* begin, const u8* end, u32* line, u32* column) {
+    // Count line breaks in bulk; only the last line needs UTF-16 column work.
+    const u8* cursor = begin;
+    while (cursor < end) {
+        const u8* newline = (const u8*)memchr(cursor, '\n', (size_t)(end - cursor));
+        if (!newline) break;
         ++*line;
         *column = 0;
-    } else if (((u8)c & 0xC0) != 0x80) {
-        *column += ((u8)c & 0xF8) == 0xF0 ? 2 : 1;
+        cursor = newline + 1;
+    }
+    while ((size_t)(end - cursor) >= 8) {
+        u64 word;
+        memcpy(&word, cursor, sizeof(word));
+        if (word & 0x8080808080808080ull) break;
+        *column += 8;
+        cursor += 8;
+    }
+    while (cursor < end) {
+        u8 c = *cursor++;
+        if ((c & 0xC0) != 0x80) *column += (c & 0xF8) == 0xF0 ? 2 : 1;
     }
 }
 
-static b32 scan_find_file(SearchIndex* x, Query* q, u32 file_index, Arena* scratch, u8* buffer) {
+static b32 find_result_before(SearchIndex* x, const SearchResult* a, const SearchResult* b) {
+    if (x->file_tier[a->item] != x->file_tier[b->item])
+        return x->file_tier[a->item] < x->file_tier[b->item];
+    if (a->item != b->item) return a->item < b->item;
+    if (a->line != b->line) return a->line < b->line;
+    return a->column < b->column;
+}
+
+static void find_publish_pending(SearchIndex* x, Query* q) {
+    if (!x->find_dirty || interrupted(x, q->seq)) return;
+    u64 now = platform_ticks();
+    if (!x->find_publish_ticks || platform_ticks_to_ms(now - x->find_publish_ticks) >= 16) {
+        publish_results(x, q->seq, 1);
+        x->find_publish_ticks = now;
+        x->find_dirty = 0;
+    }
+}
+
+static void find_flush(SearchFindWorker* w, Query* q, b32 force) {
+    if (!w->count) return;
+    u64 now = platform_ticks();
+    if (!force && w->count < SEARCH_MAX_RESULTS && w->last_flush_ticks &&
+        platform_ticks_to_ms(now - w->last_flush_ticks) < 16) return;
+    SearchIndex* x = w->index;
+    spin_lock(&x->find_merge_lock);
+    if (!interrupted(x, q->seq)) {
+        // Both runs are ordered. Select the capped prefix, then merge backward
+        // in place: bounded linear work per batch, not a full shift per match.
+        u32 kept = 0, old = 0, added = 0;
+        while (kept < SEARCH_MAX_RESULTS && (old < x->top_count || added < w->count)) {
+            if (added < w->count && (old == x->top_count ||
+                find_result_before(x, &w->results[added], &x->top[old]))) {
+                ++added;
+            } else {
+                ++old;
+            }
+            ++kept;
+        }
+        if (added) {
+            x->top_count = kept;
+            while (kept) {
+                if (added && (!old || find_result_before(x, &x->top[old - 1], &w->results[added - 1])))
+                    x->top[--kept] = w->results[--added];
+                else
+                    x->top[--kept] = x->top[--old];
+            }
+            x->find_dirty = 1;
+        }
+        if (x->top_count == SEARCH_MAX_RESULTS)
+            atomic_store_u32(&x->find_cutoff, x->top[x->top_count - 1].item);
+        find_publish_pending(x, q);
+    }
+    spin_unlock(&x->find_merge_lock);
+    w->count = 0;
+    w->last_flush_ticks = now;
+}
+
+static b32 scan_find_file(SearchFindWorker* w, Query* q, u32 file_index, Arena* scratch) {
+    SearchIndex* x = w->index;
+    u8* buffer = w->buffer;
     String path = search_file_path(x, file_index);
 
+    arena_reset(scratch);
     PlatformFile file;
     PlatformFileInfo info;
     if (!platform_file_open_read(scratch, path, &file, &info)) return 1;
@@ -1089,19 +1223,18 @@ static b32 scan_find_file(SearchIndex* x, Query* q, u32 file_index, Arena* scrat
         return 1;
     }
 
-    u32 skip[256];
-    for (u32 i = 0; i < ARRAY_COUNT(skip); ++i) skip[i] = q->len;
-    for (u32 i = 0; i + 1 < q->len; ++i) {
-        skip[(u8)q->text[i]] = q->len - i - 1;
-    }
-
     u64 bytes_read = 0;
     u32 carry = 0;
     u32 scan_start = 0;
     u32 carry_line = 1;
     u32 carry_column = 0;
     b32 first_chunk = 1;
+    u32 file_hits = 0;
     while (bytes_read < info.size) {
+        if (interrupted(x, q->seq) || file_index > atomic_load_u32(&x->find_cutoff)) {
+            platform_file_close(&file);
+            return 0;
+        }
         u32 amount = (u32)MIN((u64)SEARCH_CHUNK, info.size - bytes_read);
         if (!platform_file_read(&file, buffer + carry, amount)) break;
         u32 length = carry + amount;
@@ -1129,11 +1262,14 @@ static b32 scan_find_file(SearchIndex* x, Query* q, u32 file_index, Arena* scrat
         u32 required = q->len + lookahead;
         u32 last = length >= required ? length - required : 0;
         b32 has_candidate = length >= required && scan_start <= last;
-        u32 results_before = x->top_count;
+        u32 cancel_at = scan_start + 4096;
         for (u32 i = scan_start; has_candidate && i <= last;) {
-            while (line_cursor < i) {
-                find_advance_position((char)buffer[line_cursor], &line, &column);
-                ++line_cursor;
+            if (i >= cancel_at) {
+                if (interrupted(x, q->seq) || file_index > atomic_load_u32(&x->find_cutoff)) {
+                    platform_file_close(&file);
+                    return 0;
+                }
+                cancel_at = i + 4096;
             }
             u32 matched = 0;
             while (matched < q->len &&
@@ -1141,26 +1277,28 @@ static b32 scan_find_file(SearchIndex* x, Query* q, u32 file_index, Arena* scrat
                 ++matched;
             }
             if (matched == q->len) {
-                find_insert(x, file_index, line, column, buffer, length, i);
-                if (x->top_count == SEARCH_MAX_RESULTS) break;
+                find_advance_position(buffer + line_cursor, buffer + i, &line, &column);
+                line_cursor = i;
+                find_insert(w, file_index, line, column, buffer, length, i);
+                ++file_hits;
+                if (w->count == SEARCH_MAX_RESULTS) find_flush(w, q, 1);
+                if (file_hits == SEARCH_MAX_RESULTS) break;
                 ++i;
             } else {
-                u32 advance = skip[(u8)find_lower((char)buffer[i + q->len - 1])];
+                u32 advance = q->skip[(u8)find_lower((char)buffer[i + q->len - 1])];
                 i += advance ? advance : 1;
             }
         }
 
         bytes_read += amount;
-        if (x->top_count != results_before) publish_results(x, q->seq, 1);
-        if (x->top_count == SEARCH_MAX_RESULTS || interrupted(x, q->seq)) {
+        find_flush(w, q, 0);
+        if (file_hits == SEARCH_MAX_RESULTS || interrupted(x, q->seq)) {
             platform_file_close(&file);
-            return x->top_count == SEARCH_MAX_RESULTS;
+            return file_hits == SEARCH_MAX_RESULTS;
         }
 
         u32 next_start = has_candidate ? last + 1 : scan_start;
-        for (u32 i = line_cursor; i < next_start; ++i) {
-            find_advance_position((char)buffer[i], &line, &column);
-        }
+        find_advance_position(buffer + line_cursor, buffer + next_start, &line, &column);
         carry_line = line;
         carry_column = column;
         u32 keep_start = next_start > SEARCH_MAX_PREVIEW ? next_start - SEARCH_MAX_PREVIEW : 0;
@@ -1172,26 +1310,64 @@ static b32 scan_find_file(SearchIndex* x, Query* q, u32 file_index, Arena* scrat
     return !interrupted(x, q->seq);
 }
 
-static b32 scan_find_files(SearchIndex* x, Query* q, Arena* scratch, u8* buffer) {
-    if (!scratch || !buffer) {
-        publish_results(x, q->seq, 0);
-        return 1;
-    }
-    u32 begin = 0;
-    u32 end = x->file_count;
-    if (q->mode == SEARCH_FIND_CURRENT) {
-        begin = q->file;
-        end = q->file < x->file_count ? q->file + 1 : q->file;
-    }
-    // Stable passes let code consume the result budget before text or project
-    // metadata, without allocating a sorted file list.
-    for (u32 tier = FIND_FILE_CODE; tier <= FIND_FILE_METADATA; ++tier) {
-        for (u32 f = begin; f < end; ++f) {
-            if (interrupted(x, q->seq)) return 0;
-            if ((u32)find_file_tier(search_file_path(x, f)) != tier) continue;
-            if (!scan_find_file(x, q, f, scratch, buffer)) return 0;
-            if (x->top_count == SEARCH_MAX_RESULTS) break;
+static void find_thread(void* data) {
+    SearchFindWorker* w = (SearchFindWorker*)data;
+    SearchIndex* x = w->index;
+    Arena scratch;
+    arena_init(&scratch, w->path_memory, SEARCH_PATH_ARENA, "content search paths");
+    platform_thread_lower_priority();
+    for (;;) {
+        platform_semaphore_wait(&w->wake);
+        if (atomic_load_u32(&x->shutdown)) break;
+        Query* q = (Query*)x->find_query;
+        w->count = 0;
+        w->last_flush_ticks = 0;
+        for (;;) {
+            if (interrupted(x, q->seq)) break;
+            u32 at = atomic_add_u32(&x->find_next, 1);
+            if (at >= x->find_end) break;
+            u32 file = q->mode == SEARCH_FIND_CURRENT ? q->file : x->find_order[at];
+            if (file > atomic_load_u32(&x->find_cutoff)) break;
+            ++w->files_scanned;
+            if (!scan_find_file(w, q, file, &scratch)) break;
         }
+        find_flush(w, q, 1);
+        atomic_add_u32(&x->find_pending, (u32)-1);
+    }
+}
+
+static b32 scan_find_files(SearchIndex* x, Query* q) {
+    for (u32 i = 0; i < ARRAY_COUNT(q->skip); ++i) q->skip[i] = q->len;
+    for (u32 i = 0; i + 1 < q->len; ++i) q->skip[(u8)q->text[i]] = q->len - i - 1;
+    for (u32 i = 0; i < x->find_thread_count; ++i) x->find_workers[i].files_scanned = 0;
+    x->find_query = q;
+    x->find_publish_ticks = 0;
+    x->find_dirty = 0;
+    atomic_store_u32(&x->find_cutoff, INVALID_INDEX);
+    // Drain each tier before scheduling the next, so the cap cannot hide code.
+    for (u32 tier = FIND_FILE_CODE; tier <= FIND_FILE_METADATA; ++tier) {
+        if (interrupted(x, q->seq)) return 0;
+        u32 begin = x->find_tier_begin[tier];
+        u32 end = x->find_tier_begin[tier + 1];
+        if (q->mode == SEARCH_FIND_CURRENT) {
+            if (q->file >= x->file_count || x->file_tier[q->file] != tier) continue;
+            begin = 0;
+            end = 1;
+        }
+        if (begin == end) continue;
+        atomic_store_u32(&x->find_next, begin);
+        x->find_end = end;
+        u32 workers = MIN(x->find_thread_count, end - begin);
+        atomic_store_u32(&x->find_pending, workers);
+        for (u32 i = 0; i < workers; ++i) platform_semaphore_signal(&x->find_workers[i].wake, 1);
+        // Only the coordinator waits. The UI keeps polling and posting queries.
+        while (atomic_load_u32(&x->find_pending)) {
+            spin_lock(&x->find_merge_lock);
+            find_publish_pending(x, q);
+            spin_unlock(&x->find_merge_lock);
+            platform_sleep_ms(1);
+        }
+        if (interrupted(x, q->seq)) return 0;
         if (x->top_count == SEARCH_MAX_RESULTS) break;
     }
     publish_results(x, q->seq, 0);
@@ -1200,7 +1376,7 @@ static b32 scan_find_files(SearchIndex* x, Query* q, Arena* scratch, u8* buffer)
 
 // Answers one query. Returns 0 when interrupted by a newer query, a hold or
 // shutdown, 1 when the answer is final.
-static b32 run_query(SearchIndex* x, Query* q, Arena* scratch, u8* buffer) {
+static b32 run_query(SearchIndex* x, Query* q) {
     x->top_count = 0;
     if (q->len == 0) {
         publish_results(x, q->seq, 0);
@@ -1208,7 +1384,7 @@ static b32 run_query(SearchIndex* x, Query* q, Arena* scratch, u8* buffer) {
     }
     if (q->mode == SEARCH_FIND_CURRENT || q->mode == SEARCH_FIND_ALL) {
         publish_results(x, q->seq, 1);
-        return scan_find_files(x, q, scratch, buffer);
+        return scan_find_files(x, q);
     }
     u32 scanned = 0;
     u32 version = atomic_load_u32(&x->version);
@@ -1255,8 +1431,6 @@ static void search_thread(void* data) {
     SearchIndex* x = (SearchIndex*)data;
     u32 answered = 0;
     Query q;
-    Arena scratch;
-    arena_init(&scratch, x->find_path_memory, SEARCH_PATH_ARENA, "search text paths");
     for (;;) {
         platform_semaphore_wait(&x->search_wake);
         if (atomic_load_u32(&x->shutdown)) break;
@@ -1303,7 +1477,7 @@ static void search_thread(void* data) {
                 }
             }
             q.mask = search_char_mask(q.text, q.len);
-            if (run_query(x, &q, &scratch, x->find_buffer)) answered = q.seq;
+            if (run_query(x, &q)) answered = q.seq;
             atomic_store_u32(&x->search_busy, 0);
         }
     }

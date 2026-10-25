@@ -1671,18 +1671,34 @@ static void finder_poll(void) {
         u32 version = 0;
         b32 searching = 0;
         if (atomic_load_u32(&g_app.search.results_version) != g_app.finder_version || g_app.finder_searching) {
+            s32 selected = ListView_GetNextItem(g_app.finder_list, -1, LVNI_SELECTED);
+            u32 item = INVALID_INDEX, line = 0, column = 0;
+            if (selected >= 0 && (u32)selected < g_app.finder_count) {
+                SearchResult* result = &g_app.finder_results[selected];
+                item = result->item;
+                line = result->line;
+                column = result->column;
+            }
             u32 count = search_results(&g_app.search, g_app.finder_results, SEARCH_MAX_RESULTS, &version, &searching);
             if (version != g_app.finder_version) {
-                s32 selected = ListView_GetNextItem(g_app.finder_list, -1, LVNI_SELECTED);
                 g_app.finder_version = version;
                 g_app.finder_count = count;
                 ListView_SetItemCountEx(g_app.finder_list, count, LVSICF_NOSCROLL | LVSICF_NOINVALIDATEALL);
                 InvalidateRect(g_app.finder_list, 0, FALSE);
-                if (g_app.finder_fresh || selected < 0) {
+                if (g_app.finder_fresh) {
                     finder_select(0);
                     if (count) g_app.finder_fresh = 0;
-                } else if (selected >= (s32)count) {
-                    finder_select((s32)count - 1);
+                } else {
+                    s32 keep = -1;
+                    for (u32 i = 0; i < count; ++i) {
+                        SearchResult* result = &g_app.finder_results[i];
+                        if (result->item == item && result->line == line && result->column == column) {
+                            keep = (s32)i;
+                            break;
+                        }
+                    }
+                    if (keep >= 0) finder_select(keep);
+                    else ListView_SetItemState(g_app.finder_list, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
                 }
             }
             g_app.finder_searching = searching;
@@ -2027,7 +2043,7 @@ static LRESULT CALLBACK finder_edit_proc(HWND window, UINT message, WPARAM wpara
                 case VK_UP:    finder_select(selected - 1); return 0;
                 case VK_NEXT:  finder_select(selected + page); return 0;
                 case VK_PRIOR: finder_select(selected - page); return 0;
-                case VK_RETURN: finder_open(selected < 0 ? 0 : selected); return 0;
+                case VK_RETURN: finder_open(selected); return 0;
                 case VK_ESCAPE: finder_hide(); SetFocus(g_app.treeview); return 0;
             }
         }

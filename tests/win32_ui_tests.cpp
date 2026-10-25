@@ -1634,6 +1634,17 @@ static void check_find_selection_pixels(u32 first, u32 end, b32 visible) {
     ReleaseDC(g_app.details, dc);
 }
 
+static void publish_finder_test_results(SearchResult* results, u32 count) {
+    SearchIndex* index = &g_app.search;
+    while (atomic_cas_u32(&index->results_lock, 0, 1) != 0) cpu_relax();
+    memcpy(index->results, results, count * sizeof(SearchResult));
+    index->result_count = count;
+    index->result_seq = atomic_load_u32(&index->query_seq);
+    atomic_add_u32(&index->results_version, 1);
+    atomic_store_u32(&index->results_lock, 0);
+    finder_poll();
+}
+
 static void test_find_in_current_and_all_files(void) {
     UiFixture fx;
     require(ui_fixture_create(&fx));
@@ -1831,6 +1842,24 @@ static void test_find_in_current_and_all_files(void) {
     finder_display_text(0, 2, short_preview, 0);
     CHECK(short_preview[0] == L'x');
     memcpy(g_app.finder_results[0].preview, saved_preview, sizeof(saved_preview));
+    search_wait_results(&g_app.search);
+    SearchResult original = g_app.finder_results[0];
+    SearchResult provisional[2] = { original, { header, 0, 3, 4, {} } };
+    finder_select(0);
+    publish_finder_test_results(provisional, 2);
+    CHECK(ListView_GetNextItem(g_app.finder_list, -1, LVNI_SELECTED) == 0);
+    provisional[0] = provisional[1];
+    provisional[1] = original;
+    publish_finder_test_results(provisional, 2);
+    CHECK(ListView_GetNextItem(g_app.finder_list, -1, LVNI_SELECTED) == 1);
+    publish_finder_test_results(provisional, 1); // Selected match was evicted by the cap.
+    CHECK(ListView_GetNextItem(g_app.finder_list, -1, LVNI_SELECTED) == -1);
+    finder_key(VK_RETURN);
+    CHECK(finder_visible()); // Enter cannot silently open another match after eviction.
+    publish_finder_test_results(provisional, 2);
+    CHECK(ListView_GetNextItem(g_app.finder_list, -1, LVNI_SELECTED) == -1);
+    g_app.finder_fresh = 1;
+    publish_finder_test_results(&original, 1);
     finder_key(VK_RETURN);
     wait_for_reveal();
     CHECK(selected_tree_node() == g_app.search.file_node[source]);
