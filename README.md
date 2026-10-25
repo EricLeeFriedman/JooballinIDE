@@ -19,6 +19,20 @@ be edited in the right pane and saved with **File > Save File** (`Ctrl+S`).
 * **View > Expand All / Collapse All**.
 * **View > Dark Mode** switches between dark and light appearance immediately.
   The app starts in dark mode each time.
+* **Edit > Find...** (`Ctrl+F`) opens a compact find bar for the active file.
+  It reports the occurrence count as you type or edit, and **Prev**/**Next**
+  wrap through every occurrence (including overlaps) in the current editor
+  contents, including unsaved edits. The dialog stays open while you edit.
+  **Edit > Find in Files...** (`Ctrl+Shift+F`) shows matching filenames,
+  paths with 1-based line/column locations, and source-line excerpts across
+  indexed solution text files on disk (up to 256 results); choose a result and
+  press `Enter` to select its match in the editor. Both searches are literal
+  and ASCII-case-insensitive. Find in Files streams partial results while you
+  keep typing or using the IDE. Code is searched before ordinary text and
+  project metadata. Completed results follow stable file/line order within
+  each tier; provisional matches can move or be replaced as earlier files finish.
+  A selected match stays selected by file/location when rows move; if it is
+  replaced by the result cap, selection clears rather than opening a different match.
 * Selecting text files opens them in tabs in the right-hand editor; each tab
   keeps its unsaved edits when you switch files. Use **File > Save File**
   (`Ctrl+S`) to save and **File > Close Tab** (`Ctrl+W`) to close the active tab.
@@ -117,6 +131,16 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
   thread only polls the results from its work timer. The cache is a single
   streamed file validated per file by size and modification time; a damaged
   or outdated cache is ignored and rebuilt.
+  Content search has its own startup-created worker pool, separate from symbol
+  indexing. Files are classified once into stable tier ranges. Workers claim
+  files from those ranges and use disjoint fixed I/O, path and result buffers;
+  contents are streamed, not cached in memory. The first partial batch is
+  published immediately, further updates at most every 16 ms (plus completion).
+  Sorted 32-match worker batches merge linearly into the capped result set; cancellation
+  is checked within each chunk as well as between reads and files.
+  Query generations cancel obsolete work and hide stale results immediately.
+  The UI never waits for a complete content scan; workers drain before a
+  solution's arrays are replaced or the process shuts down.
 
 | Path | Purpose |
 | --- | --- |
@@ -248,6 +272,34 @@ also reports OS memory growth across the repeated index runs, which must be
 `+0`. On a 2-core Linux CI machine, 11,165 system headers (179 MB, 1.0 M
 symbols) took ~500 ms to scan on one index thread (~360 MB/s), ~85 ms to
 reuse from the cache, and searches took 1–2 ms.
+
+For **Find in Files**, use `--find-text` (literal ASCII-case-insensitive text):
+
+```
+build\Release\jooballin_dump.exe --quiet --profile --repeat 3 --search-threads 4 --find-text FVector path\to\UE5.slnx
+```
+
+This warms the query, then reports first-result and complete-query latency for
+each repetition, participating content workers, files scanned and OS memory
+deltas. First-result timing is sampled by a 1 ms polling loop; `-1` means no
+match. `--search-threads` selects the startup index/content pool sizes (1–16);
+`--threads` independently selects solution-loading workers. Compare a common
+query, a sparse query and an absent query: reaching the 256-result cap can
+finish early, whereas proving absence still requires reading every text file.
+Warm repeated content queries must report zero private/heap memory growth.
+Cold filesystem/antivirus costs and real Unreal project sizes still need
+measurement on the target Windows machine; synthetic Linux timings are not
+a promise of instant complete scans.
+
+A synthetic Linux Release run on 100,000 distinct generated C++ files
+(395.39 MiB, warm filesystem) reduced an absent-query scan from 1.08–1.18 s
+on the old serial scanner to 0.53–0.60 s with four content workers (the new
+single-worker scanner took 0.85–0.86 s). A two-match sparse query streamed its
+first result in 0.1–4.3 ms and completed in 0.53–0.58 s; a common query reached
+the 256-result cap in 2.5–4.0 ms. Repeated queries reported zero private/heap
+growth. These are generated-source measurements, not an Unreal/MSVC benchmark.
+The 1.08–1.18 s baseline used the pre-change serial content scanner, not the
+new parallel implementation configured with one worker.
 
 ## Limitations
 

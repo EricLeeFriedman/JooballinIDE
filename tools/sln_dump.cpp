@@ -2,7 +2,8 @@
 // Explorer tree. Useful for diagnostics, benchmarking and CI.
 //
 // usage: jooballin_dump [--kinds] [--quiet] [--profile] [--repeat N] [--threads N]
-//                       [--index] [--find-file TEXT] [--find-symbol TEXT] <file.sln|file.slnx>
+//                       [--search-threads N] [--index] [--find-file TEXT]
+//                       [--find-symbol TEXT] [--find-text TEXT] <file.sln|file.slnx>
 //
 //   --profile    print where load time goes (phases, workers, slowest
 //                projects), arena usage and whether the process asked the OS
@@ -16,6 +17,11 @@
 //   --find-file TEXT, --find-symbol TEXT
 //                search the index (implies --index) and print the best
 //                matches with the search time
+//   --find-text TEXT
+//                literal content search (implies --index), repeated N times;
+//                reports first-result and completion latency
+//   --search-threads N
+//                startup index/content workers, independently of load workers
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -108,24 +114,47 @@ static f64 index_run(SearchIndex* index, Tree* tree, Solution* sol, String cache
 
 static void find(SearchIndex* index, SearchMode mode, const char* text, b32 print) {
     static SearchResult results[SEARCH_MAX_RESULTS];
+    PlatformMemoryCounters before = {}, after = {};
+    if (print && mode == SEARCH_FIND_ALL) platform_memory_counters(&before);
     u64 start = platform_ticks();
-    search_query(index, mode, str_cstr(text));
+    if (mode == SEARCH_FIND_ALL) search_find_query(index, mode, INVALID_INDEX, str_cstr(text));
+    else search_query(index, mode, str_cstr(text));
     u32 count = 0;
+    f64 first_result = -1;
     for (;;) {
         u32 version = 0;
         b32 searching = 1;
         count = search_results(index, results, SEARCH_MAX_RESULTS, &version, &searching);
+        if (count && first_result < 0) first_result = ms(platform_ticks() - start);
         if (!searching) break;
-        cpu_relax();
+        platform_sleep_ms(1);
     }
     f64 elapsed = ms(platform_ticks() - start);
     if (!print) return;
-    fprintf(stderr, "%s '%s': %u results in %.3f ms\n", mode == SEARCH_FILES ? "file" : "symbol", text, count, elapsed);
+    if (mode == SEARCH_FIND_ALL) platform_memory_counters(&after);
+    fprintf(stderr, "%s '%s': %u results in %.3f ms (first result %.3f ms)\n",
+            mode == SEARCH_FILES ? "file" : mode == SEARCH_FIND_ALL ? "text" : "symbol",
+            text, count, elapsed, first_result);
+    if (mode == SEARCH_FIND_ALL) {
+        u32 participants = 0, scanned = 0;
+        for (u32 i = 0; i < index->find_thread_count; ++i) {
+            participants += index->find_workers[i].files_scanned != 0;
+            scanned += index->find_workers[i].files_scanned;
+        }
+        fprintf(stderr, "  content workers %u/%u, %u files; OS memory delta private %+lld, heap %+lld bytes\n",
+                participants, index->find_thread_count, scanned,
+                (long long)after.private_bytes - (long long)before.private_bytes,
+                (long long)after.heap_bytes - (long long)before.heap_bytes);
+    }
     for (u32 i = 0; i < count && i < 20; ++i) {
         u32 item = results[i].item;
         if (mode == SEARCH_FILES) {
             String path = search_file_path(index, item);
             printf("  %8d  %.*s\n", results[i].score, (int)path.len, path.data);
+        } else if (mode == SEARCH_FIND_ALL) {
+            String file = search_file_path(index, item);
+            printf("  %.*s:%u:%u  %s\n", (int)file.len, file.data, results[i].line,
+                   results[i].column, results[i].preview);
         } else {
             String name = search_symbol_name(index, item);
             String file = search_file_path(index, index->symbol_file[item]);
@@ -145,6 +174,8 @@ int main(int argc, char** argv) {
     b32 index_wanted = 0;
     const char* find_file = 0;
     const char* find_symbol = 0;
+    const char* find_text = 0;
+    u32 search_threads = 0;
     for (int i = 1; i < argc; ++i) {
         String arg = str_cstr(argv[i]);
         if (arg == STR("--kinds")) show_kinds = 1;
@@ -152,14 +183,17 @@ int main(int argc, char** argv) {
         else if (arg == STR("--profile")) profile = 1;
         else if (arg == STR("--repeat") && i + 1 < argc) repeat = (u32)atoi(argv[++i]);
         else if (arg == STR("--threads") && i + 1 < argc) threads = (u32)atoi(argv[++i]);
+        else if (arg == STR("--search-threads") && i + 1 < argc) search_threads = (u32)atoi(argv[++i]);
         else if (arg == STR("--index")) index_wanted = 1;
         else if (arg == STR("--find-file") && i + 1 < argc) find_file = argv[++i], index_wanted = 1;
         else if (arg == STR("--find-symbol") && i + 1 < argc) find_symbol = argv[++i], index_wanted = 1;
+        else if (arg == STR("--find-text") && i + 1 < argc) find_text = argv[++i], index_wanted = 1;
         else path = argv[i];
     }
     if (!path) {
         fprintf(stderr, "usage: jooballin_dump [--kinds] [--quiet] [--profile] [--repeat N] [--threads N]\n"
-                        "                      [--index] [--find-file TEXT] [--find-symbol TEXT] <file.sln|file.slnx>\n");
+                        "                      [--search-threads N] [--index] [--find-file TEXT] [--find-symbol TEXT]\n"
+                        "                      [--find-text TEXT] <file.sln|file.slnx>\n");
         return 2;
     }
     if (repeat == 0) repeat = 1;
@@ -250,6 +284,7 @@ int main(int argc, char** argv) {
     if (index_wanted) {
         SearchIndex index;
         SearchConfig config = search_default_config(platform_logical_processor_count());
+        if (search_threads) config.threads = MIN(search_threads, (u32)SEARCH_MAX_THREADS);
         if (!search_init(&index, &memory.search, config)) {
             fprintf(stderr, "error: unable to start the search index\n");
             jobs_shutdown();
@@ -290,9 +325,13 @@ int main(int argc, char** argv) {
         // Search first without printing: console output is allowed to allocate.
         if (find_file) find(&index, SEARCH_FILES, find_file, 0);
         if (find_symbol) find(&index, SEARCH_SYMBOLS, find_symbol, 0);
+        if (find_text) find(&index, SEARCH_FIND_ALL, find_text, 0);
         platform_memory_counters(&index_after);
         if (find_file) find(&index, SEARCH_FILES, find_file, 1);
         if (find_symbol) find(&index, SEARCH_SYMBOLS, find_symbol, 1);
+        if (find_text) {
+            for (u32 r = 0; r < repeat; ++r) find(&index, SEARCH_FIND_ALL, find_text, 1);
+        }
         if (profile && repeat > 1) {
             long long private_delta = (long long)index_after.private_bytes - (long long)index_first.private_bytes;
             long long heap_delta = (long long)index_after.heap_bytes - (long long)index_first.heap_bytes;

@@ -22,7 +22,8 @@
 // Searching runs on its own thread as well. search_query posts the query
 // and returns immediately; the search thread scans files or symbols with a
 // character-set prefilter and a fuzzy score, keeps the best results and
-// republishes them whenever the index grows. The UI polls search_results.
+// republishes them whenever the index grows. Content queries are coordinated
+// there but run on separate fixed-budget workers. The UI polls search_results.
 #pragma once
 
 #include "tree.h"
@@ -34,10 +35,13 @@
 #define SEARCH_MAX_RESULTS 256
 #define SEARCH_MAX_QUERY   256
 #define SEARCH_MAX_NAME    255
+#define SEARCH_MAX_PREVIEW 512
 
 enum SearchMode {
     SEARCH_FILES = 0,
     SEARCH_SYMBOLS,
+    SEARCH_FIND_CURRENT,
+    SEARCH_FIND_ALL,
 };
 
 enum SearchIndexState {
@@ -54,7 +58,7 @@ enum SearchFileState {
 };
 
 struct SearchConfig {
-    u32 threads;        // index threads
+    u32 threads;        // index workers and (separately) content workers
     u32 max_files;
     u32 max_symbols;
     u64 file_chars;     // paths and project names
@@ -65,6 +69,9 @@ struct SearchConfig {
 struct SearchResult {
     u32 item;           // file index or symbol index
     s32 score;
+    u32 line;           // 1-based text-search line; zero for file/symbol results
+    u32 column;         // 0-based UTF-16 column for text-search results
+    char preview[SEARCH_MAX_PREVIEW]; // copied UTF-8 source-line excerpt, NUL terminated
 };
 
 struct SearchProgress {
@@ -91,6 +98,18 @@ struct SearchWorker {
     PlatformThread thread;
 };
 
+struct SearchFindWorker {
+    SearchIndex* index;
+    PlatformThread thread;
+    PlatformSemaphore wake;
+    u8* buffer;
+    u8* path_memory;
+    SearchResult* results;
+    u32 count;
+    u32 files_scanned; // owned by this worker; read only after the query completes
+    u64 last_flush_ticks;
+};
+
 struct SearchIndex {
     SearchConfig config;
     b32          initialized;
@@ -105,6 +124,9 @@ struct SearchIndex {
     u32*  file_name_mask;
     u32*  file_path_mask;
     u8*   file_lang;        // SourceLanguage
+    u8*   file_tier;        // classified once when the solution is loaded
+    u32*  find_order;       // stable file indices, grouped by content-search tier
+    u32   find_tier_begin[4];
     volatile u32* file_state;
     volatile u64* file_symbols; // (first << 32) | count of the live symbols
     u64*  file_size;
@@ -157,6 +179,7 @@ struct SearchIndex {
     char         query_text[SEARCH_MAX_QUERY];
     u32          query_len;
     u32          query_mode;
+    u32          query_file;
     volatile u32 query_seq;
     volatile u32 search_busy;
     volatile u32 search_hold;    // index_begin asks the search thread to let go
@@ -166,9 +189,20 @@ struct SearchIndex {
     u32          result_seq;     // query the results belong to
     volatile u32 results_version;
     volatile u32 searching;      // the current query is still being refined
-    // Owned by the search thread.
+    // Owned by the coordinator, or by content workers under find_merge_lock
+    // while the coordinator waits for them.
     SearchResult top[SEARCH_MAX_RESULTS];
     u32          top_count;
+    SearchFindWorker find_workers[SEARCH_MAX_THREADS];
+    u32          find_thread_count;
+    void*        find_query;     // coordinator's immutable query, valid until all workers drain
+    volatile u32 find_pending;
+    volatile u32 find_next;
+    u32          find_end;
+    volatile u32 find_cutoff;    // last useful file when the result cap is full
+    volatile u32 find_merge_lock;
+    u64          find_publish_ticks;
+    b32          find_dirty;     // protected by find_merge_lock
 };
 
 // Defaults sized for memory_default_budget's search arena.
@@ -195,6 +229,13 @@ void search_progress(SearchIndex* index, SearchProgress* out);
 
 // Posts a query; the search thread picks it up immediately.
 void search_query(SearchIndex* index, SearchMode mode, String text);
+// Searches UTF-8 text contents on a dedicated startup-created worker pool. Current-file
+// queries target one indexed file; all-file queries scan every indexed text
+// file. Results are literal, ASCII-case-insensitive matches: code first, then
+// ordinary text, then solution/project metadata, in stable file/line order
+// within each tier when complete. Partial results may be replaced by earlier
+// matches in the same tier as workers finish; lower tiers never crowd out code.
+void search_find_query(SearchIndex* index, SearchMode mode, u32 file, String text);
 // Copies the newest results. Returns their count; *version changes whenever
 // they change, *searching is set while they may still improve.
 u32  search_results(SearchIndex* index, SearchResult* out, u32 capacity, u32* version, b32* searching);

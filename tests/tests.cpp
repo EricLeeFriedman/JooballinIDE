@@ -1313,7 +1313,7 @@ static void remove_test_file(const char* dir, const char* rel) {
 }
 
 static const char* const k_search_fixture_files[] = { "Game.vcxproj", "Game.slnx", "Widget.h", "Widget.cpp",
-                                                      "WidgetManager.h", "notes.txt", "Tools.cs" };
+                                                      "WidgetManager.h", "notes.txt", "Tools.cs", "Large.txt" };
 
 static b32 search_fixture_create(SearchFixture* fx) {
     snprintf(fx->dir, sizeof(fx->dir), "jooballin_search_test_%llu", (unsigned long long)platform_ticks());
@@ -1325,7 +1325,7 @@ static b32 search_fixture_create(SearchFixture* fx) {
                           "<Project><ItemGroup>"
                           "<ClInclude Include=\"Widget.h\" /><ClCompile Include=\"Widget.cpp\" />"
                           "<ClInclude Include=\"WidgetManager.h\" /><None Include=\"notes.txt\" />"
-                          "<None Include=\"Tools.cs\" />"
+                          "<None Include=\"Tools.cs\" /><None Include=\"Large.txt\" />"
                           "</ItemGroup></Project>");
     ok &= write_test_file(fx->dir, "Widget.h",
                           "#pragma once\n"
@@ -1345,6 +1345,17 @@ static b32 search_fixture_create(SearchFixture* fx) {
                           "};\n");
     ok &= write_test_file(fx->dir, "notes.txt", "class NotCode {};\n");
     ok &= write_test_file(fx->dir, "Tools.cs", "namespace Tools { public class ToolRunner { public int Speed { get; set; } } }\n");
+    char large[70 * 1024];
+    memset(large, 'x', sizeof(large) - 1);
+    large[65530] = '\n';
+    memcpy(large + 65535, "BoundaryMatch", 13);
+    large[sizeof(large) - 1] = 0;
+    char large_path[512];
+    snprintf(large_path, sizeof(large_path), "%s/Large.txt", fx->dir);
+    FILE* large_file = fopen(large_path, "wb");
+    if (!large_file) return 0;
+    ok &= fputs(large, large_file) >= 0;
+    ok &= fclose(large_file) == 0;
     return ok;
 }
 
@@ -1484,6 +1495,36 @@ static void test_search_index_finds_files_and_symbols(void) {
         n = search_now(index, SEARCH_SYMBOLS, "WidgetManager::update", r, ARRAY_COUNT(r));
         CHECK(n == 0);
 
+        u32 header = INVALID_INDEX;
+        for (u32 f = 0; f < index->file_count; ++f) {
+            if (search_file_name(index, f) == STR("Widget.h")) header = f;
+        }
+        CHECK(header != INVALID_INDEX);
+        u64 search_used = s.memory.search.used;
+        search_find_query(index, SEARCH_FIND_CURRENT, header, STR("INT WIDTH;"));
+        search_wait_results(index);
+        n = search_results(index, r, ARRAY_COUNT(r), 0, 0);
+        CHECK(n == 1 && r[0].item == header && r[0].line == 3 && r[0].column == 4);
+        CHECK(n == 1 && strcmp(r[0].preview, "    int width;") == 0);
+        search_find_query(index, SEARCH_FIND_ALL, INVALID_INDEX, STR("int width;"));
+        search_wait_results(index);
+        n = search_results(index, r, ARRAY_COUNT(r), 0, 0);
+        CHECK(n == 1 && r[0].item == header && r[0].line == 3);
+        u32 large_file = INVALID_INDEX;
+        for (u32 f = 0; f < index->file_count; ++f) {
+            if (search_file_name(index, f) == STR("Large.txt")) large_file = f;
+        }
+        CHECK(large_file != INVALID_INDEX);
+        search_find_query(index, SEARCH_FIND_CURRENT, large_file, STR("boundarymatch"));
+        search_wait_results(index);
+        n = search_results(index, r, ARRAY_COUNT(r), 0, 0);
+        CHECK(n == 1 && r[0].item == large_file && r[0].line == 2 && r[0].column == 4);
+        CHECK(n == 1 && strncmp(r[0].preview, "xxxxBoundaryMatch", 17) == 0);
+        search_find_query(index, SEARCH_FIND_ALL, INVALID_INDEX, STR("intwidth"));
+        search_wait_results(index);
+        CHECK(search_results(index, r, ARRAY_COUNT(r), 0, 0) == 0); // literal matches preserve spaces
+        CHECK(s.memory.search.used == search_used); // queries use only fixed thread buffers
+
         platform_memory_counters(&after);
         CHECK(after.private_bytes == before.private_bytes); // indexing and searching never ask the OS for memory
         CHECK(after.heap_bytes == before.heap_bytes);
@@ -1492,14 +1533,414 @@ static void test_search_index_finds_files_and_symbols(void) {
     search_fixture_destroy(&fx);
 }
 
+static void test_find_all_prioritizes_code(void) {
+    SearchFixture fx;
+    CHECK(search_fixture_create(&fx));
+    static const char* const files[] = {
+        "Legacy.VcPrOj", "notes.JsOn", "Zulu.Rs", "Alpha.CpP", "view.TsX",
+        "script.Py", "readme.TxT", "build.PrOpS", "page.HtMl", "query.SqL",
+        "app.Vb", "app.Fs", "module.Go", "style.CsS", "run.Ps1", "other.SlN",
+        "inline.INL", "template.IpP", "module.CppM", "kernel.Cu", "shader.HlSl",
+    };
+    static const u32 tiers[] = { 2, 1, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0 };
+    char project[4096];
+    static const char prefix[] = "<Project><ItemGroup>";
+    memcpy(project, prefix, sizeof(prefix));
+    u32 used = sizeof(prefix) - 1;
+    for (u32 i = 0; i < ARRAY_COUNT(files); ++i) {
+        CHECK(write_test_file(fx.dir, files[i], "priorityneedle\npriorityneedle metadataonly\n"));
+        u32 remaining = (u32)sizeof(project) - used;
+        int written = snprintf(project + used, remaining, "<None Include=\"%s\" />", files[i]);
+        CHECK(written > 0 && (u32)written < remaining);
+        if (written <= 0 || (u32)written >= remaining) break;
+        used += (u32)written;
+    }
+    snprintf(project + used, sizeof(project) - used, "</ItemGroup></Project>");
+    CHECK(write_test_file(fx.dir, "Game.vcxproj", project));
+    SearchSession s;
+    search_session_open(&s, &fx);
+    if (s.ok) {
+        SearchIndex* index = &s.index;
+        search_index_begin(index, &s.tree, &s.sol, str_cstr(fx.cache));
+        search_index_wait(index);
+        u32 expected[ARRAY_COUNT(files)];
+        u32 expected_count = 0;
+        u32 legacy = INVALID_INDEX;
+        u32 code_count = 0;
+        for (u32 tier = 0; tier < 3; ++tier) {
+            for (u32 f = 0; f < index->file_count; ++f) {
+                for (u32 i = 0; i < ARRAY_COUNT(files); ++i) {
+                    if (search_file_name(index, f) != str_cstr(files[i])) continue;
+                    if (!i) legacy = f;
+                    if (tiers[i] != tier) continue;
+                    if (expected_count < ARRAY_COUNT(expected)) expected[expected_count++] = f;
+                    if (!tier) ++code_count;
+                }
+            }
+        }
+        CHECK(expected_count == ARRAY_COUNT(files));
+        CHECK(legacy != INVALID_INDEX);
+        b32 code_after_metadata = 0;
+        for (u32 i = 0; i < code_count && i < expected_count; ++i) {
+            if (expected[i] > legacy) code_after_metadata = 1;
+        }
+        CHECK(code_after_metadata);
+        u64 search_used = s.memory.search.used;
+        SearchResult results[SEARCH_MAX_RESULTS];
+        search_find_query(index, SEARCH_FIND_ALL, INVALID_INDEX, STR("priorityneedle"));
+        search_wait_results(index);
+        u32 count = search_results(index, results, ARRAY_COUNT(results), 0, 0);
+        CHECK(count == expected_count * 2);
+        for (u32 i = 0; i < count && i / 2 < expected_count; ++i) {
+            CHECK(results[i].item == expected[i / 2]);
+            CHECK(results[i].line == i % 2 + 1 && results[i].column == 0);
+        }
+
+        // Project metadata alone can fill the cap, but must not crowd out code
+        // or ordinary text that appears later in the solution's file order.
+        char flood[8192];
+        used = 0;
+        for (u32 i = 0; i < SEARCH_MAX_RESULTS + 10; ++i) {
+            memcpy(flood + used, "priorityneedle\n", 15);
+            used += 15;
+        }
+        memcpy(flood + used, "legacyonly\n", 12);
+        CHECK(write_test_file(fx.dir, files[0], flood));
+        search_find_query(index, SEARCH_FIND_ALL, INVALID_INDEX, STR("priorityneedle"));
+        search_wait_results(index);
+        count = search_results(index, results, ARRAY_COUNT(results), 0, 0);
+        CHECK(count == SEARCH_MAX_RESULTS);
+        for (u32 i = 0; i < (code_count + 2) * 2 && i < count; ++i) {
+            CHECK(results[i].item == expected[i / 2]);
+        }
+        search_find_query(index, SEARCH_FIND_ALL, INVALID_INDEX, STR("legacyonly"));
+        search_wait_results(index);
+        count = search_results(index, results, ARRAY_COUNT(results), 0, 0);
+        CHECK(count == 1 && results[0].item == legacy);
+        search_find_query(index, SEARCH_FIND_CURRENT, legacy, STR("priorityneedle"));
+        search_wait_results(index);
+        count = search_results(index, results, ARRAY_COUNT(results), 0, 0);
+        CHECK(count == SEARCH_MAX_RESULTS);
+        CHECK(count && results[0].item == legacy && results[0].line == 1);
+        CHECK(write_test_file(fx.dir, files[1], flood));
+        search_find_query(index, SEARCH_FIND_ALL, INVALID_INDEX, STR("priorityneedle"));
+        search_wait_results(index);
+        count = search_results(index, results, ARRAY_COUNT(results), 0, 0);
+        CHECK(count == SEARCH_MAX_RESULTS);
+        for (u32 i = 0; i < code_count * 2 && i < count; ++i) {
+            CHECK(results[i].item == expected[i / 2]);
+        }
+
+        // Exclude CRT fixture writes and first-use OS work from the allocation
+        // sample. Warm every measured query, then repeat without changing files.
+        PlatformMemoryCounters before = {}, after = {};
+        for (u32 pass = 0; pass < 5; ++pass) {
+            search_find_query(index, SEARCH_FIND_ALL, INVALID_INDEX, STR("priorityneedle"));
+            search_wait_results(index);
+            CHECK(search_results(index, results, ARRAY_COUNT(results), 0, 0) == SEARCH_MAX_RESULTS);
+            search_find_query(index, SEARCH_FIND_ALL, INVALID_INDEX, STR("legacyonly"));
+            search_wait_results(index);
+            CHECK(search_results(index, results, ARRAY_COUNT(results), 0, 0) == 2);
+            search_find_query(index, SEARCH_FIND_CURRENT, legacy, STR("priorityneedle"));
+            search_wait_results(index);
+            CHECK(search_results(index, results, ARRAY_COUNT(results), 0, 0) == SEARCH_MAX_RESULTS);
+            search_find_query(index, SEARCH_FIND_ALL, INVALID_INDEX, STR("absentneedle"));
+            search_wait_results(index);
+            CHECK(search_results(index, results, ARRAY_COUNT(results), 0, 0) == 0);
+            if (!pass) platform_memory_counters(&before);
+        }
+        platform_memory_counters(&after);
+        CHECK(s.memory.search.used == search_used);
+        CHECK(after.private_bytes == before.private_bytes && after.heap_bytes == before.heap_bytes);
+        // A fast later code file may fill provisional results before a slower
+        // earlier file. Completion must still keep the earliest 256 matches.
+        if (expected_count >= 2) {
+            static char delayed[80 * 1024];
+            memset(delayed, 'x', 70 * 1024);
+            delayed[70 * 1024 - 1] = '\n';
+            memcpy(delayed + 70 * 1024, flood, strlen(flood) + 1);
+            for (u32 i = 0; i < 2; ++i) {
+                char name[256];
+                String file_name = search_file_name(index, expected[i]);
+                snprintf(name, sizeof(name), "%.*s", (int)file_name.len, file_name.data);
+                CHECK(write_test_file(fx.dir, name, i ? flood : delayed));
+            }
+            for (u32 pass = 0; pass < 8; ++pass) {
+                search_find_query(index, SEARCH_FIND_ALL, INVALID_INDEX, STR("priorityneedle"));
+                search_wait_results(index);
+                count = search_results(index, results, ARRAY_COUNT(results), 0, 0);
+                CHECK(count == SEARCH_MAX_RESULTS);
+                for (u32 i = 0; i < count; ++i) {
+                    CHECK(results[i].item == expected[0]);
+                    CHECK(results[i].line == i + 2 && results[i].column == 0);
+                }
+            }
+        }
+    }
+    search_session_close(&s);
+    for (u32 i = 0; i < ARRAY_COUNT(files); ++i) remove_test_file(fx.dir, files[i]);
+    search_fixture_destroy(&fx);
+}
+
+static void test_search_source_previews(void) {
+    SearchFixture fx;
+    CHECK(search_fixture_create(&fx));
+    SearchSession s;
+    search_session_open(&s, &fx);
+    if (s.ok) {
+        SearchIndex* index = &s.index;
+        search_index_begin(index, &s.tree, &s.sol, str_cstr(fx.cache));
+        search_index_wait(index);
+        u32 file = INVALID_INDEX;
+        for (u32 i = 0; i < index->file_count; ++i) {
+            if (search_file_name(index, i) == STR("Large.txt")) file = i;
+        }
+        CHECK(file != INVALID_INDEX);
+        SearchResult results[SEARCH_MAX_RESULTS];
+        // Move the same UTF-8 source line across both sides of a read boundary.
+        static char text[70 * 1024];
+        static const char line[] = "\t\xC3\xA9\xF0\x9F\x98\x80 Needle tail\r\n";
+        for (u32 step = 0; step < 120; ++step) {
+            u32 start = step < 60 ? 64990 + step : 65500 + step - 60;
+            memset(text, 'x', start);
+            text[start - 1] = '\n';
+            memcpy(text + start, line, sizeof(line));
+            CHECK(write_test_file(fx.dir, "Large.txt", text));
+            search_find_query(index, SEARCH_FIND_CURRENT, file, STR("needle"));
+            search_wait_results(index);
+            u32 n = search_results(index, results, ARRAY_COUNT(results), 0, 0);
+            CHECK(n == 1);
+            if (n) {
+                CHECK(results[0].line == 2 && results[0].column == 5);
+                CHECK(strcmp(results[0].preview, " \xC3\xA9\xF0\x9F\x98\x80 Needle tail") == 0);
+            }
+        }
+        // Long lines retain the match and end on a whole UTF-8 code point.
+        memcpy(text, "\xEF\xBB\xBF", 3);
+        u32 used = 3;
+        for (u32 i = 0; i < 400; ++i) {
+            memcpy(text + used, "\xF0\x9F\x98\x80", 4);
+            used += 4;
+        }
+        memcpy(text + used, "Needle", 6);
+        used += 6;
+        for (u32 i = 0; i < 400; ++i) {
+            memcpy(text + used, "\xF0\x9F\x98\x80", 4);
+            used += 4;
+        }
+        text[used] = 0;
+        CHECK(write_test_file(fx.dir, "Large.txt", text));
+        search_find_query(index, SEARCH_FIND_CURRENT, file, STR("needle"));
+        search_wait_results(index);
+        u32 n = search_results(index, results, ARRAY_COUNT(results), 0, 0);
+        CHECK(n == 1);
+        if (n) {
+            CHECK(results[0].line == 1 && results[0].column == 800);
+            CHECK(strstr(results[0].preview, "Needle") != 0);
+            u32 len = (u32)strlen(results[0].preview);
+            CHECK(len < SEARCH_MAX_PREVIEW);
+            CHECK(len >= 102 && (len - 102) % 4 == 0); // 96 prefix bytes + match + complete emoji
+            CHECK((u8)results[0].preview[0] == 0xF0);
+        }
+        CHECK(write_test_file(fx.dir, "Large.txt", "aaaa"));
+        search_find_query(index, SEARCH_FIND_CURRENT, file, STR("aa"));
+        search_wait_results(index);
+        n = search_results(index, results, ARRAY_COUNT(results), 0, 0);
+        CHECK(n == 3);
+        for (u32 i = 0; i < n; ++i) {
+            CHECK(results[i].column == i && strcmp(results[i].preview, "aaaa") == 0);
+        }
+        // A full result buffer and a small caller capacity both stay bounded.
+        memset(text, 'a', 1000);
+        text[1000] = 0;
+        CHECK(write_test_file(fx.dir, "Large.txt", text));
+        search_find_query(index, SEARCH_FIND_CURRENT, file, STR("a"));
+        search_wait_results(index);
+        CHECK(search_results(index, results, ARRAY_COUNT(results), 0, 0) == SEARCH_MAX_RESULTS);
+        CHECK(search_results(index, results, 1, 0, 0) == 1);
+        CHECK(results[0].preview[SEARCH_MAX_PREVIEW - 1] == 0);
+        char query[SEARCH_MAX_QUERY];
+        memset(query, 'q', sizeof(query) - 1);
+        query[sizeof(query) - 2] = 'z';
+        query[sizeof(query) - 1] = 0;
+        memset(text, 'x', sizeof(text));
+        text[sizeof(text) - 1] = 0;
+        memcpy(text + 65500, query, sizeof(query) - 1);
+        CHECK(write_test_file(fx.dir, "Large.txt", text));
+        search_find_query(index, SEARCH_FIND_CURRENT, file, str_cstr(query));
+        search_wait_results(index);
+        n = search_results(index, results, ARRAY_COUNT(results), 0, 0);
+        CHECK(n == 1);
+        if (n) {
+            CHECK(results[0].line == 1 && results[0].column == 65500);
+            CHECK(strstr(results[0].preview, query) != 0);
+        }
+    }
+    search_session_close(&s);
+    search_fixture_destroy(&fx);
+}
+
+static void wait_for_content_workers(SearchIndex* index) {
+    u64 start = platform_ticks();
+    while (!atomic_load_u32(&index->find_pending) &&
+           platform_ticks_to_ms(platform_ticks() - start) < 10000) platform_sleep_ms(1);
+    CHECK(atomic_load_u32(&index->find_pending) != 0);
+}
+
+static void test_content_search_streams_cancels_and_reuses_workers(void) {
+    SearchFixture fx;
+    CHECK(search_fixture_create(&fx));
+    const u32 files = 24;
+    const u32 matching_files = files - 1;
+    char project[4096];
+    u32 used = (u32)snprintf(project, sizeof(project), "<Project><ItemGroup>");
+    static char block[64 * 1024];
+    memset(block, 'x', sizeof(block));
+    for (u32 i = 0; i < files; ++i) {
+        char name[64], path[512];
+        snprintf(name, sizeof(name), "Stream%02u.txt", i);
+        int written = snprintf(project + used, sizeof(project) - used, "<None Include=\"%s\" />", name);
+        CHECK(written > 0 && (u32)written < sizeof(project) - used);
+        if (written <= 0 || (u32)written >= sizeof(project) - used) break;
+        used += (u32)written;
+        snprintf(path, sizeof(path), "%s/%s", fx.dir, name);
+        FILE* file = fopen(path, "wb");
+        CHECK(file != 0);
+        if (file) {
+            CHECK(fputs(i ? "StreamNeedle\n" : "slow early file without a match\n", file) >= 0);
+            u32 chunks = i ? 64 : 2048; // 128 MiB early file, then 4 MiB matching files.
+            for (u32 j = 0; j < chunks; ++j) CHECK(fwrite(block, 1, sizeof(block), file) == sizeof(block));
+            CHECK(fclose(file) == 0);
+        }
+    }
+    snprintf(project + used, sizeof(project) - used, "</ItemGroup></Project>");
+    CHECK(write_test_file(fx.dir, "Game.vcxproj", project));
+    SearchSession s;
+    search_session_open(&s, &fx);
+    if (s.ok) {
+        SearchIndex* x = &s.index;
+        search_index_begin(x, &s.tree, &s.sol, str_cstr(fx.cache));
+        search_index_wait(x);
+        u64 arena_used = s.memory.search.used;
+        SearchResult results[SEARCH_MAX_RESULTS];
+        PlatformThread threads[SEARCH_MAX_THREADS];
+        for (u32 i = 0; i < x->find_thread_count; ++i) {
+            threads[i] = x->find_workers[i].thread;
+            for (u32 j = 0; j < i; ++j) {
+                CHECK(x->find_workers[i].buffer != x->find_workers[j].buffer);
+                CHECK(x->find_workers[i].path_memory != x->find_workers[j].path_memory);
+                CHECK(x->find_workers[i].results != x->find_workers[j].results);
+            }
+        }
+        search_find_query(x, SEARCH_FIND_ALL, INVALID_INDEX, STR("StreamNeedle"));
+        b32 partial = 0;
+        u64 start = platform_ticks();
+        for (;;) {
+            b32 searching = 0;
+            u32 count = search_results(x, results, ARRAY_COUNT(results), 0, &searching);
+            if (count && searching) partial = 1;
+            if (!searching || platform_ticks_to_ms(platform_ticks() - start) > 10000) break;
+            platform_sleep_ms(1);
+        }
+        CHECK(partial); // later files stream matches without waiting for the slow early file
+        search_wait_results(x);
+        u32 count = search_results(x, results, ARRAY_COUNT(results), 0, 0);
+        CHECK(count == matching_files);
+        for (u32 i = 0; i < count; ++i) {
+            CHECK(results[i].line == 1 && results[i].column == 0);
+            CHECK(strcmp(results[i].preview, "StreamNeedle") == 0);
+            if (i) CHECK(results[i - 1].item < results[i].item);
+        }
+        u32 participating = 0, scanned = 0;
+        for (u32 i = 0; i < x->find_thread_count; ++i) {
+            participating += x->find_workers[i].files_scanned != 0;
+            scanned += x->find_workers[i].files_scanned;
+        }
+        CHECK(participating > 1 && scanned == x->file_count);
+
+        PlatformMemoryCounters before, after;
+        platform_memory_counters(&before);
+        for (u32 pass = 0; pass < 3; ++pass) {
+            search_find_query(x, SEARCH_FIND_ALL, INVALID_INDEX, STR("StreamNeedle"));
+            search_wait_results(x);
+            CHECK(search_results(x, results, ARRAY_COUNT(results), 0, 0) == matching_files);
+        }
+        platform_memory_counters(&after);
+        CHECK(after.private_bytes == before.private_bytes && after.heap_bytes == before.heap_bytes);
+        CHECK(s.memory.search.used == arena_used);
+        for (u32 i = 0; i < x->find_thread_count; ++i)
+            CHECK(threads[i].handle == x->find_workers[i].thread.handle);
+
+        // A superseding query must never expose the previous query's matches.
+        u32 old_version = 0, new_version = 0;
+        b32 searching = 0;
+        CHECK(search_results(x, results, ARRAY_COUNT(results), &old_version, 0) == matching_files);
+        atomic_store_u32(&x->search_hold, 1);
+        while (atomic_load_u32(&x->search_busy)) platform_yield();
+        search_find_query(x, SEARCH_FIND_ALL, INVALID_INDEX, STR("not-present-anywhere"));
+        CHECK(search_results(x, results, ARRAY_COUNT(results), &new_version, &searching) == 0);
+        CHECK(new_version != old_version && searching);
+        atomic_store_u32(&x->search_hold, 0);
+        platform_semaphore_signal(&x->search_wake, 1);
+        wait_for_content_workers(x);
+        search_find_query(x, SEARCH_FIND_ALL, INVALID_INDEX, STR(""));
+        CHECK(search_results(x, results, ARRAY_COUNT(results), 0, 0) == 0);
+        search_wait_results(x);
+        CHECK(search_results(x, results, ARRAY_COUNT(results), 0, 0) == 0);
+
+        search_find_query(x, SEARCH_FIND_ALL, INVALID_INDEX, STR("StreamNeedle"));
+        partial = 0;
+        start = platform_ticks();
+        while (platform_ticks_to_ms(platform_ticks() - start) < 10000) {
+            count = search_results(x, results, ARRAY_COUNT(results), &old_version, &searching);
+            if (count && searching) {
+                partial = 1;
+                break;
+            }
+            if (!searching) break;
+            platform_sleep_ms(1);
+        }
+        CHECK(partial);
+        search_find_query(x, SEARCH_FIND_ALL, INVALID_INDEX, STR(""));
+        CHECK(search_results(x, results, ARRAY_COUNT(results), &new_version, 0) == 0);
+        CHECK(new_version != old_version);
+        search_wait_results(x);
+        CHECK(search_results(x, results, ARRAY_COUNT(results), 0, 0) == 0);
+
+        // Clear/reload must drain in-flight readers before replacing file arrays.
+        search_find_query(x, SEARCH_FIND_ALL, INVALID_INDEX, STR("not-present-anywhere"));
+        wait_for_content_workers(x);
+        search_index_clear(x);
+        search_wait_results(x);
+        CHECK(search_results(x, results, ARRAY_COUNT(results), 0, 0) == 0);
+        search_index_begin(x, &s.tree, &s.sol, str_cstr(fx.cache));
+        search_index_wait(x);
+        search_find_query(x, SEARCH_FIND_ALL, INVALID_INDEX, STR("StreamNeedle"));
+        wait_for_content_workers(x);
+        search_index_begin(x, &s.tree, &s.sol, str_cstr(fx.cache));
+        search_wait_results(x);
+        CHECK(search_results(x, results, ARRAY_COUNT(results), 0, 0) == matching_files);
+        search_find_query(x, SEARCH_FIND_ALL, INVALID_INDEX, STR("not-present-anywhere"));
+        wait_for_content_workers(x);
+        // Closing below also cancels and joins an active content query.
+    }
+    search_session_close(&s);
+    for (u32 i = 0; i < files; ++i) {
+        char name[64];
+        snprintf(name, sizeof(name), "Stream%02u.txt", i);
+        remove_test_file(fx.dir, name);
+    }
+    search_fixture_destroy(&fx);
+}
+
 static void test_search_index_cache_is_reused_and_invalidated(void) {
     SearchFixture fx;
     CHECK(search_fixture_create(&fx));
+    SearchSession s;
     SearchResult r[SEARCH_MAX_RESULTS];
     SearchProgress progress;
     // First launch builds and stores the index.
     {
-        SearchSession s;
         search_session_open(&s, &fx);
         if (s.ok) {
             search_index_begin(&s.index, &s.tree, &s.sol, str_cstr(fx.cache));
@@ -1515,7 +1956,6 @@ static void test_search_index_cache_is_reused_and_invalidated(void) {
 
     // Second launch: nothing changed, nothing is read again.
     {
-        SearchSession s;
         search_session_open(&s, &fx);
         if (s.ok) {
             search_index_begin(&s.index, &s.tree, &s.sol, str_cstr(fx.cache));
@@ -1540,7 +1980,6 @@ static void test_search_index_cache_is_reused_and_invalidated(void) {
                           "    int registered_count;\n"
                           "};\n"));
     {
-        SearchSession s;
         search_session_open(&s, &fx);
         if (s.ok) {
             search_index_begin(&s.index, &s.tree, &s.sol, str_cstr(fx.cache));
@@ -1570,7 +2009,6 @@ static void test_search_index_cache_is_reused_and_invalidated(void) {
         fclose(corrupt);
     }
     {
-        SearchSession s;
         search_session_open(&s, &fx);
         if (s.ok) {
             search_index_begin(&s.index, &s.tree, &s.sol, str_cstr(fx.cache));
@@ -1590,7 +2028,6 @@ static void test_search_index_cache_is_reused_and_invalidated(void) {
         search_session_close(&s);
     }
     {
-        SearchSession s;
         search_session_open(&s, &fx);
         if (s.ok) {
             search_index_begin(&s.index, &s.tree, &s.sol, str_cstr(fx.cache));
@@ -1612,6 +2049,45 @@ static void test_search_index_cache_is_reused_and_invalidated(void) {
 static void test_search_default_config_fits_default_budget(void) {
     CHECK(search_memory_required(search_default_config(64)) <= memory_default_budget().search);
     CHECK(search_default_config(1).threads >= 1);
+    SearchConfig config = test_search_config();
+    config.threads = SEARCH_MAX_THREADS;
+    u64 required = search_memory_required(config);
+    config.threads = SEARCH_MAX_THREADS + 1;
+    CHECK(search_memory_required(config) == required);
+    void* block = platform_alloc_block(required);
+    CHECK(block != 0);
+    if (block) {
+        Arena arena;
+        arena_init(&arena, block, required, "exact search budget");
+        SearchIndex index;
+        CHECK(search_init(&index, &arena, config));
+        CHECK(index.find_thread_count == SEARCH_MAX_THREADS);
+        CHECK(!arena.overflowed && arena.used <= required);
+        search_shutdown(&index);
+        arena_reset(&arena);
+        config.worker_memory = ~(u64)0;
+        CHECK(search_memory_required(config) == ~(u64)0);
+        CHECK(!search_init(&index, &arena, config));
+        CHECK(arena.used == 0 && !index.initialized);
+        config = test_search_config();
+        config.file_chars = 0x100000000ull;
+        CHECK(search_memory_required(config) == ~(u64)0);
+        CHECK(!search_init(&index, &arena, config));
+        config = test_search_config();
+        config.max_files = 0x40000001u;
+        CHECK(search_memory_required(config) == ~(u64)0);
+        CHECK(!search_init(&index, &arena, config));
+        config = test_search_config();
+        arena.capacity = 1024;
+        CHECK(!search_init(&index, &arena, config));
+        CHECK(!index.initialized);
+        search_shutdown(&index);
+        arena_reset(&arena);
+        arena.capacity = required;
+        CHECK(search_init(&index, &arena, config));
+        search_shutdown(&index);
+        platform_free_block(block, required);
+    }
 }
 
 struct JobTestData {
@@ -2053,6 +2529,9 @@ int main(void) {
     test_search_score_ranks_like_a_fuzzy_finder();
     test_search_default_config_fits_default_budget();
     test_search_index_finds_files_and_symbols();
+    test_find_all_prioritizes_code();
+    test_search_source_previews();
+    test_content_search_streams_cancels_and_reuses_workers();
     test_search_index_cache_is_reused_and_invalidated();
 
     // Loading with worker threads must produce exactly the same solutions.

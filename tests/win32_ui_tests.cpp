@@ -817,14 +817,21 @@ static void test_finder_shortcuts(void) {
     require(table != 0);
     ACCEL accels[16];
     int count = CopyAcceleratorTableW(table, accels, ARRAY_COUNT(accels));
-    b32 files = 0, symbols = 0;
+    b32 files = 0, symbols = 0, find_current = 0, find_all = 0;
     for (int i = 0; i < count; ++i) {
         b32 alt_shift = (accels[i].fVirt & (FVIRTKEY | FALT | FSHIFT | FCONTROL)) == (FVIRTKEY | FALT | FSHIFT);
+        b32 control = (accels[i].fVirt & (FVIRTKEY | FCONTROL | FSHIFT)) == (FVIRTKEY | FCONTROL);
+        b32 control_shift = (accels[i].fVirt & (FVIRTKEY | FCONTROL | FSHIFT)) ==
+                            (FVIRTKEY | FCONTROL | FSHIFT);
         if (alt_shift && accels[i].key == 'O' && accels[i].cmd == CMD_GOTO_FILE) files = 1;
         if (alt_shift && accels[i].key == 'S' && accels[i].cmd == CMD_GOTO_SYMBOL) symbols = 1;
+        if (control && accels[i].key == 'F' && accels[i].cmd == CMD_FIND_CURRENT) find_current = 1;
+        if (control_shift && accels[i].key == 'F' && accels[i].cmd == CMD_FIND_ALL) find_all = 1;
     }
     CHECK(files);
     CHECK(symbols);
+    CHECK(find_current);
+    CHECK(find_all);
     DestroyAcceleratorTable(table);
 }
 
@@ -1729,6 +1736,282 @@ static void test_go_to_symbol(void) {
     ShowWindow(g_app.window, SW_HIDE);
 }
 
+static void check_find_selection_pixels(u32 first, u32 end, b32 visible) {
+    // Paint the real editor window, not just the native EDIT selection state.
+    UpdateWindow(g_app.details);
+    HDC dc = GetDC(g_app.details);
+    require(dc != 0);
+    HFONT font = (HFONT)SendMessageW(g_app.details, WM_GETFONT, 0, 0);
+    HGDIOBJ previous = SelectObject(dc, font);
+    TEXTMETRICW metrics;
+    require(GetTextMetricsW(dc, &metrics));
+    SIZE extent;
+    require(GetTextExtentPoint32W(dc, L"a", 1, &extent));
+    CHECK(GetSysColor(COLOR_HIGHLIGHT) != g_app.background_color);
+    for (u32 at = 0; at < 4; ++at) {
+        DWORD position = (DWORD)SendMessageW(g_app.details, EM_POSFROMCHAR, at, 0);
+        int x = (s16)LOWORD(position), y = (s16)HIWORD(position);
+        int width = extent.cx;
+        require(width > 0);
+        COLORREF expected = (visible && at >= first && at < end)
+                            ? GetSysColor(COLOR_HIGHLIGHT) : g_app.background_color;
+        COLORREF opposite = expected == g_app.background_color
+                            ? GetSysColor(COLOR_HIGHLIGHT) : g_app.background_color;
+        u32 matching = 0, opposing = 0;
+        for (int row = y; row < y + metrics.tmHeight; ++row) {
+            for (int column = x; column < x + width; ++column) {
+                COLORREF pixel = GetPixel(dc, column, row);
+                if (pixel == expected) ++matching;
+                if (pixel == opposite) ++opposing;
+            }
+        }
+        CHECK(matching > (u32)(width * metrics.tmHeight) / 4);
+        CHECK(matching > opposing);
+    }
+    SelectObject(dc, previous);
+    ReleaseDC(g_app.details, dc);
+}
+
+static void publish_finder_test_results(SearchResult* results, u32 count) {
+    SearchIndex* index = &g_app.search;
+    while (atomic_cas_u32(&index->results_lock, 0, 1) != 0) cpu_relax();
+    memcpy(index->results, results, count * sizeof(SearchResult));
+    index->result_count = count;
+    index->result_seq = atomic_load_u32(&index->query_seq);
+    atomic_add_u32(&index->results_version, 1);
+    atomic_store_u32(&index->results_lock, 0);
+    finder_poll();
+}
+
+static void test_find_in_current_and_all_files(void) {
+    UiFixture fx;
+    require(ui_fixture_create(&fx));
+    ShowWindow(g_app.window, SW_SHOWNORMAL);
+    SetForegroundWindow(g_app.window);
+    load_solution(str_cstr(fx.sln));
+    settle();
+    wait_for_index();
+
+    u32 header = INVALID_INDEX;
+    u32 source = INVALID_INDEX;
+    for (u32 i = 0; i < g_app.search.file_count; ++i) {
+        String name = search_file_name(&g_app.search, i);
+        if (name == STR("Widget.h")) header = i;
+        if (name == STR("Widget.cpp")) source = i;
+    }
+    require(header != INVALID_INDEX && source != INVALID_INDEX);
+    g_app.reveal_node = g_app.search.file_node[header];
+    g_app.reveal_start = platform_ticks();
+    wait_for_reveal();
+    CHECK(g_app.current_file == header);
+
+    SendMessageW(g_app.window, WM_COMMAND, CMD_FIND_CURRENT, 0);
+    CHECK(finder_visible());
+    CHECK(g_app.finder_mode == SEARCH_FIND_CURRENT);
+    CHECK(!IsWindowVisible(g_app.finder_list));
+    CHECK(IsWindowVisible(g_app.finder_prev));
+    CHECK(IsWindowVisible(g_app.finder_next));
+    RECT find_frame;
+    GetWindowRect(g_app.finder, &find_frame);
+    CHECK(find_frame.bottom - find_frame.top < finder_frame(FINDER_WIDTH, FINDER_HEIGHT).bottom -
+                                                finder_frame(FINDER_WIDTH, FINDER_HEIGHT).top);
+    finder_type(L"INT WIDTH;");
+    CHECK(g_app.finder_count == 1);
+    CHECK(strcmp(g_app.finder_status_text, "1 match") == 0);
+    SendMessageW(g_app.finder, WM_COMMAND, MAKEWPARAM(ID_FINDER_NEXT, BN_CLICKED),
+                 (LPARAM)g_app.finder_next);
+    DWORD begin = 0, end = 0;
+    SendMessageW(g_app.details, EM_GETSEL, (WPARAM)&begin, (LPARAM)&end);
+    CHECK((s32)SendMessageW(g_app.details, EM_LINEFROMCHAR, begin, 0) == 5);
+    CHECK(end - begin == 10);
+
+    SetActiveWindow(g_app.window);
+    SetFocus(g_app.details);
+    pump_messages();
+    CHECK(finder_visible()); // Editing must not dismiss the live find dialog.
+    SendMessageW(g_app.details, EM_SETREADONLY, FALSE, 0);
+    s32 text_end = GetWindowTextLengthW(g_app.details);
+    SendMessageW(g_app.details, EM_SETSEL, text_end, text_end);
+    SendMessageW(g_app.details, EM_REPLACESEL, TRUE, (LPARAM)L"\r\nint width;");
+    SendMessageW(g_app.details, EM_SETREADONLY, TRUE, 0);
+    CHECK(g_app.finder_count == 2);
+    CHECK(strcmp(g_app.finder_status_text, "2 matches") == 0);
+    SendMessageW(g_app.details, EM_SETSEL, begin, end);
+    SendMessageW(g_app.finder, WM_COMMAND, MAKEWPARAM(ID_FINDER_NEXT, BN_CLICKED),
+                 (LPARAM)g_app.finder_next);
+    DWORD appended = 0;
+    SendMessageW(g_app.details, EM_GETSEL, (WPARAM)&appended, (LPARAM)&end);
+    CHECK(appended > begin);
+    SendMessageW(g_app.finder, WM_COMMAND, MAKEWPARAM(ID_FINDER_NEXT, BN_CLICKED),
+                 (LPARAM)g_app.finder_next);
+    DWORD wrapped = 0;
+    SendMessageW(g_app.details, EM_GETSEL, (WPARAM)&wrapped, (LPARAM)&end);
+    CHECK(wrapped == begin);
+    SendMessageW(g_app.finder, WM_COMMAND, MAKEWPARAM(ID_FINDER_PREV, BN_CLICKED),
+                 (LPARAM)g_app.finder_prev);
+    SendMessageW(g_app.details, EM_GETSEL, (WPARAM)&wrapped, (LPARAM)&end);
+    CHECK(wrapped == appended);
+
+    SendMessageW(g_app.details, EM_SETREADONLY, FALSE, 0);
+    SendMessageW(g_app.details, EM_SETSEL, 0, -1);
+    SendMessageW(g_app.details, EM_REPLACESEL, TRUE, (LPARAM)L"aaaa");
+    finder_type(L"aa");
+    CHECK(g_app.finder_count == 3);
+    SendMessageW(g_app.details, EM_SETSEL, 0, 0);
+    const u32 next_positions[] = { 0, 1, 2, 0 };
+    for (u32 i = 0; i < ARRAY_COUNT(next_positions); ++i) {
+        finder_key(VK_RETURN);
+        SendMessageW(g_app.details, EM_GETSEL, (WPARAM)&begin, (LPARAM)&end);
+        CHECK(begin == next_positions[i] && end == begin + 2);
+    }
+    const u32 prev_positions[] = { 2, 1, 0, 2 };
+    for (u32 i = 0; i < ARRAY_COUNT(prev_positions); ++i) {
+        SendMessageW(g_app.finder, WM_COMMAND, MAKEWPARAM(ID_FINDER_PREV, BN_CLICKED),
+                     (LPARAM)g_app.finder_prev);
+        SendMessageW(g_app.details, EM_GETSEL, (WPARAM)&begin, (LPARAM)&end);
+        CHECK(begin == prev_positions[i] && end == begin + 2);
+    }
+    // Keep the modeless dialog away from the first editor line being sampled.
+    RECT owner;
+    GetWindowRect(g_app.window, &owner);
+    SetWindowPos(g_app.finder, 0, owner.left, owner.bottom - 160, 0, 0,
+                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    b32 original_light = g_app.light_mode;
+    for (u32 theme = 0; theme < 2; ++theme) {
+        if (theme) SendMessageW(g_app.window, WM_COMMAND, CMD_DARK_MODE, 0);
+        SetActiveWindow(g_app.finder);
+        SetFocus(g_app.finder_edit);
+        SendMessageW(g_app.details, EM_SETSEL, 0, 0);
+        finder_key(VK_RETURN);
+        CHECK(GetFocus() == g_app.finder_edit);
+        check_find_selection_pixels(0, 2, 1);
+        SendMessageW(g_app.finder, WM_COMMAND, MAKEWPARAM(ID_FINDER_PREV, BN_CLICKED),
+                     (LPARAM)g_app.finder_prev);
+        CHECK(GetFocus() == g_app.finder_edit);
+        check_find_selection_pixels(2, 4, 1);
+        finder_key(VK_RETURN);
+        CHECK(GetFocus() == g_app.finder_edit);
+        check_find_selection_pixels(0, 2, 1);
+
+        SetFocus(g_app.finder_next);
+        SendMessageW(g_app.finder, WM_COMMAND, MAKEWPARAM(ID_FINDER_NEXT, BN_CLICKED),
+                     (LPARAM)g_app.finder_next);
+        CHECK(GetFocus() == g_app.finder_edit);
+        check_find_selection_pixels(1, 3, 1);
+        SetFocus(g_app.finder_next);
+        CHECK(GetFocus() == g_app.finder_next);
+        check_find_selection_pixels(1, 3, 1);
+        SetFocus(g_app.finder_prev);
+        SendMessageW(g_app.finder, WM_COMMAND, MAKEWPARAM(ID_FINDER_PREV, BN_CLICKED),
+                     (LPARAM)g_app.finder_prev);
+        CHECK(GetFocus() == g_app.finder_edit);
+        check_find_selection_pixels(0, 2, 1);
+        SetFocus(g_app.finder_prev);
+        CHECK(GetFocus() == g_app.finder_prev);
+        check_find_selection_pixels(0, 2, 1);
+
+        finder_hide();
+        SetActiveWindow(g_app.window);
+        SetFocus(g_app.treeview);
+        check_find_selection_pixels(0, 2, 0); // Ordinary unfocused selections stay hidden.
+        show_finder(SEARCH_FIND_CURRENT);
+        check_find_selection_pixels(0, 2, 1);
+        show_finder(SEARCH_FILES);
+        CHECK(GetFocus() == g_app.finder_edit);
+        check_find_selection_pixels(0, 2, 0); // Switching finder modes repaints too.
+        show_finder(SEARCH_FIND_CURRENT);
+        finder_type(L"aa");
+    }
+    if (g_app.light_mode != original_light) SendMessageW(g_app.window, WM_COMMAND, CMD_DARK_MODE, 0);
+    SetActiveWindow(g_app.window);
+    SetFocus(g_app.details);
+    SendMessageW(g_app.details, EM_SETSEL, 0, -1);
+    SendMessageW(g_app.details, EM_REPLACESEL, TRUE, (LPARAM)L"none");
+    CHECK(finder_visible());
+    CHECK(g_app.finder_count == 0);
+    CHECK(strcmp(g_app.finder_status_text, "0 matches") == 0);
+    wchar_t many[601];
+    for (u32 i = 0; i < 600; ++i) many[i] = L'a';
+    many[600] = 0;
+    SendMessageW(g_app.details, EM_SETSEL, 0, -1);
+    SendMessageW(g_app.details, EM_REPLACESEL, TRUE, (LPARAM)many);
+    CHECK(g_app.finder_count == 599); // Counts are not capped at the results-list capacity.
+    finder_type(L"");
+    CHECK(g_app.finder_count == 0);
+    SendMessageW(g_app.details, EM_SETREADONLY, TRUE, 0);
+
+    SendMessageW(g_app.window, WM_COMMAND, CMD_FIND_ALL, 0);
+    CHECK(g_app.finder_mode == SEARCH_FIND_ALL);
+    CHECK(IsWindowVisible(g_app.finder_list));
+    CHECK(!IsWindowVisible(g_app.finder_prev));
+    finder_type(L"refresh_widgets");
+    CHECK(wait_for_top(0, "Widget.cpp"));
+    CHECK(g_app.finder_count == 1);
+    CHECK(g_app.finder_results[0].item == source);
+    CHECK(g_app.finder_results[0].line == 4);
+    String source_path = search_file_path(&g_app.search, source);
+    char path_text[1024];
+    finder_text(0, 1, path_text, sizeof(path_text));
+    char location[64];
+    snprintf(location, sizeof(location), ":%u:%u", g_app.finder_results[0].line,
+             g_app.finder_results[0].column + 1);
+    CHECK(strlen(path_text) == source_path.len + strlen(location));
+    CHECK(memcmp(path_text, source_path.data, source_path.len) == 0);
+    CHECK(strcmp(path_text + source_path.len, location) == 0);
+    CHECK(finder_has_row(2, "static void refresh_widgets(void) {}"));
+    CHECK(!finder_has_row(1, "Game"));
+    char saved_preview[SEARCH_MAX_PREVIEW];
+    memcpy(saved_preview, g_app.finder_results[0].preview, sizeof(saved_preview));
+    memset(g_app.finder_results[0].preview, 'a', SEARCH_MAX_PREVIEW - 1);
+    g_app.finder_results[0].preview[SEARCH_MAX_PREVIEW - 1] = 0;
+    wchar_t short_preview[9];
+    for (u32 i = 0; i < ARRAY_COUNT(short_preview); ++i) short_preview[i] = L'x';
+    finder_display_text(0, 2, short_preview, 8);
+    CHECK(lstrcmpW(short_preview, L"aaaaaaa") == 0);
+    CHECK(short_preview[8] == L'x');
+    memcpy(g_app.finder_results[0].preview, "A\xF0\x9F\x98\x80" "B", 7);
+    finder_display_text(0, 2, short_preview, 3);
+    CHECK(lstrcmpW(short_preview, L"A") == 0); // Do not leave a lone high surrogate.
+    finder_display_text(0, 2, short_preview, 4);
+    CHECK(lstrcmpW(short_preview, L"A\xD83D\xDE00") == 0);
+    finder_display_text(0, 2, short_preview, 1);
+    CHECK(short_preview[0] == 0);
+    short_preview[0] = L'x';
+    finder_display_text(0, 2, short_preview, 0);
+    CHECK(short_preview[0] == L'x');
+    memcpy(g_app.finder_results[0].preview, saved_preview, sizeof(saved_preview));
+    search_wait_results(&g_app.search);
+    SearchResult original = g_app.finder_results[0];
+    SearchResult provisional[2] = { original, { header, 0, 3, 4, {} } };
+    finder_select(0);
+    publish_finder_test_results(provisional, 2);
+    CHECK(ListView_GetNextItem(g_app.finder_list, -1, LVNI_SELECTED) == 0);
+    provisional[0] = provisional[1];
+    provisional[1] = original;
+    publish_finder_test_results(provisional, 2);
+    CHECK(ListView_GetNextItem(g_app.finder_list, -1, LVNI_SELECTED) == 1);
+    publish_finder_test_results(provisional, 1); // Selected match was evicted by the cap.
+    CHECK(ListView_GetNextItem(g_app.finder_list, -1, LVNI_SELECTED) == -1);
+    finder_key(VK_RETURN);
+    CHECK(finder_visible()); // Enter cannot silently open another match after eviction.
+    publish_finder_test_results(provisional, 2);
+    CHECK(ListView_GetNextItem(g_app.finder_list, -1, LVNI_SELECTED) == -1);
+    g_app.finder_fresh = 1;
+    publish_finder_test_results(&original, 1);
+    finder_key(VK_RETURN);
+    wait_for_reveal();
+    CHECK(selected_tree_node() == g_app.search.file_node[source]);
+    SendMessageW(g_app.details, EM_GETSEL, (WPARAM)&begin, (LPARAM)&end);
+    CHECK((s32)SendMessageW(g_app.details, EM_LINEFROMCHAR, begin, 0) == 3);
+    CHECK(end - begin == 15);
+
+    g_app.editor_dirty = 0;
+    for (u32 i = 0; i < g_app.editor_tab_count; ++i) g_app.editor_tab_list[i].dirty = 0;
+    clear_solution();
+    ui_fixture_destroy(&fx);
+    ShowWindow(g_app.window, SW_HIDE);
+}
+
 static void benchmark_solution(const char* path, u32 runs) {
     f64 sum = 0, minimum = 0, maximum = 0;
     ShowWindow(g_app.window, SW_SHOW);
@@ -1804,6 +2087,7 @@ int main(int argc, char** argv) {
     g_app.active_editor_tab = INVALID_INDEX;
     g_app.editor_node = INVALID_INDEX;
     g_app.reveal_node = INVALID_INDEX;
+    g_app.current_file = INVALID_INDEX;
     require(app_init_search());
     HRESULT com = CoInitializeEx(0, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     require(SUCCEEDED(com));
@@ -1849,6 +2133,7 @@ int main(int argc, char** argv) {
         test_finder_shortcuts();
         test_finder_layout();
         test_finder_opens_instantly();
+        test_find_in_current_and_all_files();
         test_go_to_symbol();
     }
     CHECK(g_ui_shell_calls == 0);
