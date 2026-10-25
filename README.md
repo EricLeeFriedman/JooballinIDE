@@ -281,6 +281,8 @@ single-worker scanner took 0.85–0.86 s). A two-match sparse query streamed its
 first result in 0.1–4.3 ms and completed in 0.53–0.58 s; a common query reached
 the 256-result cap in 2.5–4.0 ms. Repeated queries reported zero private/heap
 growth. These are generated-source measurements, not an Unreal/MSVC benchmark.
+The 1.08–1.18 s baseline used the pre-change serial content scanner, not the
+new parallel implementation configured with one worker.
 
 ## Limitations
 

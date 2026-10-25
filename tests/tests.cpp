@@ -1754,6 +1754,7 @@ static void test_content_search_streams_cancels_and_reuses_workers(void) {
     SearchFixture fx;
     CHECK(search_fixture_create(&fx));
     const u32 files = 24;
+    const u32 matching_files = files - 1;
     char project[4096];
     u32 used = (u32)snprintf(project, sizeof(project), "<Project><ItemGroup>");
     static char block[64 * 1024];
@@ -1769,8 +1770,9 @@ static void test_content_search_streams_cancels_and_reuses_workers(void) {
         FILE* file = fopen(path, "wb");
         CHECK(file != 0);
         if (file) {
-            CHECK(fputs("StreamNeedle\n", file) >= 0);
-            for (u32 j = 0; j < 64; ++j) CHECK(fwrite(block, 1, sizeof(block), file) == sizeof(block));
+            CHECK(fputs(i ? "StreamNeedle\n" : "slow early file without a match\n", file) >= 0);
+            u32 chunks = i ? 64 : 2048; // 128 MiB early file, then 4 MiB matching files.
+            for (u32 j = 0; j < chunks; ++j) CHECK(fwrite(block, 1, sizeof(block), file) == sizeof(block));
             CHECK(fclose(file) == 0);
         }
     }
@@ -1803,10 +1805,10 @@ static void test_content_search_streams_cancels_and_reuses_workers(void) {
             if (!searching || platform_ticks_to_ms(platform_ticks() - start) > 10000) break;
             platform_sleep_ms(1);
         }
-        CHECK(partial); // useful matches arrive before the remaining 96 MiB finish
+        CHECK(partial); // later files stream matches without waiting for the slow early file
         search_wait_results(x);
         u32 count = search_results(x, results, ARRAY_COUNT(results), 0, 0);
-        CHECK(count == files);
+        CHECK(count == matching_files);
         for (u32 i = 0; i < count; ++i) {
             CHECK(results[i].line == 1 && results[i].column == 0);
             CHECK(strcmp(results[i].preview, "StreamNeedle") == 0);
@@ -1824,7 +1826,7 @@ static void test_content_search_streams_cancels_and_reuses_workers(void) {
         for (u32 pass = 0; pass < 3; ++pass) {
             search_find_query(x, SEARCH_FIND_ALL, INVALID_INDEX, STR("StreamNeedle"));
             search_wait_results(x);
-            CHECK(search_results(x, results, ARRAY_COUNT(results), 0, 0) == files);
+            CHECK(search_results(x, results, ARRAY_COUNT(results), 0, 0) == matching_files);
         }
         platform_memory_counters(&after);
         CHECK(after.private_bytes == before.private_bytes && after.heap_bytes == before.heap_bytes);
@@ -1835,7 +1837,7 @@ static void test_content_search_streams_cancels_and_reuses_workers(void) {
         // A superseding query must never expose the previous query's matches.
         u32 old_version = 0, new_version = 0;
         b32 searching = 0;
-        CHECK(search_results(x, results, ARRAY_COUNT(results), &old_version, 0) == files);
+        CHECK(search_results(x, results, ARRAY_COUNT(results), &old_version, 0) == matching_files);
         atomic_store_u32(&x->search_hold, 1);
         while (atomic_load_u32(&x->search_busy)) platform_yield();
         search_find_query(x, SEARCH_FIND_ALL, INVALID_INDEX, STR("not-present-anywhere"));
@@ -1846,6 +1848,25 @@ static void test_content_search_streams_cancels_and_reuses_workers(void) {
         wait_for_content_workers(x);
         search_find_query(x, SEARCH_FIND_ALL, INVALID_INDEX, STR(""));
         CHECK(search_results(x, results, ARRAY_COUNT(results), 0, 0) == 0);
+        search_wait_results(x);
+        CHECK(search_results(x, results, ARRAY_COUNT(results), 0, 0) == 0);
+
+        search_find_query(x, SEARCH_FIND_ALL, INVALID_INDEX, STR("StreamNeedle"));
+        partial = 0;
+        start = platform_ticks();
+        while (platform_ticks_to_ms(platform_ticks() - start) < 10000) {
+            count = search_results(x, results, ARRAY_COUNT(results), &old_version, &searching);
+            if (count && searching) {
+                partial = 1;
+                break;
+            }
+            if (!searching) break;
+            platform_sleep_ms(1);
+        }
+        CHECK(partial);
+        search_find_query(x, SEARCH_FIND_ALL, INVALID_INDEX, STR(""));
+        CHECK(search_results(x, results, ARRAY_COUNT(results), &new_version, 0) == 0);
+        CHECK(new_version != old_version);
         search_wait_results(x);
         CHECK(search_results(x, results, ARRAY_COUNT(results), 0, 0) == 0);
 
@@ -1861,7 +1882,7 @@ static void test_content_search_streams_cancels_and_reuses_workers(void) {
         wait_for_content_workers(x);
         search_index_begin(x, &s.tree, &s.sol, str_cstr(fx.cache));
         search_wait_results(x);
-        CHECK(search_results(x, results, ARRAY_COUNT(results), 0, 0) == files);
+        CHECK(search_results(x, results, ARRAY_COUNT(results), 0, 0) == matching_files);
         search_find_query(x, SEARCH_FIND_ALL, INVALID_INDEX, STR("not-present-anywhere"));
         wait_for_content_workers(x);
         // Closing below also cancels and joins an active content query.
