@@ -55,6 +55,7 @@ set(JOOBALLIN_CORE_SOURCES
     src/symbols.cpp
     src/syntax.cpp
     src/search.cpp
+    src/exclusions.cpp
 )
 if(WIN32)
     list(APPEND JOOBALLIN_CORE_SOURCES src/platform_win32.cpp)

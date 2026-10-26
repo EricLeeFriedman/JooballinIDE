@@ -2,7 +2,7 @@
 // Explorer tree. Useful for diagnostics, benchmarking and CI.
 //
 // usage: jooballin_dump [--kinds] [--quiet] [--profile] [--repeat N] [--threads N]
-//                       [--search-threads N] [--index] [--find-file TEXT]
+//                       [--search-threads N] [--index] [--reindex] [--find-file TEXT]
 //                       [--find-symbol TEXT] [--find-text TEXT] [--find-refs NAME]
 //                       <file.sln|file.slnx>
 //
@@ -15,6 +15,10 @@
 //   --index      also build the file/symbol search index: N full scans
 //                without a cache, then a cold build that writes the cache
 //                and a warm build that reuses it
+//   --reindex    like File > Rebuild Symbol Index: delete the cache and build
+//                the index once from scratch (writing the cache), reporting
+//                the time and the CPU used by this process and by the
+//                Microsoft Defender antimalware service meanwhile
 //   --find-file TEXT, --find-symbol TEXT
 //                search the index (implies --index) and print the best
 //                matches with the search time
@@ -117,6 +121,72 @@ static f64 index_run(SearchIndex* index, Tree* tree, Solution* sol, String cache
     return elapsed;
 }
 
+// Rebuilds the index from scratch and reports where the CPU time went: a
+// cold index that waits on antivirus scans shows little CPU for this process
+// and a lot for the scanner.
+static void reindex_run(SearchIndex* index, Tree* tree, Solution* sol, String cache, Memory* memory) {
+    PlatformCpuUsage before, after;
+    b32 cpu = platform_cpu_usage(&memory->scratch, &before);
+    u64 start = platform_ticks();
+    search_index_rebuild(index, tree, sol, cache);
+    search_index_wait(index);
+    f64 elapsed = ms(platform_ticks() - start);
+    cpu = platform_cpu_usage(&memory->scratch, &after) && cpu;
+    SearchProgress progress;
+    search_progress(index, &progress);
+    f64 mb = (f64)progress.bytes_parsed / (1024.0 * 1024.0);
+    fprintf(stderr, "index: %u files, %u source files, %u parsed (%.2f MB), %u skipped, %u symbols, %u references%s\n",
+            progress.files, progress.source_files, progress.files_parsed, mb, progress.files_skipped,
+            progress.symbols, progress.references, progress.truncated ? " (TRUNCATED)" : "");
+    fprintf(stderr, "  rebuild + cache write, %u threads: %.2f ms (%.0f MB/s)\n", index->config.threads, elapsed,
+            elapsed > 0 ? mb * 1000.0 / elapsed : 0.0);
+    if (!cpu) {
+        fprintf(stderr, "  CPU time: unavailable\n");
+        return;
+    }
+    f64 wall_cpu = elapsed * (f64)platform_logical_processor_count();
+    u64 own = after.process_ms - before.process_ms;
+    fprintf(stderr, "  CPU time: this process %llu ms (%.0f%% of all logical processors)\n", (unsigned long long)own,
+            wall_cpu > 0 ? (f64)own * 100.0 / wall_cpu : 0.0);
+    if (after.antimalware_running) {
+        u64 scanner = after.antimalware_ms - before.antimalware_ms;
+        fprintf(stderr, "  CPU time: Microsoft Defender (MsMpEng.exe) %llu ms (%.0f%%)%s\n", (unsigned long long)scanner,
+                wall_cpu > 0 ? (f64)scanner * 100.0 / wall_cpu : 0.0,
+                scanner > own ? "  <-- antivirus scanning outweighs indexing" : "");
+    }
+}
+
+// Uncached full scans (repeated), then a cold build that writes the cache and
+// a warm build that reuses it.
+static void index_benchmark(SearchIndex* index, Tree* tree, Solution* sol, String cache_path, u32 repeat,
+                            PlatformMemoryCounters* index_first) {
+    SearchProgress progress;
+    // The cold build below must not find a cache (cache_path is NUL terminated).
+    if (cache_path.len) remove(cache_path.data);
+    f64 scan_min = index_run(index, tree, sol, str_make("", 0), &progress);
+    f64 scan_sum = scan_min, scan_max = scan_min;
+    platform_memory_counters(index_first);
+    for (u32 r = 1; r < repeat; ++r) {
+        f64 t = index_run(index, tree, sol, str_make("", 0), &progress);
+        if (t < scan_min) scan_min = t;
+        if (t > scan_max) scan_max = t;
+        scan_sum += t;
+    }
+    f64 mb = (f64)progress.bytes_parsed / (1024.0 * 1024.0);
+    fprintf(stderr, "index: %u files, %u source files, %u parsed (%.2f MB), %u skipped, %u symbols, %u references%s\n",
+            progress.files, progress.source_files, progress.files_parsed, mb, progress.files_skipped,
+            progress.symbols, progress.references, progress.truncated ? " (TRUNCATED)" : "");
+    fprintf(stderr, "  full scan, %u threads, %u runs: min %.2f avg %.2f max %.2f ms (%.0f MB/s)\n", index->config.threads,
+            repeat, scan_min, scan_sum / repeat, scan_max, scan_min > 0 ? mb * 1000.0 / scan_min : 0.0);
+    if (cache_path.len) {
+        f64 cold = index_run(index, tree, sol, cache_path, &progress);
+        fprintf(stderr, "  cold build + cache write: %.2f ms (%u parsed)\n", cold, progress.files_parsed);
+        f64 warm = index_run(index, tree, sol, cache_path, &progress);
+        fprintf(stderr, "  warm build from cache:    %.2f ms (%u reused, %u parsed)\n", warm, progress.files_reused,
+                progress.files_parsed);
+    }
+}
+
 static void find(SearchIndex* index, SearchMode mode, const char* text, b32 print) {
     static SearchResult results[SEARCH_MAX_RESULTS];
     PlatformMemoryCounters before = {}, after = {};
@@ -209,6 +279,7 @@ int main(int argc, char** argv) {
     u32 threads = platform_logical_processor_count() - 1;
     const char* path = 0;
     b32 index_wanted = 0;
+    b32 reindex = 0;
     const char* find_file = 0;
     const char* find_symbol = 0;
     const char* find_text = 0;
@@ -223,6 +294,7 @@ int main(int argc, char** argv) {
         else if (arg == STR("--threads") && i + 1 < argc) threads = (u32)atoi(argv[++i]);
         else if (arg == STR("--search-threads") && i + 1 < argc) search_threads = (u32)atoi(argv[++i]);
         else if (arg == STR("--index")) index_wanted = 1;
+        else if (arg == STR("--reindex")) reindex = 1, index_wanted = 1;
         else if (arg == STR("--find-file") && i + 1 < argc) find_file = argv[++i], index_wanted = 1;
         else if (arg == STR("--find-symbol") && i + 1 < argc) find_symbol = argv[++i], index_wanted = 1;
         else if (arg == STR("--find-text") && i + 1 < argc) find_text = argv[++i], index_wanted = 1;
@@ -231,7 +303,8 @@ int main(int argc, char** argv) {
     }
     if (!path) {
         fprintf(stderr, "usage: jooballin_dump [--kinds] [--quiet] [--profile] [--repeat N] [--threads N]\n"
-                        "                      [--search-threads N] [--index] [--find-file TEXT] [--find-symbol TEXT]\n"
+                        "                      [--search-threads N] [--index] [--reindex] [--find-file TEXT]\n"
+                        "                      [--find-symbol TEXT]"
                         "                      [--find-text TEXT] [--find-refs NAME] <file.sln|file.slnx>\n");
         return 2;
     }
@@ -336,30 +409,12 @@ int main(int argc, char** argv) {
         int written = snprintf(cache, sizeof(cache), "%.*s%c.jooballin%c%.*s.index", (int)dir.len, dir.data, PATH_SEP,
                                PATH_SEP, (int)name.len, name.data);
         String cache_path = written > 0 && written < (int)sizeof(cache) ? str_make(cache, (u32)written) : str_make("", 0);
-        SearchProgress progress;
         PlatformMemoryCounters index_first, index_after;
-        if (cache_path.len) remove(cache); // the cold build below must not find a cache
-        f64 scan_min = index_run(&index, &tree, &sol, str_make("", 0), &progress);
-        f64 scan_sum = scan_min, scan_max = scan_min;
-        platform_memory_counters(&index_first);
-        for (u32 r = 1; r < repeat; ++r) {
-            f64 t = index_run(&index, &tree, &sol, str_make("", 0), &progress);
-            if (t < scan_min) scan_min = t;
-            if (t > scan_max) scan_max = t;
-            scan_sum += t;
-        }
-        f64 mb = (f64)progress.bytes_parsed / (1024.0 * 1024.0);
-        fprintf(stderr, "index: %u files, %u source files, %u parsed (%.2f MB), %u skipped, %u symbols, %u references%s\n",
-                progress.files, progress.source_files, progress.files_parsed, mb, progress.files_skipped,
-                progress.symbols, progress.references, progress.truncated ? " (TRUNCATED)" : "");
-        fprintf(stderr, "  full scan, %u threads, %u runs: min %.2f avg %.2f max %.2f ms (%.0f MB/s)\n", config.threads,
-                repeat, scan_min, scan_sum / repeat, scan_max, scan_min > 0 ? mb * 1000.0 / scan_min : 0.0);
-        if (cache_path.len) {
-            f64 cold = index_run(&index, &tree, &sol, cache_path, &progress);
-            fprintf(stderr, "  cold build + cache write: %.2f ms (%u parsed)\n", cold, progress.files_parsed);
-            f64 warm = index_run(&index, &tree, &sol, cache_path, &progress);
-            fprintf(stderr, "  warm build from cache:    %.2f ms (%u reused, %u parsed)\n", warm, progress.files_reused,
-                    progress.files_parsed);
+        if (reindex) {
+            reindex_run(&index, &tree, &sol, cache_path, &memory);
+            platform_memory_counters(&index_first);
+        } else {
+            index_benchmark(&index, &tree, &sol, cache_path, repeat, &index_first);
         }
         // Search first without printing: console output is allowed to allocate.
         if (find_file) find(&index, SEARCH_FILES, find_file, 0);

@@ -16,6 +16,12 @@ be edited in the right pane and saved with **File > Save File** (`Ctrl+S`).
 * **File > Open Recent** lists the eight most recently opened solutions and
   persists them between runs in the user's local app-data directory.
 * **File > Reload Solution** (`F5` / `Ctrl+R`) re-reads everything from disk.
+* **File > Rebuild Symbol Index** deletes the solution's index cache and
+  reloads the solution, so every source file is scanned again (useful to
+  test indexing changes or to measure a first-time index).
+* **File > Exclude Solution Folders from Defender...** offers to exclude the
+  folders holding the solution's source files from Microsoft Defender
+  real-time scanning (see below).
 * **View > Expand All / Collapse All**.
 * **View > Dark Mode** switches between dark and light appearance immediately.
   The app starts in dark mode each time.
@@ -83,15 +89,31 @@ be edited in the right pane and saved with **File > Save File** (`Ctrl+S`).
   the file in the tree (for symbols the declaration line is selected in the
   preview) and `Esc` to close.
 * The index is built in the background after each load (one thread per
-  logical processor minus one, at most 12, at below-normal priority) and saved to
+  logical processor, at least 4 and at most 32, at normal priority) and saved to
   `.jooballin\<solution file name>.index` next to the solution. On the next
   open only files whose size or modification time changed are rescanned.
+* Microsoft Defender scans every file the indexer opens, which can make a
+  first-time index of a large solution (an Unreal Engine project, say) wait on
+  the scanner: the IDE uses little CPU while `MsMpEng.exe` uses a lot. The IDE
+  measures both during each index run. When a run reads at least 2000 files
+  and Defender spends at least 3 s of CPU, and at least half as much as the
+  IDE, it offers once per solution to exclude the solution's folders: the
+  solution directory and, for files outside it, the deepest folder they
+  share (for example an engine installed elsewhere). Folders that contain or
+  are the user profile, Desktop, Documents, Downloads, OneDrive, Windows,
+  Program Files, ProgramData or the temp folder are never suggested, nor is
+  a drive root. Nothing is excluded unless you choose **Yes** and approve the
+  Windows administrator prompt (it runs `Add-MpPreference -ExclusionPath`).
+  Choosing **No** stops the offer for that solution; the File menu command
+  offers it again. Excluded folders are no longer scanned for malware.
 
 `jooballin_dump [--kinds] [--quiet] [--profile] [--repeat N] [--threads N]
-[--index] [--find-file TEXT] [--find-symbol TEXT] [--find-text TEXT]
-[--find-refs NAME] file.sln` prints the same
+[--search-threads N] [--index] [--reindex] [--find-file TEXT]
+[--find-symbol TEXT] [--find-text TEXT] [--find-refs NAME] file.sln` prints the same
 tree to the console (Windows and Linux); it is used for testing and
-benchmarking.
+benchmarking. `--reindex` does what **Rebuild Symbol Index** does (delete the
+cache, index once from scratch, write the cache) and reports the time and the
+CPU used by the tool and by Microsoft Defender meanwhile.
 
 ## Design
 

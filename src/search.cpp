@@ -151,8 +151,11 @@ s32 search_score(const char* q, u32 qlen, const char* c, u32 clen) {
 
 SearchConfig search_default_config(u32 logical_processors) {
     SearchConfig c;
-    u32 threads = logical_processors > 1 ? logical_processors - 1 : 1;
-    c.threads = MIN(threads, 12u);
+    // One index thread per logical processor (the UI thread is idle while
+    // indexing), and at least four: much of a cold index is spent waiting on
+    // file opens, which antivirus scanning makes slow, so a few extra threads
+    // keep more of them in flight on small machines.
+    c.threads = MIN(MAX(logical_processors, 4u), (u32)SEARCH_MAX_THREADS);
     c.max_files = 256 * 1024;
     c.max_symbols = 4 * 1024 * 1024;
     c.max_references = 16 * 1024 * 1024;
@@ -821,14 +824,17 @@ static void index_files(SearchIndex* x, SearchWorker* w, Arena* path_arena) {
 static void index_thread(void* data) {
     SearchWorker* w = (SearchWorker*)data;
     SearchIndex* x = w->index;
-    platform_thread_lower_priority();
     Arena path_arena;
     arena_init(&path_arena, w->memory, SEARCH_PATH_ARENA, "search path");
     for (;;) {
         platform_semaphore_wait(w->id == 0 ? &x->start_main : &x->start_others);
         if (atomic_load_u32(&x->shutdown)) break;
         if (w->id == 0) {
-            if (!atomic_load_u32(&x->cancel)) load_cache(x, w, &path_arena);
+            if (x->discard_cache) {
+                if (x->cache_path_len) platform_delete_file(&path_arena, str_make(x->cache_path, x->cache_path_len));
+            } else if (!atomic_load_u32(&x->cancel)) {
+                load_cache(x, w, &path_arena);
+            }
             if (x->config.threads > 1) platform_semaphore_signal(&x->start_others, x->config.threads - 1);
         }
         index_files(x, w, &path_arena);
@@ -921,12 +927,13 @@ void search_index_clear(SearchIndex* x) {
     release_search_thread(x);
 }
 
-void search_index_begin(SearchIndex* x, Tree* tree, Solution* sol, String cache_path) {
+static void index_begin(SearchIndex* x, Tree* tree, Solution* sol, String cache_path, b32 discard_cache) {
     if (!x->initialized) return;
     search_index_cancel(x);
     search_index_wait(x);
     hold_search_thread(x);
     reset_index(x, SEARCH_STATE_INDEXING);
+    x->discard_cache = discard_cache;
 
     x->cache_path_len = 0;
     if (cache_path.len < sizeof(x->cache_path)) {
@@ -1021,6 +1028,14 @@ void search_index_begin(SearchIndex* x, Tree* tree, Solution* sol, String cache_
         atomic_store_u32(&x->state, SEARCH_STATE_READY);
     }
     release_search_thread(x);
+}
+
+void search_index_begin(SearchIndex* x, Tree* tree, Solution* sol, String cache_path) {
+    index_begin(x, tree, sol, cache_path, 0);
+}
+
+void search_index_rebuild(SearchIndex* x, Tree* tree, Solution* sol, String cache_path) {
+    index_begin(x, tree, sol, cache_path, 1);
 }
 
 // ---------------------------------------------------------------------------

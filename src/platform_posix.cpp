@@ -4,6 +4,7 @@
 #if !defined(_WIN32)
 
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
@@ -172,6 +173,14 @@ b32 platform_replace_file(Arena* scratch, String from, String to) {
     return ok;
 }
 
+b32 platform_delete_file(Arena* scratch, String path) {
+    ArenaMark mark = arena_mark(scratch);
+    char* cpath = posix_path(scratch, path);
+    b32 ok = cpath && (unlink(cpath) == 0 || errno == ENOENT);
+    arena_restore(mark);
+    return ok;
+}
+
 b32 platform_list_directory(Arena* scratch, String dir, PlatformDirVisitFn visit, void* user) {
     ArenaMark mark = arena_mark(scratch);
     char* cdir = posix_path(scratch, dir);
@@ -244,9 +253,10 @@ void platform_thread_join(PlatformThread* thread) {
 }
 
 // Semaphores live in a small static pool so that no heap memory is needed.
-// Destroyed slots are reused.
-static sem_t g_semaphores[32];
-static volatile u32 g_semaphore_used[32];
+// Destroyed slots are reused. The search index needs one per content worker
+// (SEARCH_MAX_THREADS) plus a few; the job pool needs one.
+static sem_t g_semaphores[64];
+static volatile u32 g_semaphore_used[64];
 
 b32 platform_semaphore_init(PlatformSemaphore* semaphore) {
     semaphore->handle = 0;
@@ -313,6 +323,15 @@ void platform_memory_counters(PlatformMemoryCounters* out) {
         else if (c == ' ') ++field;
     }
     out->private_bytes = fields[5] * (u64)sysconf(_SC_PAGESIZE);
+}
+
+b32 platform_cpu_usage(Arena* scratch, PlatformCpuUsage* out) {
+    (void)scratch;
+    memset(out, 0, sizeof(*out));
+    struct timespec ts;
+    if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts) != 0) return 0;
+    out->process_ms = (u64)ts.tv_sec * 1000 + (u64)ts.tv_nsec / 1000000;
+    return 1;
 }
 
 #endif // !_WIN32
