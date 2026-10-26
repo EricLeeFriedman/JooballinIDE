@@ -1,0 +1,530 @@
+// win32_window.cpp - GPU-drawn top-level windows: input, custom frame, DPI.
+#include "win32_window.h"
+
+#include <windowsx.h>
+
+#define WIN32_WINDOW_CLASS L"JooballinIDEGpuWindow"
+
+typedef UINT(WINAPI* Win32GetDpiForWindowFn)(HWND);
+typedef int(WINAPI* Win32GetSystemMetricsForDpiFn)(int, UINT);
+
+static Win32GetDpiForWindowFn win32_get_dpi_for_window;
+static Win32GetSystemMetricsForDpiFn win32_get_system_metrics_for_dpi;
+static b32 win32_dpi_resolved;
+
+static void win32_resolve_dpi_functions(void) {
+    if (win32_dpi_resolved) return;
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (user32) {
+        win32_get_dpi_for_window = (Win32GetDpiForWindowFn)(void*)GetProcAddress(user32, "GetDpiForWindow");
+        win32_get_system_metrics_for_dpi =
+            (Win32GetSystemMetricsForDpiFn)(void*)GetProcAddress(user32, "GetSystemMetricsForDpi");
+    }
+    win32_dpi_resolved = 1;
+}
+
+u32 win32_window_dpi(HWND hwnd) {
+    win32_resolve_dpi_functions();
+    if (win32_get_dpi_for_window) {
+        UINT dpi = win32_get_dpi_for_window(hwnd);
+        if (dpi) return dpi;
+    }
+    HDC dc = GetDC(hwnd);
+    int dpi = dc ? GetDeviceCaps(dc, LOGPIXELSX) : 96;
+    if (dc) ReleaseDC(hwnd, dc);
+    return dpi > 0 ? (u32)dpi : 96;
+}
+
+static int win32_metric(int index, u32 dpi) {
+    win32_resolve_dpi_functions();
+    if (win32_get_system_metrics_for_dpi) return win32_get_system_metrics_for_dpi(index, dpi);
+    return GetSystemMetrics(index);
+}
+
+s32 win32_window_frame_thickness(u32 dpi) {
+    return win32_metric(SM_CYFRAME, dpi) + win32_metric(SM_CXPADDEDBORDER, dpi);
+}
+
+u16 win32_ui_key(WPARAM vk) {
+    if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) return (u16)vk;
+    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) return (u16)('0' + (vk - VK_NUMPAD0));
+    if (vk >= VK_F1 && vk <= VK_F12) return (u16)(UI_KEY_F1 + (vk - VK_F1));
+    switch (vk) {
+    case VK_BACK: return UI_KEY_BACKSPACE;
+    case VK_TAB: return UI_KEY_TAB;
+    case VK_RETURN: return UI_KEY_ENTER;
+    case VK_ESCAPE: return UI_KEY_ESCAPE;
+    case VK_SPACE: return UI_KEY_SPACE;
+    case VK_LEFT: return UI_KEY_LEFT;
+    case VK_RIGHT: return UI_KEY_RIGHT;
+    case VK_UP: return UI_KEY_UP;
+    case VK_DOWN: return UI_KEY_DOWN;
+    case VK_HOME: return UI_KEY_HOME;
+    case VK_END: return UI_KEY_END;
+    case VK_PRIOR: return UI_KEY_PAGE_UP;
+    case VK_NEXT: return UI_KEY_PAGE_DOWN;
+    case VK_INSERT: return UI_KEY_INSERT;
+    case VK_DELETE: return UI_KEY_DELETE;
+    case VK_OEM_PLUS:
+    case VK_ADD: return UI_KEY_PLUS;
+    case VK_OEM_MINUS:
+    case VK_SUBTRACT: return UI_KEY_MINUS;
+    case VK_APPS: return UI_KEY_MENU;
+    default: return UI_KEY_NONE;
+    }
+}
+
+u8 win32_ui_modifiers(void) {
+    u8 mods = 0;
+    if (GetKeyState(VK_CONTROL) < 0) mods |= UI_MOD_CTRL;
+    if (GetKeyState(VK_SHIFT) < 0) mods |= UI_MOD_SHIFT;
+    if (GetKeyState(VK_MENU) < 0) mods |= UI_MOD_ALT;
+    return mods;
+}
+
+static LRESULT CALLBACK win32_window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
+    Win32Window* window = (Win32Window*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    if (message == WM_NCCREATE) {
+        CREATESTRUCTW* create = (CREATESTRUCTW*)lparam;
+        window = (Win32Window*)create->lpCreateParams;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)window);
+        if (window) window->hwnd = hwnd;
+    }
+    if (!window) return DefWindowProcW(hwnd, message, wparam, lparam);
+    return win32_window_message(window, message, wparam, lparam);
+}
+
+static void win32_window_set_scale(Win32Window* window, u32 dpi) {
+    window->dpi = dpi ? dpi : 96;
+    window->viewport.scale = (f32)window->dpi / 96.0f;
+    window->dirty = 1;
+}
+
+b32 win32_window_create(Win32Window* window, HINSTANCE instance, Renderer* renderer, Arena* arena,
+                        const wchar_t* title, s32 width, s32 height, Win32FrameFn frame, Win32MessageFn hook,
+                        void* user) {
+    memset(window, 0, sizeof(*window));
+    if (!ui_viewport_init(&window->viewport, arena, 8192)) return 0;
+    window->renderer = renderer;
+    window->frame = frame;
+    window->hook = hook;
+    window->user = user;
+
+    WNDCLASSEXW wc;
+    ZeroMemory(&wc, sizeof(wc));
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_DBLCLKS;
+    wc.lpfnWndProc = win32_window_proc;
+    wc.hInstance = instance;
+    wc.hCursor = LoadCursorW(0, IDC_ARROW);
+    wc.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(1));
+    if (!wc.hIcon) wc.hIcon = LoadIconW(0, IDI_APPLICATION);
+    wc.lpszClassName = WIN32_WINDOW_CLASS;
+    if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return 0;
+
+    HWND hwnd = CreateWindowExW(0, WIN32_WINDOW_CLASS, title, WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
+                                width, height, 0, 0, instance, window);
+    if (!hwnd) return 0;
+    window->hwnd = hwnd;
+    win32_window_set_scale(window, win32_window_dpi(hwnd));
+    // Recalculate the frame now that WM_NCCALCSIZE removes the caption.
+    SetWindowPos(hwnd, 0, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    RECT client;
+    GetClientRect(hwnd, &client);
+    window->width = (u32)MAX(client.right - client.left, 0);
+    window->height = (u32)MAX(client.bottom - client.top, 0);
+    window->surface = renderer_create_window_surface(renderer, hwnd, window->width, window->height);
+    if (!window->surface) {
+        DestroyWindow(hwnd);
+        window->hwnd = 0;
+        return 0;
+    }
+    window->dirty = 1;
+    return 1;
+}
+
+void win32_window_destroy(Win32Window* window) {
+    if (window->surface && window->renderer) renderer_destroy_surface(window->renderer, window->surface);
+    window->surface = 0;
+    if (window->hwnd) {
+        SetWindowLongPtrW(window->hwnd, GWLP_USERDATA, 0);
+        DestroyWindow(window->hwnd);
+    }
+    window->hwnd = 0;
+}
+
+void win32_window_render(Win32Window* window) {
+    if (!window->hwnd || !window->surface || window->width == 0 || window->height == 0 || window->render_failed) {
+        return;
+    }
+    // Frames drawn outside win32_run (while resizing, for example) still wait
+    // for the swap chain, so presenting never queues up behind the display.
+    // The wait is bounded: the window must stay responsive.
+    HANDLE waitable = (HANDLE)renderer_surface_waitable(window->surface);
+    if (waitable && !window->frame_ready) WaitForSingleObject(waitable, 100);
+    window->viewport.width = (f32)window->width;
+    window->viewport.height = (f32)window->height;
+    window->dirty = 0;
+    window->frame_ready = 0;
+    ++window->frames;
+    if (window->frame) window->frame(window, window->user);
+    // The frame changed what is under the mouse or opened something: settle.
+    if (window->viewport.needs_frame) window->dirty = 1;
+}
+
+static void win32_window_resize(Win32Window* window, u32 width, u32 height) {
+    window->width = width;
+    window->height = height;
+    if (width == 0 || height == 0 || !window->surface) return;
+    RenderResult result = renderer_resize_surface(window->renderer, window->surface, width, height);
+    if (result == RENDER_DEVICE_LOST) {
+        if (!renderer_recover(window->renderer)) window->render_failed = 1;
+    } else if (result != RENDER_OK) {
+        window->render_failed = 1;
+    }
+    window->occluded = 0;
+    window->dirty = 1;
+}
+
+static POINT win32_client_point(HWND hwnd, LPARAM lparam) {
+    POINT pt;
+    pt.x = GET_X_LPARAM(lparam);
+    pt.y = GET_Y_LPARAM(lparam);
+    ScreenToClient(hwnd, &pt);
+    return pt;
+}
+
+static void win32_track_mouse(Win32Window* window, b32 nonclient) {
+    TRACKMOUSEEVENT track;
+    track.cbSize = sizeof(track);
+    track.dwFlags = TME_LEAVE | (nonclient ? TME_NONCLIENT : 0);
+    track.hwndTrack = window->hwnd;
+    track.dwHoverTime = 0;
+    TrackMouseEvent(&track);
+    window->tracking_mouse = 1;
+}
+
+static b32 win32_caption_button(WPARAM hit) {
+    return hit == HTMINBUTTON || hit == HTMAXBUTTON || hit == HTCLOSE;
+}
+
+static void win32_mouse_button(Win32Window* window, u32 button, b32 down, b32 double_click, LPARAM lparam) {
+    UiInput* input = &window->viewport.input;
+    ui_input_mouse_move(input, (f32)GET_X_LPARAM(lparam), (f32)GET_Y_LPARAM(lparam));
+    input->modifiers = win32_ui_modifiers();
+    ui_input_button(input, button, down, double_click);
+    if (down) SetCapture(window->hwnd);
+    else if (!input->buttons_down && GetCapture() == window->hwnd) ReleaseCapture();
+    window->dirty = 1;
+}
+
+static LRESULT win32_hit_test(Win32Window* window, WPARAM wparam, LPARAM lparam) {
+    HWND hwnd = window->hwnd;
+    // The side and bottom borders keep their native resizing behavior.
+    LRESULT native = DefWindowProcW(hwnd, WM_NCHITTEST, wparam, lparam);
+    if (native >= HTLEFT && native <= HTBOTTOMRIGHT && native != HTTOP && native != HTTOPLEFT &&
+        native != HTTOPRIGHT) {
+        return native;
+    }
+    if (native == HTNOWHERE) return native;
+    POINT pt = win32_client_point(hwnd, lparam);
+    f32 border = (f32)win32_metric(SM_CYFRAME, window->dpi);
+    if (!IsZoomed(hwnd) && pt.y >= 0 && (f32)pt.y < border) {
+        if ((f32)pt.x < 2.0f * border) return HTTOPLEFT;
+        if ((f32)pt.x >= (f32)window->width - 2.0f * border) return HTTOPRIGHT;
+        return HTTOP;
+    }
+    u8 flags = 0;
+    u8 layer = 0;
+    ui_hit_test(&window->viewport, (f32)pt.x, (f32)pt.y, &flags, &layer);
+    if (layer > UI_LAYER_BASE) return HTCLIENT;
+    if (flags & UI_HIT_MINIMIZE) return HTMINBUTTON;
+    if (flags & UI_HIT_MAXIMIZE) return HTMAXBUTTON;
+    if (flags & UI_HIT_CLOSE) return HTCLOSE;
+    if (flags & UI_HIT_CAPTION) return HTCAPTION;
+    return HTCLIENT;
+}
+
+static void win32_key(Win32Window* window, WPARAM vk) {
+    u8 mods = win32_ui_modifiers();
+    u16 key = win32_ui_key(vk);
+    if (vk == VK_MENU) {
+        // Alt on its own (released without another key) enters the menu bar.
+        window->alt_pending = 1;
+        return;
+    }
+    window->alt_pending = 0;
+    if (vk == VK_F10 && !(mods & (UI_MOD_CTRL | UI_MOD_ALT))) key = (u16)((mods & UI_MOD_SHIFT) ? UI_KEY_MENU : UI_KEY_ALT);
+    if (key == UI_KEY_MENU || key == UI_KEY_ALT) mods = 0;
+    if (key != UI_KEY_NONE) ui_input_key(&window->viewport.input, key, mods);
+    window->dirty = 1;
+}
+
+LRESULT win32_window_message(Win32Window* window, UINT message, WPARAM wparam, LPARAM lparam) {
+    HWND hwnd = window->hwnd;
+    UiInput* input = &window->viewport.input;
+    LRESULT hooked = 0;
+    if (window->hook && window->hook(window, message, wparam, lparam, &hooked, window->user)) return hooked;
+    switch (message) {
+    case WM_NCCALCSIZE:
+        if (wparam) {
+            // Keep the native left, right and bottom borders (for resizing)
+            // but draw the caption ourselves.
+            NCCALCSIZE_PARAMS* params = (NCCALCSIZE_PARAMS*)lparam;
+            LONG top = params->rgrc[0].top;
+            LRESULT result = DefWindowProcW(hwnd, message, wparam, lparam);
+            params->rgrc[0].top = top;
+            // A maximized window hangs over the monitor edge by its frame.
+            if (IsZoomed(hwnd)) params->rgrc[0].top += win32_window_frame_thickness(win32_window_dpi(hwnd));
+            return result;
+        }
+        break;
+    case WM_NCHITTEST:
+        return win32_hit_test(window, wparam, lparam);
+    case WM_NCMOUSEMOVE: {
+        POINT pt = win32_client_point(hwnd, lparam);
+        ui_input_mouse_move(input, (f32)pt.x, (f32)pt.y);
+        if (!window->tracking_mouse) win32_track_mouse(window, 1);
+        window->dirty = 1;
+        if (win32_caption_button(wparam)) return 0;
+        break;
+    }
+    case WM_NCMOUSELEAVE:
+    case WM_MOUSELEAVE: {
+        window->tracking_mouse = 0;
+        POINT pt;
+        GetCursorPos(&pt);
+        ScreenToClient(hwnd, &pt);
+        RECT client;
+        GetClientRect(hwnd, &client);
+        if (!PtInRect(&client, pt) || WindowFromPoint(pt) != hwnd) ui_input_mouse_leave(input);
+        window->dirty = 1;
+        return 0;
+    }
+    case WM_NCLBUTTONDOWN:
+    case WM_NCLBUTTONDBLCLK:
+        if (win32_caption_button(wparam)) {
+            POINT pt = win32_client_point(hwnd, lparam);
+            ui_input_mouse_move(input, (f32)pt.x, (f32)pt.y);
+            ui_input_button(input, UI_BUTTON_LEFT, 1, 0);
+            window->nc_button_down = 1;
+            SetCapture(hwnd);
+            window->dirty = 1;
+            return 0;
+        }
+        break;
+    case WM_NCLBUTTONUP:
+        if (win32_caption_button(wparam) || window->nc_button_down) {
+            POINT pt = win32_client_point(hwnd, lparam);
+            ui_input_mouse_move(input, (f32)pt.x, (f32)pt.y);
+            ui_input_button(input, UI_BUTTON_LEFT, 0, 0);
+            window->nc_button_down = 0;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            window->dirty = 1;
+            return 0;
+        }
+        break;
+    case WM_MOUSEMOVE:
+        ui_input_mouse_move(input, (f32)GET_X_LPARAM(lparam), (f32)GET_Y_LPARAM(lparam));
+        input->modifiers = win32_ui_modifiers();
+        if (!window->tracking_mouse) win32_track_mouse(window, 0);
+        window->dirty = 1;
+        return 0;
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDBLCLK:
+        win32_mouse_button(window, UI_BUTTON_LEFT, 1, message == WM_LBUTTONDBLCLK, lparam);
+        return 0;
+    case WM_LBUTTONUP:
+        window->nc_button_down = 0;
+        win32_mouse_button(window, UI_BUTTON_LEFT, 0, 0, lparam);
+        return 0;
+    case WM_RBUTTONDOWN:
+    case WM_RBUTTONDBLCLK:
+        win32_mouse_button(window, UI_BUTTON_RIGHT, 1, message == WM_RBUTTONDBLCLK, lparam);
+        return 0;
+    case WM_RBUTTONUP:
+        win32_mouse_button(window, UI_BUTTON_RIGHT, 0, 0, lparam);
+        return 0;
+    case WM_MBUTTONDOWN:
+    case WM_MBUTTONDBLCLK:
+        win32_mouse_button(window, UI_BUTTON_MIDDLE, 1, message == WM_MBUTTONDBLCLK, lparam);
+        return 0;
+    case WM_MBUTTONUP:
+        win32_mouse_button(window, UI_BUTTON_MIDDLE, 0, 0, lparam);
+        return 0;
+    case WM_MOUSEWHEEL:
+    case WM_MOUSEHWHEEL: {
+        POINT pt = win32_client_point(hwnd, lparam);
+        ui_input_mouse_move(input, (f32)pt.x, (f32)pt.y);
+        input->modifiers = win32_ui_modifiers();
+        f32 notches = (f32)GET_WHEEL_DELTA_WPARAM(wparam) / (f32)WHEEL_DELTA;
+        if (message == WM_MOUSEWHEEL) ui_input_wheel(input, notches, 0.0f);
+        else ui_input_wheel(input, 0.0f, notches);
+        window->dirty = 1;
+        return 0;
+    }
+    case WM_CAPTURECHANGED:
+        if ((HWND)lparam != hwnd && input->buttons_down) {
+            // Capture was taken away: release every button.
+            for (u32 b = 0; b < UI_BUTTON_COUNT; ++b) {
+                if (input->buttons_down & (1 << b)) ui_input_button(input, b, 0, 0);
+            }
+            window->dirty = 1;
+        }
+        return 0;
+    case WM_KEYDOWN:
+    case WM_SYSKEYDOWN:
+        // Alt+F4 and Alt+Space keep their system meaning.
+        if (message == WM_SYSKEYDOWN && (wparam == VK_F4 || wparam == VK_SPACE)) {
+            window->alt_pending = 0;
+            break;
+        }
+        win32_key(window, wparam);
+        return 0;
+    case WM_KEYUP:
+    case WM_SYSKEYUP:
+        if (wparam == VK_MENU && window->alt_pending) {
+            window->alt_pending = 0;
+            ui_input_key(input, UI_KEY_ALT, 0);
+            window->dirty = 1;
+            return 0;
+        }
+        if (message == WM_SYSKEYUP && wparam != VK_F4) return 0;
+        break;
+    case WM_CHAR: {
+        u32 c = (u32)wparam;
+        static u32 high_surrogate;
+        if (c >= 0xD800 && c <= 0xDBFF) {
+            high_surrogate = c;
+            return 0;
+        }
+        if (c >= 0xDC00 && c <= 0xDFFF) {
+            if (!high_surrogate) return 0;
+            c = 0x10000 + ((high_surrogate - 0xD800) << 10) + (c - 0xDC00);
+        }
+        high_surrogate = 0;
+        if (c >= 32 && c != 127) {
+            ui_input_char(input, c);
+            window->dirty = 1;
+        }
+        return 0;
+    }
+    case WM_SYSCHAR:
+        if (wparam == ' ') break; // the system menu
+        return 0;                 // no beep for Alt+letter
+    case WM_SETCURSOR:
+        if (LOWORD(lparam) == HTCLIENT) {
+            LPCWSTR shapes[] = { IDC_ARROW, IDC_IBEAM, IDC_HAND, IDC_SIZEWE, IDC_SIZENS, IDC_SIZEALL };
+            u32 cursor = window->viewport.cursor;
+            SetCursor(LoadCursorW(0, cursor < ARRAY_COUNT(shapes) ? shapes[cursor] : IDC_ARROW));
+            return TRUE;
+        }
+        break;
+    case WM_ACTIVATE:
+        window->viewport.active = LOWORD(wparam) != WA_INACTIVE;
+        input->focused = window->viewport.active;
+        if (!window->viewport.active) window->alt_pending = 0;
+        window->dirty = 1;
+        break;
+    case WM_SIZE:
+        window->viewport.maximized = wparam == SIZE_MAXIMIZED;
+        win32_window_resize(window, LOWORD(lparam), HIWORD(lparam));
+        if (wparam == SIZE_MINIMIZED) {
+            window->occluded = 1;
+        } else {
+            // Draw right away so a resized window never shows stale or
+            // stretched content.
+            win32_window_render(window);
+        }
+        return 0;
+    case WM_GETMINMAXINFO: {
+        MINMAXINFO* info = (MINMAXINFO*)lparam;
+        f32 s = (f32)(window->dpi ? window->dpi : 96) / 96.0f;
+        info->ptMinTrackSize.x = (LONG)(480.0f * s);
+        info->ptMinTrackSize.y = (LONG)(320.0f * s);
+        return 0;
+    }
+    case WM_ENTERSIZEMOVE:
+        window->in_size_move = 1;
+        return 0;
+    case WM_EXITSIZEMOVE:
+        window->in_size_move = 0;
+        return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT paint;
+        BeginPaint(hwnd, &paint);
+        EndPaint(hwnd, &paint);
+        window->occluded = IsIconic(hwnd) != 0;
+        window->dirty = 1;
+        // The modal size/move loop does not return to win32_run.
+        if (window->in_size_move) win32_window_render(window);
+        return 0;
+    }
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_DISPLAYCHANGE:
+    case WM_ACTIVATEAPP:
+        // A minimized window stays hidden whatever else happens.
+        window->occluded = IsIconic(hwnd) != 0;
+        window->dirty = 1;
+        break;
+    case WM_DPICHANGED: {
+        win32_window_set_scale(window, HIWORD(wparam));
+        const RECT* suggested = (const RECT*)lparam;
+        if (suggested) {
+            SetWindowPos(hwnd, 0, suggested->left, suggested->top, suggested->right - suggested->left,
+                         suggested->bottom - suggested->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        return 0;
+    }
+    case WM_CLOSE:
+        // The app decides (it may ask about unsaved changes first).
+        window->close_requested = 1;
+        window->dirty = 1;
+        return 0;
+    case WM_NCDESTROY:
+        window->hwnd = 0;
+        break;
+    default:
+        break;
+    }
+    return DefWindowProcW(hwnd, message, wparam, lparam);
+}
+
+int win32_run(Win32Window* const* windows, u32 count) {
+    HANDLE handles[MAXIMUM_WAIT_OBJECTS];
+    Win32Window* owners[MAXIMUM_WAIT_OBJECTS];
+    for (;;) {
+        // Wait for messages, and for the swap chains of dirty windows to be
+        // ready for a new frame.
+        DWORD handle_count = 0;
+        DWORD timeout = INFINITE;
+        for (u32 i = 0; i < count; ++i) {
+            Win32Window* w = windows[i];
+            if (!w->hwnd || !w->dirty || w->occluded || w->render_failed || !w->width || !w->height) continue;
+            HANDLE waitable = (HANDLE)renderer_surface_waitable(w->surface);
+            if (waitable && !w->frame_ready) {
+                if (handle_count < MAXIMUM_WAIT_OBJECTS - 1) {
+                    handles[handle_count] = waitable;
+                    owners[handle_count] = w;
+                    ++handle_count;
+                }
+            } else {
+                timeout = 0;
+            }
+        }
+        DWORD wait = MsgWaitForMultipleObjectsEx(handle_count, handles, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        if (wait < WAIT_OBJECT_0 + handle_count) owners[wait - WAIT_OBJECT_0]->frame_ready = 1;
+        MSG msg;
+        while (PeekMessageW(&msg, 0, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) return (int)msg.wParam;
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        for (u32 i = 0; i < count; ++i) {
+            Win32Window* w = windows[i];
+            if (!w->hwnd || !w->dirty || w->occluded || w->render_failed) continue;
+            if (w->frame_ready || !renderer_surface_waitable(w->surface)) win32_window_render(w);
+        }
+    }
+}

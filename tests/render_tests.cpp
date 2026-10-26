@@ -729,6 +729,7 @@ static void test_ui_memory_partition(void) {
     budget.glyphs = KB(30);
     budget.scratch = KB(10);
     budget.render = 1;
+    budget.widgets = KB(20);
     u64 total = ui_budget_total(budget);
     arena_init(&parent, arena_push(&g_arena, total, 64), total, "parent");
     UiMemory too_small;
@@ -738,13 +739,14 @@ static void test_ui_memory_partition(void) {
 
     UiMemory memory;
     CHECK(ui_memory_init(&memory, &parent, budget));
-    Arena* arenas[6] = { &memory.frame[0], &memory.frame[1], &memory.fonts,
-                         &memory.glyphs,   &memory.scratch,  &memory.render };
-    u64 minimum[6] = { budget.frame, budget.frame, budget.fonts, budget.glyphs, budget.scratch, budget.render };
-    for (u32 i = 0; i < 6; ++i) {
+    Arena* arenas[7] = { &memory.frame[0], &memory.frame[1], &memory.fonts,  &memory.glyphs,
+                         &memory.scratch,  &memory.render,   &memory.widgets };
+    u64 minimum[7] = { budget.frame,  budget.frame,  budget.fonts,  budget.glyphs,
+                       budget.scratch, budget.render, budget.widgets };
+    for (u32 i = 0; i < 7; ++i) {
         CHECK(arenas[i]->capacity >= minimum[i]);
         CHECK(arenas[i]->base >= parent.base && arenas[i]->base + arenas[i]->capacity <= parent.base + parent.capacity);
-        for (u32 j = i + 1; j < 6; ++j) {
+        for (u32 j = i + 1; j < 7; ++j) {
             CHECK(arenas[i]->base + arenas[i]->capacity <= arenas[j]->base ||
                   arenas[j]->base + arenas[j]->capacity <= arenas[i]->base);
         }

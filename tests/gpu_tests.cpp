@@ -226,23 +226,164 @@ static void test_window_surfaces(void) {
 // ---------------------------------------------------------------------------
 // GPU shell
 
+static void render_shell(void) {
+    win32_window_render(&g_gpu.window);
+    pump_messages();
+}
+
+// Renders until the UI settles and posted commands ran.
+static void settle_shell(void) {
+    for (u32 i = 0; i < 16; ++i) {
+        render_shell();
+        if (!g_gpu.window.dirty) break;
+    }
+}
+
+static void set_key_down(int vk, b32 down) {
+    BYTE state[256];
+    GetKeyboardState(state);
+    state[vk] = down ? 0x80 : 0;
+    SetKeyboardState(state);
+}
+
+static LPARAM client_lparam(s32 x, s32 y) {
+    return MAKELPARAM((WORD)(s16)x, (WORD)(s16)y);
+}
+
+static LPARAM screen_lparam(s32 x, s32 y) {
+    POINT pt = { x, y };
+    ClientToScreen(g_gpu.window.hwnd, &pt);
+    return MAKELPARAM((WORD)(s16)pt.x, (WORD)(s16)pt.y);
+}
+
+static void shell_click(s32 x, s32 y) {
+    HWND hwnd = g_gpu.window.hwnd;
+    SendMessageW(hwnd, WM_MOUSEMOVE, 0, client_lparam(x, y));
+    SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, client_lparam(x, y));
+    SendMessageW(hwnd, WM_LBUTTONUP, 0, client_lparam(x, y));
+    settle_shell();
+}
+
+static void shell_key(WPARAM vk) {
+    SendMessageW(g_gpu.window.hwnd, WM_KEYDOWN, vk, 0);
+    settle_shell();
+}
+
+// Center of item `index` of popup `level` as last drawn.
+static void shell_popup_item(u32 level, const u32* heights, u32 index, s32* x, s32* y) {
+    const UiPopup* popup = &g_gpu.window.viewport.popups[level];
+    f32 top = popup->rect.y0 + g_gpu.ui.m.popup_padding;
+    for (u32 i = 0; i < index; ++i) top += (f32)heights[i];
+    *x = (s32)(0.5f * (popup->rect.x0 + popup->rect.x1));
+    *y = (s32)(top + 0.5f * (f32)heights[index]);
+}
+
 static void test_shell_window(void) {
-    require(gpu_init(GetModuleHandleW(0), 1, 0, SW_HIDE), "GPU shell");
-    CHECK(g_gpu.window && g_gpu.renderer && g_gpu.surface);
+    // A visible window: hidden windows may never retire presented frames.
+    require(gpu_init(GetModuleHandleW(0), 1, 0, SW_SHOWNOACTIVATE), "GPU shell");
+    printf("shell: created\n");
+    Win32Window* w = &g_gpu.window;
+    HWND hwnd = w->hwnd;
+    CHECK(hwnd && g_gpu.renderer && w->surface);
     CHECK(renderer_info(g_gpu.renderer)->software);
-    CHECK(g_gpu.font_files[GPU_FONT_UI][0] && g_gpu.font_files[GPU_FONT_CODE][0]);
-    CHECK(g_gpu.line_count > 10 && g_gpu.dirty);
+    CHECK(g_gpu.font_files[UI_FONT_UI][0] && g_gpu.font_files[UI_FONT_CODE][0]);
+    CHECK(g_gpu.line_count > 10 && w->frames > 0);
+    printf("symbol font: %s\n", g_gpu.font_loaded[UI_FONT_ICON] ? g_gpu.font_files[UI_FONT_ICON] : "(none)");
 
     // Resizing draws immediately.
-    u32 frames = g_gpu.frames;
-    SetWindowPos(g_gpu.window, 0, 0, 0, 900, 600, SWP_NOZORDER | SWP_NOACTIVATE);
+    u32 frames = w->frames;
+    SetWindowPos(hwnd, 0, 0, 0, 1000, 640, SWP_NOZORDER | SWP_NOACTIVATE);
     pump_messages();
-    CHECK(g_gpu.frames > frames);
-    CHECK(!g_gpu.render_failed && g_gpu.width > 0 && g_gpu.height > 0);
-    CHECK(renderer_surface_width(g_gpu.surface) == g_gpu.width);
+    CHECK(w->frames > frames);
+    CHECK(!w->render_failed && w->width > 0 && w->height > 0);
+    CHECK(renderer_surface_width(w->surface) == w->width);
+    settle_shell();
     CHECK(!g_gpu.overflowed && g_gpu.quads > 100);
 
-    // A large document: only visible lines are drawn.
+    // No native caption: the client area starts at the top of the window.
+    RECT window_rect;
+    GetWindowRect(hwnd, &window_rect);
+    POINT origin = { 0, 0 };
+    ClientToScreen(hwnd, &origin);
+    CHECK(origin.y == window_rect.top);
+    CHECK(w->height < (u32)(window_rect.bottom - window_rect.top));
+
+    printf("shell: hit tests\n");
+    // Non-client hit tests come from the UI's last frame.
+    const UiMetrics* m = &g_gpu.ui.m;
+    s32 title_y = (s32)(m->title_height * 0.5f);
+    s32 button_w = (s32)m->caption_button_width;
+    s32 width = (s32)w->width;
+    CHECK(SendMessageW(hwnd, WM_NCHITTEST, 0, screen_lparam(width - button_w / 2, title_y)) == HTCLOSE);
+    CHECK(SendMessageW(hwnd, WM_NCHITTEST, 0, screen_lparam(width - button_w - button_w / 2, title_y)) == HTMAXBUTTON);
+    CHECK(SendMessageW(hwnd, WM_NCHITTEST, 0, screen_lparam(width - 2 * button_w - button_w / 2, title_y)) == HTMINBUTTON);
+    CHECK(SendMessageW(hwnd, WM_NCHITTEST, 0, screen_lparam(width / 2 + 150, title_y)) == HTCAPTION);
+    CHECK(SendMessageW(hwnd, WM_NCHITTEST, 0, screen_lparam(width / 2, 1)) == HTTOP);
+    CHECK(SendMessageW(hwnd, WM_NCHITTEST, 0, screen_lparam(width / 2, (s32)w->height / 2)) == HTCLIENT);
+    // The first menu title is part of the client area.
+    s32 file_x = (s32)(m->title_height + m->menu_title_padding + 4.0f);
+    CHECK(SendMessageW(hwnd, WM_NCHITTEST, 0, screen_lparam(file_x, title_y)) == HTCLIENT);
+
+    printf("shell: menus by mouse\n");
+    // Menus with the mouse: View > Dark Mode switches to the light theme.
+    UiId bar = w->viewport.menu_bar_id;
+    CHECK(bar != 0);
+    s32 view_x = 0;
+    {
+        const UiHitList* hits = &w->viewport.hits[w->viewport.hit_current];
+        g_gpu.ui.id_depth = 0;
+        UiId view_id = ui_id_int(&g_gpu.ui, bar + 1);
+        for (u32 i = 0; i < hits->count; ++i) {
+            if (hits->ids[i] == view_id) view_x = (s32)(0.5f * (hits->rects[i].x0 + hits->rects[i].x1));
+        }
+    }
+    CHECK(view_x > file_x);
+    shell_click(view_x, title_y);
+    CHECK(w->viewport.menu_bar_open == 1 && w->viewport.popup_count == 1);
+    s32 item = (s32)m->popup_item_height;
+    s32 sep = (s32)m->separator_height;
+    const u32 view_heights[] = { (u32)item, (u32)item, (u32)item, (u32)sep, (u32)item, (u32)sep, (u32)item };
+    s32 ix, iy;
+    shell_popup_item(0, view_heights, 6, &ix, &iy);
+    CHECK(!g_gpu.ui.light);
+    shell_click(ix, iy);
+    CHECK(g_gpu.ui.light && g_gpu.last_command == GPU_CMD_DARK_MODE);
+    CHECK(w->viewport.popup_count == 0);
+
+    printf("shell: menus by keyboard\n");
+    // Menus with the keyboard: Alt, then Escape; Alt+H opens Help and Enter
+    // chooses About, which shows a dialog that Enter closes.
+    SendMessageW(hwnd, WM_SYSKEYDOWN, VK_MENU, 0);
+    SendMessageW(hwnd, WM_SYSKEYUP, VK_MENU, 0);
+    settle_shell();
+    CHECK(w->viewport.menu_bar_focus == 0);
+    shell_key(VK_ESCAPE);
+    CHECK(w->viewport.menu_bar_focus == -1);
+    set_key_down(VK_MENU, 1);
+    SendMessageW(hwnd, WM_SYSKEYDOWN, 'H', 0);
+    set_key_down(VK_MENU, 0);
+    settle_shell();
+    CHECK(w->viewport.menu_bar_open == 2);
+    shell_key(VK_RETURN);
+    CHECK(g_gpu.about_open && w->viewport.modal != 0);
+    shell_key(VK_RETURN);
+    CHECK(!g_gpu.about_open && w->viewport.modal == 0);
+
+    printf("shell: shortcuts\n");
+    // Shortcuts.
+    set_key_down(VK_CONTROL, 1);
+    SendMessageW(hwnd, WM_KEYDOWN, VK_OEM_PLUS, 0);
+    set_key_down(VK_CONTROL, 0);
+    settle_shell();
+    CHECK(g_gpu.code_points == 11.0f);
+    set_key_down(VK_CONTROL, 1);
+    SendMessageW(hwnd, WM_KEYDOWN, '0', 0);
+    set_key_down(VK_CONTROL, 0);
+    settle_shell();
+    CHECK(g_gpu.code_points == 10.0f);
+
+    printf("shell: large document\n");
+    // A large document: only visible lines are drawn; the wheel scrolls it.
     static char document[1 << 20];
     u32 length = 0;
     for (u32 line = 0; line < 20000; ++line) {
@@ -250,89 +391,129 @@ static void test_shell_window(void) {
     }
     CHECK(gpu_set_document(document, length, "big.txt"));
     CHECK(g_gpu.line_count == 20001);
-    gpu_render();
-    u32 quads_at_top = g_gpu.quads;
-    CHECK(quads_at_top > 100 && quads_at_top < 20000);
-
-    // Scrolling and zooming.
-    SendMessageW(g_gpu.window, WM_MOUSEWHEEL, MAKEWPARAM(0, (WORD)(0x10000 - WHEEL_DELTA)), 0);
-    CHECK(g_gpu.scroll == 3.0f && g_gpu.dirty);
-    SendMessageW(g_gpu.window, WM_KEYDOWN, VK_NEXT, 0);
+    settle_shell();
+    CHECK(g_gpu.quads > 100 && g_gpu.quads < 20000);
+    s32 doc_x = width - 100;
+    s32 doc_y = (s32)w->height / 2;
+    SendMessageW(hwnd, WM_MOUSEMOVE, 0, client_lparam(doc_x, doc_y));
+    settle_shell();
+    SendMessageW(hwnd, WM_MOUSEWHEEL, MAKEWPARAM(0, (WORD)(0x10000 - WHEEL_DELTA)), screen_lparam(doc_x, doc_y));
+    settle_shell();
+    CHECK(g_gpu.scroll == 3.0f);
+    shell_key(VK_NEXT);
     CHECK(g_gpu.scroll > 3.0f);
-    SendMessageW(g_gpu.window, WM_KEYDOWN, VK_END, 0);
-    gpu_render();
+    set_key_down(VK_CONTROL, 1);
+    SendMessageW(hwnd, WM_KEYDOWN, VK_END, 0);
+    set_key_down(VK_CONTROL, 0);
+    settle_shell();
     CHECK(g_gpu.scroll > 19900.0f && g_gpu.scroll <= 20001.0f);
-    SendMessageW(g_gpu.window, WM_KEYDOWN, VK_HOME, 0);
-    CHECK(g_gpu.scroll == 0.0f);
-    f32 points = g_gpu.code_points;
-    SendMessageW(g_gpu.window, WM_MOUSEWHEEL, MAKEWPARAM(MK_CONTROL, WHEEL_DELTA), 0);
-    CHECK(g_gpu.code_points == points + 1.0f);
-    for (u32 i = 0; i < 100; ++i) SendMessageW(g_gpu.window, WM_MOUSEWHEEL, MAKEWPARAM(MK_CONTROL, WHEEL_DELTA), 0);
-    CHECK(g_gpu.code_points == GPU_MAX_CODE_POINTS);
-    gpu_render();
-    CHECK(!g_gpu.render_failed);
+    set_key_down(VK_CONTROL, 1);
+    SendMessageW(hwnd, WM_MOUSEWHEEL, MAKEWPARAM(MK_CONTROL, WHEEL_DELTA), screen_lparam(doc_x, doc_y));
+    set_key_down(VK_CONTROL, 0);
+    settle_shell();
+    CHECK(g_gpu.code_points == 11.0f);
     gpu_zoom(10.0f);
 
+    printf("shell: context menu\n");
+    // Right click: the document's context menu; its first item zooms in.
+    SendMessageW(hwnd, WM_RBUTTONDOWN, MK_RBUTTON, client_lparam(doc_x - 200, doc_y));
+    SendMessageW(hwnd, WM_RBUTTONUP, 0, client_lparam(doc_x - 200, doc_y));
+    settle_shell();
+    CHECK(w->viewport.popup_count == 1 && w->viewport.menu_bar_open == -1);
+    const u32 context_heights[] = { (u32)item };
+    shell_popup_item(0, context_heights, 0, &ix, &iy);
+    shell_click(ix, iy);
+    CHECK(g_gpu.code_points == 11.0f && w->viewport.popup_count == 0);
+    gpu_zoom(10.0f);
+
+    printf("shell: dpi change\n");
     // Moving to a 150% monitor rescales the layout and resizes the window.
     RECT suggested = { 0, 0, 1350, 900 };
-    SendMessageW(g_gpu.window, WM_DPICHANGED, MAKEWPARAM(144, 144), (LPARAM)&suggested);
-    pump_messages();
-    CHECK(g_gpu.dpi == 144 && g_gpu.scale == 1.5f);
-    gpu_render();
-    CHECK(!g_gpu.render_failed);
+    SendMessageW(hwnd, WM_DPICHANGED, MAKEWPARAM(144, 144), (LPARAM)&suggested);
+    settle_shell();
+    CHECK(w->dpi == 144 && w->viewport.scale == 1.5f);
+    CHECK(g_gpu.ui.m.title_height == 48.0f);
+    CHECK(!w->render_failed);
 
-    // Steady state: once the first frames have cached every glyph (the
-    // statistics panel shows new numbers after each real frame), building
-    // frames rasterizes nothing and never touches the heap.
-    gpu_render();
+    printf("shell: steady state\n");
+    // Steady state: once glyphs are cached, building frames rasterizes
+    // nothing, uses the same memory and never touches the heap.
+    settle_shell();
     u32 rasterized = 0;
-    PlatformMemoryCounters before, after;
-    memset(&before, 0, sizeof(before));
     f64 best_build = 1e9;
     u64 frame_bytes = 0;
     for (u32 i = 0; i < 22; ++i) {
-        if (i == 2) {
-            rasterized = g_gpu.atlas.stats.rasterized;
-            platform_memory_counters(&before);
-        }
+        if (i == 2) rasterized = g_gpu.atlas.stats.rasterized;
         u64 start = platform_ticks();
-        Arena* frame = ui_memory_next_frame(&g_gpu.ui);
-        DrawList list;
-        CHECK(draw_list_init(&list, frame, GPU_QUAD_CAPACITY, GPU_BATCH_CAPACITY));
+        Arena* frame = ui_memory_next_frame(&g_gpu.ui_memory);
         glyph_atlas_begin_frame(&g_gpu.atlas);
-        draw_begin(&list, &g_gpu.atlas, &g_gpu.ui.scratch, g_gpu.width, g_gpu.height);
-        gpu_build_frame(&list);
+        CHECK(ui_begin_frame(&g_gpu.ui, &w->viewport, &g_gpu.atlas, &g_gpu.ui_memory.scratch, frame, GPU_QUAD_CAPACITY));
+        gpu_build_ui(&g_gpu.ui, ui_rect(0.0f, 0.0f, (f32)w->width, (f32)w->height));
+        ui_end_frame(&g_gpu.ui);
         f64 ms = platform_ticks_to_ms(platform_ticks() - start);
         if (i < 2) continue;
         if (ms < best_build) best_build = ms;
         if (i == 2) frame_bytes = frame->used;
         CHECK(frame->used == frame_bytes);
     }
-    platform_memory_counters(&after);
     CHECK(g_gpu.atlas.stats.rasterized == rasterized);
-    CHECK(after.heap_bytes == before.heap_bytes);
+    // The window is visible, so Direct3D and DWM threads may be allocating
+    // on the process heap while this runs. Frame building allocating would
+    // show in every attempt; their background work does not.
+    b32 heap_steady = 0;
+    for (u32 attempt = 0; attempt < 5 && !heap_steady; ++attempt) {
+        Sleep(100);
+        PlatformMemoryCounters before, after;
+        platform_memory_counters(&before);
+        for (u32 i = 0; i < 10; ++i) {
+            Arena* frame = ui_memory_next_frame(&g_gpu.ui_memory);
+            glyph_atlas_begin_frame(&g_gpu.atlas);
+            CHECK(ui_begin_frame(&g_gpu.ui, &w->viewport, &g_gpu.atlas, &g_gpu.ui_memory.scratch, frame,
+                                 GPU_QUAD_CAPACITY));
+            gpu_build_ui(&g_gpu.ui, ui_rect(0.0f, 0.0f, (f32)w->width, (f32)w->height));
+            ui_end_frame(&g_gpu.ui);
+        }
+        platform_memory_counters(&after);
+        heap_steady = after.heap_bytes == before.heap_bytes;
+    }
+    CHECK(heap_steady);
     printf("shell frame build: best %.3f ms (%u quads)\n", best_build, g_gpu.quads);
 #if defined(NDEBUG)
     CHECK(best_build < 2.0);
 #endif
 
+    printf("shell: minimize\n");
     // Minimizing stops drawing until the window is shown again.
-    ShowWindow(g_gpu.window, SW_MINIMIZE);
+    ShowWindow(hwnd, SW_MINIMIZE);
     pump_messages();
-    frames = g_gpu.frames;
-    g_gpu.dirty = 1;
+    CHECK(w->occluded);
+    ShowWindow(hwnd, SW_RESTORE);
     pump_messages();
-    CHECK(g_gpu.frames == frames);
-    ShowWindow(g_gpu.window, SW_RESTORE);
+    CHECK(!w->occluded);
+
+    printf("shell: close button\n");
+    // The close button closes the window through the app.
+    settle_shell();
+    width = (s32)w->width;
+    title_y = (s32)(g_gpu.ui.m.title_height * 0.5f);
+    button_w = (s32)g_gpu.ui.m.caption_button_width;
+    s32 close_x = width - button_w / 2;
+    SendMessageW(hwnd, WM_NCMOUSEMOVE, HTCLOSE, screen_lparam(close_x, title_y));
+    SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCLOSE, screen_lparam(close_x, title_y));
+    SendMessageW(hwnd, WM_LBUTTONUP, 0, client_lparam(close_x, title_y));
+    settle_shell();
     pump_messages();
-    CHECK(!g_gpu.occluded || g_gpu.frames > frames);
+    CHECK(g_gpu.last_command == GPU_CMD_CLOSE);
+    CHECK(w->hwnd == 0);
 
     gpu_shutdown();
-    CHECK(!g_gpu.window && !g_gpu.renderer);
+    CHECK(!g_gpu.window.hwnd && !g_gpu.renderer);
     pump_messages();
 }
 
 int main(void) {
+    // Unbuffered, so a test that hangs still shows how far it got.
+    setvbuf(stdout, 0, _IONBF, 0);
     const u64 size = MB(96);
     void* block = platform_alloc_block(size);
     require(block != 0, "test memory");

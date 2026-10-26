@@ -10,6 +10,7 @@ UiBudget ui_default_budget(void) {
     budget.glyphs  = MB(8);
     budget.scratch = MB(4);
     budget.render  = MB(1);
+    budget.widgets = MB(4);
     return budget;
 }
 
@@ -19,7 +20,7 @@ static u64 ui_align(u64 size) {
 
 u64 ui_budget_total(UiBudget budget) {
     return 2 * ui_align(budget.frame) + ui_align(budget.fonts) + ui_align(budget.glyphs) +
-           ui_align(budget.scratch) + ui_align(budget.render) + UI_ARENA_ALIGN;
+           ui_align(budget.scratch) + ui_align(budget.render) + ui_align(budget.widgets) + UI_ARENA_ALIGN;
 }
 
 b32 ui_memory_init(UiMemory* memory, Arena* parent, UiBudget budget) {
@@ -28,13 +29,14 @@ b32 ui_memory_init(UiMemory* memory, Arena* parent, UiBudget budget) {
     if (total > arena_remaining(parent)) return 0;
     u8* block = (u8*)arena_push(parent, total - UI_ARENA_ALIGN, UI_ARENA_ALIGN);
     if (!block) return 0;
-    Arena* arenas[6] = { &memory->frame[0], &memory->frame[1], &memory->fonts,
-                         &memory->glyphs,   &memory->scratch,  &memory->render };
-    u64 sizes[6] = { ui_align(budget.frame),  ui_align(budget.frame),   ui_align(budget.fonts),
-                     ui_align(budget.glyphs), ui_align(budget.scratch), ui_align(budget.render) };
-    const char* names[6] = { "ui.frame0", "ui.frame1", "ui.fonts", "ui.glyphs", "ui.scratch", "ui.render" };
+    Arena* arenas[7] = { &memory->frame[0], &memory->frame[1], &memory->fonts, &memory->glyphs,
+                         &memory->scratch,  &memory->render,   &memory->widgets };
+    u64 sizes[7] = { ui_align(budget.frame),   ui_align(budget.frame),  ui_align(budget.fonts),
+                     ui_align(budget.glyphs),  ui_align(budget.scratch), ui_align(budget.render),
+                     ui_align(budget.widgets) };
+    const char* names[7] = { "ui.frame0", "ui.frame1", "ui.fonts", "ui.glyphs", "ui.scratch", "ui.render", "ui.widgets" };
     u64 offset = 0;
-    for (u32 i = 0; i < 6; ++i) {
+    for (u32 i = 0; i < 7; ++i) {
         arena_init(arenas[i], block + offset, sizes[i], names[i]);
         offset += sizes[i];
     }

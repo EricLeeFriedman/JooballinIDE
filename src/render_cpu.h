@@ -20,3 +20,6 @@ f32 render_text_gamma(u32 color);
 // cleared to `clear_color` first.
 void render_cpu(const DrawList* list, const GlyphAtlas* atlas, u32* pixels, u32 width, u32 height,
                 u32 clear_color);
+// Draws several lists in order over one clear, like renderer_draw_lists.
+void render_cpu_lists(const DrawList* const* lists, u32 list_count, const GlyphAtlas* atlas, u32* pixels,
+                      u32 width, u32 height, u32 clear_color);

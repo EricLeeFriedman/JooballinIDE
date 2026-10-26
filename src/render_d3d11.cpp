@@ -410,6 +410,11 @@ static void renderer_upload_atlas(Renderer* r, GlyphAtlas* atlas) {
 
 RenderResult renderer_draw(Renderer* renderer, RenderSurface* surface, const DrawList* list,
                            GlyphAtlas* atlas, u32 clear_color, b32 vsync) {
+    return renderer_draw_lists(renderer, surface, &list, 1, atlas, clear_color, vsync);
+}
+
+RenderResult renderer_draw_lists(Renderer* renderer, RenderSurface* surface, const DrawList* const* lists,
+                                 u32 list_count, GlyphAtlas* atlas, u32 clear_color, b32 vsync) {
     Renderer* r = renderer;
     if (!r->device) return RENDER_DEVICE_LOST;
     if (!surface || !surface->used || !surface->target) return RENDER_FAILED;
@@ -417,12 +422,26 @@ RenderResult renderer_draw(Renderer* renderer, RenderSurface* surface, const Dra
     ID3D11DeviceContext* context = r->context;
 
     renderer_upload_atlas(r, atlas);
-    u32 quad_count = MIN(list->quad_count, r->max_quads);
+    // All lists go into the instance buffer back to back; each list's quads
+    // start at bases[i]. Quads beyond the buffer's capacity are dropped.
+    u32 bases[RENDER_MAX_LISTS];
+    u32 counts[RENDER_MAX_LISTS];
+    if (list_count > RENDER_MAX_LISTS) list_count = RENDER_MAX_LISTS;
+    u32 quad_count = 0;
+    for (u32 i = 0; i < list_count; ++i) {
+        bases[i] = quad_count;
+        counts[i] = MIN(lists[i]->quad_count, r->max_quads - quad_count);
+        quad_count += counts[i];
+    }
     if (quad_count > 0) {
         D3D11_MAPPED_SUBRESOURCE mapped;
         HRESULT hr = context->Map(r->instances, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
         if (FAILED(hr)) return render_device_lost(hr) ? RENDER_DEVICE_LOST : RENDER_FAILED;
-        memcpy(mapped.pData, list->quads, (size_t)quad_count * sizeof(DrawQuad));
+        for (u32 i = 0; i < list_count; ++i) {
+            if (counts[i]) {
+                memcpy((DrawQuad*)mapped.pData + bases[i], lists[i]->quads, (size_t)counts[i] * sizeof(DrawQuad));
+            }
+        }
         context->Unmap(r->instances, 0);
     }
     RenderConstants constants;
@@ -464,17 +483,20 @@ RenderResult renderer_draw(Renderer* renderer, RenderSurface* surface, const Dra
     context->PSSetShader(r->pixel_shader, 0, 0);
     context->PSSetConstantBuffers(0, 1, &r->constants);
     context->PSSetShaderResources(0, 1, &r->atlas_view);
-    for (u32 i = 0; i < list->batch_count; ++i) {
-        const DrawBatch* batch = &list->batches[i];
-        if (batch->first >= quad_count || batch->count == 0) continue;
-        u32 count = MIN(batch->count, quad_count - batch->first);
-        D3D11_RECT scissor;
-        scissor.left = batch->clip.x0;
-        scissor.top = batch->clip.y0;
-        scissor.right = batch->clip.x1;
-        scissor.bottom = batch->clip.y1;
-        context->RSSetScissorRects(1, &scissor);
-        context->DrawInstanced(4, count, 0, batch->first);
+    for (u32 l = 0; l < list_count; ++l) {
+        const DrawList* list = lists[l];
+        for (u32 i = 0; i < list->batch_count; ++i) {
+            const DrawBatch* batch = &list->batches[i];
+            if (batch->first >= counts[l] || batch->count == 0) continue;
+            u32 count = MIN(batch->count, counts[l] - batch->first);
+            D3D11_RECT scissor;
+            scissor.left = batch->clip.x0;
+            scissor.top = batch->clip.y0;
+            scissor.right = batch->clip.x1;
+            scissor.bottom = batch->clip.y1;
+            context->RSSetScissorRects(1, &scissor);
+            context->DrawInstanced(4, count, 0, bases[l] + batch->first);
+        }
     }
 
     HRESULT hr = S_OK;
