@@ -97,6 +97,9 @@ void draw_font_init(DrawFont* font, const Font* source, u32 id, f32 pixels_per_e
 // pen position where drawing stopped: after the last character when the
 // whole text was laid out. Use draw_text_width to measure.
 f32  draw_text(DrawList* list, const DrawFont* font, f32 x, f32 baseline, String text, u32 color);
+// Like draw_text, starting at pen position `x` of a line that starts at
+// `origin` (tab stops count from the origin): for drawing a line in pieces.
+f32  draw_text_at(DrawList* list, const DrawFont* font, f32 origin, f32 x, f32 baseline, String text, u32 color);
 // Width of the text as draw_text would advance it from x = 0.
 f32  draw_text_width(const DrawFont* font, String text);
 // Byte offset of the character boundary nearest to `x` (pixels from the

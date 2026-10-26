@@ -38,6 +38,12 @@ SyntaxLanguage syntax_language_from_path(String path);
 // Markup tag names use TYPE, attribute names KEYWORD and values STRING.
 void syntax_classify(const wchar_t* text, u32 length, SyntaxLanguage language, u8* kinds);
 
+// Classifies UTF-8 text, writing a kind per byte to `kinds`. `wide` and
+// `wide_kinds` are scratch arrays of at least `length` entries (each code
+// point becomes one unit for the classifier).
+void syntax_classify_utf8(const char* text, u32 length, SyntaxLanguage language, wchar_t* wide, u8* wide_kinds,
+                          u8* kinds);
+
 // SourceLanguage callers can share the scanner's existing language selection.
 inline void syntax_classify(const wchar_t* text, u32 length, SourceLanguage language, u8* kinds) {
     SyntaxLanguage syntax = language == SOURCE_C_FAMILY ? SYNTAX_LANG_C :

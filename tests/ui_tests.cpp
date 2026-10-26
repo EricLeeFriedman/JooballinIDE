@@ -15,6 +15,7 @@
 #include "platform.h"
 #include "render_cpu.h"
 #include "ui.h"
+#include "ui_editor.h"
 
 #include "test_font.h"
 #include "test_png.h"
@@ -686,6 +687,16 @@ static void test_message_box(void) {
     rig_key(&rig, 'A', 0);
     r = build_dialog(&rig, 0);
     CHECK(r.below_key);
+    // Shown again, the dialog starts on its default button, not on the one
+    // focused when it was last closed.
+    build_dialog(&rig, 1);
+    rig_key(&rig, UI_KEY_RIGHT, 0);
+    build_dialog(&rig, 1);
+    build_dialog(&rig, 0);
+    build_dialog(&rig, 1);
+    rig_key(&rig, UI_KEY_ENTER, 0);
+    r = build_dialog(&rig, 1);
+    CHECK(r.chosen == 1);
     arena_restore(mark);
 }
 
@@ -1279,6 +1290,194 @@ static void test_list_view(void) {
     arena_restore(mark);
 }
 
+static EditorBuffer g_editor;
+
+static UiEditorResult build_editor(Rig* rig, UiEditorView* view, const u8* kinds, u32 kinds_length) {
+    Ui* ui = rig_begin(rig);
+    UiEditorResult result;
+    ui_editor(ui, ui_id(ui, STR("editor")), ui_rect(0.0f, 0.0f, rig->vp.width, rig->vp.height), &g_editor, view,
+              kinds, kinds_length, &result);
+    rig_end(rig);
+    return result;
+}
+
+// Window coordinates of a document position as the view draws it.
+static void editor_point(Rig* rig, UiEditorView* view, u32 position, f32* x, f32* y) {
+    Ui* ui = &rig->ui;
+    const DrawFont* font = &ui->font[UI_FONT_CODE];
+    f32 line_h = ceilf(font->line_height);
+    f32 pad = ui->m.padding;
+    char digits[16];
+    int n = snprintf(digits, sizeof(digits), "%u", g_editor.line_count);
+    f32 gutter = floorf((f32)MAX(n, 3) * draw_text_width(font, STR("0")) + 2.0f * pad + 0.5f);
+    u32 line = editor_line_of(&g_editor, position);
+    String text = editor_line(&g_editor, line);
+    *x = gutter + pad * 0.5f - floorf(view->scroll_x) +
+         draw_text_width(font, str_make(text.data, position - editor_line_start(&g_editor, line)));
+    *y = pad * 0.5f + ((f32)line + 0.5f) * line_h - floorf(view->scroll_y);
+}
+
+static void test_editor_view(void) {
+    ArenaMark mark = arena_mark(&g_arena);
+    Rig rig;
+    rig_init(&rig, 400.0f, 200.0f);
+    rig.ui.clipboard_get = test_clipboard_get;
+    rig.ui.clipboard_set = test_clipboard_set;
+    CHECK(editor_init(&g_editor, &g_arena, 65536, 4096, 1024, 65536));
+    CHECK(editor_set_text(&g_editor, STR("ABCD abcd\nBAD cab\n\tDEAD")));
+    UiEditorView view;
+    ui_editor_view_init(&view);
+    build_editor(&rig, &view, 0, 0);
+    // A click places the caret and takes the focus; typing inserts.
+    f32 x, y;
+    editor_point(&rig, &view, 2, &x, &y);
+    click(&rig, x + 0.4f, y);
+    build_editor(&rig, &view, 0, 0);
+    CHECK(ui_has_focus(&rig.ui, ui_id(&rig.ui, STR("editor"))) && g_editor.carets[0].head == 2);
+    CHECK(rig.vp.cursor == UI_CURSOR_TEXT);
+    type_text(&rig, "xy");
+    UiEditorResult res = build_editor(&rig, &view, 0, 0);
+    CHECK(res.changed && editor_line(&g_editor, 0) == STR("ABxyCD abcd") && g_editor.carets[0].head == 4);
+    // Keys in typing order; Shift selects; Ctrl+Z undoes the typing at once.
+    rig_key(&rig, UI_KEY_BACKSPACE, 0);
+    type_text(&rig, "z");
+    rig_key(&rig, UI_KEY_END, UI_MOD_SHIFT);
+    build_editor(&rig, &view, 0, 0);
+    CHECK(editor_line(&g_editor, 0) == STR("ABxzCD abcd") && g_editor.carets[0].anchor == 4 &&
+          g_editor.carets[0].head == 11);
+    rig_key(&rig, 'C', UI_MOD_CTRL);
+    rig_key(&rig, UI_KEY_DOWN, 0);
+    rig_key(&rig, 'V', UI_MOD_CTRL);
+    build_editor(&rig, &view, 0, 0);
+    CHECK(strcmp(g_clipboard, "CD abcd") == 0 && editor_line(&g_editor, 1) == STR("BAD cabCD abcd"));
+    rig_key(&rig, 'Z', UI_MOD_CTRL);
+    rig_key(&rig, 'Z', UI_MOD_CTRL);
+    build_editor(&rig, &view, 0, 0);
+    CHECK(editor_line(&g_editor, 0) == STR("ABxCD abcd") && editor_line(&g_editor, 1) == STR("BAD cab"));
+    rig_key(&rig, 'Y', UI_MOD_CTRL);
+    build_editor(&rig, &view, 0, 0);
+    CHECK(editor_line(&g_editor, 0) == STR("ABxzCD abcd"));
+    // Pasting CRLF text into an LF document converts the breaks.
+    strcpy(g_clipboard, "1\r\n2");
+    rig_key(&rig, UI_KEY_HOME, UI_MOD_CTRL);
+    rig_key(&rig, 'V', UI_MOD_CTRL);
+    build_editor(&rig, &view, 0, 0);
+    CHECK(editor_line(&g_editor, 0) == STR("1") && editor_line(&g_editor, 1) == STR("2ABxzCD abcd"));
+    rig_key(&rig, 'Z', UI_MOD_CTRL);
+    build_editor(&rig, &view, 0, 0);
+
+    // A double click selects a word; Shift+click extends.
+    editor_point(&rig, &view, 7, &x, &y);
+    rig_move(&rig, x + 1.0f, y);
+    ui_input_button(&rig.vp.input, UI_BUTTON_LEFT, 1, 1);
+    rig_release(&rig, UI_BUTTON_LEFT);
+    build_editor(&rig, &view, 0, 0);
+    CHECK(g_editor.carets[0].anchor == 7 && g_editor.carets[0].head == 11);
+    editor_point(&rig, &view, 2, &x, &y);
+    rig_move(&rig, x, y);
+    rig.vp.input.modifiers = UI_MOD_SHIFT;
+    rig_press(&rig, UI_BUTTON_LEFT);
+    rig_release(&rig, UI_BUTTON_LEFT);
+    build_editor(&rig, &view, 0, 0);
+    rig.vp.input.modifiers = 0;
+    CHECK(g_editor.carets[0].anchor == 7 && g_editor.carets[0].head == 2);
+    // A drag selects from the press to the mouse.
+    editor_point(&rig, &view, 1, &x, &y);
+    rig_move(&rig, x, y);
+    rig_press(&rig, UI_BUTTON_LEFT);
+    build_editor(&rig, &view, 0, 0);
+    f32 x2, y2;
+    editor_point(&rig, &view, 15, &x2, &y2);
+    rig_move(&rig, x2, y2);
+    build_editor(&rig, &view, 0, 0);
+    rig_release(&rig, UI_BUTTON_LEFT);
+    build_editor(&rig, &view, 0, 0);
+    CHECK(g_editor.carets[0].anchor == 1 && g_editor.carets[0].head == 15);
+    // Alt+drag selects a column; typing goes to every line.
+    editor_point(&rig, &view, 0, &x, &y);
+    rig_move(&rig, x, y);
+    rig.vp.input.modifiers = UI_MOD_ALT;
+    rig_press(&rig, UI_BUTTON_LEFT);
+    build_editor(&rig, &view, 0, 0);
+    editor_point(&rig, &view, 13, &x2, &y2);   // line 1, column 1
+    rig_move(&rig, x2, y2);
+    build_editor(&rig, &view, 0, 0);
+    rig_release(&rig, UI_BUTTON_LEFT);
+    rig.vp.input.modifiers = 0;
+    build_editor(&rig, &view, 0, 0);
+    CHECK(g_editor.caret_count == 2 && editor_caret_end(&g_editor.carets[1]) - editor_caret_start(&g_editor.carets[1]) == 1);
+    type_text(&rig, "#");
+    build_editor(&rig, &view, 0, 0);
+    CHECK(editor_line(&g_editor, 0) == STR("#BxzCD abcd") && editor_line(&g_editor, 1) == STR("#AD cab"));
+    // Escape goes back to one caret; Ctrl+Alt+click adds one.
+    rig_key(&rig, UI_KEY_ESCAPE, 0);
+    build_editor(&rig, &view, 0, 0);
+    CHECK(g_editor.caret_count == 1);
+    editor_point(&rig, &view, 4, &x, &y);
+    rig_move(&rig, x, y);
+    rig.vp.input.modifiers = UI_MOD_ALT | UI_MOD_CTRL;
+    rig_press(&rig, UI_BUTTON_LEFT);
+    rig_release(&rig, UI_BUTTON_LEFT);
+    build_editor(&rig, &view, 0, 0);
+    rig.vp.input.modifiers = 0;
+    CHECK(g_editor.caret_count == 2);
+    // Alt+Shift+Down makes a column of carets from the primary one.
+    editor_set_caret(&g_editor, 1, 1);
+    rig_key(&rig, UI_KEY_DOWN, UI_MOD_ALT | UI_MOD_SHIFT);
+    rig_key(&rig, UI_KEY_DOWN, UI_MOD_ALT | UI_MOD_SHIFT);
+    build_editor(&rig, &view, 0, 0);
+    CHECK(g_editor.caret_count == 3);
+    rig_key(&rig, UI_KEY_ESCAPE, 0);
+    // Without many carets Escape is left for others.
+    rig_key(&rig, UI_KEY_ESCAPE, 0);
+    Ui* ui = rig_begin(&rig);
+    UiEditorResult r;
+    ui_editor(ui, ui_id(ui, STR("editor")), ui_rect(0.0f, 0.0f, 400.0f, 200.0f), &g_editor, &view, 0, 0, &r);
+    CHECK(ui_key(ui, UI_KEY_ESCAPE, 0) && g_editor.caret_count == 1);
+    rig_end(&rig);
+    // A right click outside the selection moves the caret and asks for a menu.
+    editor_point(&rig, &view, 3, &x, &y);
+    rig_move(&rig, x, y);
+    rig_press(&rig, UI_BUTTON_RIGHT);
+    rig_release(&rig, UI_BUTTON_RIGHT);
+    res = build_editor(&rig, &view, 0, 0);
+    CHECK(res.context && res.context_x == x && g_editor.carets[0].head == 3);
+
+    // Read only: carets move and copy, nothing edits.
+    view.read_only = 1;
+    String before = editor_text(&g_editor);
+    u32 before_length = before.len;
+    type_text(&rig, "q");
+    rig_key(&rig, UI_KEY_BACKSPACE, 0);
+    rig_key(&rig, 'V', UI_MOD_CTRL);
+    rig_key(&rig, UI_KEY_RIGHT, UI_MOD_SHIFT);
+    rig_key(&rig, 'C', UI_MOD_CTRL);
+    res = build_editor(&rig, &view, 0, 0);
+    CHECK(!res.changed && editor_length(&g_editor) == before_length && g_editor.carets[0].head == 4);
+    CHECK(strcmp(g_clipboard, "z") == 0);
+    view.read_only = 0;
+
+    // Long documents: the wheel scrolls; keys keep the caret in view.
+    static char lines[64 * 1024];
+    u32 n = 0;
+    for (u32 i = 0; i < 2000; ++i) n += (u32)snprintf(lines + n, sizeof(lines) - n, "line %u\n", i);
+    CHECK(editor_set_text(&g_editor, str_make(lines, n)));
+    ui_editor_view_init(&view);
+    rig_move(&rig, 200.0f, 100.0f);
+    build_editor(&rig, &view, 0, 0);
+    f32 line_h = ceilf(rig.ui.font[UI_FONT_CODE].line_height);
+    ui_input_wheel(&rig.vp.input, -2.0f, 0.0f);
+    build_editor(&rig, &view, 0, 0);
+    CHECK(view.scroll_y == 6.0f * line_h);
+    rig_key(&rig, UI_KEY_END, UI_MOD_CTRL);
+    build_editor(&rig, &view, 0, 0);
+    CHECK(g_editor.carets[0].head == editor_length(&g_editor) && view.scroll_y > 1990.0f * line_h - 200.0f);
+    rig_key(&rig, UI_KEY_PAGE_UP, 0);
+    build_editor(&rig, &view, 0, 0);
+    CHECK(editor_line_of(&g_editor, g_editor.carets[0].head) == 2000 - (view.visible_lines - 1));
+    arena_restore(mark);
+}
+
 static void build_widgets_scene(Rig* rig, TestTree* t, UiTreeView* view) {
     Ui* ui = rig_begin(rig);
     UiRect screen = ui_rect(0.0f, 0.0f, rig->vp.width, rig->vp.height);
@@ -1398,6 +1597,34 @@ static void test_goldens(void) {
         rig_end(&search);
     }
     render_golden(&search, "ui_search");
+
+    // The editor: line numbers, syntax colors, a selection, two carets and
+    // a highlighted find match.
+    Rig code;
+    rig_init(&code, 320.0f, 120.0f);
+    CHECK(editor_init(&g_editor, &g_arena, 4096, 256, 64, 4096));
+    CHECK(editor_set_text(&g_editor, STR("ABC abc DE\n\tBAD cab\nEDCBA")));
+    u8 kinds[64];
+    memset(kinds, 0, sizeof(kinds));
+    kinds[0] = kinds[1] = kinds[2] = 1;        // keyword
+    memset(kinds + 4, 2, 3);                   // string
+    memset(kinds + 13, 3, 3);                  // comment
+    memset(kinds + 21, 6, 5);                  // type
+    editor_set_caret(&g_editor, 6, 4);
+    CHECK(editor_add_caret(&g_editor, 16, 16));
+    UiEditorView code_view;
+    ui_editor_view_init(&code_view);
+    code_view.find = STR("de");
+    ui_set_focus(&code.ui, ui_id(&code.ui, STR("editor")));
+    rig_move(&code, 315.0f, 115.0f);
+    for (u32 frame = 0; frame < 2; ++frame) {
+        Ui* ui = rig_begin(&code);
+        UiEditorResult result;
+        ui_editor(ui, ui_id(ui, STR("editor")), ui_rect(0.0f, 0.0f, 320.0f, 120.0f), &g_editor, &code_view, kinds,
+                  sizeof(kinds), &result);
+        rig_end(&code);
+    }
+    render_golden(&code, "ui_editor");
     arena_restore(mark);
 }
 
@@ -1428,6 +1655,7 @@ int main(void) {
     test_splitter_and_tabs();
     test_text_field();
     test_list_view();
+    test_editor_view();
     test_goldens();
 
     platform_free_block(block, size);

@@ -513,3 +513,32 @@ void syntax_classify(const wchar_t* text, u32 length, SyntaxLanguage language, u
         if (kind != SYNTAX_COMMENT) line_start = 0;
     }
 }
+
+void syntax_classify_utf8(const char* text, u32 length, SyntaxLanguage language, wchar_t* wide, u8* wide_kinds,
+                          u8* kinds) {
+    if (!text || !length || !wide || !wide_kinds || !kinds) return;
+    // One unit per code point; anything outside the basic plane only needs
+    // to stay a non-ASCII (identifier) character.
+    u32 units = 0;
+    for (u32 i = 0; i < length;) {
+        u8 c = (u8)text[i];
+        u32 n = c < 0x80 ? 1u : c < 0xE0 ? 2u : c < 0xF0 ? 3u : 4u;
+        if (i + n > length) n = length - i;
+        u32 cp = c;
+        if (n == 2) cp = ((c & 0x1Fu) << 6) | ((u8)text[i + 1] & 0x3Fu);
+        else if (n == 3) cp = ((c & 0x0Fu) << 12) | (((u8)text[i + 1] & 0x3Fu) << 6) | ((u8)text[i + 2] & 0x3Fu);
+        else if (n == 4) cp = 0xFFFD;
+        if (cp < 0x80 && n > 1) cp = 0xFFFD;   // malformed: not ASCII
+        wide[units++] = (wchar_t)cp;
+        i += n;
+    }
+    syntax_classify(wide, units, language, wide_kinds);
+    u32 unit = 0;
+    for (u32 i = 0; i < length;) {
+        u8 c = (u8)text[i];
+        u32 n = c < 0x80 ? 1u : c < 0xE0 ? 2u : c < 0xF0 ? 3u : 4u;
+        if (i + n > length) n = length - i;
+        memset(kinds + i, wide_kinds[unit++], n);
+        i += n;
+    }
+}

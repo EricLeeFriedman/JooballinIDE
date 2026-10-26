@@ -130,10 +130,23 @@ IDE. The Solution Explorer is a virtualized tree with Explorer's file icons:
 arrows, `Home`/`End`, `Page Up`/`Page Down`, `Left`/`Right` and `Enter`
 navigate it, **View > Expand All**/**Collapse All** are instant on any
 solution size, and a splitter resizes it. Selecting a text file opens it in a
-read-only document tab (`Ctrl+W` or a middle click closes it); other nodes show
-their details. Documents scroll with the wheel, the scroll bar, arrows,
-`Page Up`/`Page Down` and `Ctrl+Home`/`Ctrl+End`; `Ctrl` + wheel or `Ctrl` +
-`+`/`-`/`0` changes the code font size. `F5` reloads the solution.
+document tab (`Ctrl+W` or a middle click closes it); other nodes show their
+details. The editor keeps the text in a gap buffer with a line index, undo log
+and caret table allocated once per tab, and edits like Visual Studio: arrows,
+`Home`/`End`, `Page Up`/`Page Down` (`Shift` selects, `Ctrl` moves by words or
+to the ends), `Backspace`/`Delete` (`Ctrl`: words), `Enter` keeps the
+indentation, `Tab`/`Shift+Tab` indent selected lines, `Ctrl+A`/`C`/`X`/`V`
+(without a selection whole lines), `Ctrl+Z`/`Ctrl+Y` with grouped typing.
+Multiple carets: `Ctrl+Alt`+click adds one, `Ctrl+Alt+Up`/`Down` adds one
+above or below, `Alt`+drag and `Alt+Shift`+arrows select columns, a paste
+with one line per caret gives each caret its line, and `Escape` returns to one
+caret. Highlighting colors keywords, strings, comments and numbers plus types,
+functions and macros known to the symbol index. **File > Save** (`Ctrl+S`) and
+**Save All** (`Ctrl+Shift+S`) write files through a temporary file; closing a
+changed tab, reloading or exiting asks to save first. **Edit > Find**
+(`Ctrl+F`, `F3`/`Shift+F3`) highlights and steps through matches in the file.
+`Ctrl` + wheel or `Ctrl` + `+`/`-`/`0` changes the code font size. `F5`
+reloads the solution.
 **Open Any File** (`Alt+Shift+O`), **Go To Symbol** (`Alt+Shift+S`), **Find in
 Files** (`Ctrl+Shift+F`) and **Find All References** (`Alt+Shift+F`, or the
 document's context menu on an identifier) open a search box over the window:
@@ -146,8 +159,8 @@ mnemonics); **View > Renderer Statistics** shows frame times, quads, memory
 and glyph cache use, and **View > Dark Mode** switches themes. The window keeps
 Windows snap layouts, resizing and moving although it draws its own caption.
 `--warp` forces the Windows software rasterizer. `JooballinIDE.exe` stays the
-application until the GPU shell reaches parity with it; the editor (with
-`Ctrl+F`) and dockable panels follow.
+application until the GPU shell reaches parity with it; dockable panels
+follow.
 
 ## Design
 
@@ -289,6 +302,8 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
 | `src/tree.*` | builds and sorts the Solution Explorer tree |
 | `src/symbols.*` | lexical C/C++/C# symbol scanner |
 | `src/syntax.*` | allocation-free syntax classification for editor text |
+| `src/editor.*` | editor document model: gap buffer, line index, multiple carets, undo |
+| `src/symbol_colors.*` | index symbols (types, functions, macros) for editor highlighting |
 | `src/search.*` | background file/symbol index, on-disk cache and search thread |
 | `src/platform_win32.cpp`, `src/platform_posix.cpp` | thin OS layer (POSIX is only for CI/tests) |
 | `src/font.*`, `src/glyph_atlas.*` | TrueType parser and rasterizer, glyph cache and atlas |
@@ -297,6 +312,7 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
 | `src/render_d3d11.*`, `src/shaders/ui.hlsl` | Direct3D 11 backend and its shaders |
 | `src/ui.*`, `src/ui_menu.cpp`, `src/ui_chrome.cpp` | immediate-mode UI: layout, input, hit testing, menus, dialogs, title bar |
 | `src/ui_widgets.cpp` | images, scroll bars, splitters, tab bars, text fields, virtualized tree and list views |
+| `src/ui_editor.*` | the code editor view: drawing, keys, mouse, carets and selections |
 | `src/finder.*` | search queries, streaming results and result text for the finder |
 | `src/explorer.*`, `src/workspace.*` | Solution Explorer rows, background solution loading, details, text files, recent list |
 | `src/win32_window.*` | GPU-drawn Win32 windows: input, custom caption, DPI, message loop |
