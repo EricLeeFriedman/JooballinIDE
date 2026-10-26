@@ -1410,6 +1410,10 @@ static void test_editor_highlighting(void) {
             DWORD active = targets[i];
             SendMessageW(g_app.details, EM_SETSEL, anchor, active);
             CHECK(GetCaretPos(&reference));
+            if (dragged.x != reference.x || dragged.y != reference.y) {
+                printf("Drag step %lu caret (%ld,%ld), expected (%ld,%ld)\n", (unsigned long)i,
+                       (long)dragged.x, (long)dragged.y, (long)reference.x, (long)reference.y);
+            }
             CHECK(dragged.x == reference.x && dragged.y == reference.y);
             check_editor_pixels(L"const char", SYNTAX_KEYWORD, 5);
         }
