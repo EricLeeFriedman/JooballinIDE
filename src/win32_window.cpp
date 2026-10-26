@@ -249,7 +249,7 @@ static void win32_key(Win32Window* window, WPARAM vk) {
         return;
     }
     window->alt_pending = 0;
-    if (vk == VK_F10 && !(mods & (UI_MOD_CTRL | UI_MOD_ALT))) key = (mods & UI_MOD_SHIFT) ? UI_KEY_MENU : UI_KEY_ALT;
+    if (vk == VK_F10 && !(mods & (UI_MOD_CTRL | UI_MOD_ALT))) key = (u16)((mods & UI_MOD_SHIFT) ? UI_KEY_MENU : UI_KEY_ALT);
     if (key == UI_KEY_MENU || key == UI_KEY_ALT) mods = 0;
     if (key != UI_KEY_NONE) ui_input_key(&window->viewport.input, key, mods);
     window->dirty = 1;
