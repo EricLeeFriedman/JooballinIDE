@@ -43,6 +43,8 @@ void platform_file_close(PlatformFile* file);
 b32  platform_create_directory(Arena* scratch, String path);
 // Renames `from` to `to`, replacing `to` if it exists.
 b32  platform_replace_file(Arena* scratch, String from, String to);
+// Deletes a file; succeeds if it does not exist.
+b32  platform_delete_file(Arena* scratch, String path);
 
 typedef void (*PlatformDirVisitFn)(void* user, String name, b32 is_directory);
 // Calls `visit` for every entry of `dir` except "." and "..". The `name`
@@ -72,7 +74,7 @@ void platform_semaphore_wait(PlatformSemaphore* semaphore);
 void platform_semaphore_destroy(PlatformSemaphore* semaphore);
 void platform_yield(void);
 void platform_sleep_ms(u32 ms);
-// Lowers the priority of the calling thread (background indexing).
+// Lowers the priority of the calling thread (background content search).
 void platform_thread_lower_priority(void);
 
 // Process memory counters used to verify that loading never asks the OS for
@@ -82,3 +84,16 @@ struct PlatformMemoryCounters {
     u64 heap_bytes;
 };
 void platform_memory_counters(PlatformMemoryCounters* out);
+
+// CPU time (user + kernel) consumed so far by this process and by the
+// Microsoft Defender antimalware service (MsMpEng.exe), which scans every
+// file a process opens. Differences between two samples show how much work
+// the scanner did meanwhile. `scratch` holds the OS process list
+// temporarily. Returns 0 when the times are unavailable; antimalware_running
+// is 0 when the service is not running (or on platforms without it).
+struct PlatformCpuUsage {
+    u64 process_ms;
+    u64 antimalware_ms;
+    b32 antimalware_running;
+};
+b32 platform_cpu_usage(Arena* scratch, PlatformCpuUsage* out);

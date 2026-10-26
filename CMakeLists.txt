@@ -60,6 +60,7 @@ set(JOOBALLIN_CORE_SOURCES
     src/symbols.cpp
     src/syntax.cpp
     src/search.cpp
+    src/exclusions.cpp
     src/font.cpp
     src/glyph_atlas.cpp
     src/draw.cpp
