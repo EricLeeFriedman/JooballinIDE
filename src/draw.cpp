@@ -52,7 +52,7 @@ static b32 draw_same_rect(DrawRect a, DrawRect b) {
 }
 
 static void draw_push_quad(DrawList* list, f32 x0, f32 y0, f32 x1, f32 y1,
-                           f32 u0, f32 v0, f32 u1, f32 v1, u32 color) {
+                           f32 u0, f32 v0, f32 u1, f32 v1, u32 color, u32 texture) {
     const DrawRect clip = list->clip;
     if (!(x1 > (f32)clip.x0 && x0 < (f32)clip.x1 && y1 > (f32)clip.y0 && y0 < (f32)clip.y1)) return;
     if (list->quad_count >= list->quad_capacity) {
@@ -84,6 +84,7 @@ static void draw_push_quad(DrawList* list, f32 x0, f32 y0, f32 x1, f32 y1,
     quad->u1 = u1;
     quad->v1 = v1;
     quad->color = color;
+    quad->texture = texture;
     ++batch->count;
 }
 
@@ -91,7 +92,13 @@ void draw_rect(DrawList* list, f32 x0, f32 y0, f32 x1, f32 y1, u32 color) {
     if (!(x1 > x0 && y1 > y0)) return;
     // Every corner samples the middle of the opaque atlas corner.
     const f32 solid = (f32)GLYPH_ATLAS_SOLID_SIZE * 0.5f - 0.5f;
-    draw_push_quad(list, x0, y0, x1, y1, solid, solid, solid, solid, color);
+    draw_push_quad(list, x0, y0, x1, y1, solid, solid, solid, solid, color, DRAW_TEXTURE_GLYPHS);
+}
+
+void draw_image(DrawList* list, f32 x0, f32 y0, f32 x1, f32 y1, DrawImage image, u32 tint) {
+    if (!(x1 > x0 && y1 > y0) || image.width == 0 || image.height == 0) return;
+    draw_push_quad(list, x0, y0, x1, y1, (f32)image.x, (f32)image.y, (f32)(image.x + image.width),
+                   (f32)(image.y + image.height), tint, DRAW_TEXTURE_IMAGES);
 }
 
 // ---------------------------------------------------------------------------
@@ -217,7 +224,7 @@ static f32 draw_text_run(DrawList* list, const DrawFont* font, f32 x, f32 baseli
                 f32 u0 = (f32)entry->x;
                 f32 v0 = (f32)entry->y;
                 draw_push_quad(list, x0, y0, x0 + (f32)entry->width, y0 + (f32)entry->height,
-                               u0, v0, u0 + (f32)entry->width, v0 + (f32)entry->height, color);
+                               u0, v0, u0 + (f32)entry->width, v0 + (f32)entry->height, color, DRAW_TEXTURE_GLYPHS);
             }
         }
         pen += advance;

@@ -4,7 +4,8 @@
 // later, floating panels) and offscreen targets used by tests. All quads of a
 // draw list go to the GPU in one dynamic instance buffer and are drawn with
 // one instanced call per clip batch; the glyph atlas is a single R8 texture
-// updated from the atlas's dirty rectangle.
+// updated from the atlas's dirty rectangle, next to an RGBA texture for the
+// atlas's image page.
 //
 // The renderer and its surface table live in an arena; GPU objects are
 // created at startup (or when a surface is created) and never while drawing.
@@ -36,9 +37,11 @@ struct Renderer;
 struct RenderSurface;
 
 // Returns null when no Direct3D 11 device (hardware or WARP) can be created.
-// `max_quads` bounds the quads drawn per draw call; atlas_width/height must
-// match the GlyphAtlas passed to renderer_draw.
-Renderer* renderer_create(Arena* arena, b32 force_software, u32 max_quads, u32 atlas_width, u32 atlas_height);
+// `max_quads` bounds the quads drawn per draw call; atlas_width/height and
+// image_width/height must match the GlyphAtlas passed to renderer_draw (image
+// sizes 0 for an atlas without an image page).
+Renderer* renderer_create(Arena* arena, b32 force_software, u32 max_quads, u32 atlas_width, u32 atlas_height,
+                          u32 image_width, u32 image_height);
 void      renderer_destroy(Renderer* renderer);
 const RendererInfo* renderer_info(const Renderer* renderer);
 

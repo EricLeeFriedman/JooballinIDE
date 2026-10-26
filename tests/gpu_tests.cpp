@@ -67,7 +67,7 @@ static u32 count_differences(const u32* a, const u32* b, u32 count, u32 toleranc
 
 static void test_warp_matches_reference_renderer(void) {
     ArenaMark mark = arena_mark(&g_arena);
-    Renderer* renderer = renderer_create(&g_arena, 1, 8192, 256, 256);
+    Renderer* renderer = renderer_create(&g_arena, 1, 8192, 256, 256, 64, 64);
     require(renderer != 0, "WARP device");
     CHECK(renderer_info(renderer)->software);
     CHECK(renderer_info(renderer)->feature_level >= 0xa000);
@@ -79,6 +79,7 @@ static void test_warp_matches_reference_renderer(void) {
 
     GlyphAtlas atlas;
     CHECK(glyph_atlas_init(&atlas, &g_arena, 256, 256, 256));
+    CHECK(glyph_atlas_init_images(&atlas, &g_arena, 64, 64));
     DrawList list;
     CHECK(draw_list_init(&list, &g_arena, 8192, 64));
     Arena scratch;
@@ -115,6 +116,23 @@ static void test_warp_matches_reference_renderer(void) {
     render_cpu(&list, &atlas, cpu, TEST_SCENE_WIDTH, TEST_SCENE_HEIGHT, DRAW_RGB(0, 0, 0));
     CHECK(count_differences(gpu, cpu, pixel_count, 2, &max_difference) == 0);
 
+    // Images come from the RGBA page, uploaded through its dirty rectangle.
+    CHECK(test_scene_images(&list, &atlas, &scratch));
+    RenderSurface* images = renderer_create_offscreen_surface(renderer, TEST_IMAGE_SCENE_WIDTH,
+                                                              TEST_IMAGE_SCENE_HEIGHT);
+    require(images != 0, "image surface");
+    CHECK(renderer_draw(renderer, images, &list, &atlas, TEST_SCENE_CLEAR, 0) == RENDER_OK);
+    CHECK(atlas.image_dirty_x0 >= atlas.image_dirty_x1);
+    CHECK(renderer_read_pixels(renderer, images, gpu));
+    render_cpu(&list, &atlas, cpu, TEST_IMAGE_SCENE_WIDTH, TEST_IMAGE_SCENE_HEIGHT, TEST_SCENE_CLEAR);
+    u32 image_pixels = TEST_IMAGE_SCENE_WIDTH * TEST_IMAGE_SCENE_HEIGHT;
+    differing = count_differences(gpu, cpu, image_pixels, 2, &max_difference);
+    printf("WARP vs reference (images): max channel difference %u, %u pixels over 2\n", max_difference, differing);
+    CHECK(differing == 0);
+    CHECK(golden_check(JOOBALLIN_GOLDEN_DIR, "image_scene", gpu, TEST_IMAGE_SCENE_WIDTH, TEST_IMAGE_SCENE_HEIGHT, 2,
+                       0, &g_arena));
+    renderer_destroy_surface(renderer, images);
+
     // Resizing an offscreen surface keeps it usable.
     CHECK(renderer_resize_surface(renderer, surface, 64, 32) == RENDER_OK);
     CHECK(renderer_surface_width(surface) == 64);
@@ -147,6 +165,10 @@ static void test_warp_matches_reference_renderer(void) {
     GlyphAtlas other;
     CHECK(glyph_atlas_init(&other, &g_arena, 128, 128, 16));
     CHECK(renderer_draw(renderer, surface, &list, &other, 0, 0) == RENDER_FAILED);
+    CHECK(glyph_atlas_init(&other, &g_arena, 256, 256, 16));
+    CHECK(glyph_atlas_init_images(&other, &g_arena, 32, 32));
+    CHECK(renderer_draw(renderer, surface, &list, &other, 0, 0) == RENDER_FAILED);
+    CHECK(!renderer_create(&g_arena, 1, 16, 64, 64, 16, 0));
     renderer_destroy(renderer);
     arena_restore(mark);
 }
@@ -170,7 +192,7 @@ static void test_window_surfaces(void) {
                                      wc.hInstance, 0);
         require(windows[i] != 0, "test window");
     }
-    Renderer* renderer = renderer_create(&g_arena, 1, 1024, 64, 64);
+    Renderer* renderer = renderer_create(&g_arena, 1, 1024, 64, 64, 0, 0);
     require(renderer != 0, "WARP device");
     GlyphAtlas atlas;
     CHECK(glyph_atlas_init(&atlas, &g_arena, 64, 64, 16));
@@ -278,6 +300,190 @@ static void shell_popup_item(u32 level, const u32* heights, u32 index, s32* x, s
     *y = (s32)(top + 0.5f * (f32)heights[index]);
 }
 
+// ---------------------------------------------------------------------------
+// GPU shell with a solution
+
+static b32 shell_write_file(const wchar_t* dir, const wchar_t* name, const char* text) {
+    wchar_t path[MAX_PATH];
+    swprintf(path, MAX_PATH, L"%ls\\%ls", dir, name);
+    HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+    if (file == INVALID_HANDLE_VALUE) return 0;
+    DWORD written = 0;
+    BOOL ok = WriteFile(file, text, (DWORD)strlen(text), &written, 0);
+    CloseHandle(file);
+    return ok && written == strlen(text);
+}
+
+// Pumps messages until the solution load ends (or 20 seconds pass).
+static b32 shell_wait_workspace(void) {
+    for (u32 i = 0; i < 2000; ++i) {
+        pump_messages();
+        if (!g_gpu.workspace.thread_running && g_gpu.workspace.state != WORKSPACE_LOADING) {
+            settle_shell();
+            return 1;
+        }
+        Sleep(10);
+    }
+    return 0;
+}
+
+static u32 shell_find_node(const char* label) {
+    Tree* tree = &g_gpu.workspace.tree;
+    for (u32 i = 0; i < tree->count; ++i) {
+        if (tree->nodes[i].label == str_cstr(label)) return i;
+    }
+    return INVALID_INDEX;
+}
+
+// Scrolls a tree row into view and returns its center in the window.
+static void shell_tree_row(u32 row, s32* x, s32* y) {
+    g_gpu.tree.reveal = row;
+    g_gpu.window.dirty = 1;
+    settle_shell();
+    const UiMetrics* m = &g_gpu.ui.m;
+    f32 top = m->title_height + m->tab_height;
+    *x = (s32)(m->padding + 4.0f * m->indent);
+    *y = (s32)(top + ((f32)row + 0.5f) * m->row_height - floorf(g_gpu.tree.scroll));
+}
+
+static void test_shell_solution(void) {
+    Win32Window* w = &g_gpu.window;
+    HWND hwnd = w->hwnd;
+    wchar_t dir[MAX_PATH];
+    GetTempPathW(MAX_PATH, dir);
+    wchar_t name[64];
+    swprintf(name, 64, L"jooballin_gpu_solution_%llu", (unsigned long long)platform_ticks());
+    wcscat_s(dir, MAX_PATH, name);
+    require(CreateDirectoryW(dir, 0) != 0, "solution directory");
+    static char project[64 * 1024];
+    u32 length = (u32)snprintf(project, sizeof(project), "<Project><ItemGroup>");
+    for (u32 i = 0; i < 300; ++i) {
+        length += (u32)snprintf(project + length, sizeof(project) - length, "<ClCompile Include=\"src\\file_%03u.cpp\" />", i);
+    }
+    length += (u32)snprintf(project + length, sizeof(project) - length,
+                            "<ClInclude Include=\"Widget.h\" /><None Include=\"notes.txt\" /><Image Include=\"logo.png\" />"
+                            "</ItemGroup></Project>");
+    CHECK(shell_write_file(dir, L"Game.vcxproj", project));
+    CHECK(shell_write_file(dir, L"Game.slnx", "<Solution><Project Path=\"Game.vcxproj\" /></Solution>"));
+    CHECK(shell_write_file(dir, L"Widget.h", "#pragma once\nstruct Widget {\n    int width;\n};\n"));
+    CHECK(shell_write_file(dir, L"notes.txt", "notes\n"));
+    CHECK(shell_write_file(dir, L"logo.png", "not really a png"));
+    wchar_t sln[MAX_PATH];
+    swprintf(sln, MAX_PATH, L"%ls\\Game.slnx", dir);
+
+    printf("shell: load a solution\n");
+    gpu_open_path(sln);
+    CHECK(g_gpu.workspace.state == WORKSPACE_LOADING);
+    settle_shell();
+    require(shell_wait_workspace(), "solution load");
+    Workspace* ws = &g_gpu.workspace;
+    CHECK(workspace_ready(ws) && ws->tree.count > 300);
+    CHECK(ws->explorer.row_count >= 2 && g_gpu.tree.selected == 0 && g_gpu.selected_node == 0);
+    CHECK(g_gpu.recent.count >= 1 && str_find(recent_get(&g_gpu.recent, 0), STR("Game.slnx"), 0) != INVALID_INDEX);
+    CHECK(GetFileAttributesW(g_gpu.recent_file) != INVALID_FILE_ATTRIBUTES);
+    char status[512];
+    workspace_status(ws, status, sizeof(status));
+    CHECK(strncmp(status, "1 of 1 projects loaded", 22) == 0);
+    // The solution's details show until something else is selected.
+    CHECK(g_gpu.active_tab == -1 && g_gpu.details_node == 0);
+    CHECK(str_find(str_make(g_gpu.details, g_gpu.details_length), STR("Kind: Solution"), 0) != INVALID_INDEX);
+    CHECK(!g_gpu.overflowed);
+
+    printf("shell: explorer keyboard\n");
+    // The explorer has the focus: Down selects the project, Right expands it.
+    shell_key(VK_DOWN);
+    CHECK(g_gpu.tree.selected == 1 && ws->tree.nodes[g_gpu.selected_node].kind == NODE_PROJECT);
+    CHECK(str_find(str_make(g_gpu.details, g_gpu.details_length), STR("Kind: Project"), 0) != INVALID_INDEX);
+    u32 rows = ws->explorer.row_count;
+    if (!explorer_is_expanded(&ws->explorer, g_gpu.selected_node)) {
+        shell_key(VK_RIGHT);
+        CHECK(ws->explorer.row_count > rows);
+    }
+
+    printf("shell: open a file from the tree\n");
+    gpu_execute(GPU_CMD_EXPAND_ALL);
+    settle_shell();
+    CHECK(ws->explorer.row_count == ws->tree.count);
+    u32 header = shell_find_node("Widget.h");
+    require(header != INVALID_INDEX, "Widget.h node");
+    s32 rx, ry;
+    shell_tree_row(explorer_row(&ws->explorer, header), &rx, &ry);
+    shell_click(rx, ry);
+    CHECK(g_gpu.selected_node == header && g_gpu.tab_count == 1 && g_gpu.active_tab == 0);
+    GpuDocument* doc = gpu_active_document();
+    CHECK(doc && doc->node == header && doc->line_count == 5);
+    CHECK(doc && str_make(doc->text, doc->length) == STR("#pragma once\nstruct Widget {\n    int width;\n};\n"));
+    // Selecting it again keeps the one tab.
+    shell_click(rx, ry);
+    CHECK(g_gpu.tab_count == 1);
+    // A file that is not text shows its details instead.
+    u32 logo = shell_find_node("logo.png");
+    require(logo != INVALID_INDEX, "logo.png node");
+    shell_tree_row(explorer_row(&ws->explorer, logo), &rx, &ry);
+    shell_click(rx, ry);
+    CHECK(g_gpu.selected_node == logo && g_gpu.active_tab == -1 && g_gpu.tab_count == 1);
+    CHECK(str_find(str_make(g_gpu.details, g_gpu.details_length), STR("Item Type: Image"), 0) != INVALID_INDEX);
+    // A listed file that does not exist explains why it is not shown.
+    u32 missing = shell_find_node("file_007.cpp");
+    require(missing != INVALID_INDEX, "file_007.cpp node");
+    shell_tree_row(explorer_row(&ws->explorer, missing), &rx, &ry);
+    shell_click(rx, ry);
+    CHECK(g_gpu.active_tab == -1 && g_gpu.details_node == missing && g_gpu.details_error != 0);
+    // Clicking the tab shows the document again; Ctrl+W closes it.
+    const UiMetrics* m = &g_gpu.ui.m;
+    s32 tab_x = (s32)(gpu_round(g_gpu.explorer_width * m->scale) + m->splitter + m->padding + m->icon_size);
+    s32 tab_y = (s32)(m->title_height + m->tab_height * 0.5f);
+    shell_click(tab_x, tab_y);
+    CHECK(g_gpu.active_tab == 0);
+    set_key_down(VK_CONTROL, 1);
+    SendMessageW(hwnd, WM_KEYDOWN, 'W', 0);
+    set_key_down(VK_CONTROL, 0);
+    settle_shell();
+    CHECK(g_gpu.tab_count == 0 && g_gpu.active_tab == -1);
+
+    printf("shell: expanded tree frame\n");
+    // Every node visible: frames still cost only the visible rows.
+    shell_tree_row(ws->explorer.row_count - 1, &rx, &ry);
+    CHECK(g_gpu.tree.scroll > 0.0f && !g_gpu.overflowed && g_gpu.quads < 20000);
+    printf("expanded tree: %u rows, frame build %.3f ms (%u quads)\n", ws->explorer.row_count, g_gpu.build_ms,
+           g_gpu.quads);
+    gpu_execute(GPU_CMD_COLLAPSE_ALL);
+    settle_shell();
+    CHECK(ws->explorer.row_count < 10 && g_gpu.tree.selected != INVALID_INDEX);
+
+    printf("shell: failed load\n");
+    // A solution that cannot be loaded says so in a dialog.
+    gpu_open_path(L"C:\\definitely\\missing\\Nothing.slnx");
+    require(shell_wait_workspace(), "failed load");
+    CHECK(ws->state == WORKSPACE_FAILED && g_gpu.error_open && w->viewport.modal != 0);
+    shell_key(VK_RETURN);
+    CHECK(!g_gpu.error_open);
+
+    printf("shell: recent solution\n");
+    // File > Open Recent reopens it.
+    gpu_execute(GPU_CMD_RECENT_BASE);
+    require(shell_wait_workspace(), "recent load");
+    CHECK(workspace_ready(ws) && ws->tree.count > 300);
+    gpu_execute(GPU_CMD_CLOSE_SOLUTION);
+    settle_shell();
+    CHECK(ws->state == WORKSPACE_EMPTY && gpu_shown_document() == &g_gpu.welcome);
+
+    const wchar_t* files[] = { L"Game.vcxproj", L"Game.slnx", L"Widget.h", L"notes.txt", L"logo.png" };
+    for (u32 i = 0; i < ARRAY_COUNT(files); ++i) {
+        wchar_t path[MAX_PATH];
+        swprintf(path, MAX_PATH, L"%ls\\%ls", dir, files[i]);
+        DeleteFileW(path);
+    }
+    // The symbol index cache lives in a hidden directory next to the solution.
+    wchar_t cache[MAX_PATH];
+    swprintf(cache, MAX_PATH, L"%ls\\.jooballin\\Game.slnx.index", dir);
+    DeleteFileW(cache);
+    swprintf(cache, MAX_PATH, L"%ls\\.jooballin", dir);
+    RemoveDirectoryW(cache);
+    RemoveDirectoryW(dir);
+    DeleteFileW(g_gpu.recent_file);
+}
+
 static void test_shell_window(void) {
     // A visible window: hidden windows may never retire presented frames.
     require(gpu_init(GetModuleHandleW(0), 1, 0, SW_SHOWNOACTIVATE), "GPU shell");
@@ -287,7 +493,13 @@ static void test_shell_window(void) {
     CHECK(hwnd && g_gpu.renderer && w->surface);
     CHECK(renderer_info(g_gpu.renderer)->software);
     CHECK(g_gpu.font_files[UI_FONT_UI][0] && g_gpu.font_files[UI_FONT_CODE][0]);
-    CHECK(g_gpu.line_count > 10 && w->frames > 0);
+    CHECK(g_gpu.welcome.line_count > 10 && w->frames > 0);
+    CHECK(g_gpu.workspace.state == WORKSPACE_EMPTY && g_gpu.icons.slot_count > 0);
+    // Keep the user's recent solutions out of the tests.
+    wchar_t temp_dir[MAX_PATH];
+    GetTempPathW(MAX_PATH, temp_dir);
+    swprintf(g_gpu.recent_file, MAX_PATH + 64, L"%lsjooballin_gpu_tests_recent.ini", temp_dir);
+    DeleteFileW(g_gpu.recent_file);
     printf("symbol font: %s\n", g_gpu.font_loaded[UI_FONT_ICON] ? g_gpu.font_files[UI_FONT_ICON] : "(none)");
 
     // Resizing draws immediately.
@@ -342,9 +554,10 @@ static void test_shell_window(void) {
     CHECK(w->viewport.menu_bar_open == 1 && w->viewport.popup_count == 1);
     s32 item = (s32)m->popup_item_height;
     s32 sep = (s32)m->separator_height;
-    const u32 view_heights[] = { (u32)item, (u32)item, (u32)item, (u32)sep, (u32)item, (u32)sep, (u32)item };
+    const u32 view_heights[] = { (u32)item, (u32)item, (u32)sep, (u32)item, (u32)item,
+                                 (u32)item, (u32)sep, (u32)item, (u32)item };
     s32 ix, iy;
-    shell_popup_item(0, view_heights, 6, &ix, &iy);
+    shell_popup_item(0, view_heights, 8, &ix, &iy);
     CHECK(!g_gpu.ui.light);
     shell_click(ix, iy);
     CHECK(g_gpu.ui.light && g_gpu.last_command == GPU_CMD_DARK_MODE);
@@ -389,8 +602,10 @@ static void test_shell_window(void) {
     for (u32 line = 0; line < 20000; ++line) {
         length += (u32)snprintf(document + length, sizeof(document) - length, "line %u\tvalue = %u;\n", line, line * 7);
     }
-    CHECK(gpu_set_document(document, length, "big.txt"));
-    CHECK(g_gpu.line_count == 20001);
+    const char* error = 0;
+    CHECK(gpu_open_text(STR("C:\\big.txt"), INVALID_INDEX, str_make(document, length), &error));
+    GpuDocument* big = gpu_active_document();
+    CHECK(big && big->line_count == 20001 && g_gpu.tab_count == 1);
     settle_shell();
     CHECK(g_gpu.quads > 100 && g_gpu.quads < 20000);
     s32 doc_x = width - 100;
@@ -399,14 +614,16 @@ static void test_shell_window(void) {
     settle_shell();
     SendMessageW(hwnd, WM_MOUSEWHEEL, MAKEWPARAM(0, (WORD)(0x10000 - WHEEL_DELTA)), screen_lparam(doc_x, doc_y));
     settle_shell();
-    CHECK(g_gpu.scroll == 3.0f);
+    CHECK(big->scroll == 3.0f);
+    // Keys scroll the document once it has the focus.
+    shell_click(doc_x, doc_y);
     shell_key(VK_NEXT);
-    CHECK(g_gpu.scroll > 3.0f);
+    CHECK(big->scroll > 3.0f);
     set_key_down(VK_CONTROL, 1);
     SendMessageW(hwnd, WM_KEYDOWN, VK_END, 0);
     set_key_down(VK_CONTROL, 0);
     settle_shell();
-    CHECK(g_gpu.scroll > 19900.0f && g_gpu.scroll <= 20001.0f);
+    CHECK(big->scroll > 19900.0f && big->scroll <= 20001.0f);
     set_key_down(VK_CONTROL, 1);
     SendMessageW(hwnd, WM_MOUSEWHEEL, MAKEWPARAM(MK_CONTROL, WHEEL_DELTA), screen_lparam(doc_x, doc_y));
     set_key_down(VK_CONTROL, 0);
@@ -425,6 +642,8 @@ static void test_shell_window(void) {
     shell_click(ix, iy);
     CHECK(g_gpu.code_points == 11.0f && w->viewport.popup_count == 0);
     gpu_zoom(10.0f);
+
+    test_shell_solution();
 
     printf("shell: dpi change\n");
     // Moving to a 150% monitor rescales the layout and resizes the window.

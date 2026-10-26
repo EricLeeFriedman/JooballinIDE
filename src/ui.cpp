@@ -141,6 +141,14 @@ void ui_set_theme(Ui* ui, b32 light) {
         c->button = DRAW_RGB(236, 236, 240);
         c->button_border = DRAW_RGB(204, 206, 219);
         c->focus = DRAW_RGB(0, 122, 204);
+        c->selection_inactive = DRAW_RGB(204, 206, 219);
+        c->scrollbar = DRAW_RGB(245, 245, 245);
+        c->thumb = DRAW_RGB(194, 195, 201);
+        c->thumb_hover = DRAW_RGB(104, 104, 104);
+        c->tab_bar = DRAW_RGB(238, 238, 242);
+        c->tab_active = DRAW_RGB(0, 122, 204);
+        c->tab_active_inactive = DRAW_RGB(204, 206, 219);
+        c->tab_text = DRAW_RGB(30, 30, 30);
     } else {
         c->background = DRAW_RGB(30, 30, 30);
         c->panel = DRAW_RGB(37, 37, 38);
@@ -167,6 +175,14 @@ void ui_set_theme(Ui* ui, b32 light) {
         c->button = DRAW_RGB(51, 51, 55);
         c->button_border = DRAW_RGB(85, 85, 85);
         c->focus = DRAW_RGB(0, 122, 204);
+        c->selection_inactive = DRAW_RGB(63, 63, 70);
+        c->scrollbar = DRAW_RGB(37, 37, 38);
+        c->thumb = DRAW_RGB(77, 77, 80);
+        c->thumb_hover = DRAW_RGB(158, 158, 158);
+        c->tab_bar = DRAW_RGB(37, 37, 38);
+        c->tab_active = DRAW_RGB(0, 122, 204);
+        c->tab_active_inactive = DRAW_RGB(63, 63, 70);
+        c->tab_text = DRAW_RGB(220, 220, 220);
     }
 }
 
@@ -193,6 +209,12 @@ static void ui_compute_metrics(UiMetrics* m, f32 s) {
     m->resize_border = ui_round(5.0f * s);
     m->border = MAX(1.0f, floorf(s));
     m->button_height = ui_round(26.0f * s);
+    m->scrollbar_width = ui_round(14.0f * s);
+    m->row_height = ui_round(22.0f * s);
+    m->indent = ui_round(16.0f * s);
+    m->icon_size = ui_round(16.0f * s);
+    m->tab_height = ui_round(26.0f * s);
+    m->splitter = ui_round(5.0f * s);
 }
 
 // ---------------------------------------------------------------------------
@@ -684,6 +706,12 @@ void ui_icon(Ui* ui, UiRect r, u32 icon, u32 color) {
         f32 half = ui_round(size * 0.4f);
         ui_dots(ui, x + size * 0.3f, y + size * 0.5f - half, 1.0f, 1.0f, (u32)half + 1, t, color);
         ui_dots(ui, x + size * 0.3f, y + size * 0.5f + half, 1.0f, -1.0f, (u32)half + 1, t, color);
+        break;
+    }
+    case UI_ICON_CHEVRON_DOWN: {
+        f32 half = ui_round(size * 0.4f);
+        ui_dots(ui, x + size * 0.5f - half, y + size * 0.3f, 1.0f, 1.0f, (u32)half + 1, t, color);
+        ui_dots(ui, x + size * 0.5f + half, y + size * 0.3f, -1.0f, 1.0f, (u32)half + 1, t, color);
         break;
     }
     case UI_ICON_CHECK: {

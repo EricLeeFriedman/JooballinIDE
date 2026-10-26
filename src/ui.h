@@ -149,6 +149,7 @@ enum UiFont {
 #define UI_ICON_RESTORE 0xE923
 #define UI_ICON_CLOSE 0xE8BB
 #define UI_ICON_CHEVRON_RIGHT 0xE76C
+#define UI_ICON_CHEVRON_DOWN 0xE70D
 #define UI_ICON_CHECK 0xE73E
 
 struct UiColors {
@@ -177,6 +178,14 @@ struct UiColors {
     u32 button;
     u32 button_border;
     u32 focus;
+    u32 selection_inactive;   // selected rows of a widget without the focus
+    u32 scrollbar;            // track
+    u32 thumb;
+    u32 thumb_hover;
+    u32 tab_bar;
+    u32 tab_active;           // the active tab of the focused tab bar
+    u32 tab_active_inactive;  // the active tab of another tab bar
+    u32 tab_text;             // text of tabs that are not active
 };
 
 // Sizes in pixels at the viewport's scale.
@@ -194,6 +203,12 @@ struct UiMetrics {
     f32 resize_border;    // the draggable top edge of a window without a native caption
     f32 border;
     f32 button_height;
+    f32 scrollbar_width;
+    f32 row_height;       // tree and list rows
+    f32 indent;           // tree depth step
+    f32 icon_size;        // small icons (16 px at 96 DPI)
+    f32 tab_height;
+    f32 splitter;         // the draggable gap between panes
 };
 
 // ---------------------------------------------------------------------------
@@ -412,6 +427,102 @@ UiKeyEvent* ui_next_key(Ui* ui);
 // key changes who receives keys (a menu opening or closing), so the keys
 // typed after it reach their new receiver in order.
 void ui_defer_keys(Ui* ui);
+
+// Keyboard focus: the widget that receives keys typed without a modifier.
+inline void ui_set_focus(Ui* ui, UiId id) { ui->focus = id; }
+inline b32  ui_has_focus(const Ui* ui, UiId id) { return id != 0 && ui->focus == id; }
+
+// ---------------------------------------------------------------------------
+// Widgets (ui_widgets.cpp).
+
+// Draws an image of the atlas's image page at its own size, centered in `r`.
+void ui_image(Ui* ui, UiRect r, DrawImage image, u32 tint);
+
+// Whether the mouse is over `r` and nothing drawn in a higher layer covers it.
+b32  ui_mouse_over(Ui* ui, UiRect r);
+// Scrolls *offset by `step` pixels per wheel notch when the mouse is over `r`
+// (without Ctrl, which is left for zooming), clamped to [0, max_offset].
+// The wheel is consumed so enclosing views do not scroll as well. Returns 1
+// when the offset changed.
+b32  ui_wheel_scroll(Ui* ui, UiRect r, f32 step, f32 max_offset, f32* offset);
+
+// A scroll bar for `content` pixels shown in a view of `view` pixels. The
+// thumb can be dragged; pressing the track pages towards the mouse. *offset
+// is clamped to [0, content - view]. Nothing is drawn when everything fits.
+// Returns 1 when the offset changed.
+b32  ui_scrollbar(Ui* ui, UiId id, UiRect r, b32 horizontal, f32 content, f32 view, f32* offset);
+
+// The gap between two panes. Dragging it moves *position (a coordinate along
+// the axis the gap separates: x for a vertical gap) with the mouse, clamped
+// to [min, max]. Returns 1 when the position changed.
+b32  ui_splitter(Ui* ui, UiId id, UiRect r, b32 vertical, f32* position, f32 min, f32 max);
+
+enum UiTabFlags {
+    UI_TAB_DIRTY = 1,   // unsaved changes: the label gets a '*'
+};
+
+struct UiTab {
+    String    label;
+    DrawImage icon;
+    u32       flags;
+};
+
+struct UiTabResult {
+    s32 clicked;        // tab pressed this frame, or -1
+    s32 closed;         // tab whose close button or middle click closed it, or -1
+};
+
+// A row of document tabs. `active` is the selected tab (-1 for none);
+// `focused` draws it in the accent color. Tabs shrink to share the width
+// when they do not fit.
+UiTabResult ui_tab_bar(Ui* ui, UiId id, UiRect r, const UiTab* tabs, u32 count, s32 active, b32 focused);
+
+enum UiTreeRowFlags {
+    UI_TREE_HAS_CHILDREN = 1,
+    UI_TREE_EXPANDED = 2,
+    UI_TREE_DIM = 4,     // drawn with the dim text color
+};
+
+struct UiTreeRow {
+    String    label;
+    DrawImage icon;
+    u32       depth;
+    u32       flags;     // UiTreeRowFlags
+};
+
+// Describes one visible row; called only for rows on screen (and for the
+// rows keyboard navigation walks over).
+typedef void (*UiTreeRowFn)(void* user, u32 row, UiTreeRow* out);
+
+// Retained state of a tree view, owned by the caller.
+struct UiTreeView {
+    f32 scroll;      // pixels
+    u32 selected;    // selected row, or INVALID_INDEX
+    u32 reveal;      // row to scroll into view in the next frame, or INVALID_INDEX
+};
+
+// What the user did in one frame. Rows are INVALID_INDEX when nothing
+// happened. Expanding or collapsing is left to the caller (`toggled`), which
+// then passes the new rows in the next frame.
+struct UiTreeResult {
+    u32 selected;    // row newly selected (mouse or keys)
+    u32 toggled;     // row whose children to show or hide
+    u32 activated;   // row double clicked (without children) or Enter
+    u32 context;     // row whose context menu was asked for
+    f32 context_x;
+    f32 context_y;
+    b32 context_keyboard;
+};
+
+void ui_tree_view_init(UiTreeView* view);
+// A virtualized tree: only the visible rows are described and drawn, so the
+// cost does not depend on the number of rows. Click selects, a click on the
+// chevron or a double click on a row with children toggles it; with the
+// focus, arrows, Home, End and Page Up/Down move the selection, Right and
+// Left expand, collapse or move to the first child or the parent, Enter
+// activates and the Menu key asks for the context menu.
+void ui_tree_view(Ui* ui, UiId id, UiRect r, UiTreeView* view, u32 row_count, UiTreeRowFn row_fn, void* user,
+                  UiTreeResult* out);
 
 // ---------------------------------------------------------------------------
 // Menus.

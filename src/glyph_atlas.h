@@ -10,6 +10,11 @@
 // The renderer uploads the dirty rectangle once per frame and then clears it.
 // The top-left GLYPH_ATLAS_SOLID_SIZE square is fully opaque and never
 // evicted: solid rectangles sample it.
+//
+// An atlas can also own an optional RGBA image page (a second GPU texture)
+// for small color images such as file icons. Images are packed into shelves
+// as they are added and stay until glyph_atlas_clear_images; the caller keeps
+// the returned rectangles.
 #pragma once
 
 #include "font.h"
@@ -38,6 +43,12 @@ struct GlyphShelf {
     u32 first_slot;   // linked list of the glyphs stored on this shelf
     u8  used;         // record is in shelf_order
     u8  active;       // 0: free band available for new shelves
+};
+
+// A rectangle of the image page.
+struct DrawImage {
+    u16 x, y;
+    u16 width, height;   // 0 for no image
 };
 
 struct GlyphAtlasStats {
@@ -74,6 +85,15 @@ struct GlyphAtlas {
 
     u64 frame;
     GlyphAtlasStats stats;
+
+    // Optional RGBA image page (DRAW_RGBA pixels, straight alpha).
+    u32* images;
+    u32  image_width;
+    u32  image_height;
+    u32  image_dirty_x0, image_dirty_y0, image_dirty_x1, image_dirty_y1;
+    u32  image_shelf_y;       // top of the current image shelf
+    u32  image_shelf_height;
+    u32  image_cursor_x;
 };
 
 // Carves the pixels (width * height bytes) and tables for `slot_capacity`
@@ -94,5 +114,16 @@ const GlyphEntry* glyph_atlas_get(GlyphAtlas* atlas, const Font* font, u32 font_
                                   f32 pixels_per_em, u32 subpixel, Arena* scratch);
 // Forgets every cached glyph (for example when fonts are reloaded).
 void glyph_atlas_clear(GlyphAtlas* atlas);
+// Both pages.
 void glyph_atlas_mark_all_dirty(GlyphAtlas* atlas);
 void glyph_atlas_clear_dirty(GlyphAtlas* atlas);
+
+// Carves a width * height RGBA image page from `arena` (at least 16 and at
+// most 4096 pixels on each side).
+b32 glyph_atlas_init_images(GlyphAtlas* atlas, Arena* arena, u32 width, u32 height);
+// Copies a width * height image (`stride` pixels per row) into the image
+// page. Returns 0 when it does not fit; *out is then empty. One transparent
+// pixel separates images.
+b32 glyph_atlas_add_image(GlyphAtlas* atlas, const u32* pixels, u32 width, u32 height, u32 stride, DrawImage* out);
+// Forgets every image (for example when icons are drawn at a new size).
+void glyph_atlas_clear_images(GlyphAtlas* atlas);

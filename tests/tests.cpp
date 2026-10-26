@@ -25,6 +25,8 @@
 #include "text.h"
 #include "tree.h"
 #include "xml.h"
+#include "explorer.h"
+#include "workspace.h"
 
 static int g_checks = 0;
 static int g_failures = 0;
@@ -3065,6 +3067,290 @@ static void test_syntax_large_identifier_buffer(void) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Solution Explorer rows and the workspace
+
+static void test_explorer_rows(void) {
+    // Solution > A > (a1, a2), B > b1, in the tree's pre-order layout.
+    TreeNode nodes[6];
+    memset(nodes, 0, sizeof(nodes));
+    const char* labels[6] = { "Solution", "A", "a1", "a2", "B", "b1" };
+    const u32 parents[6] = { INVALID_INDEX, 0, 1, 1, 0, 4 };
+    for (u32 i = 0; i < 6; ++i) {
+        nodes[i].label = str_cstr(labels[i]);
+        nodes[i].parent = parents[i];
+        nodes[i].first_child = nodes[i].last_child = nodes[i].next_sibling = INVALID_INDEX;
+    }
+    for (u32 i = 1; i < 6; ++i) {
+        TreeNode* p = &nodes[parents[i]];
+        if (p->first_child == INVALID_INDEX) p->first_child = i;
+        else nodes[p->last_child].next_sibling = i;
+        p->last_child = i;
+        ++p->child_count;
+    }
+    Tree tree;
+    memset(&tree, 0, sizeof(tree));
+    tree.nodes = nodes;
+    tree.count = 6;
+    u8 memory[1024];
+    Arena arena;
+    arena_init(&arena, memory, sizeof(memory), "explorer");
+    CHECK(explorer_memory_required(6) <= sizeof(memory));
+    Explorer e;
+    CHECK(explorer_init(&e, &arena, &tree));
+    // The root starts expanded.
+    CHECK(e.row_count == 3 && e.rows[0] == 0 && e.rows[1] == 1 && e.rows[2] == 4);
+    CHECK(e.depths[0] == 0 && e.depths[1] == 1 && e.depths[2] == 1);
+    CHECK(explorer_row(&e, 4) == 2 && explorer_row(&e, 2) == INVALID_INDEX);
+    explorer_toggle(&e, 1);
+    CHECK(e.row_count == 5 && e.rows[2] == 2 && e.rows[3] == 3 && e.rows[4] == 4 && e.depths[3] == 2);
+    CHECK(explorer_is_expanded(&e, 1) && !explorer_is_expanded(&e, 4));
+    // Collapsed children keep their own expansion for the next time.
+    explorer_toggle(&e, 4);
+    explorer_toggle(&e, 0);
+    CHECK(e.row_count == 1 && explorer_row(&e, 5) == INVALID_INDEX);
+    explorer_toggle(&e, 0);
+    CHECK(e.row_count == 6 && e.rows[5] == 5 && e.depths[5] == 2);
+    explorer_collapse_all(&e);
+    CHECK(e.row_count == 3 && explorer_is_expanded(&e, 0));
+    // Revealing opens every ancestor.
+    CHECK(explorer_reveal(&e, 5) == 3 && e.row_count == 4 && explorer_is_expanded(&e, 4));
+    CHECK(explorer_reveal(&e, 0) == 0);
+    CHECK(explorer_reveal(&e, 99) == INVALID_INDEX);
+    explorer_expand_all(&e);
+    CHECK(e.row_count == 6);
+    for (u32 i = 0; i < 6; ++i) CHECK(e.rows[i] == i && explorer_row(&e, i) == i);
+    // Expanding a leaf changes nothing visible.
+    explorer_set_expanded(&e, 2, 1);
+    CHECK(e.row_count == 6);
+    // An empty tree has no rows.
+    Tree empty;
+    memset(&empty, 0, sizeof(empty));
+    Explorer none;
+    CHECK(explorer_init(&none, &arena, &empty) && none.row_count == 0);
+    explorer_expand_all(&none);
+    CHECK(none.row_count == 0 && explorer_row(&none, 0) == INVALID_INDEX);
+}
+
+struct WorkspaceProbe {
+    volatile u32 worker_calls;
+    volatile u32 notify_calls;
+    volatile u32 rebuilds;
+    volatile u32 incomplete;   // the hook ran before the tree was ready
+};
+
+static void probe_worker(Workspace* ws, void* user) {
+    WorkspaceProbe* probe = (WorkspaceProbe*)user;
+    atomic_add_u32(&probe->worker_calls, 1);
+    if (ws->worker_rebuild) atomic_add_u32(&probe->rebuilds, 1);
+    // The tree and explorer are ready when the hook runs (checked by the
+    // test thread: CHECK is not thread safe).
+    if (ws->tree.count == 0 || ws->explorer.row_count == 0) atomic_add_u32(&probe->incomplete, 1);
+}
+
+static void probe_notify(Workspace* ws, void* user) {
+    (void)ws;
+    atomic_add_u32(&((WorkspaceProbe*)user)->notify_calls, 1);
+}
+
+static u32 find_tree_node(Tree* tree, const char* label) {
+    for (u32 i = 0; i < tree->count; ++i) {
+        if (tree->nodes[i].label == str_cstr(label)) return i;
+    }
+    return INVALID_INDEX;
+}
+
+static void test_workspace_loading(void) {
+    SearchFixture fx;
+    CHECK(search_fixture_create(&fx));
+    Memory memory;
+    CHECK(memory_init(&memory, test_budget()));
+    SearchIndex search;
+    CHECK(search_init(&search, &memory.search, test_search_config()));
+    WorkspaceProbe probe;
+    memset(&probe, 0, sizeof(probe));
+    Workspace ws;
+    CHECK(workspace_init(&ws, &memory, &search, probe_worker, probe_notify, &probe));
+    ws.capacity = test_capacity();
+    char status[512];
+    workspace_status(&ws, status, sizeof(status));
+    CHECK(strstr(status, "open a .sln or .slnx") != 0);
+    CHECK(!workspace_poll(&ws));
+
+    String path = platform_absolute_path(&memory.permanent, &memory.scratch, str_cstr(fx.sln));
+    CHECK(workspace_open(&ws, path));
+    CHECK(ws.state == WORKSPACE_LOADING || ws.state == WORKSPACE_READY);
+    workspace_status(&ws, status, sizeof(status));
+    workspace_wait(&ws);
+    CHECK(workspace_ready(&ws) && !ws.thread_running);
+    CHECK(probe.worker_calls == 1 && probe.notify_calls == 1 && probe.rebuilds == 0 && probe.incomplete == 0);
+    CHECK(ws.tree.count > 0 && ws.explorer.row_count >= 2);
+    workspace_status(&ws, status, sizeof(status));
+    CHECK(strncmp(status, "1 of 1 projects loaded | 6 files", 32) == 0);
+    SearchProgress progress;
+    search_progress(&search, &progress);
+    // Indexing started with every file of the tree (projects included).
+    CHECK(progress.state != SEARCH_STATE_EMPTY && progress.files == 8);
+
+    // Details of the solution and of a file.
+    ArenaMark mark = arena_mark(&memory.ui);
+    String details = workspace_details(&ws, &memory.ui, 0);
+    CHECK(str_find(details, STR("Kind: Solution\n"), 0) != INVALID_INDEX);
+    CHECK(str_find(details, STR("Format: .slnx (XML)\n"), 0) != INVALID_INDEX);
+    CHECK(str_find(details, STR("Projects: 1\n"), 0) != INVALID_INDEX);
+    u32 header = find_tree_node(&ws.tree, "Widget.h");
+    CHECK(header != INVALID_INDEX);
+    details = workspace_details(&ws, &memory.ui, header);
+    CHECK(str_find(details, STR("Kind: File\n"), 0) != INVALID_INDEX);
+    CHECK(str_find(details, STR("Item Type: ClInclude\n"), 0) != INVALID_INDEX);
+    CHECK(str_find(details, STR("Full Path: "), 0) != INVALID_INDEX);
+    CHECK(workspace_details(&ws, &memory.ui, ws.tree.count).len == 0);
+    arena_restore(mark);
+    // Revealing a file opens the folders above it.
+    u32 row = explorer_reveal(&ws.explorer, header);
+    CHECK(row != INVALID_INDEX && ws.explorer.rows[row] == header);
+
+    // A reload that rebuilds the index tells the loader.
+    CHECK(workspace_reload(&ws, 1));
+    workspace_wait(&ws);
+    CHECK(workspace_ready(&ws) && probe.rebuilds == 1 && probe.worker_calls == 2);
+
+    // Requests made while loading are coalesced: the newest one wins.
+    CHECK(workspace_open(&ws, STR("/definitely/missing/Other.slnx")));
+    CHECK(workspace_open(&ws, path));
+    workspace_wait(&ws);
+    CHECK(workspace_ready(&ws) && ws.tree.count > 0 && strcmp(ws.path, path.data) == 0);
+
+    // A missing solution fails and leaves nothing loaded.
+    CHECK(workspace_open(&ws, STR("/definitely/missing/Other.slnx")));
+    workspace_wait(&ws);
+    CHECK(ws.state == WORKSPACE_FAILED && ws.tree.count == 0 && memory.model.used == 0);
+    workspace_status(&ws, status, sizeof(status));
+    CHECK(strstr(status, "Unable to open /definitely/missing/Other.slnx") != 0);
+    CHECK(!workspace_open(&ws, STR("")));
+
+    // Closing during a load throws the result away.
+    CHECK(workspace_open(&ws, path));
+    workspace_close(&ws);
+    CHECK(ws.state == WORKSPACE_EMPTY && ws.path[0] == 0);
+    workspace_wait(&ws);
+    CHECK(ws.state == WORKSPACE_EMPTY && ws.tree.count == 0 && memory.model.used == 0);
+    CHECK(!workspace_reload(&ws, 0));
+    // Closing a loaded solution releases it at once.
+    CHECK(workspace_open(&ws, path));
+    workspace_wait(&ws);
+    CHECK(workspace_ready(&ws));
+    workspace_close(&ws);
+    CHECK(ws.state == WORKSPACE_EMPTY && memory.model.used == 0 && memory.tree.used == 0);
+    // Shutting down during a load waits for it.
+    CHECK(workspace_open(&ws, path));
+    workspace_shutdown(&ws);
+    CHECK(!ws.thread_running);
+
+    search_shutdown(&search);
+    memory_shutdown(&memory);
+    search_fixture_destroy(&fx);
+}
+
+static void test_workspace_text_files(void) {
+    char dir[128];
+    snprintf(dir, sizeof(dir), "jooballin_text_test_%llu", (unsigned long long)platform_ticks());
+    CHECK(test_make_directory(dir));
+    CHECK(write_test_file(dir, "plain.txt", "hello\nworld\n"));
+    CHECK(write_test_file(dir, "bom.cpp", "\xEF\xBB\xBFint x;\n"));
+    CHECK(write_test_file(dir, "latin1.txt", "caf\xE9\n"));
+    CHECK(write_test_file(dir, "overlong.txt", "\xC0\xAF"));
+    CHECK(write_test_file(dir, "cut.txt", "ab\xE2\x82"));
+    CHECK(write_test_file(dir, "utf8.txt", "\xE2\x82\xAC \xF0\x9F\x98\x80"));
+    char path[512];
+    snprintf(path, sizeof(path), "%s/binary.bin", dir);
+    FILE* file = fopen(path, "wb");
+    CHECK(file != 0);
+    if (file) {
+        fwrite("ab\0cd", 1, 5, file);
+        fclose(file);
+    }
+    u8* block = (u8*)malloc(MB(2));
+    Arena dest, scratch;
+    arena_init(&dest, block, MB(1), "dest");
+    arena_init(&scratch, block + MB(1), MB(1), "scratch");
+    struct Case {
+        const char* name;
+        b32 ok;
+        const char* text;
+        const char* error;
+    };
+    const Case cases[] = {
+        { "plain.txt", 1, "hello\nworld\n", 0 },
+        { "bom.cpp", 1, "int x;\n", 0 },
+        { "utf8.txt", 1, "\xE2\x82\xAC \xF0\x9F\x98\x80", 0 },
+        { "latin1.txt", 0, 0, "File is not valid UTF-8 text." },
+        { "overlong.txt", 0, 0, "File is not valid UTF-8 text." },
+        { "cut.txt", 0, 0, "File is not valid UTF-8 text." },
+        { "binary.bin", 0, 0, "This file contains binary data and cannot be shown." },
+        { "missing.txt", 0, 0, "Unable to read this file." },
+    };
+    for (u32 i = 0; i < ARRAY_COUNT(cases); ++i) {
+        snprintf(path, sizeof(path), "%s/%s", dir, cases[i].name);
+        String text;
+        const char* error = 0;
+        u64 used = dest.used;
+        b32 ok = workspace_read_text(&dest, &scratch, str_cstr(path), KB(64), &text, &error);
+        CHECK(ok == cases[i].ok);
+        if (cases[i].ok) CHECK(text == str_cstr(cases[i].text) && error == 0);
+        else CHECK(error && strcmp(error, cases[i].error) == 0 && text.len == 0 && dest.used == used);
+        CHECK(scratch.used == 0);
+    }
+    // Files over the limit are refused before they are read.
+    String text;
+    const char* error = 0;
+    snprintf(path, sizeof(path), "%s/plain.txt", dir);
+    u64 used = dest.used;
+    CHECK(!workspace_read_text(&dest, &scratch, str_cstr(path), 4, &text, &error));
+    CHECK(error && strcmp(error, "File is too large to open here.") == 0 && dest.used == used);
+    free(block);
+
+    CHECK(workspace_is_text_file(STR("C:\\src\\Main.CPP")) && workspace_is_text_file(STR("a/b/.editorconfig")));
+    CHECK(workspace_is_text_file(STR("Game.slnx")) && !workspace_is_text_file(STR("logo.png")));
+    CHECK(!workspace_is_text_file(STR("Makefile")));
+    CHECK(strcmp(workspace_kind_name(NODE_PROJECT), "Project") == 0 && strcmp(workspace_kind_name(999), "Item") == 0);
+
+    const char* names[] = { "plain.txt", "bom.cpp", "latin1.txt", "overlong.txt", "cut.txt", "utf8.txt", "binary.bin" };
+    for (u32 i = 0; i < ARRAY_COUNT(names); ++i) remove_test_file(dir, names[i]);
+    test_remove_directory(dir);
+}
+
+static void test_recent_list(void) {
+    u8* block = (u8*)malloc(MB(1));
+    Arena arena;
+    arena_init(&arena, block, MB(1), "recent");
+    RecentList list;
+    CHECK(recent_init(&list, &arena) && list.count == 0);
+    CHECK(recent_get(&list, 0).len == 0);
+    recent_add(&list, STR("a.sln"));
+    recent_add(&list, STR("b.sln"));
+    recent_add(&list, STR(""));
+    CHECK(list.count == 2 && recent_get(&list, 0) == STR("b.sln") && recent_get(&list, 1) == STR("a.sln"));
+    // Opening a listed solution again moves it to the front.
+    recent_add(&list, STR("a.sln"));
+    CHECK(list.count == 2 && recent_get(&list, 0) == STR("a.sln") && recent_get(&list, 1) == STR("b.sln"));
+    // The oldest entry falls off a full list.
+    char name[16];
+    for (u32 i = 0; i < 8; ++i) {
+        snprintf(name, sizeof(name), "%u.slnx", i);
+        recent_add(&list, str_cstr(name));
+    }
+    CHECK(list.count == WORKSPACE_RECENT_CAPACITY);
+    CHECK(recent_get(&list, 0) == STR("7.slnx") && recent_get(&list, 7) == STR("0.slnx"));
+    recent_remove(&list, 0);
+    CHECK(list.count == 7 && recent_get(&list, 0) == STR("6.slnx") && recent_get(&list, 7).len == 0);
+    recent_remove(&list, 6);
+    CHECK(list.count == 6 && recent_get(&list, 5) == STR("1.slnx"));
+    recent_remove(&list, 9);
+    CHECK(list.count == 6);
+    free(block);
+}
+
 int main(void) {
     test_syntax_large_identifier_buffer();
     test_syntax_editable_file_languages();
@@ -3118,6 +3404,10 @@ int main(void) {
     test_search_index_cache_is_reused_and_invalidated();
     test_find_all_references();
     test_find_all_references_at_scale();
+    test_explorer_rows();
+    test_workspace_loading();
+    test_workspace_text_files();
+    test_recent_list();
 
     // Loading with worker threads must produce exactly the same solutions.
     Memory jobs_memory;

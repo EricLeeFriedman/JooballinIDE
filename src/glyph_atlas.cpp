@@ -31,12 +31,80 @@ static void atlas_mark_dirty(GlyphAtlas* atlas, u32 x0, u32 y0, u32 x1, u32 y1) 
     atlas->dirty_y1 = MAX(atlas->dirty_y1, y1);
 }
 
+static void atlas_mark_image_dirty(GlyphAtlas* atlas, u32 x0, u32 y0, u32 x1, u32 y1) {
+    if (atlas->image_dirty_x0 >= atlas->image_dirty_x1) {
+        atlas->image_dirty_x0 = x0;
+        atlas->image_dirty_y0 = y0;
+        atlas->image_dirty_x1 = x1;
+        atlas->image_dirty_y1 = y1;
+        return;
+    }
+    atlas->image_dirty_x0 = MIN(atlas->image_dirty_x0, x0);
+    atlas->image_dirty_y0 = MIN(atlas->image_dirty_y0, y0);
+    atlas->image_dirty_x1 = MAX(atlas->image_dirty_x1, x1);
+    atlas->image_dirty_y1 = MAX(atlas->image_dirty_y1, y1);
+}
+
 void glyph_atlas_mark_all_dirty(GlyphAtlas* atlas) {
     atlas_mark_dirty(atlas, 0, 0, atlas->width, atlas->height);
+    if (atlas->images) atlas_mark_image_dirty(atlas, 0, 0, atlas->image_width, atlas->image_height);
 }
 
 void glyph_atlas_clear_dirty(GlyphAtlas* atlas) {
     atlas->dirty_x0 = atlas->dirty_y0 = atlas->dirty_x1 = atlas->dirty_y1 = 0;
+    atlas->image_dirty_x0 = atlas->image_dirty_y0 = atlas->image_dirty_x1 = atlas->image_dirty_y1 = 0;
+}
+
+// ---------------------------------------------------------------------------
+// Image page.
+
+b32 glyph_atlas_init_images(GlyphAtlas* atlas, Arena* arena, u32 width, u32 height) {
+    if (width < 16 || height < 16 || width > 4096 || height > 4096) return 0;
+    u32* pixels = ARENA_PUSH_ARRAY(arena, u32, (u64)width * height);
+    if (!pixels) return 0;
+    atlas->images = pixels;
+    atlas->image_width = width;
+    atlas->image_height = height;
+    glyph_atlas_clear_images(atlas);
+    return 1;
+}
+
+void glyph_atlas_clear_images(GlyphAtlas* atlas) {
+    if (!atlas->images) return;
+    memset(atlas->images, 0, (size_t)atlas->image_width * atlas->image_height * sizeof(u32));
+    atlas->image_shelf_y = 0;
+    atlas->image_shelf_height = 0;
+    atlas->image_cursor_x = 0;
+    atlas_mark_image_dirty(atlas, 0, 0, atlas->image_width, atlas->image_height);
+}
+
+b32 glyph_atlas_add_image(GlyphAtlas* atlas, const u32* pixels, u32 width, u32 height, u32 stride, DrawImage* out) {
+    memset(out, 0, sizeof(*out));
+    if (!atlas->images || width == 0 || height == 0 || width > atlas->image_width || height > atlas->image_height) {
+        return 0;
+    }
+    // Images are padded by one transparent pixel to the right and below.
+    u32 x = atlas->image_cursor_x;
+    u32 y = atlas->image_shelf_y;
+    if (x + width > atlas->image_width) {
+        y += atlas->image_shelf_height;
+        x = 0;
+        atlas->image_shelf_y = y;
+        atlas->image_shelf_height = 0;
+    }
+    if (y + height > atlas->image_height) return 0;
+    for (u32 row = 0; row < height; ++row) {
+        memcpy(atlas->images + (u64)(y + row) * atlas->image_width + x, pixels + (u64)row * stride,
+               (size_t)width * sizeof(u32));
+    }
+    atlas->image_cursor_x = x + width + 1;
+    atlas->image_shelf_height = MAX(atlas->image_shelf_height, height + 1);
+    atlas_mark_image_dirty(atlas, x, y, x + width, y + height);
+    out->x = (u16)x;
+    out->y = (u16)y;
+    out->width = (u16)width;
+    out->height = (u16)height;
+    return 1;
 }
 
 void glyph_atlas_clear(GlyphAtlas* atlas) {
