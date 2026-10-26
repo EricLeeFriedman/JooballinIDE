@@ -1177,11 +1177,13 @@ struct Query {
 };
 
 static inline b32 better(const SearchResult& a, const SearchResult& b) {
-    return a.score > b.score || (a.score == b.score && a.item < b.item);
+    if (a.score != b.score) return a.score > b.score;
+    if (a.tie != b.tie) return a.tie < b.tie;
+    return a.item < b.item;
 }
 
-static void top_insert(SearchIndex* x, u32 item, s32 score) {
-    SearchResult r = { item, score, 0, 0, {} };
+static void top_insert(SearchIndex* x, u32 item, s32 score, u32 tie) {
+    SearchResult r = { item, score, 0, 0, tie, {} };
     u32 n = x->top_count;
     if (n == SEARCH_MAX_RESULTS) {
         if (!better(r, x->top[n - 1])) return;
@@ -1240,7 +1242,7 @@ static b32 scan_files(SearchIndex* x, Query* q, u32 begin, u32 end) {
         u32 before = x->top_count;
         u32 last_item = before ? x->top[before - 1].item : 0;
         s32 last_score = before ? x->top[before - 1].score : 0;
-        top_insert(x, f, score);
+        top_insert(x, f, score, 0);
         changed |= x->top_count != before || x->top[x->top_count - 1].item != last_item ||
                    x->top[x->top_count - 1].score != last_score;
     }
@@ -1263,11 +1265,14 @@ static b32 scan_symbols(SearchIndex* x, Query* q, u32 begin, u32 end) {
             score += ps / 1000;
         }
         score += kind_bonus(x->symbol_kind[s]);
+        // Symbol indices follow publishing order, which varies with thread
+        // timing; within a file they follow the source.
+        u32 tie = x->symbol_file[s];
         if (x->top_count == SEARCH_MAX_RESULTS) {
-            SearchResult r = { s, score, 0, 0, {} };
+            SearchResult r = { s, score, 0, 0, tie, {} };
             if (!better(r, x->top[SEARCH_MAX_RESULTS - 1])) continue;
         }
-        top_insert(x, s, score);
+        top_insert(x, s, score, tie);
         changed = 1;
     }
     return changed;

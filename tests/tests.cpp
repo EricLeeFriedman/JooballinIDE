@@ -2234,6 +2234,46 @@ static void test_search_index_rebuild_discards_the_cache(void) {
     search_fixture_destroy(&fx);
 }
 
+// Equally good symbol matches are listed in solution order, whichever file
+// an index thread happened to publish first (a rescanned file is published
+// after the others).
+static void test_search_symbol_ties_follow_solution_order(void) {
+    SearchFixture fx;
+    CHECK(search_fixture_create(&fx));
+    SearchSession s;
+    SearchResult r[SEARCH_MAX_RESULTS];
+    search_session_open(&s, &fx);
+    if (s.ok) {
+        search_index_begin(&s.index, &s.tree, &s.sol, str_cstr(fx.cache));
+        search_index_wait(&s.index);
+        u32 n = search_now(&s.index, SEARCH_SYMBOLS, "g_widget_count", r, ARRAY_COUNT(r));
+        CHECK(n == 2);
+        if (n == 2) {
+            CHECK(search_file_name(&s.index, s.index.symbol_file[r[0].item]) == STR("Widget.h"));
+            CHECK(search_file_name(&s.index, s.index.symbol_file[r[1].item]) == STR("Widget.cpp"));
+        }
+        CHECK(write_test_file(fx.dir, "Widget.h",
+                              "#pragma once\n"
+                              "// changed\n"
+                              "struct Widget {\n"
+                              "    int width;\n"
+                              "    void update(float dt);\n"
+                              "};\n"
+                              "extern int g_widget_count;\n"));
+        search_index_begin(&s.index, &s.tree, &s.sol, str_cstr(fx.cache));
+        search_index_wait(&s.index);
+        n = search_now(&s.index, SEARCH_SYMBOLS, "g_widget_count", r, ARRAY_COUNT(r));
+        CHECK(n == 2);
+        if (n == 2) {
+            CHECK(r[0].item > r[1].item); // the header was published last
+            CHECK(search_file_name(&s.index, s.index.symbol_file[r[0].item]) == STR("Widget.h"));
+            CHECK(s.index.symbol_line[r[0].item] == 7);
+        }
+    }
+    search_session_close(&s);
+    search_fixture_destroy(&fx);
+}
+
 static void test_platform_delete_file(void) {
     Memory memory;
     CHECK(memory_init(&memory, memory_default_budget()));
@@ -3066,6 +3106,7 @@ int main(void) {
     test_search_score_ranks_like_a_fuzzy_finder();
     test_search_default_config_fits_default_budget();
     test_search_index_rebuild_discards_the_cache();
+    test_search_symbol_ties_follow_solution_order();
     test_platform_delete_file();
     test_platform_cpu_usage();
     test_exclusion_roots();

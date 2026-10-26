@@ -85,6 +85,8 @@ struct SearchResult {
     s32 score;
     u32 line;           // 1-based text-search line; zero for file/symbol results
     u32 column;         // 0-based UTF-16 column for text-search results
+    u32 tie;            // orders equal scores: the file index for symbols (solution
+                        // order, independent of which index thread finished first)
     char preview[SEARCH_MAX_PREVIEW]; // copied UTF-8 source-line excerpt, NUL terminated
 };
 
