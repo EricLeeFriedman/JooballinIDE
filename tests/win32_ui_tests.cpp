@@ -2128,7 +2128,7 @@ static void test_find_in_current_and_all_files(void) {
     memcpy(g_app.finder_results[0].preview, saved_preview, sizeof(saved_preview));
     search_wait_results(&g_app.search);
     SearchResult original = g_app.finder_results[0];
-    SearchResult provisional[2] = { original, { header, 0, 3, 4, {} } };
+    SearchResult provisional[2] = { original, { header, 0, 3, 4, 0, {} } };
     finder_select(0);
     publish_finder_test_results(provisional, 2);
     CHECK(ListView_GetNextItem(g_app.finder_list, -1, LVNI_SELECTED) == 0);
