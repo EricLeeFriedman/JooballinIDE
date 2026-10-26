@@ -157,6 +157,11 @@ void win32_window_render(Win32Window* window) {
     if (!window->hwnd || !window->surface || window->width == 0 || window->height == 0 || window->render_failed) {
         return;
     }
+    // Frames drawn outside win32_run (while resizing, for example) still wait
+    // for the swap chain, so presenting never queues up behind the display.
+    // The wait is bounded: the window must stay responsive.
+    HANDLE waitable = (HANDLE)renderer_surface_waitable(window->surface);
+    if (waitable && !window->frame_ready) WaitForSingleObject(waitable, 100);
     window->viewport.width = (f32)window->width;
     window->viewport.height = (f32)window->height;
     window->dirty = 0;

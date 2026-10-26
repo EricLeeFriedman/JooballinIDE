@@ -279,7 +279,9 @@ static void shell_popup_item(u32 level, const u32* heights, u32 index, s32* x, s
 }
 
 static void test_shell_window(void) {
-    require(gpu_init(GetModuleHandleW(0), 1, 0, SW_HIDE), "GPU shell");
+    // A visible window: hidden windows may never retire presented frames.
+    require(gpu_init(GetModuleHandleW(0), 1, 0, SW_SHOWNOACTIVATE), "GPU shell");
+    printf("shell: created\n");
     Win32Window* w = &g_gpu.window;
     HWND hwnd = w->hwnd;
     CHECK(hwnd && g_gpu.renderer && w->surface);
@@ -306,6 +308,7 @@ static void test_shell_window(void) {
     CHECK(origin.y == window_rect.top);
     CHECK(w->height < (u32)(window_rect.bottom - window_rect.top));
 
+    printf("shell: hit tests\n");
     // Non-client hit tests come from the UI's last frame.
     const UiMetrics* m = &g_gpu.ui.m;
     s32 title_y = (s32)(m->title_height * 0.5f);
@@ -321,6 +324,7 @@ static void test_shell_window(void) {
     s32 file_x = (s32)(m->title_height + m->menu_title_padding + 4.0f);
     CHECK(SendMessageW(hwnd, WM_NCHITTEST, 0, screen_lparam(file_x, title_y)) == HTCLIENT);
 
+    printf("shell: menus by mouse\n");
     // Menus with the mouse: View > Dark Mode switches to the light theme.
     UiId bar = w->viewport.menu_bar_id;
     CHECK(bar != 0);
@@ -346,6 +350,7 @@ static void test_shell_window(void) {
     CHECK(g_gpu.ui.light && g_gpu.last_command == GPU_CMD_DARK_MODE);
     CHECK(w->viewport.popup_count == 0);
 
+    printf("shell: menus by keyboard\n");
     // Menus with the keyboard: Alt, then Escape; Alt+H opens Help and Enter
     // chooses About, which shows a dialog that Enter closes.
     SendMessageW(hwnd, WM_SYSKEYDOWN, VK_MENU, 0);
@@ -364,6 +369,7 @@ static void test_shell_window(void) {
     shell_key(VK_RETURN);
     CHECK(!g_gpu.about_open && w->viewport.modal == 0);
 
+    printf("shell: shortcuts\n");
     // Shortcuts.
     set_key_down(VK_CONTROL, 1);
     SendMessageW(hwnd, WM_KEYDOWN, VK_OEM_PLUS, 0);
@@ -376,6 +382,7 @@ static void test_shell_window(void) {
     settle_shell();
     CHECK(g_gpu.code_points == 10.0f);
 
+    printf("shell: large document\n");
     // A large document: only visible lines are drawn; the wheel scrolls it.
     static char document[1 << 20];
     u32 length = 0;
@@ -407,6 +414,7 @@ static void test_shell_window(void) {
     CHECK(g_gpu.code_points == 11.0f);
     gpu_zoom(10.0f);
 
+    printf("shell: context menu\n");
     // Right click: the document's context menu; its first item zooms in.
     SendMessageW(hwnd, WM_RBUTTONDOWN, MK_RBUTTON, client_lparam(doc_x - 200, doc_y));
     SendMessageW(hwnd, WM_RBUTTONUP, 0, client_lparam(doc_x - 200, doc_y));
@@ -418,6 +426,7 @@ static void test_shell_window(void) {
     CHECK(g_gpu.code_points == 11.0f && w->viewport.popup_count == 0);
     gpu_zoom(10.0f);
 
+    printf("shell: dpi change\n");
     // Moving to a 150% monitor rescales the layout and resizes the window.
     RECT suggested = { 0, 0, 1350, 900 };
     SendMessageW(hwnd, WM_DPICHANGED, MAKEWPARAM(144, 144), (LPARAM)&suggested);
@@ -426,6 +435,7 @@ static void test_shell_window(void) {
     CHECK(g_gpu.ui.m.title_height == 48.0f);
     CHECK(!w->render_failed);
 
+    printf("shell: steady state\n");
     // Steady state: once glyphs are cached, building frames rasterizes
     // nothing, uses the same memory and never touches the heap.
     settle_shell();
@@ -459,6 +469,7 @@ static void test_shell_window(void) {
     CHECK(best_build < 2.0);
 #endif
 
+    printf("shell: minimize\n");
     // Minimizing stops drawing until the window is shown again.
     ShowWindow(hwnd, SW_MINIMIZE);
     pump_messages();
@@ -467,6 +478,7 @@ static void test_shell_window(void) {
     pump_messages();
     CHECK(!w->occluded);
 
+    printf("shell: close button\n");
     // The close button closes the window through the app.
     settle_shell();
     width = (s32)w->width;
@@ -487,6 +499,8 @@ static void test_shell_window(void) {
 }
 
 int main(void) {
+    // Unbuffered, so a test that hangs still shows how far it got.
+    setvbuf(stdout, 0, _IONBF, 0);
     const u64 size = MB(96);
     void* block = platform_alloc_block(size);
     require(block != 0, "test memory");
