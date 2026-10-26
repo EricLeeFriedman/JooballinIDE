@@ -1382,6 +1382,42 @@ static void test_editor_highlighting(void) {
     }
     if (g_app.light_mode != original_light) SendMessageW(g_app.window, WM_COMMAND, CMD_DARK_MODE, 0);
 
+    // Dragging a selection across one line, including back past the anchor,
+    // must select like the native EDIT, keep the caret on the moving end and
+    // leave the rest of the line syntax colored.
+    SetFocus(g_app.details);
+    CHECK(GetFocus() == g_app.details);
+    {
+        u32 anchor = (u32)(wcsstr(text, L"\"int Widget\"") - text);
+        u32 line_start = (u32)(wcsstr(text, L"const char") - text);
+        u32 targets[] = { anchor + 12, line_start + 6, anchor + 4 };
+        u32 expected_start[] = { anchor, line_start + 6, anchor };
+        u32 expected_end[] = { anchor + 12, anchor, anchor + 4 };
+        DWORD packed = (DWORD)SendMessageW(g_app.details, EM_POSFROMCHAR, anchor, 0);
+        SendMessageW(g_app.details, WM_LBUTTONDOWN, MK_LBUTTON,
+                     MAKELPARAM((s16)LOWORD(packed) + 1, (s16)HIWORD(packed) + 2));
+        for (u32 i = 0; i < ARRAY_COUNT(targets); ++i) {
+            packed = (DWORD)SendMessageW(g_app.details, EM_POSFROMCHAR, targets[i], 0);
+            LPARAM point = MAKELPARAM((s16)LOWORD(packed) + 1, (s16)HIWORD(packed) + 2);
+            SendMessageW(g_app.details, WM_MOUSEMOVE, MK_LBUTTON, point);
+            if (i + 1 == ARRAY_COUNT(targets)) SendMessageW(g_app.details, WM_LBUTTONUP, 0, point);
+            CHECK(GetWindowLongPtrW(g_app.details, GWL_STYLE) & WS_VISIBLE);
+            DWORD start = 0, end = 0;
+            SendMessageW(g_app.details, EM_GETSEL, (WPARAM)&start, (LPARAM)&end);
+            CHECK(start == expected_start[i] && end == expected_end[i]);
+            POINT dragged = {}, reference = {};
+            CHECK(GetCaretPos(&dragged));
+            DWORD active = targets[i];
+            SendMessageW(g_app.details, EM_SETSEL, anchor, active);
+            CHECK(GetCaretPos(&reference));
+            CHECK(dragged.x == reference.x && dragged.y == reference.y);
+            check_editor_pixels(L"const char", SYNTAX_KEYWORD, 5);
+        }
+        CHECK(GetCapture() != g_app.details);
+        CHECK(lstrcmpW(g_app.syntax_text, text) == 0);
+        check_editor_arenas(&before);
+    }
+
     update_details(second);
     require(g_app.editor_node == second);
     check_editor_kind(L"#include", SYNTAX_PREPROCESSOR);
