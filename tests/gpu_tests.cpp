@@ -719,13 +719,17 @@ static void test_shell_window(void) {
     gpu_zoom(10.0f);
 
     printf("shell: context menu\n");
-    // Right click: the document's context menu; its first item zooms in.
+    // Right click: the document's context menu. Find All References is
+    // disabled without a solution; Zoom In follows the separator.
     SendMessageW(hwnd, WM_RBUTTONDOWN, MK_RBUTTON, client_lparam(doc_x - 200, doc_y));
     SendMessageW(hwnd, WM_RBUTTONUP, 0, client_lparam(doc_x - 200, doc_y));
     settle_shell();
     CHECK(w->viewport.popup_count == 1 && w->viewport.menu_bar_open == -1);
-    const u32 context_heights[] = { (u32)item };
+    const u32 context_heights[] = { (u32)item, (u32)sep, (u32)item };
     shell_popup_item(0, context_heights, 0, &ix, &iy);
+    shell_click(ix, iy);
+    CHECK(w->viewport.popup_count == 1 && !g_gpu.finder_open);
+    shell_popup_item(0, context_heights, 2, &ix, &iy);
     shell_click(ix, iy);
     CHECK(g_gpu.code_points == 11.0f && w->viewport.popup_count == 0);
     gpu_zoom(10.0f);

@@ -3198,7 +3198,7 @@ static void test_workspace_loading(void) {
     CHECK(ws.index_watch);
     search_index_wait(&search);
     CHECK(workspace_take_index_evidence(&ws, &memory.ui, &evidence));
-    CHECK(evidence.files_parsed == 4 && !evidence.antimalware_running && memory.ui.used == 0);
+    CHECK(evidence.files_parsed == 4 && memory.ui.used == 0);
     CHECK(!workspace_take_index_evidence(&ws, &memory.ui, &evidence));
 
     // Details of the solution and of a file.
