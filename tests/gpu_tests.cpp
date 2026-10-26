@@ -243,9 +243,9 @@ static void test_shell_window(void) {
     CHECK(!g_gpu.overflowed && g_gpu.quads > 100);
 
     // A large document: only visible lines are drawn.
-    static char document[400000];
+    static char document[1 << 20];
     u32 length = 0;
-    for (u32 line = 0; line < 20000 && length + 32 < sizeof(document); ++line) {
+    for (u32 line = 0; line < 20000; ++line) {
         length += (u32)snprintf(document + length, sizeof(document) - length, "line %u\tvalue = %u;\n", line, line * 7);
     }
     CHECK(gpu_set_document(document, length, "big.txt"));
@@ -281,14 +281,20 @@ static void test_shell_window(void) {
     gpu_render();
     CHECK(!g_gpu.render_failed);
 
-    // Steady state: frames rasterize nothing new and never touch the heap.
+    // Steady state: once the first frames have cached every glyph (the
+    // statistics panel shows new numbers after each real frame), building
+    // frames rasterizes nothing and never touches the heap.
     gpu_render();
-    u32 rasterized = g_gpu.atlas.stats.rasterized;
+    u32 rasterized = 0;
     PlatformMemoryCounters before, after;
-    platform_memory_counters(&before);
+    memset(&before, 0, sizeof(before));
     f64 best_build = 1e9;
     u64 frame_bytes = 0;
-    for (u32 i = 0; i < 20; ++i) {
+    for (u32 i = 0; i < 22; ++i) {
+        if (i == 2) {
+            rasterized = g_gpu.atlas.stats.rasterized;
+            platform_memory_counters(&before);
+        }
         u64 start = platform_ticks();
         Arena* frame = ui_memory_next_frame(&g_gpu.ui);
         DrawList list;
@@ -297,8 +303,9 @@ static void test_shell_window(void) {
         draw_begin(&list, &g_gpu.atlas, &g_gpu.ui.scratch, g_gpu.width, g_gpu.height);
         gpu_build_frame(&list);
         f64 ms = platform_ticks_to_ms(platform_ticks() - start);
+        if (i < 2) continue;
         if (ms < best_build) best_build = ms;
-        if (i == 0) frame_bytes = frame->used;
+        if (i == 2) frame_bytes = frame->used;
         CHECK(frame->used == frame_bytes);
     }
     platform_memory_counters(&after);
