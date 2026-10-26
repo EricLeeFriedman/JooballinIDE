@@ -57,6 +57,11 @@ static inline void tfw_u32(TestFontWriter* w, u32 v) {
     tfw_u16(w, v & 0xFFFF);
 }
 
+// Signed 16-bit value (two's complement).
+static inline void tfw_s16(TestFontWriter* w, s32 v) {
+    tfw_u16(w, (u32)v & 0xFFFF);
+}
+
 static inline void tfw_pad4(TestFontWriter* w) {
     while (w->size & 3) tfw_u8(w, 0);
 }
@@ -114,10 +119,10 @@ static inline void test_font_write_simple_glyph(TestFontWriter* w, u32 glyph, b3
         y_max = MAX(y_max, points[i].y);
     }
     tfw_u16(w, contours);
-    tfw_u16(w, (u32)(u16)x_min);
-    tfw_u16(w, (u32)(u16)y_min);
-    tfw_u16(w, (u32)(u16)x_max);
-    tfw_u16(w, (u32)(u16)y_max);
+    tfw_s16(w, x_min);
+    tfw_s16(w, y_min);
+    tfw_s16(w, x_max);
+    tfw_s16(w, y_max);
     for (u32 c = 0; c < contours; ++c) tfw_u16(w, ends[c]);
     tfw_u16(w, 0); // no instructions
 
@@ -152,14 +157,14 @@ static inline void test_font_write_simple_glyph(TestFontWriter* w, u32 glyph, b3
         s32 dx = points[i].x - previous_x;
         previous_x = points[i].x;
         if (flags[i] & 2) tfw_u8(w, (u32)(dx < 0 ? -dx : dx));
-        else if (!(flags[i] & 16)) tfw_u16(w, (u32)(u16)(s16)dx);
+        else if (!(flags[i] & 16)) tfw_s16(w, dx);
     }
     previous_y = 0;
     for (u32 i = 0; i < n; ++i) {
         s32 dy = points[i].y - previous_y;
         previous_y = points[i].y;
         if (flags[i] & 4) tfw_u8(w, (u32)(dy < 0 ? -dy : dy));
-        else if (!(flags[i] & 32)) tfw_u16(w, (u32)(u16)(s16)dy);
+        else if (!(flags[i] & 32)) tfw_s16(w, dy);
     }
 }
 
@@ -252,7 +257,7 @@ static inline u32 test_font_write(TestFontWriter* w, const TestFontOptions* opti
             for (u32 s = 0; s < seg_count; ++s) tfw_u16(w, stops[s]);
             tfw_u16(w, 0);
             for (u32 s = 0; s < seg_count; ++s) tfw_u16(w, starts[s]);
-            tfw_u16(w, (u32)(u16)(5 - ' '));
+            tfw_s16(w, 5 - ' ');
             tfw_u16(w, 0);
             tfw_u16(w, 0);
             tfw_u16(w, 1);
@@ -302,7 +307,7 @@ static inline u32 test_font_write(TestFontWriter* w, const TestFontOptions* opti
             tfw_u16(w, TEST_FONT_UNITS_PER_EM);
             for (u32 i = 0; i < 4; ++i) tfw_u32(w, 0); // created, modified
             tfw_u16(w, 0);
-            tfw_u16(w, (u32)(u16)(s16)-200);
+            tfw_s16(w, -200);
             tfw_u16(w, 1000);
             tfw_u16(w, 700);
             tfw_u16(w, 0);
@@ -312,8 +317,8 @@ static inline u32 test_font_write(TestFontWriter* w, const TestFontOptions* opti
             tfw_u16(w, 0);
         } else if (t == 3) { // hhea
             tfw_u32(w, 0x00010000);
-            tfw_u16(w, (u32)(u16)options->ascender);
-            tfw_u16(w, (u32)(u16)(s16)-200);
+            tfw_s16(w, options->ascender);
+            tfw_s16(w, -200);
             tfw_u16(w, 100);
             tfw_u16(w, 1000);
             for (u32 i = 0; i < 11; ++i) tfw_u16(w, 0); // offsets 12..33
@@ -335,10 +340,10 @@ static inline u32 test_font_write(TestFontWriter* w, const TestFontOptions* opti
             tfw_u16(w, 0);
             tfw_u16(w, 1);
             tfw_u16(w, 2);
-            tfw_u16(w, (u32)(u16)(s16)-100);
+            tfw_s16(w, -100);
             tfw_u16(w, 3);
             tfw_u16(w, 3);
-            tfw_u16(w, (u32)(u16)(s16)-50);
+            tfw_s16(w, -50);
         } else if (t == 6) { // loca
             for (u32 g = 0; g <= TEST_FONT_GLYPHS; ++g) {
                 if (options->long_loca) tfw_u32(w, glyph_offsets[g]);

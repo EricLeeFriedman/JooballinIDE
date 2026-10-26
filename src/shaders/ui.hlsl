@@ -15,7 +15,7 @@ struct Instance {
     float4 rect   : RECT;
     float4 uv     : UV;
     float4 color  : COLOR;
-    uint   vertex : SV_VertexID;
+    uint   corner : SV_VertexID;   // 0..3: the corners of the quad as a strip
 };
 
 struct Fragment {
@@ -25,7 +25,7 @@ struct Fragment {
 };
 
 Fragment vs_main(Instance input) {
-    float2 corner = float2((float)(input.vertex & 1), (float)(input.vertex >> 1));
+    float2 corner = float2((float)(input.corner & 1), (float)(input.corner >> 1));
     float2 p = lerp(input.rect.xy, input.rect.zw, corner);
     Fragment output;
     output.position = float4(p.x * viewport.x - 1.0, 1.0 - p.y * viewport.y, 0.0, 1.0);

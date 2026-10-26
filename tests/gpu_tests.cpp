@@ -255,7 +255,7 @@ static void test_shell_window(void) {
     CHECK(quads_at_top > 100 && quads_at_top < 20000);
 
     // Scrolling and zooming.
-    SendMessageW(g_gpu.window, WM_MOUSEWHEEL, MAKEWPARAM(0, (WORD)(s16)-WHEEL_DELTA), 0);
+    SendMessageW(g_gpu.window, WM_MOUSEWHEEL, MAKEWPARAM(0, (WORD)(0x10000 - WHEEL_DELTA)), 0);
     CHECK(g_gpu.scroll == 3.0f && g_gpu.dirty);
     SendMessageW(g_gpu.window, WM_KEYDOWN, VK_NEXT, 0);
     CHECK(g_gpu.scroll > 3.0f);

@@ -138,7 +138,9 @@ static void gpu_set_theme(void) {
 static b32 gpu_set_document(const char* text, u32 length, const char* name) {
     arena_reset(&g_gpu.memory.model);
     u32 lines = 1;
-    for (u32 i = 0; i < length; ++i) lines += text[i] == '\n';
+    for (u32 i = 0; i < length; ++i) {
+        if (text[i] == '\n') ++lines;
+    }
     u32* starts = ARENA_PUSH_ARRAY_NOZERO(&g_gpu.memory.model, u32, (u64)lines + 1);
     if (!starts) return 0;
     u32 line = 0;

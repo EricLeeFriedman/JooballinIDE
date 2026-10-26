@@ -193,12 +193,12 @@ static void test_rasterizer_preserves_outline_area(void) {
                 // Every bitmap keeps a border of zero coverage.
                 b32 border_clear = 1;
                 for (u32 x = 0; x < bitmap.width; ++x) {
-                    border_clear &= bitmap.pixels[x] == 0;
-                    border_clear &= bitmap.pixels[(bitmap.height - 1) * bitmap.width + x] == 0;
+                    if (bitmap.pixels[x] || bitmap.pixels[(bitmap.height - 1) * bitmap.width + x]) border_clear = 0;
                 }
                 for (u32 y = 0; y < bitmap.height; ++y) {
-                    border_clear &= bitmap.pixels[y * bitmap.width] == 0;
-                    border_clear &= bitmap.pixels[y * bitmap.width + bitmap.width - 1] == 0;
+                    if (bitmap.pixels[y * bitmap.width] || bitmap.pixels[y * bitmap.width + bitmap.width - 1]) {
+                        border_clear = 0;
+                    }
                 }
                 CHECK(border_clear);
                 arena_restore(mark);
@@ -221,7 +221,10 @@ static void test_rasterizer_preserves_outline_area(void) {
     // Out of range requests fail cleanly.
     CHECK(!font_rasterize_glyph(&g_font, 99, 20.0f, 0.0f, &g_arena, &blank));
     CHECK(!font_rasterize_glyph(&g_font, 1, 0.0f, 0.0f, &g_arena, &blank));
-    CHECK(!font_rasterize_glyph(&g_font, 1, NAN, 0.0f, &g_arena, &blank));
+    f32 not_a_number;
+    const u32 nan_bits = 0x7FC00000;
+    memcpy(&not_a_number, &nan_bits, sizeof(not_a_number));
+    CHECK(!font_rasterize_glyph(&g_font, 1, not_a_number, 0.0f, &g_arena, &blank));
     CHECK(!font_rasterize_glyph(&g_font, 1, 20.0f, 1.5f, &g_arena, &blank));
     CHECK(!font_rasterize_glyph(&g_font, 1, 4000.0f, 0.0f, &g_arena, &blank)); // larger than the limit
     arena_restore(mark);
@@ -669,7 +672,9 @@ static void test_reference_renderer_rules(void) {
     draw_rect(&list, 0.0f, 0.0f, 6.0f, 4.0f, white);
     render_cpu(&list, &atlas, pixels, 6, 4, black);
     u32 lit = 0;
-    for (u32 i = 0; i < 24; ++i) lit += pixels[i] == white;
+    for (u32 i = 0; i < 24; ++i) {
+        if (pixels[i] == white) ++lit;
+    }
     CHECK(lit == 4 && pixels[1 * 6 + 2] == white && pixels[2 * 6 + 3] == white);
 
     CHECK(fabsf(render_text_gamma(white) - DRAW_TEXT_GAMMA_LIGHT) < 1e-5f);
