@@ -348,6 +348,18 @@ static void shell_tree_row(u32 row, s32* x, s32* y) {
 
 static char g_cell[1024];
 
+static b32 shell_read_file(const wchar_t* dir, const wchar_t* name, char* out, u32 capacity) {
+    wchar_t path[MAX_PATH];
+    swprintf(path, MAX_PATH, L"%ls\\%ls", dir, name);
+    HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
+    if (file == INVALID_HANDLE_VALUE) return 0;
+    DWORD read = 0;
+    BOOL ok = ReadFile(file, out, capacity - 1, &read, 0);
+    CloseHandle(file);
+    out[ok ? read : 0] = 0;
+    return ok;
+}
+
 static void shell_type(const char* text) {
     for (const char* c = text; *c; ++c) SendMessageW(g_gpu.window.hwnd, WM_CHAR, (WPARAM)(u8)*c, 0);
     settle_shell();
@@ -434,8 +446,8 @@ static void test_shell_solution(void) {
     shell_click(rx, ry);
     CHECK(g_gpu.selected_node == header && g_gpu.tab_count == 1 && g_gpu.active_tab == 0);
     GpuDocument* doc = gpu_active_document();
-    CHECK(doc && doc->node == header && doc->line_count == 5);
-    CHECK(doc && str_make(doc->text, doc->length) == STR("#pragma once\nstruct Widget {\n    int width;\n};\n"));
+    CHECK(doc && doc->node == header && doc->editor.line_count == 5);
+    CHECK(doc && editor_text(&doc->editor) == STR("#pragma once\nstruct Widget {\n    int width;\n};\n"));
     // Selecting it again keeps the one tab.
     shell_click(rx, ry);
     CHECK(g_gpu.tab_count == 1);
@@ -496,18 +508,20 @@ static void test_shell_solution(void) {
     CHECK(shell_wait_finder(1));
     shell_key(VK_RETURN);
     doc = gpu_active_document();
-    CHECK(doc && doc->node == header && doc->mark_line == 3 && doc->mark_start == 4 && doc->mark_end == 13);
+    // The match is selected: "int width" on line 3.
+    CHECK(doc && doc->node == header && doc->editor.carets[0].anchor == 33 && doc->editor.carets[0].head == 42);
     // Find All References from the document's context menu on "Widget".
     s32 code_x = (s32)(gpu_round(g_gpu.explorer_width * m->scale) + m->splitter);
     const DrawFont* code = &g_gpu.ui.font[UI_FONT_CODE];
     f32 line_h = ceilf(code->line_height);
     f32 gutter = gpu_round(3.0f * ui_text_width(&g_gpu.ui, UI_FONT_CODE, STR("0")) + 2.0f * m->padding);
-    f32 word_x = (f32)code_x + gutter + ui_text_width(&g_gpu.ui, UI_FONT_CODE, STR("struct Wid"));
+    f32 word_x = (f32)code_x + gutter + m->padding * 0.5f + ui_text_width(&g_gpu.ui, UI_FONT_CODE, STR("struct Wid"));
     f32 word_y = m->title_height + m->tab_height + m->padding * 0.5f + 1.5f * line_h;
     SendMessageW(hwnd, WM_RBUTTONDOWN, MK_RBUTTON, client_lparam((s32)word_x, (s32)word_y));
     SendMessageW(hwnd, WM_RBUTTONUP, 0, client_lparam((s32)word_x, (s32)word_y));
     settle_shell();
-    CHECK(strcmp(g_gpu.context_word, "Widget") == 0 && w->viewport.popup_count == 1);
+    char word[64];
+    CHECK(gpu_caret_word(word, sizeof(word)) && strcmp(word, "Widget") == 0 && w->viewport.popup_count == 1);
     const u32 first_item[] = { (u32)m->popup_item_height };
     s32 fx, fy;
     shell_popup_item(0, first_item, 0, &fx, &fy);
@@ -537,6 +551,60 @@ static void test_shell_solution(void) {
     gpu_execute(GPU_CMD_COLLAPSE_ALL);
     settle_shell();
     CHECK(ws->explorer.row_count < 10 && g_gpu.tree.selected != INVALID_INDEX);
+
+    printf("shell: edit and save\n");
+    // Editing marks the document; Ctrl+S writes it.
+    gpu_select_node(header);
+    settle_shell();
+    doc = gpu_active_document();
+    require(doc && doc->node == header, "Widget.h tab");
+    ui_set_focus(&g_gpu.ui, ui_id(&g_gpu.ui, STR("document")));
+    editor_set_caret(&doc->editor, 0, 0);
+    shell_type("// edited");
+    shell_key(VK_RETURN);
+    CHECK(editor_dirty(&doc->editor) && gpu_any_unsaved());
+    set_key_down(VK_CONTROL, 1);
+    SendMessageW(hwnd, WM_KEYDOWN, 'S', 0);
+    set_key_down(VK_CONTROL, 0);
+    settle_shell();
+    CHECK(!editor_dirty(&doc->editor) && !g_gpu.error_open);
+    char saved[256];
+    CHECK(shell_read_file(dir, L"Widget.h", saved, sizeof(saved)) &&
+          strcmp(saved, "// edited\n#pragma once\nstruct Widget {\n    int width;\n};\n") == 0);
+    // Closing a changed tab asks: Cancel keeps it, Don't Save closes it.
+    shell_type("x");
+    set_key_down(VK_CONTROL, 1);
+    SendMessageW(hwnd, WM_KEYDOWN, 'W', 0);
+    set_key_down(VK_CONTROL, 0);
+    settle_shell();
+    CHECK(g_gpu.prompt_open && g_gpu.prompt_tab == 0 && w->viewport.modal != 0);
+    shell_key(VK_ESCAPE);
+    CHECK(!g_gpu.prompt_open && g_gpu.tab_count == 1);
+    set_key_down(VK_CONTROL, 1);
+    SendMessageW(hwnd, WM_KEYDOWN, 'W', 0);
+    set_key_down(VK_CONTROL, 0);
+    settle_shell();
+    shell_key(VK_LEFT);   // from Cancel to Don't Save
+    shell_key(VK_RETURN);
+    CHECK(!g_gpu.prompt_open && g_gpu.tab_count == 0);
+    CHECK(shell_read_file(dir, L"Widget.h", saved, sizeof(saved)) && saved[0] == '/' && !strchr(saved, 'x'));
+    // Reloading with changes asks once for every tab: Save writes them first.
+    gpu_select_node(header);
+    settle_shell();
+    doc = gpu_active_document();
+    require(doc != 0, "Widget.h tab again");
+    ui_set_focus(&g_gpu.ui, ui_id(&g_gpu.ui, STR("document")));
+    editor_set_caret(&doc->editor, 0, 0);
+    shell_type("y");
+    gpu_execute(GPU_CMD_RELOAD);
+    settle_shell();
+    CHECK(g_gpu.prompt_open && g_gpu.prompt_tab == -1 && ws->state == WORKSPACE_READY);
+    shell_key(VK_LEFT);
+    shell_key(VK_LEFT);   // Save
+    shell_key(VK_RETURN);
+    require(shell_wait_workspace(), "reload after saving");
+    CHECK(!g_gpu.prompt_open && workspace_ready(ws) && g_gpu.tab_count == 0);
+    CHECK(shell_read_file(dir, L"Widget.h", saved, sizeof(saved)) && saved[0] == 'y');
 
     printf("shell: failed load\n");
     // A solution that cannot be loaded says so in a dialog.
@@ -580,7 +648,7 @@ static void test_shell_window(void) {
     CHECK(hwnd && g_gpu.renderer && w->surface);
     CHECK(renderer_info(g_gpu.renderer)->software);
     CHECK(g_gpu.font_files[UI_FONT_UI][0] && g_gpu.font_files[UI_FONT_CODE][0]);
-    CHECK(g_gpu.welcome.line_count > 10 && w->frames > 0);
+    CHECK(g_gpu.welcome.editor.line_count > 10 && w->frames > 0);
     CHECK(g_gpu.workspace.state == WORKSPACE_EMPTY && g_gpu.icons.slot_count > 0);
     // Keep the user's recent solutions out of the tests.
     wchar_t temp_dir[MAX_PATH];
@@ -692,47 +760,80 @@ static void test_shell_window(void) {
     const char* error = 0;
     CHECK(gpu_open_text(STR("C:\\big.txt"), INVALID_INDEX, str_make(document, length), &error));
     GpuDocument* big = gpu_active_document();
-    CHECK(big && big->line_count == 20001 && g_gpu.tab_count == 1);
+    CHECK(big && big->editor.line_count == 20001 && g_gpu.tab_count == 1 && !editor_dirty(&big->editor));
     settle_shell();
     CHECK(g_gpu.quads > 100 && g_gpu.quads < 20000);
+    f32 line_h = ceilf(g_gpu.ui.font[UI_FONT_CODE].line_height);
     s32 doc_x = width - 100;
     s32 doc_y = (s32)w->height / 2;
     SendMessageW(hwnd, WM_MOUSEMOVE, 0, client_lparam(doc_x, doc_y));
     settle_shell();
     SendMessageW(hwnd, WM_MOUSEWHEEL, MAKEWPARAM(0, (WORD)(0x10000 - WHEEL_DELTA)), screen_lparam(doc_x, doc_y));
     settle_shell();
-    CHECK(big->scroll == 3.0f);
-    // Keys scroll the document once it has the focus.
+    CHECK(big->view.scroll_y == 3.0f * line_h);
+    // A click puts the caret there; Page Down and Ctrl+End move it and the view.
     shell_click(doc_x, doc_y);
+    CHECK(ui_has_focus(&g_gpu.ui, ui_id(&g_gpu.ui, STR("document"))));
+    u32 clicked_line = editor_line_of(&big->editor, big->editor.carets[0].head);
+    CHECK(clicked_line > 3);
     shell_key(VK_NEXT);
-    CHECK(big->scroll > 3.0f);
+    CHECK(editor_line_of(&big->editor, big->editor.carets[0].head) > clicked_line && big->view.scroll_y > 3.0f * line_h);
     set_key_down(VK_CONTROL, 1);
     SendMessageW(hwnd, WM_KEYDOWN, VK_END, 0);
     set_key_down(VK_CONTROL, 0);
     settle_shell();
-    CHECK(big->scroll > 19900.0f && big->scroll <= 20001.0f);
+    CHECK(big->editor.carets[0].head == editor_length(&big->editor) && big->view.scroll_y > 19900.0f * line_h);
+    CHECK(g_gpu.quads < 20000);
     set_key_down(VK_CONTROL, 1);
     SendMessageW(hwnd, WM_MOUSEWHEEL, MAKEWPARAM(MK_CONTROL, WHEEL_DELTA), screen_lparam(doc_x, doc_y));
     set_key_down(VK_CONTROL, 0);
     settle_shell();
     CHECK(g_gpu.code_points == 11.0f);
     gpu_zoom(10.0f);
+    // Typing edits; the tab and the title show unsaved changes; Ctrl+Z undoes.
+    SendMessageW(hwnd, WM_CHAR, 'Q', 0);
+    settle_shell();
+    CHECK(editor_dirty(&big->editor) && editor_byte(&big->editor, editor_length(&big->editor) - 1) == 'Q');
+    CHECK(gpu_any_unsaved());
+    set_key_down(VK_CONTROL, 1);
+    SendMessageW(hwnd, WM_KEYDOWN, 'Z', 0);
+    set_key_down(VK_CONTROL, 0);
+    settle_shell();
+    CHECK(!editor_dirty(&big->editor));
 
     printf("shell: context menu\n");
     // Right click: the document's context menu. Find All References is
-    // disabled without a solution; Zoom In follows the separator.
+    // disabled without a solution; Select All is the last item.
     SendMessageW(hwnd, WM_RBUTTONDOWN, MK_RBUTTON, client_lparam(doc_x - 200, doc_y));
     SendMessageW(hwnd, WM_RBUTTONUP, 0, client_lparam(doc_x - 200, doc_y));
     settle_shell();
     CHECK(w->viewport.popup_count == 1 && w->viewport.menu_bar_open == -1);
-    const u32 context_heights[] = { (u32)item, (u32)sep, (u32)item };
+    const u32 context_heights[] = { (u32)item, (u32)sep, (u32)item, (u32)item, (u32)sep, (u32)item,
+                                    (u32)item, (u32)item, (u32)item, (u32)sep, (u32)item };
     shell_popup_item(0, context_heights, 0, &ix, &iy);
     shell_click(ix, iy);
     CHECK(w->viewport.popup_count == 1 && !g_gpu.finder_open);
-    shell_popup_item(0, context_heights, 2, &ix, &iy);
+    shell_popup_item(0, context_heights, 10, &ix, &iy);
     shell_click(ix, iy);
-    CHECK(g_gpu.code_points == 11.0f && w->viewport.popup_count == 0);
-    gpu_zoom(10.0f);
+    CHECK(w->viewport.popup_count == 0 && g_gpu.last_command == GPU_CMD_SELECT_ALL);
+    CHECK(editor_caret_start(&big->editor.carets[0]) == 0 && editor_caret_end(&big->editor.carets[0]) == length);
+    // Ctrl+F finds in the document; Enter goes to the next match.
+    set_key_down(VK_CONTROL, 1);
+    SendMessageW(hwnd, WM_KEYDOWN, 'F', 0);
+    set_key_down(VK_CONTROL, 0);
+    settle_shell();
+    CHECK(g_gpu.find_open && ui_has_focus(&g_gpu.ui, gpu_find_field_id()));
+    set_key_down(VK_CONTROL, 1);
+    SendMessageW(hwnd, WM_KEYDOWN, 'A', 0);
+    set_key_down(VK_CONTROL, 0);
+    for (const char* c = "value = 70;"; *c; ++c) SendMessageW(hwnd, WM_CHAR, (WPARAM)(u8)*c, 0);
+    settle_shell();
+    CHECK(ui_text_field_string(&g_gpu.find_field) == STR("value = 70;") && g_gpu.find_count == 1);
+    shell_key(VK_RETURN);
+    u32 found_line = editor_line_of(&big->editor, big->editor.carets[0].head);
+    CHECK(found_line == 10 && editor_caret_end(&big->editor.carets[0]) - editor_caret_start(&big->editor.carets[0]) == 11);
+    shell_key(VK_ESCAPE);
+    CHECK(!g_gpu.find_open && ui_has_focus(&g_gpu.ui, ui_id(&g_gpu.ui, STR("document"))));
 
     test_shell_solution();
 

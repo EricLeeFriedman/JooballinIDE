@@ -133,7 +133,8 @@ u32 ui_message_box(Ui* ui, UiId id, String title, String message, const String* 
     const UiMetrics* m = &ui->m;
     const UiColors* c = &ui->colors;
     if (button_count == 0) return 0;
-    if (vp->modal != id) {
+    b32 shown = vp->modal != id;
+    if (shown) {
         // A new dialog closes menus.
         ui_close_popups(ui);
         vp->menu_bar_focus = -1;
@@ -143,7 +144,8 @@ u32 ui_message_box(Ui* ui, UiId id, String title, String message, const String* 
     vp->modal_seen = 1;
     b32 created = 0;
     UiState* state = ui_state(ui, id, &created);
-    if (state && created) state->i[0] = (s32)MIN(default_button, button_count - 1);
+    // Every time the dialog is shown it starts on its default button.
+    if (state && (created || shown)) state->i[0] = (s32)MIN(default_button, button_count - 1);
     s32 focused = state ? state->i[0] : (s32)default_button;
 
     u32 previous_layer = ui_set_layer(ui, UI_LAYER_OVERLAY);

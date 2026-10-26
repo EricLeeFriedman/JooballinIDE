@@ -151,6 +151,13 @@ void ui_set_theme(Ui* ui, b32 light) {
         c->tab_active = DRAW_RGB(0, 122, 204);
         c->tab_active_inactive = DRAW_RGB(204, 206, 219);
         c->tab_text = DRAW_RGB(30, 30, 30);
+        const u32 code[8] = { DRAW_RGB(30, 30, 30),  DRAW_RGB(0, 70, 180), DRAW_RGB(163, 21, 21),
+                              DRAW_RGB(0, 110, 40),  DRAW_RGB(9, 110, 94), DRAW_RGB(128, 0, 128),
+                              DRAW_RGB(0, 100, 120), DRAW_RGB(121, 80, 0) };
+        memcpy(c->code, code, sizeof(code));
+        c->caret = DRAW_RGB(0, 0, 0);
+        c->match = DRAW_RGB(246, 185, 77);
+        c->line_number = DRAW_RGB(43, 145, 175);
     } else {
         c->background = DRAW_RGB(30, 30, 30);
         c->panel = DRAW_RGB(37, 37, 38);
@@ -185,6 +192,13 @@ void ui_set_theme(Ui* ui, b32 light) {
         c->tab_active = DRAW_RGB(0, 122, 204);
         c->tab_active_inactive = DRAW_RGB(63, 63, 70);
         c->tab_text = DRAW_RGB(220, 220, 220);
+        const u32 code[8] = { DRAW_RGB(220, 220, 220), DRAW_RGB(86, 156, 214),  DRAW_RGB(206, 145, 120),
+                              DRAW_RGB(106, 153, 85),  DRAW_RGB(181, 206, 168), DRAW_RGB(197, 134, 192),
+                              DRAW_RGB(78, 201, 176),  DRAW_RGB(220, 220, 170) };
+        memcpy(c->code, code, sizeof(code));
+        c->caret = DRAW_RGB(220, 220, 220);
+        c->match = DRAW_RGB(101, 81, 30);
+        c->line_number = DRAW_RGB(43, 145, 175);
     }
 }
 

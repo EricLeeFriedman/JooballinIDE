@@ -170,11 +170,12 @@ static void draw_glyph_info(const DrawFont* font, u32 codepoint, u32* glyph, f32
     }
 }
 
-// Shared layout loop: advances the pen exactly like drawing does. When `list`
-// is null nothing is drawn.
-static f32 draw_text_run(DrawList* list, const DrawFont* font, f32 x, f32 baseline, String text, u32 color) {
+// Shared layout loop: advances the pen (starting at `pen`) exactly like
+// drawing does; tab stops count from `x`. When `list` is null nothing is
+// drawn.
+static f32 draw_text_run(DrawList* list, const DrawFont* font, f32 x, f32 pen, f32 baseline, String text,
+                         u32 color) {
     const Font* source = font->font;
-    f32 pen = x;
     f32 base = floorf(baseline + 0.5f);
     b32 visible = list != 0 && list->atlas != 0;
     DrawRect clip;
@@ -184,7 +185,7 @@ static f32 draw_text_run(DrawList* list, const DrawFont* font, f32 x, f32 baseli
         visible = clip.x1 > clip.x0 && base - font->ascent - 1.0f < (f32)clip.y1 &&
                   base + font->descent + 1.0f > (f32)clip.y0;
     }
-    if (list && !visible) return x;
+    if (list && !visible) return pen;
     // Glyph bitmaps can reach beyond their advance; one em of slack is plenty.
     f32 slack = font->pixels_per_em;
     u32 previous = INVALID_INDEX;
@@ -234,11 +235,15 @@ static f32 draw_text_run(DrawList* list, const DrawFont* font, f32 x, f32 baseli
 }
 
 f32 draw_text(DrawList* list, const DrawFont* font, f32 x, f32 baseline, String text, u32 color) {
-    return draw_text_run(list, font, x, baseline, text, color);
+    return draw_text_run(list, font, x, x, baseline, text, color);
+}
+
+f32 draw_text_at(DrawList* list, const DrawFont* font, f32 origin, f32 x, f32 baseline, String text, u32 color) {
+    return draw_text_run(list, font, origin, x, baseline, text, color);
 }
 
 f32 draw_text_width(const DrawFont* font, String text) {
-    return draw_text_run(0, font, 0.0f, 0.0f, text, 0);
+    return draw_text_run(0, font, 0.0f, 0.0f, 0.0f, text, 0);
 }
 
 u32 draw_text_hit(const DrawFont* font, String text, f32 x) {

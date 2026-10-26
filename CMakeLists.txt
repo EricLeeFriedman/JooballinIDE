@@ -73,6 +73,9 @@ set(JOOBALLIN_CORE_SOURCES
     src/explorer.cpp
     src/workspace.cpp
     src/finder.cpp
+    src/editor.cpp
+    src/ui_editor.cpp
+    src/symbol_colors.cpp
 )
 if(WIN32)
     list(APPEND JOOBALLIN_CORE_SOURCES src/platform_win32.cpp)

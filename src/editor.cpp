@@ -1,0 +1,889 @@
+// editor.cpp - gap buffer, line index, carets, multi-caret edits and undo.
+#include "editor.h"
+
+// One replacement of a multi-caret edit: [from, to) becomes `text`.
+struct EditorEdit {
+    u32    from;
+    u32    to;
+    String text;
+};
+
+u64 editor_memory_required(u32 text_capacity, u32 line_capacity, u32 undo_records, u32 undo_text) {
+    return (u64)text_capacity + (u64)line_capacity * sizeof(u32) + (u64)EDITOR_MAX_CARETS * sizeof(EditorCaret) +
+           (u64)undo_records * sizeof(EditorUndo) + undo_text + (u64)EDITOR_MAX_CARETS * sizeof(EditorEdit) +
+           (u64)EDITOR_MAX_CARETS * EDITOR_SCRATCH + 8 * 64;
+}
+
+// Scratch edit lists live after the carets (one command at a time).
+static EditorEdit* editor_edits(EditorBuffer* e) {
+    return (EditorEdit*)(e->carets + EDITOR_MAX_CARETS);
+}
+
+b32 editor_init(EditorBuffer* e, Arena* arena, u32 text_capacity, u32 line_capacity, u32 undo_records,
+                u32 undo_text) {
+    memset(e, 0, sizeof(*e));
+    if (text_capacity == 0 || line_capacity == 0) return 0;
+    e->data = (char*)arena_push(arena, text_capacity, 64);
+    e->line_starts = ARENA_PUSH_ARRAY_NOZERO(arena, u32, line_capacity);
+    // Carets and the scratch edit list share one block.
+    e->carets = (EditorCaret*)arena_push(arena, (u64)EDITOR_MAX_CARETS * (sizeof(EditorCaret) + sizeof(EditorEdit)), 64);
+    e->undo = undo_records ? ARENA_PUSH_ARRAY_NOZERO(arena, EditorUndo, undo_records) : 0;
+    e->undo_text = undo_text ? (char*)arena_push(arena, undo_text, 64) : 0;
+    e->scratch = (char*)arena_push(arena, (u64)EDITOR_MAX_CARETS * EDITOR_SCRATCH, 64);
+    if (!e->data || !e->line_starts || !e->carets || (undo_records && !e->undo) || (undo_text && !e->undo_text) ||
+        !e->scratch) {
+        memset(e, 0, sizeof(*e));
+        return 0;
+    }
+    e->capacity = text_capacity;
+    e->line_capacity = line_capacity;
+    e->undo_capacity = undo_records;
+    e->undo_text_capacity = undo_text;
+    return editor_set_text(e, str_make("", 0));
+}
+
+static u32 editor_gap(const EditorBuffer* e) {
+    return e->gap_end - e->gap_start;
+}
+
+b32 editor_set_text(EditorBuffer* e, String text) {
+    u32 lines = 1;
+    for (u32 i = 0; i < text.len; ++i) {
+        if (text.data[i] == '\n') ++lines;
+    }
+    if (text.len > e->capacity || lines > e->line_capacity) return 0;
+    memcpy(e->data, text.data, text.len);
+    e->gap_start = text.len;
+    e->gap_end = e->capacity;
+    u32 line = 0;
+    e->line_starts[line++] = 0;
+    e->crlf = 0;
+    b32 first_break = 1;
+    for (u32 i = 0; i < text.len; ++i) {
+        if (text.data[i] != '\n') continue;
+        if (first_break) e->crlf = i > 0 && text.data[i - 1] == '\r';
+        first_break = 0;
+        e->line_starts[line++] = i + 1;
+    }
+    e->line_count = lines;
+    e->caret_count = 1;
+    e->carets[0].head = e->carets[0].anchor = 0;
+    e->carets[0].goal_x = -1.0f;
+    e->primary = 0;
+    e->undo_count = e->undo_position = 0;
+    e->undo_text_used = 0;
+    e->group = 0;
+    e->group_open = 0;
+    e->saved_position = 0;
+    e->overflowed = 0;
+    ++e->version;
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// Reading.
+
+char editor_byte(const EditorBuffer* e, u32 position) {
+    return position < e->gap_start ? e->data[position] : e->data[position + editor_gap(e)];
+}
+
+void editor_copy(const EditorBuffer* e, u32 from, u32 to, char* out) {
+    if (to <= from) return;
+    if (from < e->gap_start) {
+        u32 n = MIN(to, e->gap_start) - from;
+        memcpy(out, e->data + from, n);
+        out += n;
+        from += n;
+    }
+    if (from < to) memcpy(out, e->data + from + editor_gap(e), to - from);
+}
+
+u32 editor_line_of(const EditorBuffer* e, u32 position) {
+    u32 lo = 0, hi = e->line_count;
+    while (hi - lo > 1) {
+        u32 mid = (lo + hi) / 2;
+        if (e->line_starts[mid] <= position) lo = mid;
+        else hi = mid;
+    }
+    return lo;
+}
+
+u32 editor_line_start(const EditorBuffer* e, u32 line) {
+    return line < e->line_count ? e->line_starts[line] : editor_length(e);
+}
+
+u32 editor_line_end(const EditorBuffer* e, u32 line) {
+    if (line + 1 >= e->line_count) return editor_length(e);
+    u32 end = e->line_starts[line + 1] - 1;   // the '\n'
+    if (end > e->line_starts[line] && editor_byte(e, end - 1) == '\r') --end;
+    return end;
+}
+
+static void editor_move_gap(EditorBuffer* e, u32 position) {
+    if (position < e->gap_start) {
+        u32 n = e->gap_start - position;
+        memmove(e->data + e->gap_end - n, e->data + position, n);
+        e->gap_start -= n;
+        e->gap_end -= n;
+    } else if (position > e->gap_start) {
+        u32 n = position - e->gap_start;
+        memmove(e->data + e->gap_start, e->data + e->gap_end, n);
+        e->gap_start += n;
+        e->gap_end += n;
+    }
+}
+
+String editor_line(EditorBuffer* e, u32 line) {
+    u32 start = editor_line_start(e, line);
+    u32 end = editor_line_end(e, line);
+    if (e->gap_start > start && e->gap_start < end) editor_move_gap(e, end);
+    const char* base = start < e->gap_start ? e->data + start : e->data + start + editor_gap(e);
+    return str_make(base, end - start);
+}
+
+String editor_text(EditorBuffer* e) {
+    editor_move_gap(e, editor_length(e));
+    return str_make(e->data, editor_length(e));
+}
+
+// ---------------------------------------------------------------------------
+// Characters and words.
+
+static b32 editor_continuation(char c) {
+    return ((u8)c & 0xC0) == 0x80;
+}
+
+u32 editor_next_char(const EditorBuffer* e, u32 position) {
+    u32 length = editor_length(e);
+    if (position >= length) return length;
+    char c = editor_byte(e, position++);
+    if (c == '\r' && position < length && editor_byte(e, position) == '\n') return position + 1;
+    while (position < length && editor_continuation(editor_byte(e, position))) ++position;
+    return position;
+}
+
+u32 editor_prev_char(const EditorBuffer* e, u32 position) {
+    if (position == 0) return 0;
+    --position;
+    if (editor_byte(e, position) == '\n' && position > 0 && editor_byte(e, position - 1) == '\r') return position - 1;
+    while (position > 0 && editor_continuation(editor_byte(e, position))) --position;
+    return position;
+}
+
+// 0: space, 1: word, 2: punctuation, 3: line break.
+static u32 editor_class(char c) {
+    if (c == '\n' || c == '\r') return 3;
+    if (c == ' ' || c == '\t') return 0;
+    u8 b = (u8)c;
+    if ((b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b >= 0x80) return 1;
+    return 2;
+}
+
+u32 editor_word_right(const EditorBuffer* e, u32 position) {
+    u32 length = editor_length(e);
+    if (position >= length) return length;
+    u32 kind = editor_class(editor_byte(e, position));
+    if (kind == 3) return editor_next_char(e, position);
+    while (position < length && editor_class(editor_byte(e, position)) == kind) ++position;
+    while (position < length && editor_class(editor_byte(e, position)) == 0) ++position;
+    return position;
+}
+
+u32 editor_word_left(const EditorBuffer* e, u32 position) {
+    if (position == 0) return 0;
+    while (position > 0 && editor_class(editor_byte(e, position - 1)) == 0) --position;
+    if (position == 0) return 0;
+    u32 kind = editor_class(editor_byte(e, position - 1));
+    if (kind == 3) return editor_prev_char(e, position);
+    while (position > 0 && editor_class(editor_byte(e, position - 1)) == kind) --position;
+    return position;
+}
+
+void editor_word_at(const EditorBuffer* e, u32 position, u32* from, u32* to) {
+    u32 length = editor_length(e);
+    u32 at = position;
+    if ((at >= length || editor_class(editor_byte(e, at)) != 1) && at > 0 &&
+        editor_class(editor_byte(e, at - 1)) == 1) {
+        --at;
+    }
+    *from = *to = position;
+    if (at >= length || editor_class(editor_byte(e, at)) != 1) return;
+    u32 a = at, b = at;
+    while (a > 0 && editor_class(editor_byte(e, a - 1)) == 1) --a;
+    while (b < length && editor_class(editor_byte(e, b)) == 1) ++b;
+    *from = a;
+    *to = b;
+}
+
+// ---------------------------------------------------------------------------
+// Carets.
+
+void editor_normalize(EditorBuffer* e) {
+    // Insertion sort by start (caret counts are small and mostly sorted).
+    u32 primary_head = e->carets[e->primary].head;
+    u32 primary_anchor = e->carets[e->primary].anchor;
+    for (u32 i = 1; i < e->caret_count; ++i) {
+        EditorCaret c = e->carets[i];
+        u32 j = i;
+        while (j > 0 && editor_caret_start(&e->carets[j - 1]) > editor_caret_start(&c)) {
+            e->carets[j] = e->carets[j - 1];
+            --j;
+        }
+        e->carets[j] = c;
+    }
+    // Merge carets that overlap or touch (two empty carets at one place).
+    u32 out = 0;
+    for (u32 i = 0; i < e->caret_count; ++i) {
+        EditorCaret c = e->carets[i];
+        if (out > 0) {
+            EditorCaret* last = &e->carets[out - 1];
+            u32 last_end = editor_caret_end(last);
+            b32 overlap = editor_caret_start(&c) < last_end ||
+                          (editor_caret_start(&c) == last_end && (!editor_has_selection(&c) || !editor_has_selection(last)));
+            if (overlap) {
+                u32 start = MIN(editor_caret_start(last), editor_caret_start(&c));
+                u32 end = MAX(last_end, editor_caret_end(&c));
+                b32 forward = last->head >= last->anchor;
+                last->head = forward ? end : start;
+                last->anchor = forward ? start : end;
+                continue;
+            }
+        }
+        e->carets[out++] = c;
+    }
+    e->caret_count = out ? out : 1;
+    // The primary caret is the one now covering its old place.
+    e->primary = 0;
+    for (u32 i = 0; i < e->caret_count; ++i) {
+        u32 start = editor_caret_start(&e->carets[i]);
+        u32 end = editor_caret_end(&e->carets[i]);
+        if (start <= MIN(primary_head, primary_anchor) && end >= MAX(primary_head, primary_anchor)) {
+            e->primary = i;
+            break;
+        }
+    }
+}
+
+void editor_set_caret(EditorBuffer* e, u32 head, u32 anchor) {
+    u32 length = editor_length(e);
+    e->caret_count = 1;
+    e->primary = 0;
+    e->carets[0].head = MIN(head, length);
+    e->carets[0].anchor = MIN(anchor, length);
+    e->carets[0].goal_x = -1.0f;
+    e->group_open = 0;
+}
+
+b32 editor_add_caret(EditorBuffer* e, u32 head, u32 anchor) {
+    if (e->caret_count >= EDITOR_MAX_CARETS) return 0;
+    u32 length = editor_length(e);
+    EditorCaret* c = &e->carets[e->caret_count];
+    c->head = MIN(head, length);
+    c->anchor = MIN(anchor, length);
+    c->goal_x = -1.0f;
+    e->primary = e->caret_count++;
+    e->group_open = 0;
+    editor_normalize(e);
+    return 1;
+}
+
+void editor_single_caret(EditorBuffer* e) {
+    EditorCaret primary = e->carets[e->primary];
+    e->carets[0] = primary;
+    e->caret_count = 1;
+    e->primary = 0;
+}
+
+void editor_select_all(EditorBuffer* e) {
+    editor_set_caret(e, editor_length(e), 0);
+}
+
+static f32 editor_x(EditorBuffer* e, u32 line, u32 position, const EditorLayout* layout) {
+    String text = editor_line(e, line);
+    u32 offset = position - editor_line_start(e, line);
+    return layout ? layout->x_of(layout->user, text, MIN(offset, text.len)) : (f32)offset;
+}
+
+static u32 editor_at_x(EditorBuffer* e, u32 line, f32 x, const EditorLayout* layout) {
+    String text = editor_line(e, line);
+    u32 offset = layout ? layout->hit(layout->user, text, x) : (u32)MAX(x, 0.0f);
+    return editor_line_start(e, line) + MIN(offset, text.len);
+}
+
+void editor_column_select(EditorBuffer* e, u32 anchor_line, f32 anchor_x, u32 head_line, f32 head_x,
+                          const EditorLayout* layout) {
+    anchor_line = MIN(anchor_line, e->line_count - 1);
+    head_line = MIN(head_line, e->line_count - 1);
+    u32 first = MIN(anchor_line, head_line);
+    u32 last = MAX(anchor_line, head_line);
+    if (last - first + 1 > EDITOR_MAX_CARETS) {
+        if (head_line > anchor_line) first = last + 1 - EDITOR_MAX_CARETS;
+        else last = first + EDITOR_MAX_CARETS - 1;
+    }
+    e->caret_count = 0;
+    for (u32 line = first; line <= last; ++line) {
+        EditorCaret* c = &e->carets[e->caret_count++];
+        c->anchor = editor_at_x(e, line, anchor_x, layout);
+        c->head = editor_at_x(e, line, head_x, layout);
+        c->goal_x = head_x;
+        if (line == head_line) e->primary = e->caret_count - 1;
+    }
+    e->group_open = 0;
+}
+
+static u32 editor_move_one(EditorBuffer* e, EditorCaret* c, u32 motion, b32 select, u32 lines,
+                           const EditorLayout* layout) {
+    u32 head = c->head;
+    u32 line = editor_line_of(e, head);
+    switch (motion) {
+    case EDITOR_MOVE_LEFT:
+        if (!select && editor_has_selection(c)) return editor_caret_start(c);
+        return editor_prev_char(e, head);
+    case EDITOR_MOVE_RIGHT:
+        if (!select && editor_has_selection(c)) return editor_caret_end(c);
+        return editor_next_char(e, head);
+    case EDITOR_MOVE_WORD_LEFT: return editor_word_left(e, head);
+    case EDITOR_MOVE_WORD_RIGHT: return editor_word_right(e, head);
+    case EDITOR_MOVE_HOME: {
+        u32 start = editor_line_start(e, line);
+        u32 end = editor_line_end(e, line);
+        u32 text = start;
+        while (text < end && editor_class(editor_byte(e, text)) == 0) ++text;
+        return head == text ? start : text;
+    }
+    case EDITOR_MOVE_END: return editor_line_end(e, line);
+    case EDITOR_MOVE_DOCUMENT_START: return 0;
+    case EDITOR_MOVE_DOCUMENT_END: return editor_length(e);
+    default: break;
+    }
+    // Vertical: keep the pixel column.
+    if (c->goal_x < 0.0f) c->goal_x = editor_x(e, line, head, layout);
+    u32 step = motion == EDITOR_MOVE_UP || motion == EDITOR_MOVE_DOWN ? 1 : MAX(lines, 1u);
+    b32 down = motion == EDITOR_MOVE_DOWN || motion == EDITOR_MOVE_PAGE_DOWN;
+    u32 target;
+    if (down) {
+        if (line + 1 >= e->line_count) return motion == EDITOR_MOVE_PAGE_DOWN ? editor_length(e) : head;
+        target = MIN(line + step, e->line_count - 1);
+    } else {
+        if (line == 0) return motion == EDITOR_MOVE_PAGE_UP ? 0 : head;
+        target = line > step ? line - step : 0;
+    }
+    return editor_at_x(e, target, c->goal_x, layout);
+}
+
+void editor_move(EditorBuffer* e, u32 motion, b32 select, u32 lines, const EditorLayout* layout) {
+    b32 vertical = motion == EDITOR_MOVE_UP || motion == EDITOR_MOVE_DOWN || motion == EDITOR_MOVE_PAGE_UP ||
+                   motion == EDITOR_MOVE_PAGE_DOWN;
+    for (u32 i = 0; i < e->caret_count; ++i) {
+        EditorCaret* c = &e->carets[i];
+        if (!vertical) c->goal_x = -1.0f;
+        u32 head = editor_move_one(e, c, motion, select, lines, layout);
+        c->head = head;
+        if (!select) c->anchor = head;
+    }
+    e->group_open = 0;
+    editor_normalize(e);
+}
+
+void editor_add_caret_vertical(EditorBuffer* e, b32 down, const EditorLayout* layout) {
+    EditorCaret c = e->carets[e->primary];
+    u32 line = editor_line_of(e, c.head);
+    if ((down && line + 1 >= e->line_count) || (!down && line == 0)) return;
+    if (c.goal_x < 0.0f) c.goal_x = editor_x(e, line, c.head, layout);
+    u32 head = editor_at_x(e, down ? line + 1 : line - 1, c.goal_x, layout);
+    if (editor_add_caret(e, head, head)) {
+        // Keep the column for the next one.
+        for (u32 i = 0; i < e->caret_count; ++i) {
+            if (e->carets[i].head == head) e->carets[i].goal_x = c.goal_x;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Raw edits and the line index.
+
+// Replaces [from, to) with `text` in the gap buffer and the line index. The
+// caller checked that it fits.
+static void editor_replace_raw(EditorBuffer* e, u32 from, u32 to, String text) {
+    u32 first = editor_line_of(e, from);
+    u32 removed_last = to > from ? editor_line_of(e, to) : first;
+    u32 removed = removed_last > first && e->line_starts[removed_last] > from ? removed_last - first : 0;
+    u32 added = 0;
+    for (u32 i = 0; i < text.len; ++i) {
+        if (text.data[i] == '\n') ++added;
+    }
+    s64 delta = (s64)text.len - (s64)(to - from);
+    // Lines after the removed ones move and shift.
+    u32 tail = first + 1 + removed;
+    if (added != removed) {
+        memmove(e->line_starts + first + 1 + added, e->line_starts + tail,
+                (size_t)(e->line_count - tail) * sizeof(u32));
+    }
+    e->line_count = e->line_count - removed + added;
+    for (u32 i = first + 1 + added; i < e->line_count; ++i) e->line_starts[i] = (u32)((s64)e->line_starts[i] + delta);
+    u32 line = first + 1;
+    for (u32 i = 0; i < text.len; ++i) {
+        if (text.data[i] == '\n') e->line_starts[line++] = from + i + 1;
+    }
+    // The text itself.
+    editor_move_gap(e, from);
+    e->gap_end += to - from;
+    memcpy(e->data + e->gap_start, text.data, text.len);
+    e->gap_start += text.len;
+    ++e->version;
+}
+
+static u32 editor_count_breaks(const EditorBuffer* e, u32 from, u32 to) {
+    u32 n = 0;
+    for (u32 i = from; i < to; ++i) {
+        if (editor_byte(e, i) == '\n') ++n;
+    }
+    return n;
+}
+
+// ---------------------------------------------------------------------------
+// Undo log.
+
+// Drops the `count` oldest records.
+static void editor_drop_oldest(EditorBuffer* e, u32 count) {
+    if (count == 0) return;
+    count = MIN(count, e->undo_count);
+    u32 text = count < e->undo_count ? e->undo[count].text : e->undo_text_used;
+    memmove(e->undo_text, e->undo_text + text, e->undo_text_used - text);
+    e->undo_text_used -= text;
+    memmove(e->undo, e->undo + count, (size_t)(e->undo_count - count) * sizeof(EditorUndo));
+    e->undo_count -= count;
+    for (u32 i = 0; i < e->undo_count; ++i) e->undo[i].text -= text;
+    e->undo_position = e->undo_position > count ? e->undo_position - count : 0;
+    if (e->saved_position != INVALID_INDEX) {
+        e->saved_position = e->saved_position >= count ? e->saved_position - count : INVALID_INDEX;
+    }
+}
+
+// Makes room for `records` records holding `bytes` of text: forgets what can
+// be redone, then the oldest groups. Returns 0 when even an empty log is too
+// small (the log is cleared; the edit is still made).
+static b32 editor_undo_room(EditorBuffer* e, u32 records, u32 bytes) {
+    // A new edit replaces what could be redone (and a saved state there).
+    if (e->undo_position < e->undo_count) {
+        if (e->saved_position != INVALID_INDEX && e->saved_position > e->undo_position) e->saved_position = INVALID_INDEX;
+        e->undo_text_used = e->undo[e->undo_position].text;
+        e->undo_count = e->undo_position;
+    }
+    if (records > e->undo_capacity || bytes > e->undo_text_capacity) {
+        // Too large to log: the history ends here and the saved state can no
+        // longer be reached by undoing.
+        e->undo_count = e->undo_position = 0;
+        e->undo_text_used = 0;
+        e->saved_position = INVALID_INDEX;
+        return 0;
+    }
+    while (e->undo_count + records > e->undo_capacity || e->undo_text_used + bytes > e->undo_text_capacity) {
+        // Drop the oldest whole group.
+        u32 group = e->undo[0].group;
+        u32 n = 1;
+        while (n < e->undo_count && e->undo[n].group == group) ++n;
+        editor_drop_oldest(e, n);
+    }
+    return 1;
+}
+
+// Maps a caret end through an edit list (ascending, non overlapping).
+static u32 editor_map(const EditorEdit* edits, u32 count, u32 p, b32 selection_end) {
+    s64 delta = 0;
+    for (u32 i = 0; i < count; ++i) {
+        const EditorEdit* edit = &edits[i];
+        if (p < edit->from) break;
+        if (p > edit->to) {
+            delta += (s64)edit->text.len - (s64)(edit->to - edit->from);
+            continue;
+        }
+        // Inside the replaced range, or at a pure insertion.
+        if (edit->from == edit->to && p == edit->from && selection_end) return (u32)((s64)p + delta);
+        return (u32)((s64)edit->from + delta + (s64)edit->text.len);
+    }
+    return (u32)((s64)p + delta);
+}
+
+// Applies an ascending, non-overlapping edit list as one undo group, moving
+// every caret through it. Returns 0 (changing nothing) when it does not fit.
+static b32 editor_apply(EditorBuffer* e, EditorEdit* edits, u32 count, u32 kind) {
+    if (count == 0) return 1;
+    // Does it fit?
+    s64 growth = 0;
+    s64 lines = 0;
+    u32 undo_bytes = 0;
+    b32 any = 0;
+    for (u32 i = 0; i < count; ++i) {
+        EditorEdit* edit = &edits[i];
+        growth += (s64)edit->text.len - (s64)(edit->to - edit->from);
+        for (u32 k = 0; k < edit->text.len; ++k) {
+            if (edit->text.data[k] == '\n') ++lines;
+        }
+        lines -= editor_count_breaks(e, edit->from, edit->to);
+        undo_bytes += (edit->to - edit->from) + edit->text.len;
+        if (edit->to > edit->from || edit->text.len) any = 1;
+    }
+    if (!any) return 1;
+    if (growth > (s64)editor_gap(e) || (s64)e->line_count + lines > (s64)e->line_capacity) {
+        e->overflowed = 1;
+        return 0;
+    }
+    // Typing joins the previous group while it stays open.
+    b32 join = e->group_open && e->group_kind == kind && kind != EDITOR_GROUP_OTHER && e->undo_position == e->undo_count &&
+               e->undo_position > 0;
+    b32 logged = e->undo_capacity && editor_undo_room(e, count, undo_bytes);
+    if (join && (!logged || e->undo_count == 0 || e->undo[e->undo_count - 1].group != e->group)) join = 0;
+    if (!join) ++e->group;
+    // New caret places, computed in the old coordinates.
+    for (u32 i = 0; i < e->caret_count; ++i) {
+        EditorCaret* c = &e->carets[i];
+        b32 selection = editor_has_selection(c);
+        c->head = editor_map(edits, count, c->head, selection);
+        c->anchor = editor_map(edits, count, c->anchor, selection);
+        c->goal_x = -1.0f;
+    }
+    // Apply from the last edit to the first so earlier positions hold.
+    for (u32 i = count; i-- > 0;) {
+        EditorEdit* edit = &edits[i];
+        if (edit->to == edit->from && edit->text.len == 0) continue;
+        if (logged) {
+            EditorUndo* record = &e->undo[e->undo_count++];
+            record->position = edit->from;
+            record->removed = edit->to - edit->from;
+            record->inserted = edit->text.len;
+            record->text = e->undo_text_used;
+            record->group = e->group;
+            editor_copy(e, edit->from, edit->to, e->undo_text + e->undo_text_used);
+            memcpy(e->undo_text + e->undo_text_used + record->removed, edit->text.data, edit->text.len);
+            e->undo_text_used += record->removed + record->inserted;
+        }
+        editor_replace_raw(e, edit->from, edit->to, edit->text);
+    }
+    if (logged) e->undo_position = e->undo_count;
+    e->group_kind = kind;
+    e->group_open = kind != EDITOR_GROUP_OTHER;
+    editor_normalize(e);
+    return 1;
+}
+
+// Applies one undo record backwards (undo) or forwards (redo), shifting the
+// carets and adding one where the change happened.
+static void editor_replay(EditorBuffer* e, const EditorUndo* r, b32 undo) {
+    String removed = str_make(e->undo_text + r->text, r->removed);
+    String inserted = str_make(e->undo_text + r->text + r->removed, r->inserted);
+    String put = undo ? removed : inserted;
+    u32 take = undo ? r->inserted : r->removed;
+    s64 delta = (s64)put.len - (s64)take;
+    // Carets after the change shift; carets inside it (or right at an
+    // insertion) end up after the new text.
+    for (u32 i = 0; i < e->caret_count; ++i) {
+        EditorCaret* c = &e->carets[i];
+        u32* ends[2] = { &c->head, &c->anchor };
+        for (u32 k = 0; k < 2; ++k) {
+            u32 p = *ends[k];
+            if (p < r->position) continue;
+            *ends[k] = p >= r->position + take ? (u32)((s64)p + delta) : r->position + put.len;
+        }
+    }
+    editor_replace_raw(e, r->position, r->position + take, put);
+    if (e->caret_count < EDITOR_MAX_CARETS) {
+        EditorCaret* c = &e->carets[e->caret_count++];
+        c->head = c->anchor = r->position + put.len;
+        c->goal_x = -1.0f;
+    }
+}
+
+b32 editor_undo(EditorBuffer* e) {
+    if (e->undo_position == 0) return 0;
+    u32 group = e->undo[e->undo_position - 1].group;
+    e->caret_count = 0;
+    e->primary = 0;
+    while (e->undo_position > 0 && e->undo[e->undo_position - 1].group == group) {
+        editor_replay(e, &e->undo[--e->undo_position], 1);
+    }
+    e->primary = e->caret_count ? e->caret_count - 1 : 0;
+    if (e->caret_count == 0) editor_set_caret(e, 0, 0);
+    e->group_open = 0;
+    editor_normalize(e);
+    return 1;
+}
+
+b32 editor_redo(EditorBuffer* e) {
+    if (e->undo_position >= e->undo_count) return 0;
+    u32 group = e->undo[e->undo_position].group;
+    e->caret_count = 0;
+    e->primary = 0;
+    while (e->undo_position < e->undo_count && e->undo[e->undo_position].group == group) {
+        editor_replay(e, &e->undo[e->undo_position++], 0);
+    }
+    e->primary = e->caret_count ? e->caret_count - 1 : 0;
+    if (e->caret_count == 0) editor_set_caret(e, 0, 0);
+    e->group_open = 0;
+    editor_normalize(e);
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// Finding.
+
+static char editor_fold(char c) {
+    return c >= 'A' && c <= 'Z' ? (char)(c + ('a' - 'A')) : c;
+}
+
+static b32 editor_matches_at(const EditorBuffer* e, String needle, u32 at) {
+    for (u32 k = 0; k < needle.len; ++k) {
+        if (editor_fold(editor_byte(e, at + k)) != editor_fold(needle.data[k])) return 0;
+    }
+    return 1;
+}
+
+u32 editor_find(const EditorBuffer* e, String needle, u32 from, b32 forward) {
+    u32 length = editor_length(e);
+    if (needle.len == 0 || needle.len > length) return INVALID_INDEX;
+    u32 last = length - needle.len;
+    from = MIN(from, length);
+    if (forward) {
+        for (u32 at = from; at <= last; ++at) {
+            if (editor_matches_at(e, needle, at)) return at;
+        }
+        for (u32 at = 0; at < from && at <= last; ++at) {
+            if (editor_matches_at(e, needle, at)) return at;
+        }
+    } else {
+        for (u32 at = MIN(from, last + 1); at-- > 0;) {
+            if (editor_matches_at(e, needle, at)) return at;
+        }
+        for (u32 at = last + 1; at-- > from;) {
+            if (editor_matches_at(e, needle, at)) return at;
+        }
+    }
+    return INVALID_INDEX;
+}
+
+u32 editor_count_matches(const EditorBuffer* e, String needle, u32 limit) {
+    u32 length = editor_length(e);
+    if (needle.len == 0 || needle.len > length) return 0;
+    u32 count = 0;
+    for (u32 at = 0; at + needle.len <= length && count < limit;) {
+        if (editor_matches_at(e, needle, at)) {
+            ++count;
+            at += needle.len;
+        } else {
+            ++at;
+        }
+    }
+    return count;
+}
+
+// ---------------------------------------------------------------------------
+// Commands.
+
+b32 editor_insert(EditorBuffer* e, String text) {
+    EditorEdit* edits = editor_edits(e);
+    // One typed character (typing over a selection starts a new run).
+    b32 typing = text.len > 0 && text.len <= 4 && text.data[0] != '\n' && text.data[0] != '\r';
+    for (u32 i = 0; i < e->caret_count; ++i) {
+        if (editor_has_selection(&e->carets[i])) e->group_open = 0;
+        edits[i].from = editor_caret_start(&e->carets[i]);
+        edits[i].to = editor_caret_end(&e->carets[i]);
+        edits[i].text = text;
+    }
+    return editor_apply(e, edits, e->caret_count, typing ? EDITOR_GROUP_TYPING : EDITOR_GROUP_OTHER);
+}
+
+b32 editor_paste(EditorBuffer* e, String text) {
+    // One line per caret when the counts match.
+    u32 lines = 1;
+    for (u32 i = 0; i < text.len; ++i) {
+        if (text.data[i] == '\n') ++lines;
+    }
+    if (text.len && text.data[text.len - 1] == '\n') --lines;
+    if (e->caret_count == 1 || lines != e->caret_count) return editor_insert(e, text);
+    EditorEdit* edits = editor_edits(e);
+    u32 at = 0;
+    for (u32 i = 0; i < e->caret_count; ++i) {
+        u32 end = at;
+        while (end < text.len && text.data[end] != '\n') ++end;
+        u32 stop = end > at && text.data[end - 1] == '\r' ? end - 1 : end;
+        edits[i].from = editor_caret_start(&e->carets[i]);
+        edits[i].to = editor_caret_end(&e->carets[i]);
+        edits[i].text = str_make(text.data + at, stop - at);
+        at = MIN(end + 1, text.len);
+    }
+    return editor_apply(e, edits, e->caret_count, EDITOR_GROUP_OTHER);
+}
+
+b32 editor_newline(EditorBuffer* e) {
+    // Each caret's text, the break and then its line's indentation (up to
+    // what fits the caret's scratch bytes), is built in the scratch area.
+    EditorEdit* edits = editor_edits(e);
+    String br = editor_line_break(e);
+    for (u32 i = 0; i < e->caret_count; ++i) {
+        EditorCaret* c = &e->carets[i];
+        u32 from = editor_caret_start(c);
+        u32 line = editor_line_of(e, from);
+        u32 start = editor_line_start(e, line);
+        char* text = e->scratch + (u64)i * EDITOR_SCRATCH;
+        memcpy(text, br.data, br.len);
+        u32 n = br.len;
+        for (u32 p = start; p < from && n < EDITOR_SCRATCH; ++p) {
+            char ch = editor_byte(e, p);
+            if (ch != ' ' && ch != '\t') break;
+            text[n++] = ch;
+        }
+        edits[i].from = from;
+        edits[i].to = editor_caret_end(c);
+        edits[i].text = str_make(text, n);
+    }
+    return editor_apply(e, edits, e->caret_count, EDITOR_GROUP_OTHER);
+}
+
+b32 editor_delete(EditorBuffer* e, b32 forward, b32 word) {
+    EditorEdit* edits = editor_edits(e);
+    u32 count = 0;
+    u32 previous_end = 0;
+    for (u32 i = 0; i < e->caret_count; ++i) {
+        EditorCaret* c = &e->carets[i];
+        u32 from = editor_caret_start(c);
+        u32 to = editor_caret_end(c);
+        if (from == to) {
+            if (forward) to = word ? editor_word_right(e, from) : editor_next_char(e, from);
+            else from = word ? editor_word_left(e, to) : editor_prev_char(e, to);
+        }
+        // Ranges of neighboring carets must not overlap.
+        if (count > 0 && from < previous_end) from = previous_end;
+        if (to < from) to = from;
+        edits[count].from = from;
+        edits[count].to = to;
+        edits[count].text = str_make("", 0);
+        previous_end = to;
+        ++count;
+    }
+    b32 had_selection = 0;
+    for (u32 i = 0; i < e->caret_count; ++i) had_selection |= editor_has_selection(&e->carets[i]);
+    return editor_apply(e, edits, count, had_selection || word ? EDITOR_GROUP_OTHER : EDITOR_GROUP_DELETING);
+}
+
+// The range a caret copies or cuts: its selection, or its whole line
+// (including the break) when nothing is selected anywhere.
+static void editor_copy_range(const EditorBuffer* e, const EditorCaret* c, b32 whole, u32* from, u32* to) {
+    if (!whole) {
+        *from = editor_caret_start(c);
+        *to = editor_caret_end(c);
+        return;
+    }
+    u32 line = editor_line_of(e, c->head);
+    *from = editor_line_start(e, line);
+    *to = line + 1 < e->line_count ? editor_line_start(e, line + 1) : editor_length(e);
+}
+
+u32 editor_copy_selection(EditorBuffer* e, char* out, u32 capacity, b32* whole_lines) {
+    b32 any = 0;
+    for (u32 i = 0; i < e->caret_count; ++i) any |= editor_has_selection(&e->carets[i]);
+    *whole_lines = !any;
+    String br = editor_line_break(e);
+    u32 used = 0;
+    u32 previous_line = INVALID_INDEX;
+    for (u32 i = 0; i < e->caret_count; ++i) {
+        const EditorCaret* c = &e->carets[i];
+        if (any && !editor_has_selection(c)) continue;
+        if (!any) {
+            // Several carets on one line copy it once.
+            u32 line = editor_line_of(e, c->head);
+            if (line == previous_line) continue;
+            previous_line = line;
+        }
+        u32 from, to;
+        editor_copy_range(e, c, !any, &from, &to);
+        if (any && used > 0) {
+            if (used + br.len <= capacity) memcpy(out + used, br.data, br.len);
+            used += br.len;
+        }
+        if (used + (to - from) <= capacity) editor_copy(e, from, to, out + used);
+        used += to - from;
+        // A last line without a break still copies as a whole line.
+        if (!any && (to == from || editor_byte(e, to - 1) != '\n')) {
+            if (used + br.len <= capacity) memcpy(out + used, br.data, br.len);
+            used += br.len;
+        }
+    }
+    return used;
+}
+
+b32 editor_cut(EditorBuffer* e) {
+    b32 any = 0;
+    for (u32 i = 0; i < e->caret_count; ++i) any |= editor_has_selection(&e->carets[i]);
+    EditorEdit* edits = editor_edits(e);
+    u32 count = 0;
+    u32 previous_end = 0;
+    for (u32 i = 0; i < e->caret_count; ++i) {
+        u32 from, to;
+        editor_copy_range(e, &e->carets[i], !any, &from, &to);
+        if (count > 0 && from < previous_end) from = previous_end;
+        if (to < from) to = from;
+        edits[count].from = from;
+        edits[count].to = to;
+        edits[count].text = str_make("", 0);
+        previous_end = to;
+        ++count;
+    }
+    return editor_apply(e, edits, count, EDITOR_GROUP_OTHER);
+}
+
+b32 editor_indent(EditorBuffer* e, b32 outdent, u32 tab_size) {
+    static const char spaces[] = "                                ";
+    tab_size = MAX(1u, MIN(tab_size, (u32)sizeof(spaces) - 1));
+    EditorEdit* edits = editor_edits(e);
+    u32 count = 0;
+    b32 any = 0;
+    for (u32 i = 0; i < e->caret_count; ++i) any |= editor_has_selection(&e->carets[i]);
+    if (!any && !outdent) {
+        // Spaces up to the next tab stop at every caret.
+        for (u32 i = 0; i < e->caret_count; ++i) {
+            u32 head = e->carets[i].head;
+            u32 start = editor_line_start(e, editor_line_of(e, head));
+            u32 column = 0;
+            for (u32 p = start; p < head; p = editor_next_char(e, p)) {
+                column = editor_byte(e, p) == '\t' ? (column / tab_size + 1) * tab_size : column + 1;
+            }
+            edits[count].from = edits[count].to = head;
+            edits[count].text = str_make(spaces, tab_size - column % tab_size);
+            ++count;
+        }
+        return editor_apply(e, edits, count, EDITOR_GROUP_OTHER);
+    }
+    // Every line touched by a caret (a selection ending at a line start does
+    // not touch that line), each once.
+    u32 last_line = INVALID_INDEX;
+    for (u32 i = 0; i < e->caret_count && count < EDITOR_MAX_CARETS; ++i) {
+        const EditorCaret* c = &e->carets[i];
+        u32 first = editor_line_of(e, editor_caret_start(c));
+        u32 last = editor_line_of(e, editor_caret_end(c));
+        if (last > first && editor_line_start(e, last) == editor_caret_end(c)) --last;
+        for (u32 line = first; line <= last && count < EDITOR_MAX_CARETS; ++line) {
+            if (line == last_line && last_line != INVALID_INDEX) continue;
+            last_line = line;
+            u32 start = editor_line_start(e, line);
+            if (outdent) {
+                u32 end = editor_line_end(e, line);
+                u32 p = start;
+                if (p < end && editor_byte(e, p) == '\t') {
+                    ++p;
+                } else {
+                    while (p < end && p - start < tab_size && editor_byte(e, p) == ' ') ++p;
+                }
+                if (p == start) continue;
+                edits[count].from = start;
+                edits[count].to = p;
+                edits[count].text = str_make("", 0);
+            } else {
+                if (editor_line_end(e, line) == start) continue;   // empty lines stay empty
+                edits[count].from = edits[count].to = start;
+                edits[count].text = str_make(spaces, tab_size);
+            }
+            ++count;
+        }
+    }
+    return editor_apply(e, edits, count, EDITOR_GROUP_OTHER);
+}

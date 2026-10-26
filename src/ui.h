@@ -187,6 +187,10 @@ struct UiColors {
     u32 tab_active;           // the active tab of the focused tab bar
     u32 tab_active_inactive;  // the active tab of another tab bar
     u32 tab_text;             // text of tabs that are not active
+    u32 code[8];              // source text by SyntaxKind (syntax.h)
+    u32 caret;
+    u32 match;                // background of find matches
+    u32 line_number;
 };
 
 // Sizes in pixels at the viewport's scale.
