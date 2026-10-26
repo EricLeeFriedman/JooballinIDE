@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <wchar.h>
 
+#include "exclusions.h"
 #include "jobs.h"
 #include "memory.h"
 #include "platform.h"
@@ -66,6 +67,8 @@ enum {
     CMD_EDIT_PASTE,
     CMD_EDIT_DELETE,
     CMD_EDIT_SELECT_ALL,
+    CMD_REBUILD_INDEX,
+    CMD_DEFENDER_EXCLUDE,
     CMD_RECENT_BASE = 300,
 };
 
@@ -117,6 +120,8 @@ struct App {
     b32      pending_load;
     b32      discard_load;
     char*    worker_path;
+    b32      rebuild_index;        // the next load deletes the index cache first
+    b32      worker_rebuild_index; // owned by the loader while it runs
     ViewNode* view_nodes;
     u32      pending_head;
     u32      pending_tail;
@@ -189,6 +194,12 @@ struct App {
     // File/symbol search (search.h). The index copies what it needs from the
     // tree, so it never touches the solution arenas.
     SearchIndex search;
+    // CPU usage when the current index run started, to tell afterwards how
+    // much antivirus scanning it caused (written by the loader).
+    PlatformCpuUsage index_cpu;
+    b32       index_cpu_ok;
+    b32       index_watch;      // the index run has not been evaluated yet
+    HANDLE    defender_process; // elevated Add-MpPreference still running
     HWND      finder;
     HWND      finder_edit;
     HWND      finder_list;
@@ -1310,6 +1321,8 @@ static void close_solution(void) {
     g_app.expanding_all = g_app.collapsing_all = 0;
     g_app.pending_load = 0;
     g_app.discard_load = 1;
+    g_app.rebuild_index = 0;
+    g_app.index_watch = 0;
     g_app.path_utf8[0] = 0;
     g_app.retiring = g_app.inserted_count != 0;
     if (!g_app.loader && !g_app.retiring) {
@@ -1370,8 +1383,13 @@ static DWORD WINAPI load_worker(void*) {
                                PATH_SEP, (int)name.len, name.data);
         String cache_path = written > 0 && written < (int)sizeof(cache) && dir.len ? str_make(cache, (u32)written)
                                                                                    : str_make("", 0);
+        ArenaMark mark = arena_mark(&g_app.memory.scratch);
+        g_app.index_cpu_ok = platform_cpu_usage(&g_app.memory.scratch, &g_app.index_cpu);
+        arena_restore(mark);
+        g_app.index_watch = 1;
         u64 start = platform_ticks();
-        search_index_begin(&g_app.search, &g_app.tree, &g_app.sol, cache_path);
+        if (g_app.worker_rebuild_index) search_index_rebuild(&g_app.search, &g_app.tree, &g_app.sol, cache_path);
+        else search_index_begin(&g_app.search, &g_app.tree, &g_app.sol, cache_path);
         g_app.index_setup_ms = platform_ticks_to_ms(platform_ticks() - start);
     }
     jobs_wait(&icons, 0, 1);
@@ -1382,6 +1400,9 @@ static DWORD WINAPI load_worker(void*) {
 static void start_load(void) {
     editor_reset_symbols();
     memcpy(g_app.worker_path, g_app.path_utf8, strlen(g_app.path_utf8) + 1);
+    g_app.worker_rebuild_index = g_app.rebuild_index;
+    g_app.rebuild_index = 0;
+    g_app.index_watch = 0;
     g_app.pending_load = 0;
     g_app.discard_load = 0;
     g_app.load_ok = 0;
@@ -1395,10 +1416,16 @@ static void start_load(void) {
     update_status();
 }
 
-static void load_solution(String path) {
-    if (!path.len || path.len >= PATH_CAPACITY) return;
-    if (!editor_confirm_changes()) return;
+// Returns 0 when nothing was started or queued (bad path, or the user kept
+// unsaved edits).
+static b32 load_solution(String path) {
+    if (!path.len || path.len >= PATH_CAPACITY) return 0;
+    if (!editor_confirm_changes()) return 0;
     editor_clear_tabs();
+    // A queued rebuild only survives a reload of the same solution.
+    if (strlen(g_app.path_utf8) != path.len || memcmp(g_app.path_utf8, path.data, path.len) != 0) {
+        g_app.rebuild_index = 0;
+    }
     g_app.request_start = platform_ticks();
     memmove(g_app.path_utf8, path.data, path.len);
     g_app.path_utf8[path.len] = 0;
@@ -1420,6 +1447,7 @@ static void load_solution(String path) {
     } else {
         start_load();
     }
+    return 1;
 }
 
 static void finish_load(void) {
@@ -1432,6 +1460,7 @@ static void finish_load(void) {
     }
 
     if (g_app.discard_load) {
+        g_app.index_watch = 0;
         search_index_cancel(&g_app.search);
         g_app.view_nodes = 0;
         g_app.inserted_nodes = 0;
@@ -1462,8 +1491,257 @@ static b32 reveal_step(void);
 static void finder_poll(void);
 static void apply_finder_theme(void);
 
+// ---------------------------------------------------------------------------
+// Antivirus exclusion. Microsoft Defender scans every file the indexer opens;
+// on a large solution that can cost more CPU than the indexing itself and
+// leave the indexer waiting. When a finished index run shows that
+// (exclusion_worth_offering), the IDE offers once per solution to exclude the
+// solution's source folders; File > Exclude Solution Folders from Defender
+// offers it on demand. The exclusion is added by PowerShell's
+// Add-MpPreference, run elevated, so Windows asks for administrator approval.
+
+#define DEFENDER_SECTION L"DefenderPrompt"
+#define DEFENDER_MESSAGE_CAPACITY 8192
+
+// INI keys cannot hold arbitrary paths; a hash of the folded path can.
+static void defender_prompt_key(wchar_t* key, u32 capacity) {
+    u64 hash = 1469598103934665603ull;
+    for (const char* c = g_app.path_utf8; *c; ++c) {
+        char folded = *c >= 'A' && *c <= 'Z' ? (char)(*c + ('a' - 'A')) : *c == '/' ? '\\' : *c;
+        hash = (hash ^ (u8)folded) * 1099511628211ull;
+    }
+    swprintf(key, capacity, L"%016llx", (unsigned long long)hash);
+}
+
+// Declined prompts are remembered next to the recent solutions.
+static b32 defender_prompt_declined(void) {
+    if (!g_app.recent_storage_ready) return 0;
+    wchar_t key[32], value[16];
+    defender_prompt_key(key, ARRAY_COUNT(key));
+    return GetPrivateProfileStringW(DEFENDER_SECTION, key, L"", value, ARRAY_COUNT(value), g_app.recent_file_path) != 0;
+}
+
+static void defender_prompt_decline(void) {
+    if (!g_app.recent_storage_ready) return;
+    wchar_t key[32];
+    defender_prompt_key(key, ARRAY_COUNT(key));
+    WritePrivateProfileStringW(DEFENDER_SECTION, key, L"declined", g_app.recent_file_path);
+}
+
+// Folders that must never be excluded, nor any folder containing them.
+static u32 defender_protected_dirs(Arena* arena, String* out, u32 capacity) {
+    static const wchar_t* const variables[] = {
+        L"USERPROFILE", L"SystemRoot", L"ProgramFiles", L"ProgramFiles(x86)", L"ProgramW6432",
+        L"ProgramData", L"PUBLIC", L"TEMP", L"OneDrive",
+    };
+    static const wchar_t* const profile_folders[] = { L"Desktop", L"Documents", L"Downloads", L"OneDrive" };
+    wchar_t path[1024];
+    u32 count = 0;
+    for (u32 i = 0; i < ARRAY_COUNT(variables) && count < capacity; ++i) {
+        DWORD len = GetEnvironmentVariableW(variables[i], path, ARRAY_COUNT(path));
+        if (len == 0 || len >= ARRAY_COUNT(path)) continue;
+        String dir = wide_to_utf8(arena, path);
+        if (dir.len) out[count++] = dir;
+    }
+    DWORD len = GetEnvironmentVariableW(L"USERPROFILE", path, ARRAY_COUNT(path));
+    if (len == 0 || len + 16 >= ARRAY_COUNT(path)) return count;
+    for (u32 i = 0; i < ARRAY_COUNT(profile_folders) && count < capacity; ++i) {
+        swprintf(path + len, ARRAY_COUNT(path) - len, L"\\%ls", profile_folders[i]);
+        String dir = wide_to_utf8(arena, path);
+        if (dir.len) out[count++] = dir;
+    }
+    return count;
+}
+
+// The folders holding the solution's source files (see exclusions.h). The
+// roots point into the index and the solution path; `arena` holds the
+// protected folders and must outlive the roots.
+static void defender_roots(Arena* arena, ExclusionRoots* roots) {
+    String* protected_dirs = ARENA_PUSH_ARRAY_NOZERO(arena, String, 16);
+    u32 protected_count = protected_dirs ? defender_protected_dirs(arena, protected_dirs, 16) : 0;
+    exclusion_roots_begin(roots, path_directory(str_cstr(g_app.path_utf8)), protected_dirs, protected_count);
+    SearchIndex* x = &g_app.search;
+    for (u32 f = 0; f < x->file_count; ++f) {
+        if (x->file_lang[f] != SOURCE_NONE) exclusion_roots_add_file(roots, search_file_path(x, f));
+    }
+    exclusion_roots_finish(roots);
+}
+
+// Appends a UTF-8 path as a PowerShell single-quoted string. Doubling is the
+// only escape such a string has; it applies to the typographic single quotes
+// PowerShell also accepts as delimiters.
+static b32 defender_append_quoted(wchar_t* out, u32 capacity, u32* len, String path) {
+    wchar_t wide[1024];
+    int n = path.len ? MultiByteToWideChar(CP_UTF8, 0, path.data, (int)path.len, wide, (int)ARRAY_COUNT(wide)) : 0;
+    if (n <= 0) return 0;
+    if (*len + 2 * (u32)n + 3 >= capacity) return 0;
+    out[(*len)++] = L'\'';
+    for (int i = 0; i < n; ++i) {
+        wchar_t c = wide[i];
+        if (c == L'\'' || c == 0x2018 || c == 0x2019 || c == 0x201A || c == 0x201B) out[(*len)++] = c;
+        out[(*len)++] = c;
+    }
+    out[(*len)++] = L'\'';
+    out[*len] = 0;
+    return 1;
+}
+
+static b32 defender_append(wchar_t* out, u32 capacity, u32* len, const wchar_t* text) {
+    u32 n = (u32)wcslen(text);
+    if (*len + n >= capacity) return 0;
+    memcpy(out + *len, text, (n + 1) * sizeof(wchar_t));
+    *len += n;
+    return 1;
+}
+
+static void defender_exclude(const ExclusionRoots* roots) {
+    Arena* ui = &g_app.memory.ui;
+    ArenaMark mark = arena_mark(ui);
+    const u32 capacity = DEFENDER_MESSAGE_CAPACITY;
+    wchar_t* params = ARENA_PUSH_ARRAY_NOZERO(ui, wchar_t, capacity);
+    u32 len = 0;
+    b32 ok = params != 0 &&
+             defender_append(params, capacity, &len,
+                             L"-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -Command \"try { "
+                             L"Add-MpPreference -ExclusionPath ");
+    for (u32 i = 0; ok && i < roots->count; ++i) {
+        ok = (i == 0 || defender_append(params, capacity, &len, L",")) &&
+             defender_append_quoted(params, capacity, &len, roots->roots[i]);
+    }
+    ok = ok && defender_append(params, capacity, &len, L" -ErrorAction Stop; exit 0 } catch { exit 1 }\"");
+    if (!ok) {
+        arena_restore(mark);
+        MessageBoxW(g_app.window, L"The folder paths are too long to pass to Microsoft Defender.", L"Jooballin IDE",
+                    MB_OK | MB_ICONERROR);
+        return;
+    }
+    SHELLEXECUTEINFOW info;
+    ZeroMemory(&info, sizeof(info));
+    info.cbSize = sizeof(info);
+    info.fMask = SEE_MASK_NOCLOSEPROCESS;
+    info.hwnd = g_app.window;
+    info.lpVerb = L"runas";
+    info.lpFile = L"powershell.exe";
+    info.lpParameters = params;
+    info.nShow = SW_HIDE;
+    b32 started = ShellExecuteExW(&info) && info.hProcess;
+    DWORD error = started ? 0 : GetLastError();
+    arena_restore(mark);
+    if (started) {
+        g_app.defender_process = info.hProcess;
+        SetWindowTextW(g_app.status, L"Adding Microsoft Defender exclusions...");
+    } else if (error != ERROR_CANCELLED) { // declining the elevation prompt is an answer, not an error
+        MessageBoxW(g_app.window, L"Unable to start PowerShell to add the Microsoft Defender exclusions.",
+                    L"Jooballin IDE", MB_OK | MB_ICONERROR);
+    }
+}
+
+// Reports the outcome of the elevated PowerShell once it exits.
+static void defender_poll(void) {
+    if (WaitForSingleObject(g_app.defender_process, 0) != WAIT_OBJECT_0) return;
+    DWORD code = 1;
+    if (!GetExitCodeProcess(g_app.defender_process, &code)) code = 1;
+    CloseHandle(g_app.defender_process);
+    g_app.defender_process = 0;
+    if (code == 0) {
+        MessageBoxW(g_app.window,
+                    L"The folders were excluded from Microsoft Defender real-time scanning.\n\n"
+                    L"Use File > Rebuild Symbol Index to index the solution again without scanning.",
+                    L"Jooballin IDE", MB_OK | MB_ICONINFORMATION);
+    } else {
+        MessageBoxW(g_app.window,
+                    L"Microsoft Defender did not accept the exclusions. Defender settings may be managed by "
+                    L"your organization; ask your administrator to exclude the solution folders.",
+                    L"Jooballin IDE", MB_OK | MB_ICONWARNING);
+    }
+}
+
+// Offers the exclusion: unprompted with the evidence of the index run that
+// warranted it, or on request (evidence = 0).
+static void defender_offer(const ExclusionEvidence* evidence) {
+    if (!g_app.loaded || g_app.loader) return;
+    if (g_app.defender_process) {
+        MessageBoxW(g_app.window, L"Microsoft Defender exclusions are already being added.", L"Jooballin IDE",
+                    MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    Arena* ui = &g_app.memory.ui;
+    ArenaMark mark = arena_mark(ui);
+    ExclusionRoots roots;
+    defender_roots(ui, &roots);
+    const u32 capacity = DEFENDER_MESSAGE_CAPACITY;
+    wchar_t* text = ARENA_PUSH_ARRAY_NOZERO(ui, wchar_t, capacity);
+    if (!text) {
+        arena_restore(mark);
+        return;
+    }
+    if (!roots.count) {
+        arena_restore(mark);
+        if (!evidence) {
+            MessageBoxW(g_app.window,
+                        L"The solution's files are only in folders that should not be excluded (such as your user "
+                        L"profile, Downloads or Program Files), so no folders can be suggested.",
+                        L"Jooballin IDE", MB_OK | MB_ICONINFORMATION);
+        }
+        return;
+    }
+    u32 len = 0;
+    if (evidence) {
+        swprintf(text, capacity,
+                 L"Microsoft Defender used %.1f s of CPU time scanning files while Jooballin IDE indexed %u source "
+                 L"files (the IDE itself used %.1f s).\n\n",
+                 (f64)evidence->antimalware_ms / 1000.0, evidence->files_parsed, (f64)evidence->process_ms / 1000.0);
+        len = (u32)wcslen(text);
+    }
+    defender_append(text, capacity, &len,
+                    L"Excluding these folders from real-time scanning usually makes indexing (and building) much "
+                    L"faster:\n\n");
+    for (u32 i = 0; i < roots.count; ++i) {
+        wchar_t path[1024];
+        utf8_to_wide(roots.roots[i], path, (int)ARRAY_COUNT(path));
+        defender_append(text, capacity, &len, L"    ");
+        defender_append(text, capacity, &len, path);
+        defender_append(text, capacity, &len, L"\n");
+    }
+    defender_append(text, capacity, &len,
+                    L"\nFiles in excluded folders are no longer scanned for malware, so only exclude folders whose "
+                    L"contents you trust. Windows will ask for administrator permission.\n\nExclude these folders "
+                    L"now?");
+    if (evidence) {
+        defender_append(text, capacity, &len,
+                        L"\n\n(No stops asking for this solution. File > Exclude Solution Folders from Defender "
+                        L"offers this again at any time.)");
+    }
+    int choice = MessageBoxW(g_app.window, text, L"Speed up indexing", MB_YESNO | MB_ICONQUESTION);
+    // The roots borrow index memory: use them before anything can reload.
+    if (choice == IDYES && g_app.loaded && !g_app.loader) defender_exclude(&roots);
+    else if (choice != IDYES && evidence) defender_prompt_decline();
+    arena_restore(mark);
+}
+
+// Evaluates a finished index run once and offers the exclusion when the
+// antivirus scanner cost a lot.
+static void defender_check_index(void) {
+    SearchProgress progress;
+    search_progress(&g_app.search, &progress);
+    if (progress.state != SEARCH_STATE_READY) return;
+    g_app.index_watch = 0;
+    if (!g_app.index_cpu_ok) return;
+    PlatformCpuUsage now;
+    if (!platform_cpu_usage(&g_app.memory.ui, &now)) return;
+    ExclusionEvidence evidence;
+    evidence.files_parsed = progress.files_parsed;
+    evidence.process_ms = now.process_ms - g_app.index_cpu.process_ms;
+    evidence.antimalware_ms =
+        now.antimalware_ms > g_app.index_cpu.antimalware_ms ? now.antimalware_ms - g_app.index_cpu.antimalware_ms : 0;
+    evidence.antimalware_running = now.antimalware_running && g_app.index_cpu.antimalware_running;
+    if (exclusion_worth_offering(&evidence) && !defender_prompt_declined()) defender_offer(&evidence);
+}
+
 static void work_slice(void) {
     finder_poll();
+    if (g_app.defender_process) defender_poll();
+    if (g_app.index_watch && g_app.loaded && !g_app.loader) defender_check_index();
     // The solution loader can replace index arrays; wait for its join before
     // borrowing any published symbol names on the UI thread.
     if (g_app.loaded && !g_app.loader) editor_index_slice();
@@ -2763,6 +3041,8 @@ static void create_children(HWND window) {
     g_app.recent_menu = CreatePopupMenu();
     AppendMenuW(file_menu, MF_POPUP, (UINT_PTR)g_app.recent_menu, L"Open &Recent");
     AppendMenuW(file_menu, MF_STRING, CMD_RELOAD, L"&Reload Solution\tF5");
+    AppendMenuW(file_menu, MF_STRING, CMD_REBUILD_INDEX, L"Re&build Symbol Index");
+    AppendMenuW(file_menu, MF_STRING, CMD_DEFENDER_EXCLUDE, L"Exclude Solution Folders from &Defender...");
     AppendMenuW(file_menu, MF_STRING, CMD_CLOSE, L"&Close Solution");
     AppendMenuW(file_menu, MF_STRING, CMD_SAVE, L"&Save File\tCtrl+S");
     AppendMenuW(file_menu, MF_STRING, CMD_CLOSE_TAB, L"&Close Tab\tCtrl+W");
@@ -2974,6 +3254,14 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LP
                 case CMD_RELOAD:
                     if (g_app.path_utf8[0]) load_solution(str_cstr(g_app.path_utf8));
                     return 0;
+                case CMD_REBUILD_INDEX:
+                    if (g_app.path_utf8[0]) {
+                        b32 queued = g_app.rebuild_index;
+                        g_app.rebuild_index = 1;
+                        if (!load_solution(str_cstr(g_app.path_utf8))) g_app.rebuild_index = queued;
+                    }
+                    return 0;
+                case CMD_DEFENDER_EXCLUDE: defender_offer(0); return 0;
                 case CMD_CLOSE:  close_solution(); return 0;
                 case CMD_EXIT:
                     if (editor_confirm_changes()) DestroyWindow(window);

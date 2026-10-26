@@ -7,6 +7,7 @@
 #include <uxtheme.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <wchar.h>
 
 static DWORD g_ui_thread;
 static volatile LONG g_ui_shell_calls;
@@ -35,7 +36,18 @@ static HRESULT test_stock_icon(SHSTOCKICONID id, UINT flags, SHSTOCKICONINFO* in
     return SHGetStockIconInfo(id, flags, info);
 }
 
+// A test that expects a dialog sets g_dialog_answer; the dialog's text is
+// kept in g_dialog_text and the answer returned. Any other dialog fails.
+static int g_dialog_answer;
+static wchar_t g_dialog_text[8192];
+
 static int test_message_box(HWND, LPCWSTR text, LPCWSTR, UINT) {
+    if (g_dialog_answer) {
+        int answer = g_dialog_answer;
+        g_dialog_answer = 0;
+        wcsncpy(g_dialog_text, text, sizeof(g_dialog_text) / sizeof(g_dialog_text[0]) - 1);
+        return answer;
+    }
     ++g_dialogs;
     printf("Unexpected GUI dialog: %ls\n", text);
     return IDOK;
@@ -1828,6 +1840,95 @@ static void publish_finder_test_results(SearchResult* results, u32 count) {
     finder_poll();
 }
 
+// File > Rebuild Symbol Index reloads the solution and scans every source
+// file again even though the cache is valid; the rewritten cache is reused.
+static void test_rebuild_symbol_index(void) {
+    UiFixture fx;
+    require(ui_fixture_create(&fx));
+    load_solution(str_cstr(fx.sln));
+    settle();
+    wait_for_index();
+    SearchProgress progress;
+    search_progress(&g_app.search, &progress);
+    CHECK(progress.files_parsed == 3);
+    char cache[MAX_PATH + 64];
+    snprintf(cache, sizeof(cache), "%s\\.jooballin\\Game.slnx.index", fx.dir);
+    CHECK(GetFileAttributesA(cache) != INVALID_FILE_ATTRIBUTES);
+
+    SendMessageW(g_app.window, WM_COMMAND, CMD_RELOAD, 0);
+    settle();
+    wait_for_index();
+    search_progress(&g_app.search, &progress);
+    CHECK(progress.cache_loaded && progress.files_reused == 3 && progress.files_parsed == 0);
+
+    SendMessageW(g_app.window, WM_COMMAND, CMD_REBUILD_INDEX, 0);
+    settle();
+    CHECK(g_app.loaded);
+    CHECK(!g_app.rebuild_index); // handed to the loader
+    wait_for_index();
+    search_progress(&g_app.search, &progress);
+    CHECK(!progress.cache_loaded);
+    CHECK(progress.files_reused == 0 && progress.files_parsed == 3);
+    CHECK(GetFileAttributesA(cache) != INVALID_FILE_ATTRIBUTES);
+
+    // Only the requested load rebuilds.
+    SendMessageW(g_app.window, WM_COMMAND, CMD_RELOAD, 0);
+    settle();
+    wait_for_index();
+    search_progress(&g_app.search, &progress);
+    CHECK(progress.cache_loaded && progress.files_reused == 3 && progress.files_parsed == 0);
+    clear_solution();
+    ui_fixture_destroy(&fx);
+}
+
+// The Defender exclusion lists the solution folder and asks first; declining
+// adds nothing, and declining the unprompted offer is remembered.
+static void test_defender_exclusion_offer(void) {
+    UiFixture fx;
+    require(ui_fixture_create(&fx));
+    load_solution(str_cstr(fx.sln));
+    settle();
+    wait_for_index();
+    wchar_t dir[MAX_PATH];
+    require(MultiByteToWideChar(CP_UTF8, 0, fx.dir, -1, dir, MAX_PATH) > 0);
+
+    g_dialog_answer = IDNO;
+    g_dialog_text[0] = 0;
+    SendMessageW(g_app.window, WM_COMMAND, CMD_DEFENDER_EXCLUDE, 0);
+    CHECK(g_dialog_answer == 0); // the question was asked
+    CHECK(wcsstr(g_dialog_text, dir) != 0);
+    CHECK(wcsstr(g_dialog_text, L"administrator") != 0);
+    CHECK(g_app.defender_process == 0);
+
+    wchar_t temp[MAX_PATH];
+    wchar_t file[MAX_PATH];
+    require(GetTempPathW(ARRAY_COUNT(temp), temp) != 0);
+    require(GetTempFileNameW(temp, L"jbd", 0, file) != 0);
+    wchar_t* previous_file = g_app.recent_file_path;
+    b32 previous_ready = g_app.recent_storage_ready;
+    g_app.recent_file_path = file;
+    g_app.recent_storage_ready = 1;
+    CHECK(!defender_prompt_declined());
+    ExclusionEvidence evidence;
+    evidence.files_parsed = 50000;
+    evidence.process_ms = 4000;
+    evidence.antimalware_ms = 30000;
+    evidence.antimalware_running = 1;
+    g_dialog_answer = IDNO;
+    g_dialog_text[0] = 0;
+    defender_offer(&evidence);
+    CHECK(g_dialog_answer == 0);
+    CHECK(wcsstr(g_dialog_text, L"30.0 s") != 0);
+    CHECK(wcsstr(g_dialog_text, dir) != 0);
+    CHECK(defender_prompt_declined());
+    CHECK(g_app.defender_process == 0);
+    g_app.recent_file_path = previous_file;
+    g_app.recent_storage_ready = previous_ready;
+    CHECK(DeleteFileW(file));
+    clear_solution();
+    ui_fixture_destroy(&fx);
+}
+
 static void test_find_in_current_and_all_files(void) {
     UiFixture fx;
     require(ui_fixture_create(&fx));
@@ -2027,7 +2128,7 @@ static void test_find_in_current_and_all_files(void) {
     memcpy(g_app.finder_results[0].preview, saved_preview, sizeof(saved_preview));
     search_wait_results(&g_app.search);
     SearchResult original = g_app.finder_results[0];
-    SearchResult provisional[2] = { original, { header, 0, 3, 4, {} } };
+    SearchResult provisional[2] = { original, { header, 0, 3, 4, 0, {} } };
     finder_select(0);
     publish_finder_test_results(provisional, 2);
     CHECK(ListView_GetNextItem(g_app.finder_list, -1, LVNI_SELECTED) == 0);
@@ -2317,6 +2418,8 @@ int main(int argc, char** argv) {
         test_find_in_current_and_all_files();
         test_find_all_references();
         test_go_to_symbol();
+        test_rebuild_symbol_index();
+        test_defender_exclusion_offer();
     }
     CHECK(g_ui_shell_calls == 0);
     CHECK(g_dialogs == 0);

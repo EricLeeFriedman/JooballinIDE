@@ -13,6 +13,7 @@
 #endif
 
 #include "arena.h"
+#include "exclusions.h"
 #include "hash.h"
 #include "jobs.h"
 #include "memory.h"
@@ -2184,6 +2185,240 @@ static void test_search_index_cache_is_reused_and_invalidated(void) {
     search_fixture_destroy(&fx);
 }
 
+// File > Rebuild Symbol Index: the cache is deleted and every source file is
+// scanned again, even when the cache is valid; the rebuilt cache is reusable.
+static void test_search_index_rebuild_discards_the_cache(void) {
+    SearchFixture fx;
+    CHECK(search_fixture_create(&fx));
+    SearchSession s;
+    SearchResult r[SEARCH_MAX_RESULTS];
+    SearchProgress progress;
+    search_session_open(&s, &fx);
+    if (s.ok) {
+        search_index_begin(&s.index, &s.tree, &s.sol, str_cstr(fx.cache));
+        search_index_wait(&s.index);
+        search_progress(&s.index, &progress);
+        CHECK(progress.files_parsed == 4);
+
+        search_index_rebuild(&s.index, &s.tree, &s.sol, str_cstr(fx.cache));
+        search_index_wait(&s.index);
+        search_progress(&s.index, &progress);
+        CHECK(progress.state == SEARCH_STATE_READY);
+        CHECK(!progress.cache_loaded);
+        CHECK(progress.files_reused == 0);
+        CHECK(progress.files_parsed == 4);
+        u32 n = search_now(&s.index, SEARCH_SYMBOLS, "Widget::update", r, ARRAY_COUNT(r));
+        CHECK(n == 1 && s.index.symbol_line[r[0].item] == 4);
+
+        search_index_begin(&s.index, &s.tree, &s.sol, str_cstr(fx.cache));
+        search_index_wait(&s.index);
+        search_progress(&s.index, &progress);
+        CHECK(progress.cache_loaded);
+        CHECK(progress.files_reused == 4 && progress.files_parsed == 0);
+    }
+    search_session_close(&s);
+
+    // A stale cache from another session is not trusted either: entries for
+    // files that are unchanged on disk are still rescanned.
+    search_session_open(&s, &fx);
+    if (s.ok) {
+        search_index_rebuild(&s.index, &s.tree, &s.sol, str_cstr(fx.cache));
+        search_index_wait(&s.index);
+        search_progress(&s.index, &progress);
+        CHECK(!progress.cache_loaded && progress.files_parsed == 4 && progress.files_reused == 0);
+    }
+    search_session_close(&s);
+    FILE* cache = fopen(fx.cache, "rb");
+    CHECK(cache != 0); // rewritten after the rebuild
+    if (cache) fclose(cache);
+    search_fixture_destroy(&fx);
+}
+
+// Equally good symbol matches are listed in solution order, whichever file
+// an index thread happened to publish first (a rescanned file is published
+// after the others).
+static void test_search_symbol_ties_follow_solution_order(void) {
+    SearchFixture fx;
+    CHECK(search_fixture_create(&fx));
+    SearchSession s;
+    SearchResult r[SEARCH_MAX_RESULTS];
+    search_session_open(&s, &fx);
+    if (s.ok) {
+        search_index_begin(&s.index, &s.tree, &s.sol, str_cstr(fx.cache));
+        search_index_wait(&s.index);
+        u32 n = search_now(&s.index, SEARCH_SYMBOLS, "g_widget_count", r, ARRAY_COUNT(r));
+        CHECK(n == 2);
+        if (n == 2) {
+            CHECK(search_file_name(&s.index, s.index.symbol_file[r[0].item]) == STR("Widget.h"));
+            CHECK(search_file_name(&s.index, s.index.symbol_file[r[1].item]) == STR("Widget.cpp"));
+        }
+        CHECK(write_test_file(fx.dir, "Widget.h",
+                              "#pragma once\n"
+                              "// changed\n"
+                              "struct Widget {\n"
+                              "    int width;\n"
+                              "    void update(float dt);\n"
+                              "};\n"
+                              "extern int g_widget_count;\n"));
+        search_index_begin(&s.index, &s.tree, &s.sol, str_cstr(fx.cache));
+        search_index_wait(&s.index);
+        n = search_now(&s.index, SEARCH_SYMBOLS, "g_widget_count", r, ARRAY_COUNT(r));
+        CHECK(n == 2);
+        if (n == 2) {
+            CHECK(r[0].item > r[1].item); // the header was published last
+            CHECK(search_file_name(&s.index, s.index.symbol_file[r[0].item]) == STR("Widget.h"));
+            CHECK(s.index.symbol_line[r[0].item] == 7);
+        }
+    }
+    search_session_close(&s);
+    search_fixture_destroy(&fx);
+}
+
+static void test_platform_delete_file(void) {
+    Memory memory;
+    CHECK(memory_init(&memory, memory_default_budget()));
+    char path[64];
+    snprintf(path, sizeof(path), "jooballin_delete_test_%d.tmp", (int)(platform_ticks() & 0xFFFF));
+    FILE* f = fopen(path, "wb");
+    CHECK(f != 0);
+    if (f) {
+        fputs("x", f);
+        fclose(f);
+    }
+    CHECK(platform_file_exists(&memory.scratch, str_cstr(path)));
+    CHECK(platform_delete_file(&memory.scratch, str_cstr(path)));
+    CHECK(!platform_file_exists(&memory.scratch, str_cstr(path)));
+    CHECK(platform_delete_file(&memory.scratch, str_cstr(path))); // already gone
+    CHECK(memory.scratch.used == 0);
+    memory_shutdown(&memory);
+}
+
+static void test_platform_cpu_usage(void) {
+    Memory memory;
+    CHECK(memory_init(&memory, memory_default_budget()));
+    PlatformCpuUsage before, after;
+    CHECK(platform_cpu_usage(&memory.scratch, &before));
+    volatile u64 spin = 0;
+    u64 start = platform_ticks();
+    while (platform_ticks_to_ms(platform_ticks() - start) < 50.0) spin += 1;
+    CHECK(platform_cpu_usage(&memory.scratch, &after));
+    CHECK(after.process_ms >= before.process_ms + 20);
+    CHECK(after.antimalware_ms >= before.antimalware_ms);
+#if !defined(_WIN32)
+    CHECK(!after.antimalware_running && after.antimalware_ms == 0);
+#endif
+    CHECK(memory.scratch.used == 0 && !memory.scratch.overflowed);
+    memory_shutdown(&memory);
+}
+
+struct ExclusionCase {
+    const char* solution_dir;
+    const char* files[12];
+    const char* expected[EXCLUSION_MAX_ROOTS + 1];
+};
+
+static void check_exclusions(const ExclusionCase* c, const String* protected_dirs, u32 protected_count) {
+    ExclusionRoots r;
+    exclusion_roots_begin(&r, str_cstr(c->solution_dir), protected_dirs, protected_count);
+    for (u32 i = 0; i < ARRAY_COUNT(c->files) && c->files[i]; ++i) exclusion_roots_add_file(&r, str_cstr(c->files[i]));
+    exclusion_roots_finish(&r);
+    u32 expected = 0;
+    while (c->expected[expected]) ++expected;
+    CHECK(r.count == expected);
+    for (u32 i = 0; i < r.count && i < expected; ++i) {
+        if (r.roots[i] != str_cstr(c->expected[i])) {
+            ++g_failures;
+            printf("exclusion root %u is '%.*s', wanted '%s'\n", i, (int)r.roots[i].len, r.roots[i].data,
+                   c->expected[i]);
+        }
+    }
+}
+
+// The folders offered for an antivirus exclusion cover the solution and an
+// engine installed elsewhere, stay narrow, and never include the user
+// profile, system folders or a drive root.
+static void test_exclusion_roots(void) {
+    const String protected_dirs[] = {
+        STR("C:\\Users\\me"), STR("C:\\Users\\me\\Downloads\\"), STR("C:\\Windows"),
+        STR("C:\\Program Files"), STR("/home/me"),
+    };
+    const u32 pc = ARRAY_COUNT(protected_dirs);
+    // A game project plus a launcher-installed engine.
+    ExclusionCase unreal = {
+        "D:\\Games\\MyGame",
+        {"D:\\Games\\MyGame\\Source\\MyGame\\MyGame.cpp", "d:/games/mygame/Source/MyGame/MyGame.h",
+         "C:\\Program Files\\Epic Games\\UE_5.4\\Engine\\Source\\Runtime\\Core\\Public\\CoreMinimal.h",
+         "C:\\Program Files\\Epic Games\\UE_5.4\\Engine\\Source\\Runtime\\Engine\\Classes\\Actor.h",
+         "C:\\Program Files\\Epic Games\\UE_5.4\\Engine\\Plugins\\FX\\Niagara\\Source\\N.h"},
+        {"D:\\Games\\MyGame", "C:\\Program Files\\Epic Games\\UE_5.4\\Engine"},
+    };
+    check_exclusions(&unreal, protected_dirs, pc);
+    // A source-built engine whose solution sits inside the engine tree.
+    ExclusionCase inside = {
+        "D:\\UE\\Engine\\Intermediate\\ProjectFiles",
+        {"D:\\UE\\Engine\\Source\\Runtime\\A.cpp", "D:\\UE\\Engine\\Plugins\\B\\B.cpp"},
+        {"D:\\UE\\Engine"},
+    };
+    check_exclusions(&inside, protected_dirs, pc);
+    // Scattered files never widen to a drive root or a protected folder.
+    ExclusionCase scattered = {
+        "C:\\Users\\me\\",
+        {"C:\\Users\\me\\source\\lib\\a.cpp", "C:\\Users\\me\\code\\b.cpp", "C:\\x\\y\\c.cpp",
+         "C:\\z\\w\\d.cpp", "C:\\Users\\me\\Downloads\\e.cpp", "C:\\f.cpp", "E:\\top\\g.cpp"},
+        {"C:\\Users\\me\\source\\lib", "C:\\Users\\me\\code", "C:\\x\\y", "C:\\z\\w", "E:\\top"},
+    };
+    check_exclusions(&scattered, protected_dirs, pc);
+    // UNC shares are separate volumes; POSIX paths work too.
+    ExclusionCase unc = {
+        "\\\\server\\share\\proj",
+        {"\\\\server\\share\\proj\\a.cpp", "\\\\server\\other\\dev\\lib\\inc\\b.h",
+         "\\\\server\\other\\dev\\lib\\src\\c.cpp"},
+        {"\\\\server\\share\\proj", "\\\\server\\other\\dev\\lib"},
+    };
+    check_exclusions(&unc, protected_dirs, pc);
+    ExclusionCase posix = {
+        "/home/me/work/game",
+        {"/home/me/work/game/src/a.cpp", "/opt/engine/src/core/b.h", "/opt/engine/src/render/c.h",
+         "/home/me/notes.cpp"},
+        {"/home/me/work/game", "/opt/engine/src"},
+    };
+    check_exclusions(&posix, protected_dirs, pc);
+    // At most EXCLUSION_MAX_ROOTS folders.
+    ExclusionCase many = {
+        "/w/s",
+        {"/a/1/x.c", "/b/1/x.c", "/c/1/x.c", "/d/1/x.c", "/e/1/x.c", "/f/1/x.c", "/g/1/x.c", "/h/1/x.c"},
+        {"/w/s", "/a/1", "/b/1", "/c/1", "/d/1", "/e/1", "/f/1", "/g/1"},
+    };
+    check_exclusions(&many, protected_dirs, pc);
+    CHECK(exclusion_path_contains(STR("C:\\A\\b"), STR("c:/a/B/c.txt")));
+    CHECK(!exclusion_path_contains(STR("C:\\A\\b"), STR("C:\\A\\bc\\d.txt")));
+    CHECK(!exclusion_path_contains(STR(""), STR("/x")));
+}
+
+// The exclusion is only offered unprompted with evidence that scanning was
+// expensive: a large run with seconds of scanner CPU, comparable to the IDE's.
+static void test_exclusion_offer_needs_evidence(void) {
+    ExclusionEvidence e;
+    e.files_parsed = 120000;
+    e.process_ms = 20000;
+    e.antimalware_ms = 60000;
+    e.antimalware_running = 1;
+    CHECK(exclusion_worth_offering(&e));          // the scanner outworked the IDE
+    e.antimalware_ms = 10000;
+    CHECK(exclusion_worth_offering(&e));          // half of the IDE's time still counts
+    e.antimalware_ms = 9000;
+    CHECK(!exclusion_worth_offering(&e));         // scanning was a minor cost
+    e.process_ms = 100;
+    e.antimalware_ms = EXCLUSION_MIN_SCANNER_MS - 1;
+    CHECK(!exclusion_worth_offering(&e));         // too little to matter
+    e.antimalware_ms = 60000;
+    e.files_parsed = EXCLUSION_MIN_FILES - 1;
+    CHECK(!exclusion_worth_offering(&e));         // a small or mostly cached run
+    e.files_parsed = 120000;
+    e.antimalware_running = 0;
+    CHECK(!exclusion_worth_offering(&e));         // no Defender
+}
+
 static u64 g_reference_keys[SEARCH_MAX_REFERENCES];
 
 static u32 references_now(SearchIndex* index, const char* name, SearchReferenceInfo* info) {
@@ -2870,6 +3105,12 @@ int main(void) {
     test_reference_scanner_survives_garbage();
     test_search_score_ranks_like_a_fuzzy_finder();
     test_search_default_config_fits_default_budget();
+    test_search_index_rebuild_discards_the_cache();
+    test_search_symbol_ties_follow_solution_order();
+    test_platform_delete_file();
+    test_platform_cpu_usage();
+    test_exclusion_roots();
+    test_exclusion_offer_needs_evidence();
     test_search_index_finds_files_and_symbols();
     test_find_all_prioritizes_code();
     test_search_source_previews();

@@ -75,6 +75,7 @@ static Win32Nt win32_nt;
 #define WIN32_FILE_SEQUENTIAL_ONLY 0x00000004
 #define WIN32_FILE_SYNCHRONOUS_IO_NONALERT 0x00000020
 #define WIN32_FILE_NON_DIRECTORY_FILE 0x00000040
+#define WIN32_FILE_DELETE_ON_CLOSE 0x00001000
 #define WIN32_FILE_OPEN_FOR_BACKUP_INTENT 0x00004000
 #define WIN32_FILE_OPEN_IF 3
 #define WIN32_FILE_OVERWRITE_IF 5
@@ -330,6 +331,16 @@ b32 platform_replace_file(Arena* scratch, String from, String to) {
     return ok;
 }
 
+b32 platform_delete_file(Arena* scratch, String path) {
+    ArenaMark mark = arena_mark(scratch);
+    HANDLE file = win32_nt_open_access(scratch, path, DELETE,
+                                       WIN32_FILE_NON_DIRECTORY_FILE | WIN32_FILE_DELETE_ON_CLOSE);
+    arena_restore(mark);
+    if (file) CloseHandle(file);
+    PlatformFileInfo info;
+    return !platform_file_info(scratch, path, &info);
+}
+
 b32 platform_list_directory(Arena* scratch, String dir, PlatformDirVisitFn visit, void* user) {
     // NtQueryDirectoryFile fills a caller supplied buffer, unlike
     // FindFirstFileEx which allocates its buffer on the process heap.
@@ -484,6 +495,66 @@ void platform_memory_counters(PlatformMemoryCounters* out) {
         }
         HeapUnlock(heap);
     }
+}
+
+// The leading fields of SYSTEM_PROCESS_INFORMATION (winternl.h hides the
+// times in reserved bytes).
+struct Win32ProcessInformation {
+    ULONG          next_entry_offset;
+    ULONG          thread_count;
+    LARGE_INTEGER  reserved[3];  // private working set, fault/thread counts, cycle time
+    LARGE_INTEGER  create_time;
+    LARGE_INTEGER  user_time;    // 100 ns units
+    LARGE_INTEGER  kernel_time;
+    UNICODE_STRING image_name;
+};
+typedef LONG(NTAPI* Win32NtQuerySystemInformationFn)(int, void*, ULONG, ULONG*);
+#define WIN32_SYSTEM_PROCESS_INFORMATION 5
+#define WIN32_STATUS_INFO_LENGTH_MISMATCH ((LONG)0xC0000004)
+
+static u64 win32_filetime_ms(FILETIME t) {
+    return ((((u64)t.dwHighDateTime) << 32) | t.dwLowDateTime) / 10000;
+}
+
+b32 platform_cpu_usage(Arena* scratch, PlatformCpuUsage* out) {
+    memset(out, 0, sizeof(*out));
+    FILETIME created, exited, kernel, user;
+    if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) return 0;
+    out->process_ms = win32_filetime_ms(kernel) + win32_filetime_ms(user);
+    // The process list is what Task Manager reads: it needs no handle to the
+    // (protected) antimalware service, so it works without elevation.
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    Win32NtQuerySystemInformationFn query =
+        ntdll ? (Win32NtQuerySystemInformationFn)(void*)GetProcAddress(ntdll, "NtQuerySystemInformation") : 0;
+    if (!query) return 0;
+    ArenaMark mark = arena_mark(scratch);
+    b32 ok = 0;
+    for (u64 size = KB(512); size <= MB(8) && !ok; size *= 2) {
+        arena_restore(mark);
+        if (arena_remaining(scratch) < size + 8) break; // never mark the arena overflowed
+        u8* buffer = (u8*)arena_push(scratch, size, 8);
+        if (!buffer) break;
+        ULONG needed = 0;
+        LONG status = query(WIN32_SYSTEM_PROCESS_INFORMATION, buffer, (ULONG)size, &needed);
+        if (status == WIN32_STATUS_INFO_LENGTH_MISMATCH) continue;
+        if (status < 0) break;
+        ok = 1;
+        static const WCHAR name[] = L"MsMpEng.exe";
+        const USHORT name_bytes = (USHORT)(sizeof(name) - sizeof(WCHAR));
+        for (u64 offset = 0; offset + sizeof(Win32ProcessInformation) <= size;) {
+            Win32ProcessInformation* p = (Win32ProcessInformation*)(buffer + offset);
+            if (p->image_name.Length == name_bytes && p->image_name.Buffer &&
+                CompareStringOrdinal(p->image_name.Buffer, name_bytes / 2, name, name_bytes / 2, TRUE) ==
+                    CSTR_EQUAL) {
+                out->antimalware_running = 1;
+                out->antimalware_ms += (u64)(p->user_time.QuadPart + p->kernel_time.QuadPart) / 10000;
+            }
+            if (!p->next_entry_offset) break;
+            offset += p->next_entry_offset;
+        }
+    }
+    arena_restore(mark);
+    return ok;
 }
 
 #endif // _WIN32

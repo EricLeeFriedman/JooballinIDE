@@ -7,7 +7,8 @@
 //   1. search_index_begin copies the files of the solution tree (path, name,
 //      project, tree node). File search works from this moment on.
 //   2. Index thread 0 streams the on-disk cache of the previous run straight
-//      into the symbol arrays, so symbols are searchable almost immediately.
+//      into the symbol arrays, so symbols are searchable almost immediately
+//      (search_index_rebuild deletes the cache here instead).
 //   3. All index threads then walk the file list: a file whose size and
 //      last-write time still match its cached entry is kept, every other
 //      source file is read and scanned (symbols.h) and its symbols appended.
@@ -40,7 +41,7 @@
 #include "platform.h"
 #include "symbols.h"
 
-#define SEARCH_MAX_THREADS 16
+#define SEARCH_MAX_THREADS 32
 #define SEARCH_MAX_RESULTS 256
 #define SEARCH_MAX_QUERY   256
 #define SEARCH_MAX_NAME    255
@@ -84,6 +85,8 @@ struct SearchResult {
     s32 score;
     u32 line;           // 1-based text-search line; zero for file/symbol results
     u32 column;         // 0-based UTF-16 column for text-search results
+    u32 tie;            // orders equal scores: the file index for symbols (solution
+                        // order, independent of which index thread finished first)
     char preview[SEARCH_MAX_PREVIEW]; // copied UTF-8 source-line excerpt, NUL terminated
 };
 
@@ -186,6 +189,7 @@ struct SearchIndex {
     // Indexing control and progress.
     char          cache_path[1024];
     u32           cache_path_len;
+    b32           discard_cache; // this run deletes the cache instead of loading it
     volatile u32  state;
     volatile u32  cancel;
     volatile u32  shutdown;
@@ -270,6 +274,9 @@ void search_shutdown(SearchIndex* index);
 // `cache_path` may be empty (no cache). The caller must not read index
 // arrays concurrently.
 void search_index_begin(SearchIndex* index, Tree* tree, Solution* sol, String cache_path);
+// Like search_index_begin, but deletes the cache file first and scans every
+// source file again (File > Rebuild Symbol Index); the cache is rewritten.
+void search_index_rebuild(SearchIndex* index, Tree* tree, Solution* sol, String cache_path);
 // Asks indexing to stop soon; does not wait. Progress made so far is still
 // written to the cache.
 void search_index_cancel(SearchIndex* index);
