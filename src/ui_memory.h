@@ -1,4 +1,4 @@
-// ui_memory.h - the partition of the UI arena used by the GPU shell.
+// ui_memory.h - the partition of the UI arena used by the application.
 //
 // The GPU user interface draws from fixed sub-arenas carved once out of the
 // application's `ui` arena (memory.h):

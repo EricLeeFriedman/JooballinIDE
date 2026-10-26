@@ -1,4 +1,4 @@
-// ui_memory.cpp - carving the GPU shell's sub-arenas out of the ui arena.
+// ui_memory.cpp - carving the application's UI sub-arenas out of the ui arena.
 #include "ui_memory.h"
 
 #define UI_ARENA_ALIGN 64

@@ -6,13 +6,23 @@ JooballinIDE is the shell of a Visual Studio–like IDE for Windows. It opens a
 tree: solution folders, solution items, projects, the files of each project
 (using `.vcxproj.filters` filters, `Link` metadata and SDK-style implicit
 globbing), references, package references, configurations, key project
-properties, MSBuild targets and load warnings. Recognized UTF-8 text files can
-be edited in the right pane and saved with **File > Save File** (`Ctrl+S`).
+properties, MSBuild targets and load warnings. Text files open in a code
+editor with multiple carets, column selection, undo and syntax highlighting.
+
+Everything in its windows is drawn by the IDE's own Direct3D 11 renderer,
+TrueType rasterizer, glyph atlas and immediate-mode UI, including the title
+bar, menus, context menus, dialogs, the Solution Explorer, the editor, tabs
+and the status bar. It does not use GDI, DirectWrite or common controls (only
+the native Open dialogs and the shell's file icons).
 
 ## Using it
 
+`JooballinIDE.exe [--warp] [solution or file]`; `--warp` forces the Windows
+software rasterizer.
+
 * **File > Open Solution...** (`Ctrl+O`), drag and drop a solution on the
-  window, or pass the path on the command line: `JooballinIDE.exe path\to\My.sln`.
+  window, or pass the path on the command line. Other files open in a tab
+  (**File > Open File...**).
 * **File > Open Recent** lists the eight most recently opened solutions and
   persists them between runs in the user's local app-data directory.
 * **File > Reload Solution** (`F5` / `Ctrl+R`) re-reads everything from disk.
@@ -22,45 +32,41 @@ be edited in the right pane and saved with **File > Save File** (`Ctrl+S`).
 * **File > Exclude Solution Folders from Defender...** offers to exclude the
   folders holding the solution's source files from Microsoft Defender
   real-time scanning (see below).
-* **View > Expand All / Collapse All**.
-* **View > Dark Mode** switches between dark and light appearance immediately.
-  The app starts in dark mode each time.
-* **Edit > Find...** (`Ctrl+F`) opens a compact find bar for the active file.
-  It reports the occurrence count as you type or edit, and **Prev**/**Next**
-  wrap through every occurrence (including overlaps) in the current editor
-  contents, including unsaved edits. The dialog stays open while you edit.
-  **Edit > Find in Files...** (`Ctrl+Shift+F`) shows matching filenames,
-  paths with 1-based line/column locations, and source-line excerpts across
-  indexed solution text files on disk (up to 256 results); choose a result and
-  press `Enter` to select its match in the editor. Both searches are literal
-  and ASCII-case-insensitive. Find in Files streams partial results while you
-  keep typing or using the IDE. Code is searched before ordinary text and
-  project metadata. Completed results follow stable file/line order within
-  each tier; provisional matches can move or be replaced as earlier files finish.
-  A selected match stays selected by file/location when rows move; if it is
-  replaced by the result cap, selection clears rather than opening a different match.
-* Selecting text files opens them in tabs in the right-hand editor; each tab
-  keeps its unsaved edits when you switch files. Use **File > Save File**
-  (`Ctrl+S`) to save and **File > Close Tab** (`Ctrl+W`) to close the active tab.
-  Other nodes show read-only details (full path, item type, project properties,
-  ...). Unsaved edits are marked in the title and prompted before closing tabs,
-  changing solutions or exiting. The status bar shows counts, timings and memory use.
-* Editable source files have syntax highlighting in both themes: blue keywords,
-  warm strings, green comments, pale green numbers, purple directives, teal types
-  and gold functions (with darker equivalents in light mode). C/C++ and C#
-  identifiers also use the existing solution symbol index as it fills in;
-  unsaved text is lexed directly, so comments and strings update immediately.
-  Lexical highlighting covers C/C++, C#, JS/TS/Java/Go/Rust, Python, JSON and
-  XML/HTML/MSBuild markup. Interpolation is colored as a whole string, script
-  languages share a lightweight vocabulary, and embedded markup scripts are
-  not parsed. Other file types remain plain text.
-* Loading and shell file-icon lookup run in the background. Opening another
-  solution while loading queues the latest request; closing discards the
-  in-flight result. The window remains usable while loading.
-* Only the solution root opens automatically. Folder expansion, Expand All,
-  Collapse All and removal of old tree items run in bounded UI slices, so a
-  folder with thousands of children does not monopolize the message loop.
-
+* Solutions load in the background; the window stays responsive, opening
+  another solution while one loads queues the newest request and closing
+  discards the load in flight.
+* **The Solution Explorer** is a virtualized tree with Explorer's file icons:
+  arrows, `Home`/`End`, `Page Up`/`Page Down`, `Left`/`Right` and `Enter`
+  navigate it, and **View > Expand All**/**Collapse All** are instant on any
+  solution size. Selecting a text file opens it in a document tab (`Ctrl+W`
+  or a middle click closes it); other nodes show their details (full path,
+  item type, project properties, ...). **View > New Solution Explorer View**
+  adds up to three more Solution Explorers that expand independently.
+* **The editor** keeps each document in a gap buffer with a line index, undo
+  log and caret table allocated once per tab, and edits like Visual Studio:
+  arrows, `Home`/`End`, `Page Up`/`Page Down` (`Shift` selects, `Ctrl` moves
+  by words or to the ends), `Backspace`/`Delete` (`Ctrl`: words), `Enter`
+  keeps the indentation, `Tab`/`Shift+Tab` indent selected lines,
+  `Ctrl+A`/`C`/`X`/`V` (without a selection whole lines), `Ctrl+Z`/`Ctrl+Y`
+  with grouped typing. Multiple carets: `Ctrl+Alt`+click adds one,
+  `Ctrl+Alt+Up`/`Down` adds one above or below, `Alt`+drag and
+  `Alt+Shift`+arrows select columns, a paste with one line per caret gives
+  each caret its line, and `Escape` returns to one caret. `Ctrl` + wheel or
+  `Ctrl` + `+`/`-`/`0` changes the code font size.
+* **File > Save** (`Ctrl+S`) and **Save All** (`Ctrl+Shift+S`) write files
+  through a temporary file that then replaces the original. Unsaved changes
+  are marked on the tab and in the title; closing a changed tab, changing
+  solutions or exiting asks to save first.
+* Syntax highlighting colors keywords, strings, comments, numbers and
+  directives in both themes, plus the types, functions and macros the
+  solution's symbol index knows as it fills in. Lexical highlighting covers
+  C/C++, C#, JS/TS/Java/Go/Rust, Python, JSON and XML/HTML/MSBuild markup;
+  other files are plain text.
+* **Edit > Find...** (`Ctrl+F`) opens a find bar over the active document: it
+  highlights and counts the matches as you type, `Enter`/`F3` and
+  `Shift+Enter`/`Shift+F3` step through them (wrapping), and `Escape` closes
+  it. The search is literal and ASCII-case-insensitive and sees unsaved
+  edits.
 * **File > Open Any File...** (`Alt+Shift+O`) finds any file in the solution
   (source files, projects, solution items, the solution itself) by name, or by
   path when the query contains `/` or `\`.
@@ -70,24 +76,27 @@ be edited in the right pane and saved with **File > Save File** (`Ctrl+S`).
   C/C++ and C# files. `Type::member` (or `Type.member`) narrows to members of
   a type. Matching is case-insensitive: exact, prefix, word-start and
   substring matches rank above scattered ("fuzzy") subsequence matches.
-* **Edit > Find All References** (`Alt+Shift+F`, or right-click in the editor)
-  lists every occurrence in the solution's C/C++ and C# files of the
-  identifier under the caret (or under the right-click). Matching is lexical,
-  exact and case sensitive: uses, declarations (marked with their kind),
-  locals, macros and code in inactive `#if` branches are all found; comments,
-  string literals and `#include` paths are not. Results are in solution order
-  with `path:line:column` and the source line; typing in the box searches
-  another identifier, and `Enter` opens a reference with the identifier
-  selected. Up to 32768 results are listed (the total is always reported).
-  The search reads a precomputed reference index instead of the files, so
-  the results are complete about a millisecond after the key press, even
-  for millions of identifiers. Source-line previews are loaded in the
-  background right after.
-* Both open instantly, even while the solution is still loading or being
-  indexed; results appear and improve as the index fills in. Use the arrow
-  keys / Page Up / Page Down to choose, `Enter` (or double-click) to reveal
-  the file in the tree (for symbols the declaration line is selected in the
-  preview) and `Esc` to close.
+* **Edit > Find in Files...** (`Ctrl+Shift+F`) lists matching files with
+  1-based line/column locations and source-line excerpts across the
+  solution's text files on disk (up to 256 results). The search is literal
+  and ASCII-case-insensitive; results stream in while you keep typing, code
+  is searched before ordinary text and project metadata, and completed
+  results follow stable file/line order within each tier.
+* **Edit > Find All References** (`Alt+Shift+F`, or the editor's context
+  menu) lists every occurrence in the solution's C/C++ and C# files of the
+  identifier at the caret. Matching is lexical, exact and case sensitive:
+  uses, declarations (marked with their kind), locals, macros and code in
+  inactive `#if` branches are all found; comments, string literals and
+  `#include` paths are not. Results are in solution order with
+  `path:line:column` and the source line. Up to 32768 results are listed (the
+  total is always reported). The search reads a precomputed reference index
+  instead of the files, so the results are complete about a millisecond
+  after the key press, even for millions of identifiers.
+* These four open a search box over the window that opens instantly, even
+  while the solution is still loading or being indexed; results appear and
+  improve as the index fills in. Arrows choose a result, `Enter` (or a
+  double click) reveals it in the Solution Explorer and opens it at the
+  match, and `Escape` closes the box.
 * The index is built in the background after each load (one thread per
   logical processor, at least 4 and at most 32, at normal priority) and saved to
   `.jooballin\<solution file name>.index` next to the solution. On the next
@@ -106,6 +115,27 @@ be edited in the right pane and saved with **File > Save File** (`Ctrl+S`).
   Windows administrator prompt (it runs `Add-MpPreference -ExclusionPath`).
   Choosing **No** stops the offer for that solution; the File menu command
   offers it again. Excluded folders are no longer scanned for malware.
+* **Docking.** Every panel (documents, the Solution Explorers, Details,
+  Renderer Statistics, the welcome page) lives in a docking layout like
+  Visual Studio's: drag a tab along its bar to reorder it, or away from it to
+  move the panel; guides over the group under the mouse put it into that
+  group or beside it, and guides at the window's edges dock it along the
+  whole window, with a preview of where it goes. Splitters resize groups. A
+  tab's context menu splits documents into new vertical or horizontal
+  document groups (new files open next to the active one) and auto-hides
+  tool panels: they become tabs on the window's side strips and slide out
+  over the layout when chosen (the pin docks them again). Dropping a tab
+  where nothing docks floats the panel in a window of its own; dragging a
+  tab between windows docks it anywhere in another window, and moving a
+  floating window by its caption over a guide docks the whole window there.
+  The layout, floating windows included, is saved in
+  `%LOCALAPPDATA%\JooballinIDE\layout.txt`; **View > Reset Layout** restores
+  the default.
+* Menus work with the mouse and the keyboard (`Alt`, `Alt` + letter, `F10`,
+  arrows, mnemonics). **View > Renderer Statistics** shows frame times,
+  quads, memory and glyph cache use, and **View > Dark Mode** switches
+  themes. The window keeps Windows snap layouts, resizing and moving although
+  it draws its own caption, and follows each monitor's DPI.
 
 `jooballin_dump [--kinds] [--quiet] [--profile] [--repeat N] [--threads N]
 [--search-threads N] [--index] [--reindex] [--find-file TEXT]
@@ -114,70 +144,6 @@ tree to the console (Windows and Linux); it is used for testing and
 benchmarking. `--reindex` does what **Rebuild Symbol Index** does (delete the
 cache, index once from scratch, write the cache) and reports the time and the
 CPU used by the tool and by Microsoft Defender meanwhile.
-
-### GPU renderer preview
-
-`JooballinIDE_gpu.exe [--warp] [solution or file]` is the start of the move
-to a custom, hardware-rendered UI. Everything in its window is drawn by the
-IDE's own Direct3D 11 renderer, TrueType rasterizer, glyph atlas and
-immediate-mode UI, including the title bar, menus, context menus, dialogs, the
-Solution Explorer, document tabs and the status bar; it does not use GDI,
-DirectWrite or common controls (only the native Open dialogs and the shell's
-file icons). Open a solution with **File > Open Solution** (`Ctrl+O`), **Open
-Recent** (shared with `JooballinIDE.exe`), the command line or by dropping it
-on the window; it loads in the background and indexes symbols like the native
-IDE. The Solution Explorer is a virtualized tree with Explorer's file icons:
-arrows, `Home`/`End`, `Page Up`/`Page Down`, `Left`/`Right` and `Enter`
-navigate it, **View > Expand All**/**Collapse All** are instant on any
-solution size, and a splitter resizes it. Selecting a text file opens it in a
-document tab (`Ctrl+W` or a middle click closes it); other nodes show their
-details. The editor keeps the text in a gap buffer with a line index, undo log
-and caret table allocated once per tab, and edits like Visual Studio: arrows,
-`Home`/`End`, `Page Up`/`Page Down` (`Shift` selects, `Ctrl` moves by words or
-to the ends), `Backspace`/`Delete` (`Ctrl`: words), `Enter` keeps the
-indentation, `Tab`/`Shift+Tab` indent selected lines, `Ctrl+A`/`C`/`X`/`V`
-(without a selection whole lines), `Ctrl+Z`/`Ctrl+Y` with grouped typing.
-Multiple carets: `Ctrl+Alt`+click adds one, `Ctrl+Alt+Up`/`Down` adds one
-above or below, `Alt`+drag and `Alt+Shift`+arrows select columns, a paste
-with one line per caret gives each caret its line, and `Escape` returns to one
-caret. Highlighting colors keywords, strings, comments and numbers plus types,
-functions and macros known to the symbol index. **File > Save** (`Ctrl+S`) and
-**Save All** (`Ctrl+Shift+S`) write files through a temporary file; closing a
-changed tab, reloading or exiting asks to save first. **Edit > Find**
-(`Ctrl+F`, `F3`/`Shift+F3`) highlights and steps through matches in the file.
-`Ctrl` + wheel or `Ctrl` + `+`/`-`/`0` changes the code font size. `F5`
-reloads the solution.
-**Open Any File** (`Alt+Shift+O`), **Go To Symbol** (`Alt+Shift+S`), **Find in
-Files** (`Ctrl+Shift+F`) and **Find All References** (`Alt+Shift+F`, or the
-document's context menu on an identifier) open a search box over the window:
-results stream in while you type, arrows choose one and `Enter` reveals it in
-the Solution Explorer and opens it at the match. After a long first index the
-IDE offers, like the native one, to exclude the solution's folders from
-Microsoft Defender (**File > Exclude Solution Folders from Defender**). Menus work
-with the mouse and the keyboard (`Alt`, `Alt` + letter, `F10`, arrows,
-mnemonics); **View > Renderer Statistics** shows frame times, quads, memory
-and glyph cache use, and **View > Dark Mode** switches themes. The window keeps
-Windows snap layouts, resizing and moving although it draws its own caption.
-Every panel (documents, the Solution Explorer, Details, Renderer Statistics,
-the welcome page) lives in a docking layout like Visual Studio's: drag a tab
-along its bar to reorder it, or away from it to move the panel; guides over
-the group under the mouse put it into that group or beside it, and guides at
-the window's edges dock it along the whole window, with a preview of where it
-goes. Splitters resize groups. A tab's context menu splits documents into new
-vertical or horizontal document groups (new files open next to the active
-one) and auto-hides tool panels: they become tabs on the window's side
-strips and slide out over the layout when chosen (the pin docks them again).
-Dropping a tab where nothing docks floats the panel in a window of its own
-(drawn by the same renderer, sharing its Direct3D device, glyph atlas and
-memory); dragging a tab between windows docks it anywhere in another window,
-and moving a floating window by its caption over a guide docks the whole
-window there, as in Visual Studio. **View > New Solution Explorer View** adds
-up to three more Solution Explorers that expand independently. The layout,
-floating windows included, is saved in
-`%LOCALAPPDATA%\JooballinIDE\layout.txt` and **View > Reset Layout** restores
-the default. `--warp` forces the Windows software rasterizer.
-`JooballinIDE.exe` stays the application until the GPU shell reaches parity
-with it.
 
 ## Design
 
@@ -192,11 +158,11 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
   tree), `scratch` (temporaries), `ui` and `search` (the file/symbol index,
   which lives across solution loads). Nothing is freed individually;
   opening another solution simply resets the solution arenas.
-  Editor highlighting reuses fixed text, per-character color and symbol-lookup
-  arrays carved from `ui` at startup (24 MiB total UI budget). Highlighting never
-  grows an arena or allocates additional application memory while editing,
-  switching tabs, scrolling or changing themes. It retains the existing
-  512 KiB text limit; a full symbol lookup table falls back to lexical colors.
+  The editor's documents (16 tabs, each with room for 2 MiB of text, its line
+  index, undo log and carets), the syntax color buffers and the symbol color
+  table are carved from `permanent` at startup; editing, switching tabs,
+  scrolling or changing themes never allocates. Edits that do not fit are
+  refused whole.
 * **Fixed capacities, graceful degradation.** Arena pushes never crash when
   full; they return null and the loaders record a "truncated" diagnostic and
   show what fit.
@@ -204,13 +170,7 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
   (projects, items, references, targets, ...) with index ranges per project.
   Strings are zero-copy slices into the loaded file buffers wherever possible.
   The explorer tree (`src/tree.h`) is one array of nodes linked by indices.
-* **Fast UI.** The Win32 tree view stores only node indices; labels and cached
-  icons are produced on demand and children are inserted lazily on expansion.
-  Siblings are inserted in reverse order at the head of the native list to
-  avoid repeated end-of-list scans. Large insertions and removals yield to the
-  message loop between short batches. A single loader owns the solution arenas
-  until its thread finishes; UI temporaries use a separate arena.
-* **GPU rendering** (`src/draw.h`, `src/render_d3d11.h`, the GPU preview).
+* **GPU rendering** (`src/draw.h`, `src/render_d3d11.h`).
   Every frame is recorded into a flat draw list of textured quads (rectangle,
   atlas texels, color), split into batches by clip rectangle, in one of two
   alternating frame arenas carved from the UI arena (`src/ui_memory.h`). The
@@ -325,7 +285,7 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
 | `src/platform_win32.cpp`, `src/platform_posix.cpp` | thin OS layer (POSIX is only for CI/tests) |
 | `src/font.*`, `src/glyph_atlas.*` | TrueType parser and rasterizer, glyph cache and atlas |
 | `src/draw.*`, `src/render_cpu.*` | draw lists, text layout, software reference renderer |
-| `src/ui_memory.*` | frame, font, glyph, scratch, renderer, widget and temporary arenas of the GPU UI |
+| `src/ui_memory.*` | frame, font, glyph, scratch, renderer, widget and temporary arenas of the UI |
 | `src/render_d3d11.*`, `src/shaders/ui.hlsl` | Direct3D 11 backend and its shaders |
 | `src/ui.*`, `src/ui_menu.cpp`, `src/ui_chrome.cpp` | immediate-mode UI: layout, input, hit testing, menus, dialogs, title bar |
 | `src/ui_widgets.cpp` | images, scroll bars, splitters, tab bars, text fields, virtualized tree and list views |
@@ -335,9 +295,8 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
 | `src/finder.*` | search queries, streaming results and result text for the finder |
 | `src/explorer.*`, `src/workspace.*` | Solution Explorer rows, background solution loading, details, text files, recent list |
 | `src/win32_window.*` | GPU-drawn Win32 windows (main and floating): input, custom caption, DPI, message loop |
-| `src/win32_icons.*` | shell file icons for the GPU UI |
+| `src/win32_icons.*` | shell file icons for the UI |
 | `src/win32_main.cpp` | the Windows application |
-| `src/gpu_main.cpp` | the GPU-rendered shell (preview) |
 | `tools/sln_dump.cpp` | console tree dumper |
 | `tests/` | unit and integration tests with a sample solution; golden images in `tests/golden` |
 
@@ -393,9 +352,8 @@ uploads those files as an artifact.
 
 Build `Release`, then run `jooballin_dump --quiet path/to/UE5.sln` to measure
 complete project loading and tree construction without console output overhead.
-In the GUI, **ready** measures from the open request until the initial tree has
-been populated; **load** and **tree** isolate parsing/I/O and model-tree building.
-Remaining large folder populations continue incrementally.
+In the IDE, **ready** measures from the open request until the solution is
+shown; **load** and **tree** isolate parsing/I/O and model-tree building.
 
 For the load benchmark use:
 
@@ -427,20 +385,19 @@ synthetic fixture or responsive background loading alone does not prove that
 target. Compare both first-open (cold filesystem cache) and repeated-open
 timings, keeping the same files, configuration and machine.
 
-To measure the complete Windows recent-menu open, including native tree
-retirement, tree construction, icons, search-index setup and UI publication:
+To measure the complete Windows open from the recent list, including tree
+construction, icons, search-index setup and showing the solution:
 
 ```
-build\Release\jooballin_ui_tests.exe --benchmark path\to\UE5.slnx 20
+build\Release\jooballin_app_tests.exe --benchmark path\to\UE5.slnx 20
 ```
 
-This optional benchmark opens a visible test window and fails if any open takes
-500 ms or more. It does not change your saved recent list. It reports each
-open's phases and min/average/max; the first open includes a fresh application
-icon cache, while later opens reuse it and wait for background indexing between
-runs. Run it in a fresh process to repeat first-open measurements (this does not
-flush the OS file cache). Icon lookups run on the existing job pool alongside
-tree/index setup; the solution is not published until all icons are ready.
+This optional benchmark opens a visible window (hardware renderer) and fails
+if any open takes 500 ms or more. It does not change your saved recent list or
+layout. It reports each open's phases and min/average/max; the first open
+includes a fresh application icon cache, while later opens reuse it and wait
+for background indexing between runs. Run it in a fresh process to repeat
+first-open measurements (this does not flush the OS file cache).
 
 For the search index benchmark add `--index`:
 

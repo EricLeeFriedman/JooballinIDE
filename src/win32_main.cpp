@@ -1,1535 +1,1187 @@
-// win32_main.cpp - the Windows shell of the IDE.
+// win32_main.cpp - the Windows application (JooballinIDE.exe).
 //
-// A main window with a menu, a Solution Explorer tree on the left, a text editor
-// and details pane on the right, and a status bar. The tree view never owns any
-// data: every item stores the index of its TreeNode in lParam, text and icons
-// are supplied on demand (LPSTR_TEXTCALLBACK / I_IMAGECALLBACK) and children
-// are inserted lazily in short batches when a node is expanded.
+// Everything in its windows, including the title bar, menus, dialogs, the
+// Solution Explorer, the editor and the status bar, is drawn by the IDE's
+// immediate-mode UI (ui.h) with the Direct3D 11 backend and the custom font
+// rasterizer; only the Open dialogs and file icons come from Windows. (The
+// application's functions keep the gpu_ prefix they had while it was a
+// preview next to the earlier native-control version.) Solutions load in
+// the background (workspace.h) and are shown in a virtualized tree with the
+// shell's file icons; selecting a text file opens it in an editor tab,
+// anything else shows its details. Every panel (documents, Solution Explorer
+// views, statistics, details) lives in the docking layout (dock.h): it can
+// be dragged into any group, beside any group or to any window edge, and
+// tool panels can be auto-hidden or float in windows of their own. The
+// layout is saved between runs.
 //
-// Model loading runs on a worker; only the UI thread touches window handles.
-//
-// Alt+Shift+O ("Open Any File") and Alt+Shift+S ("Go To Symbol") open one
-// reusable finder popup. It appears instantly: queries go to the search
-// thread (search.h) and the work timer polls for new results, which keep
-// improving while the index is still being built in the background.
-//
-// Alt+Shift+F ("Find All References", also on the editor's context menu)
-// takes the identifier under the caret (or under the right-click) and lists
-// every occurrence in the solution's source files from the reference index:
-// the scan itself takes about a millisecond and previews follow.
+// Frames are drawn only when something changed, right after the swap chain is
+// ready for a new one (win32_window.h), into one of two alternating frame
+// arenas. All memory, including the document buffers, is reserved at start.
 #include <windows.h>
-#include <commctrl.h>
 #include <commdlg.h>
 #include <shellapi.h>
 #include <shlobj.h>
-#include <uxtheme.h>
 #include <dwmapi.h>
+#include <math.h>
 #include <stdio.h>
-#include <wchar.h>
 
+#include "dock.h"
+#include "draw.h"
+#include "editor.h"
 #include "exclusions.h"
-#include "jobs.h"
+#include "finder.h"
 #include "memory.h"
 #include "platform.h"
-#include "search.h"
+#include "render_d3d11.h"
+#include "symbol_colors.h"
 #include "syntax.h"
-#include "solution.h"
-#include "tree.h"
+#include "ui.h"
+#include "ui_dock.h"
+#include "ui_editor.h"
+#include "ui_memory.h"
+#include "win32_icons.h"
+#include "win32_window.h"
+#include "workspace.h"
 
-enum {
-    ID_TREE = 100,
-    ID_DETAILS,
-    ID_STATUS,
-    ID_FINDER_EDIT,
-    ID_FINDER_LIST,
-    ID_FINDER_STATUS,
-    ID_FINDER_PREV,
-    ID_FINDER_NEXT,
-    ID_EDITOR_TABS,
-    CMD_OPEN = 200,
-    CMD_RELOAD,
-    CMD_CLOSE,
-    CMD_EXIT,
-    CMD_EXPAND_ALL,
-    CMD_COLLAPSE_ALL,
-    CMD_ABOUT,
-    CMD_DARK_MODE,
-    CMD_GOTO_FILE,
-    CMD_GOTO_SYMBOL,
-    CMD_FIND_CURRENT,
-    CMD_FIND_ALL,
-    CMD_SAVE,
-    CMD_CLOSE_TAB,
-    CMD_FIND_REFERENCES,
-    CMD_EDIT_UNDO,
-    CMD_EDIT_CUT,
-    CMD_EDIT_COPY,
-    CMD_EDIT_PASTE,
-    CMD_EDIT_DELETE,
-    CMD_EDIT_SELECT_ALL,
-    CMD_REBUILD_INDEX,
-    CMD_DEFENDER_EXCLUDE,
-    CMD_RECENT_BASE = 300,
+#define GPU_QUAD_CAPACITY 131072
+#define GPU_ATLAS_SIZE 2048
+#define GPU_IMAGE_PAGE_SIZE 512
+#define GPU_GLYPH_SLOTS 16384
+#define GPU_STATE_CAPACITY 4096
+#define GPU_MIN_CODE_POINTS 6.0f
+#define GPU_MAX_CODE_POINTS 48.0f
+#define GPU_DOCUMENT_SLOTS 16
+#define GPU_DOCUMENT_BYTES WORKSPACE_PREVIEW_MAX_BYTES   // largest file opened
+#define GPU_EDITOR_TEXT MB(2)                             // room to grow while editing
+#define GPU_EDITOR_LINES 262144
+#define GPU_EDITOR_UNDO_RECORDS 32768
+#define GPU_EDITOR_UNDO_TEXT MB(1)
+#define GPU_DOCUMENT_PATH 4096
+#define GPU_FIND_BYTES 256
+#define GPU_SYMBOL_SLICE 4096                             // symbols taken into the coloring table per frame
+#define GPU_DETAILS_BYTES KB(64)
+#define GPU_STATUS_BYTES 1024
+#define GPU_WM_COMMAND (WM_APP + 1)
+#define GPU_WM_WORKSPACE (WM_APP + 2)
+#define GPU_TIMER_INDEX 1
+#define GPU_INDEX_TIMER_MS 250
+#define GPU_TIMER_FINDER 2
+#define GPU_FINDER_TIMER_MS 30
+#define GPU_DEFENDER_BYTES 8192
+#define GPU_DEFENDER_SECTION L"DefenderPrompt"
+#define GPU_EXPLORER_VIEWS 4
+#define GPU_LAYOUT_BYTES KB(16)
+#define GPU_KINDS_CACHE 4
+#define GPU_MAIN_HITS 8192
+#define GPU_FLOAT_HITS 2048
+#define GPU_WM_SYNC_WINDOWS (WM_APP + 3)
+
+enum GpuCommand {
+    GPU_CMD_NONE = 0,
+    GPU_CMD_OPEN_SOLUTION,
+    GPU_CMD_OPEN_FILE,
+    GPU_CMD_RELOAD,
+    GPU_CMD_REBUILD_INDEX,
+    GPU_CMD_CLOSE_SOLUTION,
+    GPU_CMD_CLOSE_TAB,
+    GPU_CMD_EXIT,
+    GPU_CMD_EXPAND_ALL,
+    GPU_CMD_COLLAPSE_ALL,
+    GPU_CMD_OPEN_SELECTED,
+    GPU_CMD_ZOOM_IN,
+    GPU_CMD_ZOOM_OUT,
+    GPU_CMD_ZOOM_RESET,
+    GPU_CMD_DARK_MODE,
+    GPU_CMD_STATISTICS,
+    GPU_CMD_ABOUT,
+    GPU_CMD_MINIMIZE,
+    GPU_CMD_MAXIMIZE,
+    GPU_CMD_RESTORE,
+    GPU_CMD_CLOSE,
+    GPU_CMD_OPEN_ANY_FILE,
+    GPU_CMD_GOTO_SYMBOL,
+    GPU_CMD_FIND_IN_FILES,
+    GPU_CMD_FIND_REFERENCES,
+    GPU_CMD_FIND_REFERENCES_AT,   // the identifier at the active document's caret
+    GPU_CMD_DEFENDER_EXCLUDE,
+    GPU_CMD_DEFENDER_RUN,
+    GPU_CMD_SAVE,
+    GPU_CMD_SAVE_ALL,
+    GPU_CMD_UNDO,
+    GPU_CMD_REDO,
+    GPU_CMD_CUT,
+    GPU_CMD_COPY,
+    GPU_CMD_PASTE,
+    GPU_CMD_DELETE,
+    GPU_CMD_SELECT_ALL,
+    GPU_CMD_FIND,
+    GPU_CMD_FIND_NEXT,
+    GPU_CMD_FIND_PREVIOUS,
+    GPU_CMD_OPEN_PENDING,         // the solution path waiting for the unsaved changes question
+    GPU_CMD_RESET_LAYOUT,
+    GPU_CMD_SHOW_EXPLORER,
+    GPU_CMD_NEW_EXPLORER,         // another Solution Explorer view
+    // The panel whose tab was right clicked (context_panel):
+    GPU_CMD_PANEL_CLOSE,
+    GPU_CMD_PANEL_AUTO_HIDE,
+    GPU_CMD_PANEL_DOCK,           // an auto-hidden panel docks again
+    GPU_CMD_PANEL_GROUP_RIGHT,    // New Vertical Document Group
+    GPU_CMD_PANEL_GROUP_BELOW,    // New Horizontal Document Group
+    GPU_CMD_RECENT_BASE = 100,   // + index into the recent list
+    GPU_CMD_CLOSE_WINDOW_BASE = 200,   // + floating window: close it and its panels
 };
 
-#define PATH_CAPACITY 32768
-#define RECENT_CAPACITY 8
-#define ICON_CACHE_SIZE 256 // power of two
-#define SPLITTER_WIDTH 5
-#define TEXT_PREVIEW_MAX_BYTES KB(512)
-#define EDITOR_TAB_CAPACITY 16
-#define EDITOR_SYMBOL_CAPACITY 65536
-#define WORK_TIMER 1
-#define WORK_INTERVAL_MS 10
-#define FINDER_WIDTH 1100
-#define FINDER_HEIGHT 640
-
-struct ViewNode {
-    HTREEITEM item;
-    u32 previous_sibling;
-    u32 next_child;
-    u32 next_pending;
-    b32 queued;
-    b32 expand_requested;
+// Kinds of docking panels (Dock::panel_kind).
+enum GpuPanelKind {
+    GPU_PANEL_DOCUMENT = 0,      // instance: document slot
+    GPU_PANEL_WELCOME,           // the welcome page while no solution is open
+    GPU_PANEL_DETAILS,           // details of the selected node
+    GPU_PANEL_EXPLORER,          // instance: Solution Explorer view
+    GPU_PANEL_STATISTICS,
+    GPU_PANEL_KINDS,
 };
 
-struct IconCacheEntry {
-    u64 hash;
-    s32 image;
-    b32 used;
+// Names in the saved layout.
+static const char* const g_panel_names[GPU_PANEL_KINDS] = {
+    "document", "welcome", "details", "solution-explorer", "statistics",
 };
 
-struct EditorTab {
-    u32 node;
-    u32 buffer_slot;
-    wchar_t* snapshot;
-    b32 dirty;
+struct GpuDocument;
+
+// Syntax colors of one document: a SyntaxKind per byte.
+struct GpuKinds {
+    u8*                kinds;     // GPU_EDITOR_TEXT
+    u32                length;
+    const GpuDocument* document;
+    u32                version;   // the text's version they were made for
+    u32                epoch;     // the coloring table's epoch they were made with
+    u64                used;
 };
 
-struct App {
-    Memory   memory;
-    Solution sol;
-    Tree     tree;
-    b32      loaded;
-    f64      tree_ms;
-    f64      view_ms;
-    f64      index_setup_ms;
-    f64      icons_ms;
-    HANDLE   loader;
-    b32      load_ok;
-    b32      pending_load;
-    b32      discard_load;
-    char*    worker_path;
-    b32      rebuild_index;        // the next load deletes the index cache first
-    b32      worker_rebuild_index; // owned by the loader while it runs
-    ViewNode* view_nodes;
-    u32      pending_head;
-    u32      pending_tail;
-    u32      expansion_cursor;
-    b32      expanding_all;
-    b32      collapsing_all;
-    b32      populating;
-    u32*     inserted_nodes;
-    u32      inserted_count;
-    b32      retiring;
-    HTREEITEM expanding_item;
-    u64      request_start;
-    f64      ready_ms;
+// A Solution Explorer view. View 0 shows the workspace's Explorer; the
+// others have their own expanded nodes, carved when a solution loads.
+struct GpuExplorerView {
+    Explorer    explorer;
+    b32         ready;           // `explorer` belongs to the loaded solution
+    UiTreeView  tree;
+    u32         selected_node;   // INVALID_INDEX when nothing is selected
+};
 
-    HINSTANCE instance;
-    HWND      window;
-    HWND      header;
-    HWND      treeview;
-    HWND      editor_tabs;
-    HWND      details;
-    EditorTab editor_tab_list[EDITOR_TAB_CAPACITY];
-    wchar_t*  editor_buffers[EDITOR_TAB_CAPACITY];
-    b32       editor_buffer_used[EDITOR_TAB_CAPACITY];
-    u32       editor_tab_count;
-    u32       active_editor_tab;
-    u32       editor_node;
-    b32       editor_dirty;
-    b32       updating_details;
-    wchar_t*  syntax_text;
-    u8*       syntax_kinds;
-    u32*      syntax_symbols;
-    u32       syntax_length;
-    u32       syntax_symbol_cursor;
-    u32       syntax_index_version;
-    b32       syntax_dirty;
-    HWND      status;
-    HFONT     font;
-    HACCEL    accelerators;
-    HMENU     editor_menu;     // context menu, created once
-    s32       splitter_x;
-    b32       dragging_splitter;
-    b32       light_mode;
-    COLORREF  background_color;
-    COLORREF  surface_color;
-    COLORREF  text_color;
-    HBRUSH    background_brush;
-    HBRUSH    surface_brush;
+// A document open in a tab: an editor buffer and its view. The buffers are
+// carved once at start; opening a file copies it into them.
+struct GpuDocument {
+    b32   used;
+    u32   panel;         // its docking panel
+    u32   node;          // tree node, or INVALID_INDEX for files outside the solution
+    u32   icon;          // Win32Icons slot
+    u64   last_used;
+    char* path;          // GPU_DOCUMENT_PATH bytes
+    u32   language;      // SyntaxLanguage
+    EditorBuffer editor;
+    UiEditorView view;
+};
 
-    char*     path_utf8;   // current solution path (permanent arena)
-    char*     recent_paths;
-    wchar_t*  recent_file_path;
-    u32       recent_count;
-    b32       recent_storage_ready;
-    b32       recent_storage_error;
-    HMENU     recent_menu;
-    wchar_t*  wide_buffer; // PATH_CAPACITY wide chars for conversions
+struct GpuApp {
+    Memory      memory;
+    UiMemory    ui_memory;
+    Ui          ui;
+    HINSTANCE   instance;
+    Renderer*   renderer;
+    GlyphAtlas  atlas;
+    Win32Window window;          // the main window (dock window 0)
+    Win32Window floats[DOCK_MAX_WINDOWS];   // floating windows by dock window (0 unused)
+    b32         sync_posted;     // GPU_WM_SYNC_WINDOWS is on its way
+    u32         drag_target;     // window that showed drop guides last
+    u32         moving_window;   // floating window moved by its caption, or 0
+    u32         moving_panel;    // ... and the panel it docks with
+    Font        fonts[UI_FONT_COUNT];
+    b32         font_loaded[UI_FONT_COUNT];
+    char        font_files[UI_FONT_COUNT][32];
+    b32         force_software;
+    b32         shutting_down;
+    b32         com_initialized;
 
-    // System image list indices.
-    s32 icon_solution;
-    s32 icon_folder;
-    s32 icon_folder_open;
-    s32 icon_project;
-    s32 icon_warning;
-    s32 icon_reference;
-    s32 icon_group;
-    s32 icon_item;
-    s32 icon_info;
-    IconCacheEntry* icon_cache;
-
-    // File/symbol search (search.h). The index copies what it needs from the
-    // tree, so it never touches the solution arenas.
+    Workspace   workspace;
     SearchIndex search;
-    // CPU usage when the current index run started, to tell afterwards how
-    // much antivirus scanning it caused (written by the loader).
-    PlatformCpuUsage index_cpu;
-    b32       index_cpu_ok;
-    b32       index_watch;      // the index run has not been evaluated yet
-    HANDLE    defender_process; // elevated Add-MpPreference still running
-    HWND      finder;
-    HWND      finder_edit;
-    HWND      finder_list;
-    HWND      finder_status;
-    HWND      finder_prev;
-    HWND      finder_next;
-    b32       finder_positioned;
-    u32       finder_mode;      // SearchMode
-    SearchResult finder_results[SEARCH_MAX_RESULTS];
-    u32       finder_count;
-    u32       finder_version;
-    b32       finder_searching;
-    b32       finder_fresh;     // select the first result when results arrive
-    char      finder_status_text[256];
-    char      finder_query[SEARCH_MAX_QUERY + 1];
-    u64*      finder_refs;      // SEARCH_MAX_REFERENCES reference keys (ui arena)
-    SearchReferenceInfo finder_ref_info;
-    u32       current_file;
-    u32       reveal_node;      // tree node to select once its item exists
-    u32       reveal_line;      // 1-based line to show in the preview, or 0
-    u32       reveal_column;    // UTF-16 column to select for a text match
-    b32       reveal_match;
-    u64       reveal_start;
+    b32         search_ready;
+    Win32Icons  icons;
+    RecentList  recent;
+    wchar_t*    recent_file;     // %LOCALAPPDATA%\JooballinIDE\recent.ini, or empty
+    b32         recent_error;
+    wchar_t*    wide;            // WORKSPACE_PATH_CAPACITY wide characters for conversions
+
+    // Docking: where every panel is.
+    Dock        dock;
+    UiDock      ui_dock;
+    wchar_t*    layout_file;     // %LOCALAPPDATA%\JooballinIDE\layout.txt, or empty
+    char*       layout_text;     // GPU_LAYOUT_BYTES
+    u32         context_panel;   // the panel whose tab menu is open
+
+    // Views.
+    GpuExplorerView explorers[GPU_EXPLORER_VIEWS];
+    u32         explorer_view;   // the view commands act on (the last one used)
+    u32         selected_node;   // the node selected last in any view, INVALID_INDEX when none
+    GpuDocument documents[GPU_DOCUMENT_SLOTS];
+    u64         document_clock;
+    GpuDocument welcome;         // read only, shown when nothing is open
+    // Syntax colors of the documents drawn last (several can be visible in
+    // different groups), made again when their text changes.
+    GpuKinds    kinds[GPU_KINDS_CACHE];
+    wchar_t*    kinds_wide;      // classifier scratch
+    u8*         kinds_scratch;
+    u64         kinds_clock;
+    SymbolColors symbol_colors;  // identifiers the solution declares
+    u32         symbols_epoch;   // changes when the coloring table does
+    // Find in the active document (Ctrl+F).
+    b32         find_open;
+    UiTextField find_field;
+    char        find_text[GPU_FIND_BYTES];
+    u32         find_count;
+    u32         find_version;    // text version find_count was counted for
+    GpuDocument* find_document;
+    // Unsaved changes: the question asked before closing a tab or the solution.
+    b32         prompt_open;
+    s32         prompt_document; // the document slot being closed, or -1 for every document
+    u32         prompt_command;  // what runs once answered (0 for closing prompt_tab)
+    b32         unsaved_answered;   // the next command may discard unsaved changes
+    b32         exit_confirmed;
+    char        prompt_text[512];
+    wchar_t*    pending_path;    // a dropped solution waiting for that answer
+    char*       details;         // details of `details_node` (GPU_DETAILS_BYTES)
+    u32         details_length;
+    u32         details_node;
+    const char* details_error;   // why the selected file is not shown
+    f32         details_scroll;
+    f32         code_points;     // code font size in points
+    b32         about_open;
+    b32         error_open;
+    char        error_text[1024];
+    b32         index_timer;
+    u32         last_command;    // the last command executed (for tests)
+
+    // Finder (Open Any File, Go To Symbol, Find in Files, Find All References).
+    Finder      finder;
+    b32         finder_open;
+    UiTextField finder_field;
+    char        finder_text[SEARCH_MAX_QUERY + 1];
+    UiListView  finder_list;
+    UiRect      finder_rect;     // where it was drawn last
+    UiId        finder_return;   // focus to give back when it closes
+    b32         finder_timer;
+
+    // Microsoft Defender exclusion offer.
+    char*       defender_text;   // GPU_DEFENDER_BYTES
+    b32         defender_open;
+    b32         defender_unprompted;   // offered by the IDE: No remembers the answer
+    HANDLE      defender_process;
+
+    // Statistics of the last frame.
+    f64         build_ms;
+    f64         submit_ms;
+    u32         quads;
+    u64         frame_bytes;
+    b32         overflowed;
 };
 
-static App g_app;
+static GpuApp g_gpu;
 
-static void finder_update_current(void);
-static void finder_navigate_current(b32 forward);
-static void finder_update_status(void);
-static void find_references_at(u32 position);
-
-static const char* const kind_display_names[NODE_KIND_COUNT] = {
-    "Solution", "Solution Folder", "Solution Item", "Project", "Unavailable Project", "Folder",
-    "File", "Group", "Reference", "Target", "Configuration", "Property", "Diagnostic",
-};
+static const char g_welcome_text[] =
+    "Jooballin IDE\n"
+    "\n"
+    "Everything in these windows is drawn by the IDE's own Direct3D 11 renderer,\n"
+    "TrueType rasterizer, glyph atlas and immediate-mode UI.\n"
+    "\n"
+    "  File > Open Solution (Ctrl+O), or drop a .sln/.slnx on the window\n"
+    "  Alt+Shift+O, Alt+Shift+S, Ctrl+Shift+F         open any file, go to symbol, find in files\n"
+    "  Arrows, Home, End, Page Up/Down, Left/Right    navigate the Solution Explorer\n"
+    "  Ctrl+Alt+click, Alt+drag                       more carets, column selection\n"
+    "  Ctrl + wheel, Ctrl + '+' / '-' / '0'           change the code font size\n"
+    "  Drag a tab                                     move a panel anywhere, or float it\n"
+    "  Alt, Alt + letter, F10                         menus from the keyboard\n"
+    "  Right click or the Menu key                    context menus\n"
+    "\n"
+    "The quick brown fox jumps over the lazy dog. 0123456789\n"
+    "Non-ASCII: caf\xC3\xA9, na\xC3\xAFve, \xC3\x85ngstr\xC3\xB6m, \xE2\x82\xAC 42, \xCE\xB1\xCE\xB2\xCE\xB3\n";
 
 // ---------------------------------------------------------------------------
-// String conversion (UTF-8 <-> UTF-16) using caller provided buffers/arenas.
+// Strings and fonts.
 
-static void utf8_to_wide(String s, wchar_t* out, int out_capacity) {
-    if (out_capacity <= 0) return;
-    int written = 0;
-    if (s.len) {
-        written = MultiByteToWideChar(CP_UTF8, 0, s.data, (int)s.len, out, out_capacity - 1);
-    }
+static u32 gpu_to_wide(String text, wchar_t* out, u32 capacity) {
+    if (capacity == 0) return 0;
+    int written = text.len ? MultiByteToWideChar(CP_UTF8, 0, text.data, (int)text.len, out, (int)capacity - 1) : 0;
     if (written < 0) written = 0;
     out[written] = 0;
+    return (u32)written;
 }
 
-static String wide_to_utf8(Arena* arena, const wchar_t* wide) {
-    int needed = WideCharToMultiByte(CP_UTF8, 0, wide, -1, 0, 0, 0, 0);
-    if (needed <= 0) return str_make(0, 0);
-    char* buffer = (char*)arena_push(arena, (u64)needed, 1);
-    if (!buffer) return str_make(0, 0);
-    WideCharToMultiByte(CP_UTF8, 0, wide, -1, buffer, needed, 0, 0);
-    return str_make(buffer, (u32)(needed - 1));
+static String gpu_to_utf8(Arena* arena, const wchar_t* text) {
+    int bytes = WideCharToMultiByte(CP_UTF8, 0, text, -1, 0, 0, 0, 0);
+    if (bytes <= 1) return str_make("", 0);
+    char* out = (char*)arena_push(arena, (u64)bytes, 1);
+    if (!out || !WideCharToMultiByte(CP_UTF8, 0, text, -1, out, bytes, 0, 0)) return str_make("", 0);
+    return str_make(out, (u32)bytes - 1);
 }
 
-static void set_window_text_utf8(HWND window, String text) {
-    Arena* ui = &g_app.memory.ui;
-    ArenaMark mark = arena_mark(ui);
-    int capacity = (int)text.len + 1;
-    wchar_t* wide = (wchar_t*)arena_push(ui, (u64)capacity * sizeof(wchar_t), sizeof(wchar_t));
-    if (wide) {
-        utf8_to_wide(text, wide, capacity);
-        SetWindowTextW(window, wide);
-    }
-    arena_restore(mark);
-}
-
-// ---------------------------------------------------------------------------
-// Icons: everything comes from the system image list, which the shell owns.
-
-static s32 stock_icon(SHSTOCKICONID id) {
-    SHSTOCKICONINFO info;
-    ZeroMemory(&info, sizeof(info));
-    info.cbSize = sizeof(info);
-    if (SUCCEEDED(SHGetStockIconInfo(id, SHGSI_SYSICONINDEX | SHGSI_SMALLICON, &info))) {
-        return info.iSysImageIndex;
-    }
-    return 0;
-}
-
-static IconCacheEntry* file_icon_entry(String path) {
-    String ext = path_extension(path);
-    u64 hash = str_hash_nocase(ext) | 1;
-    u32 mask = ICON_CACHE_SIZE - 1;
-    u32 slot = (u32)hash & mask;
-    for (u32 probe = 0; probe < ICON_CACHE_SIZE; ++probe) {
-        IconCacheEntry* entry = &g_app.icon_cache[slot];
-        if (!entry->used || entry->hash == hash) return entry;
-        slot = (slot + 1) & mask;
-    }
-    return 0;
-}
-
-static void cache_file_icon(String path) {
-    IconCacheEntry* entry = file_icon_entry(path);
-    if (!entry || entry->used) return;
-    // Ask the shell by extension only (no disk access).
-    wchar_t name[64];
-    name[0] = L'x';
-    String ext = path_extension(path);
-    utf8_to_wide(ext.len < 60 ? ext : str_make(0, 0), name + 1, 63);
-    SHFILEINFOW info;
-    ZeroMemory(&info, sizeof(info));
-    s32 image = g_app.icon_item;
-    if (SHGetFileInfoW(name, FILE_ATTRIBUTE_NORMAL, &info, sizeof(info),
-                       SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES)) {
-        image = info.iIcon;
-    }
-
-    entry->used = 1;
-    entry->hash = str_hash_nocase(ext) | 1;
-    entry->image = image;
-}
-
-static void load_file_icons(void*, u32 worker) {
-    (void)worker;
-    u64 start = platform_ticks();
-    HRESULT com = CoInitializeEx(0, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    Solution* sol = &g_app.sol;
-    for (u32 i = 0; i < sol->file_count; ++i) cache_file_icon(sol->files[i].path);
-    for (u32 i = 0; i < sol->item_count; ++i) {
-        ProjectItem* item = &sol->items[i];
-        if (!(item->flags & (ITEM_FLAG_FOLDER | ITEM_FLAG_REMOVED))) cache_file_icon(item->include);
-    }
-    if (SUCCEEDED(com)) CoUninitialize();
-    g_app.icons_ms = platform_ticks_to_ms(platform_ticks() - start);
-}
-
-static s32 file_icon(String path) {
-    IconCacheEntry* entry = file_icon_entry(path);
-    return entry && entry->used ? entry->image : g_app.icon_item;
-}
-
-static void init_icons(void) {
-    SHFILEINFOW info;
-    ZeroMemory(&info, sizeof(info));
-    HIMAGELIST system_list = (HIMAGELIST)SHGetFileInfoW(
-        L"x.txt", FILE_ATTRIBUTE_NORMAL, &info, sizeof(info),
-        SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES);
-    if (system_list) TreeView_SetImageList(g_app.treeview, system_list, TVSIL_NORMAL);
-
-    g_app.icon_item        = info.iIcon;
-    g_app.icon_solution    = stock_icon(SIID_STACK);
-    g_app.icon_folder      = stock_icon(SIID_FOLDER);
-    g_app.icon_folder_open = stock_icon(SIID_FOLDEROPEN);
-    g_app.icon_project     = stock_icon(SIID_APPLICATION);
-    g_app.icon_warning     = stock_icon(SIID_WARNING);
-    g_app.icon_reference   = stock_icon(SIID_LINK);
-    g_app.icon_group       = stock_icon(SIID_FOLDER);
-    g_app.icon_info        = stock_icon(SIID_INFO);
-}
-
-static s32 node_icon(u32 node_index, b32 expanded) {
-    TreeNode* node = &g_app.tree.nodes[node_index];
-    switch (node->kind) {
-        case NODE_SOLUTION:            return g_app.icon_solution;
-        case NODE_SOLUTION_FOLDER:
-        case NODE_FOLDER:
-        case NODE_GROUP:               return expanded ? g_app.icon_folder_open : g_app.icon_folder;
-        case NODE_PROJECT:             return g_app.icon_project;
-        case NODE_PROJECT_UNAVAILABLE: return g_app.icon_warning;
-        case NODE_DIAGNOSTIC:          return g_app.icon_warning;
-        case NODE_REFERENCE:           return g_app.icon_reference;
-        case NODE_SOLUTION_FILE:
-        case NODE_FILE:                return file_icon(node->label);
-        default:                       return g_app.icon_info;
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Tree view population.
-
-static HTREEITEM insert_node(HTREEITEM parent, u32 node_index) {
-    TVINSERTSTRUCTW insert;
-    ZeroMemory(&insert, sizeof(insert));
-    insert.hParent = parent;
-    // TVI_LAST makes the native control walk all existing siblings per insert.
-    // Insert siblings in reverse order at the head instead.
-    insert.hInsertAfter = TVI_FIRST;
-    insert.item.mask = TVIF_TEXT | TVIF_PARAM | TVIF_CHILDREN | TVIF_IMAGE | TVIF_SELECTEDIMAGE;
-    insert.item.pszText = LPSTR_TEXTCALLBACKW;
-    insert.item.iImage = I_IMAGECALLBACK;
-    insert.item.iSelectedImage = I_IMAGECALLBACK;
-    insert.item.cChildren = g_app.tree.nodes[node_index].child_count ? 1 : 0;
-    insert.item.lParam = (LPARAM)node_index;
-    HTREEITEM item = (HTREEITEM)SendMessageW(g_app.treeview, TVM_INSERTITEMW, 0, (LPARAM)&insert);
-    g_app.view_nodes[node_index].item = item;
-    if (item) g_app.inserted_nodes[g_app.inserted_count++] = node_index;
-    return item;
-}
-
-static void populate_children(HTREEITEM item, u32 node_index) {
-    (void)item;
-    if (node_index >= g_app.tree.count) return;
-    ViewNode* view = &g_app.view_nodes[node_index];
-    if (view->queued || view->next_child == INVALID_INDEX) return;
-    view->queued = 1;
-    view->next_pending = INVALID_INDEX;
-    if (g_app.pending_tail != INVALID_INDEX) {
-        g_app.view_nodes[g_app.pending_tail].next_pending = node_index;
-    } else {
-        g_app.pending_head = node_index;
-    }
-    g_app.pending_tail = node_index;
-}
-
-static void expand_item(HTREEITEM item) {
-    // TVN_ITEMEXPANDING populates the children.
-    TreeView_Expand(g_app.treeview, item, TVE_EXPAND);
-}
-
-static void populate_slice(void) {
-    if (g_app.populating) return;
-    g_app.populating = 1;
-    u64 start = platform_ticks();
-    u32 operations = 0;
-    SendMessageW(g_app.treeview, WM_SETREDRAW, FALSE, 0);
-    while (g_app.pending_head != INVALID_INDEX && operations < 512) {
-        u32 parent = g_app.pending_head;
-        ViewNode* view = &g_app.view_nodes[parent];
-        u32 child = view->next_child;
-        if (child != INVALID_INDEX) {
-            if (!insert_node(view->item, child)) break;
-            view->next_child = g_app.view_nodes[child].previous_sibling;
-            ++operations;
-            if (g_app.expanding_all) expand_item(g_app.view_nodes[child].item);
+// Loads the first of `files` found in the Windows font directory.
+static b32 gpu_load_font(u32 id, const char* const* files, u32 count) {
+    wchar_t windows[MAX_PATH];
+    UINT length = GetWindowsDirectoryW(windows, MAX_PATH);
+    if (length == 0 || length >= MAX_PATH) return 0;
+    char directory[MAX_PATH * 3];
+    if (!WideCharToMultiByte(CP_UTF8, 0, windows, -1, directory, (int)sizeof(directory), 0, 0)) return 0;
+    for (u32 i = 0; i < count; ++i) {
+        char path[MAX_PATH * 3 + 64];
+        snprintf(path, sizeof(path), "%s\\Fonts\\%s", directory, files[i]);
+        ArenaMark mark = arena_mark(&g_gpu.ui_memory.fonts);
+        String contents;
+        if (platform_read_file(&g_gpu.ui_memory.fonts, &g_gpu.ui_memory.scratch, str_cstr(path), &contents) &&
+            font_init(&g_gpu.fonts[id], contents.data, contents.len, 0)) {
+            snprintf(g_gpu.font_files[id], sizeof(g_gpu.font_files[id]), "%s", files[i]);
+            g_gpu.font_loaded[id] = 1;
+            return 1;
         }
-        if (view->next_child == INVALID_INDEX) {
-            g_app.pending_head = view->next_pending;
-            if (g_app.pending_head == INVALID_INDEX) g_app.pending_tail = INVALID_INDEX;
-            view->queued = 0;
-            if (view->expand_requested && view->item != g_app.expanding_item) expand_item(view->item);
-        } else if (view->next_pending != INVALID_INDEX) {
-            // A wide folder must not starve another folder the user just opened.
-            g_app.pending_head = view->next_pending;
-            view->next_pending = INVALID_INDEX;
-            g_app.view_nodes[g_app.pending_tail].next_pending = parent;
-            g_app.pending_tail = parent;
-        }
-        if (platform_ticks_to_ms(platform_ticks() - start) >= 3.0) break;
-    }
-    SendMessageW(g_app.treeview, WM_SETREDRAW, TRUE, 0);
-    InvalidateRect(g_app.treeview, 0, FALSE);
-    g_app.populating = 0;
-}
-
-static void show_tree(void) {
-    SendMessageW(g_app.treeview, WM_SETREDRAW, FALSE, 0);
-    TreeView_DeleteAllItems(g_app.treeview);
-    if (g_app.loaded && g_app.tree.count) {
-        HTREEITEM root = insert_node(TVI_ROOT, 0);
-        expand_item(root);
-        TreeView_SelectItem(g_app.treeview, root);
-        TreeView_EnsureVisible(g_app.treeview, root);
-    }
-    SendMessageW(g_app.treeview, WM_SETREDRAW, TRUE, 0);
-    InvalidateRect(g_app.treeview, 0, TRUE);
-}
-
-// ---------------------------------------------------------------------------
-// Status bar, details pane and title.
-
-static u64 arena_used_total(void) {
-    Memory* m = &g_app.memory;
-    return m->files.used + m->strings.used + m->model.used + m->tree.used + m->scratch.used;
-}
-
-static void update_status(void) {
-    char text[512];
-    if (g_app.loaded) {
-        snprintf(text, sizeof(text),
-                 "%u of %u projects loaded | %u files | %u nodes | ready %.1f ms (load %.1f, tree %.1f) | %.1f MB of %.0f MB%s",
-                 g_app.tree.loaded_projects, g_app.sol.project_count, g_app.tree.file_count, g_app.tree.count,
-                 g_app.ready_ms, g_app.sol.load_ms, g_app.tree_ms, (double)arena_used_total() / (1024.0 * 1024.0),
-                 (double)g_app.memory.block_size / (1024.0 * 1024.0),
-                 (g_app.sol.truncated || g_app.tree.truncated) ? " | TRUNCATED: capacity exhausted" : "");
-    } else if (g_app.loader && !g_app.discard_load) {
-        snprintf(text, sizeof(text), "Loading solution in background...");
-    } else {
-        snprintf(text, sizeof(text), "Ready - open a .sln or .slnx file (Ctrl+O) or drop one on the window");
-    }
-    Arena* ui = &g_app.memory.ui;
-    ArenaMark mark = arena_mark(ui);
-    wchar_t* wide = (wchar_t*)arena_push(ui, sizeof(text) * sizeof(wchar_t), sizeof(wchar_t));
-    if (wide) {
-        utf8_to_wide(str_cstr(text), wide, (int)sizeof(text));
-        SendMessageW(g_app.status, SB_SETTEXTW, 0, (LPARAM)wide);
-    }
-    arena_restore(mark);
-}
-
-static void update_title(void) {
-    if (g_app.loaded) {
-        Arena* ui = &g_app.memory.ui;
-        ArenaMark mark = arena_mark(ui);
-        b32 dirty = g_app.editor_dirty;
-        for (u32 i = 0; i < g_app.editor_tab_count; ++i) dirty |= g_app.editor_tab_list[i].dirty;
-        String title = str_concat(ui, path_file_name(g_app.sol.path),
-                                  dirty ? STR(" * - Jooballin IDE") : STR(" - Jooballin IDE"));
-        set_window_text_utf8(g_app.window, title);
         arena_restore(mark);
-    } else {
-        SetWindowTextW(g_app.window, L"Jooballin IDE");
-    }
-}
-
-static void append(Arena* arena, String s) {
-    if (!s.len) return;
-    char* dest = (char*)arena_push(arena, s.len, 1);
-    if (dest) memcpy(dest, s.data, s.len);
-}
-
-static void append_line(Arena* arena, String name, String value) {
-    append(arena, name);
-    append(arena, STR(": "));
-    append(arena, value);
-    append(arena, STR("\r\n"));
-}
-
-static b32 is_text_file(String path) {
-    String ext = path_extension(path);
-    static const char* const extensions[] = {
-        ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".m", ".mm",
-        ".cs", ".vb", ".fs", ".java", ".js", ".jsx", ".ts", ".tsx", ".py", ".rs", ".go",
-        ".html", ".htm", ".css", ".xml", ".xaml", ".resx", ".json", ".yaml", ".yml", ".toml",
-        ".ini", ".cfg", ".conf", ".cmake", ".md", ".txt", ".sql", ".sh", ".bat", ".ps1",
-        ".sln", ".slnx", ".vcxproj", ".vcxitems", ".csproj", ".vbproj", ".fsproj", ".props",
-        ".targets", ".filters", ".editorconfig", ".gradle",
-    };
-    for (u32 i = 0; i < ARRAY_COUNT(extensions); ++i) {
-        if (str_eq_nocase(ext, str_cstr(extensions[i]))) return 1;
     }
     return 0;
 }
 
-static String read_text_preview(Arena* arena, String path, b32* editable) {
-    *editable = 0;
-    int path_len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.data, (int)path.len,
-                                       g_app.wide_buffer, PATH_CAPACITY - 1);
-    if (path_len <= 0) return STR("Unable to read this file.");
-    g_app.wide_buffer[path_len] = 0;
+static Win32Window* gpu_window(u32 index) {
+    return index == 0 ? &g_gpu.window : &g_gpu.floats[index];
+}
 
-    HANDLE file = CreateFileW(g_app.wide_buffer, GENERIC_READ,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                              0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, 0);
-    if (file == INVALID_HANDLE_VALUE) return STR("Unable to read this file.");
+// Everything shown may have changed: every window draws again.
+static void gpu_dirty(void) {
+    g_gpu.window.dirty = 1;
+    for (u32 i = 1; i < DOCK_MAX_WINDOWS; ++i) {
+        if (g_gpu.floats[i].hwnd) g_gpu.floats[i].dirty = 1;
+    }
+}
 
-    LARGE_INTEGER file_size;
-    if (!GetFileSizeEx(file, &file_size) || file_size.QuadPart < 0) {
-        CloseHandle(file);
-        return STR("Unable to read this file.");
-    }
-    if ((u64)file_size.QuadPart > TEXT_PREVIEW_MAX_BYTES) {
-        CloseHandle(file);
-        return STR("File is larger than 512 KiB; preview unavailable.");
-    }
+static void gpu_post_sync(void);
+static void gpu_close_window(u32 index);
+static u32 gpu_dock_area(Ui* ui, UiRect r, u32 window);
+static u32 gpu_shortcuts(Ui* ui);
 
-    u32 size = (u32)file_size.QuadPart;
-    char* data = (char*)arena_push(arena, (u64)size + 1, 1);
-    if (!data) {
-        CloseHandle(file);
-        return STR("Unable to read this file.");
-    }
+static void gpu_show_error(const char* first, String detail) {
+    snprintf(g_gpu.error_text, sizeof(g_gpu.error_text), "%s%.*s", first, (int)MIN(detail.len, 900u), detail.data);
+    g_gpu.error_open = 1;
+    gpu_dirty();
+}
 
-    u32 total = 0;
-    while (total < size) {
-        DWORD read = 0;
-        if (!ReadFile(file, data + total, size - total, &read, 0) || read == 0) break;
-        total += read;
+// ---------------------------------------------------------------------------
+// Recent solutions, kept in the user's local application data.
+
+static void gpu_recent_save(void) {
+    if (!g_gpu.recent_file || !g_gpu.recent_file[0]) return;
+    for (u32 i = 0; i < WORKSPACE_RECENT_CAPACITY; ++i) {
+        wchar_t key[] = L"Recent0";
+        key[6] = (wchar_t)(L'0' + i);
+        const wchar_t* value = 0;
+        if (i < g_gpu.recent.count) {
+            gpu_to_wide(recent_get(&g_gpu.recent, i), g_gpu.wide, WORKSPACE_PATH_CAPACITY);
+            value = g_gpu.wide;
+        }
+        if (!WritePrivateProfileStringW(L"Recent", key, value, g_gpu.recent_file)) {
+            g_gpu.recent_error = 1;
+            return;
+        }
     }
+    // Flushing the profile cache returns zero even on success.
+    WritePrivateProfileStringW(0, 0, 0, g_gpu.recent_file);
+}
+
+static void gpu_recent_load(void) {
+    g_gpu.recent_file = ARENA_PUSH_ARRAY(&g_gpu.memory.permanent, wchar_t, MAX_PATH + 64);
+    if (!g_gpu.recent_file) return;
+    g_gpu.recent_file[0] = 0;
+    wchar_t base[MAX_PATH];
+    if (FAILED(SHGetFolderPathW(0, CSIDL_LOCAL_APPDATA | CSIDL_FLAG_CREATE, 0, SHGFP_TYPE_CURRENT, base))) {
+        g_gpu.recent_error = 1;
+        return;
+    }
+    swprintf(g_gpu.recent_file, MAX_PATH + 64, L"%ls\\JooballinIDE", base);
+    if (!CreateDirectoryW(g_gpu.recent_file, 0) && GetLastError() != ERROR_ALREADY_EXISTS) {
+        g_gpu.recent_file[0] = 0;
+        g_gpu.recent_error = 1;
+        return;
+    }
+    swprintf(g_gpu.recent_file, MAX_PATH + 64, L"%ls\\JooballinIDE\\recent.ini", base);
+    g_gpu.layout_file = ARENA_PUSH_ARRAY(&g_gpu.memory.permanent, wchar_t, MAX_PATH + 64);
+    if (g_gpu.layout_file) swprintf(g_gpu.layout_file, MAX_PATH + 64, L"%ls\\JooballinIDE\\layout.txt", base);
+    // Oldest first, so the newest ends up in front.
+    for (u32 n = WORKSPACE_RECENT_CAPACITY; n > 0; --n) {
+        wchar_t key[] = L"Recent0";
+        key[6] = (wchar_t)(L'0' + n - 1);
+        DWORD length = GetPrivateProfileStringW(L"Recent", key, L"", g_gpu.wide, WORKSPACE_PATH_CAPACITY,
+                                                g_gpu.recent_file);
+        if (length == 0 || length >= WORKSPACE_PATH_CAPACITY - 1) continue;
+        ArenaMark mark = arena_mark(&g_gpu.ui_memory.temp);
+        recent_add(&g_gpu.recent, gpu_to_utf8(&g_gpu.ui_memory.temp, g_gpu.wide));
+        arena_restore(mark);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The docking layout, saved next to the recent list.
+
+static void gpu_place_document_panels(void);
+
+// Explorer view 0 on the left, documents on the right.
+static void gpu_default_layout(void) {
+    Dock* d = &g_gpu.dock;
+    dock_init(d);
+    u32 explorer = dock_panel_add(d, GPU_PANEL_EXPLORER, 0, 0);
+    dock_place_edge(d, explorer, 0, DOCK_LEFT, 0.22f);
+    dock_document_group(d);
+}
+
+// Saved layouts only hold tool panels; any this version cannot show go.
+static void gpu_check_layout(void) {
+    Dock* d = &g_gpu.dock;
+    for (u32 p = 0; p < d->panel_count; ++p) {
+        if (!dock_panel_used(d, p)) continue;
+        u32 kind = d->panel_kind[p];
+        b32 ok = (kind == GPU_PANEL_EXPLORER && d->panel_instance[p] < GPU_EXPLORER_VIEWS) ||
+                 (kind == GPU_PANEL_STATISTICS && d->panel_instance[p] == 0);
+        if (!ok) dock_panel_remove(d, p);
+    }
+}
+
+static void gpu_layout_load(void) {
+    gpu_default_layout();
+    if (!g_gpu.layout_file || !g_gpu.layout_file[0] || !g_gpu.layout_text) return;
+    HANDLE file = CreateFileW(g_gpu.layout_file, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL, 0);
+    if (file == INVALID_HANDLE_VALUE) return;
+    DWORD read = 0;
+    BOOL ok = ReadFile(file, g_gpu.layout_text, GPU_LAYOUT_BYTES, &read, 0);
     CloseHandle(file);
-    if (total != size) return STR("Unable to read this file.");
-    for (u32 i = 0; i < size; ++i) {
-        if (data[i] == 0) return STR("This file contains binary data and cannot be previewed.");
-    }
-
-    data[size] = 0;
-    u32 start = size >= 3 && (u8)data[0] == 0xEF && (u8)data[1] == 0xBB && (u8)data[2] == 0xBF ? 3 : 0;
-    if (size > start &&
-        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, data + start, (int)(size - start), 0, 0) == 0) {
-        return STR("File is not valid UTF-8 text.");
-    }
-    // Native multiline EDIT controls require CRLF for line navigation.
-    u32 extra = 0;
-    for (u32 i = start; i < size; ++i) {
-        if (data[i] == '\n' && (i == start || data[i - 1] != '\r')) ++extra;
-    }
-    if (extra) {
-        char* normalized = (char*)arena_push(arena, (u64)(size - start) + extra + 1, 1);
-        if (!normalized) return STR("Unable to read this file.");
-        u32 count = 0;
-        for (u32 i = start; i < size; ++i) {
-            if (data[i] == '\n' && (i == start || data[i - 1] != '\r')) normalized[count++] = '\r';
-            normalized[count++] = data[i];
-        }
-        normalized[count] = 0;
-        *editable = 1;
-        return str_make(normalized, count);
-    }
-    *editable = 1;
-    return str_make(data + start, size - start);
-}
-
-static s32 editor_find_tab(u32 node) {
-    for (u32 i = 0; i < g_app.editor_tab_count; ++i) {
-        if (g_app.editor_tab_list[i].node == node) return (s32)i;
-    }
-    return -1;
-}
-
-static void editor_update_tab_label(u32 index) {
-    if (index >= g_app.editor_tab_count) return;
-    EditorTab* tab = &g_app.editor_tab_list[index];
-    wchar_t text[256];
-    utf8_to_wide(g_app.tree.nodes[tab->node].label, text, ARRAY_COUNT(text) - 2);
-    if (tab->dirty) {
-        int length = (int)wcslen(text);
-        text[length++] = L' ';
-        text[length++] = L'*';
-        text[length] = 0;
-    }
-    TCITEMW item;
-    ZeroMemory(&item, sizeof(item));
-    item.mask = TCIF_TEXT;
-    item.pszText = text;
-    TabCtrl_SetItem(g_app.editor_tabs, (int)index, &item);
-}
-
-static void editor_update_tab_labels(void) {
-    for (u32 i = 0; i < g_app.editor_tab_count; ++i) editor_update_tab_label(i);
-}
-
-static b32 editor_init_buffers(void) {
-    u64 buffer_chars = (u64)TEXT_PREVIEW_MAX_BYTES + 1;
-    wchar_t* buffers = (wchar_t*)arena_push(&g_app.memory.ui,
-                                            buffer_chars * EDITOR_TAB_CAPACITY * sizeof(wchar_t),
-                                            sizeof(wchar_t));
-    if (!buffers) return 0;
-    for (u32 i = 0; i < EDITOR_TAB_CAPACITY; ++i) {
-        g_app.editor_buffers[i] = buffers + i * buffer_chars;
-    }
-    g_app.syntax_text = (wchar_t*)arena_push(&g_app.memory.ui, buffer_chars * sizeof(wchar_t), sizeof(wchar_t));
-    g_app.syntax_kinds = (u8*)arena_push(&g_app.memory.ui, buffer_chars, 1);
-    g_app.syntax_symbols = (u32*)arena_push(&g_app.memory.ui, EDITOR_SYMBOL_CAPACITY * sizeof(u32), sizeof(u32));
-    g_app.finder_refs = ARENA_PUSH_ARRAY_NOZERO(&g_app.memory.ui, u64, SEARCH_MAX_REFERENCES);
-    if (!g_app.syntax_text || !g_app.syntax_kinds || !g_app.syntax_symbols || !g_app.finder_refs) return 0;
-    memset(g_app.syntax_symbols, 0xFF, EDITOR_SYMBOL_CAPACITY * sizeof(u32));
-    g_app.syntax_dirty = 1;
-    return 1;
-}
-
-static void editor_reset_symbols(void) {
-    memset(g_app.syntax_symbols, 0xFF, EDITOR_SYMBOL_CAPACITY * sizeof(u32));
-    g_app.syntax_symbol_cursor = 0;
-    g_app.syntax_index_version = atomic_load_u32(&g_app.search.version);
-    g_app.syntax_dirty = 1;
-}
-
-static u32 editor_name_hash(const char* text, u32 length) {
-    u32 hash = 2166136261u;
-    for (u32 i = 0; i < length; ++i) hash = (hash ^ (u8)text[i]) * 16777619u;
-    return hash;
-}
-
-static u8 editor_symbol_kind(u32 kind) {
-    switch (kind) {
-        case SYMBOL_CLASS: case SYMBOL_STRUCT: case SYMBOL_UNION:
-        case SYMBOL_INTERFACE: case SYMBOL_ENUM: case SYMBOL_TYPEDEF: return SYNTAX_TYPE;
-        case SYMBOL_FUNCTION: return SYNTAX_FUNCTION;
-        case SYMBOL_MACRO: return SYNTAX_PREPROCESSOR;
-        default: return SYNTAX_TEXT;
-    }
-}
-
-// Consume a bounded prefix of the release-published index, never the worker's
-// unpublished tail. The table stores indices, not copies of the symbol names.
-static void editor_index_slice(void) {
-    SearchIndex* index = &g_app.search;
-    if (!index->initialized || !g_app.syntax_symbols) return;
-    if (g_app.syntax_index_version != atomic_load_u32(&index->version)) editor_reset_symbols();
-    u32 count = atomic_load_u32(&index->symbol_count);
-    u32 end = g_app.syntax_symbol_cursor + 2048;
-    if (end > count) end = count;
-    b32 changed = end != g_app.syntax_symbol_cursor;
-    while (g_app.syntax_symbol_cursor < end) {
-        u32 symbol = g_app.syntax_symbol_cursor++;
-        if (!search_symbol_alive(index, symbol) || editor_symbol_kind(index->symbol_kind[symbol]) == SYNTAX_TEXT) continue;
-        String name = search_symbol_name(index, symbol);
-        u32 slot = editor_name_hash(name.data, name.len) & (EDITOR_SYMBOL_CAPACITY - 1);
-        // Bound collisions too: a full table degrades to lexical highlighting.
-        for (u32 probe = 0; probe < 16; ++probe) {
-            u32 previous = g_app.syntax_symbols[slot];
-            if (previous == INVALID_INDEX || !search_symbol_alive(index, previous)) {
-                g_app.syntax_symbols[slot] = symbol;
-                break;
-            }
-            if (name == search_symbol_name(index, previous)) break;
-            slot = (slot + 1) & (EDITOR_SYMBOL_CAPACITY - 1);
-        }
-    }
-    if (changed) {
-        g_app.syntax_dirty = 1;
-        InvalidateRect(g_app.details, 0, FALSE);
-    }
-}
-
-static void editor_classify(void) {
-    if (!g_app.syntax_dirty) return;
-    g_app.syntax_dirty = 0;
-    g_app.syntax_length = (u32)GetWindowTextW(g_app.details, g_app.syntax_text, TEXT_PREVIEW_MAX_BYTES + 1);
-    String path = tree_node_path(&g_app.tree, &g_app.sol, g_app.editor_node);
-    syntax_classify(g_app.syntax_text, g_app.syntax_length, syntax_language_from_path(path), g_app.syntax_kinds);
-    if (source_language_from_path(path) == SOURCE_NONE || !g_app.search.initialized) return;
-    for (u32 at = 0; at < g_app.syntax_length;) {
-        if (g_app.syntax_kinds[at] != SYNTAX_TEXT || !syntax_identifier_start(g_app.syntax_text[at])) { ++at; continue; }
-        u32 start = at++;
-        while (at < g_app.syntax_length && g_app.syntax_kinds[at] == SYNTAX_TEXT &&
-               syntax_identifier_continue(g_app.syntax_text[at])) ++at;
-        // UTF-8 index names and UTF-16 editor positions are deliberately kept
-        // separate; conversion uses a bounded stack buffer, not an arena push.
-        char name[SEARCH_MAX_NAME + 1];
-        int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, g_app.syntax_text + start,
-                                       (int)(at - start), name, sizeof(name), 0, 0);
-        if (bytes <= 0) continue;
-        u32 slot = editor_name_hash(name, (u32)bytes) & (EDITOR_SYMBOL_CAPACITY - 1);
-        for (u32 probe = 0; probe < 16; ++probe) {
-            u32 symbol = g_app.syntax_symbols[slot];
-            if (symbol == INVALID_INDEX) break;
-            if (search_symbol_alive(&g_app.search, symbol) &&
-                search_symbol_name(&g_app.search, symbol) == str_make(name, (u32)bytes)) {
-                memset(g_app.syntax_kinds + start, editor_symbol_kind(g_app.search.symbol_kind[symbol]), at - start);
-                break;
-            }
-            slot = (slot + 1) & (EDITOR_SYMBOL_CAPACITY - 1);
-        }
-    }
-}
-
-static COLORREF editor_syntax_color(u8 kind) {
-    static const COLORREF dark[SYNTAX_KIND_COUNT] = {
-        RGB(220,220,220), RGB(86,156,214), RGB(206,145,120), RGB(106,153,85),
-        RGB(181,206,168), RGB(197,134,192), RGB(78,201,176), RGB(220,220,170),
-    };
-    static const COLORREF light[SYNTAX_KIND_COUNT] = {
-        RGB(30,30,30), RGB(0,70,180), RGB(163,21,21), RGB(0,110,40),
-        RGB(9,110,94), RGB(128,0,128), RGB(0,100,120), RGB(121,80,0),
-    };
-    return kind == SYNTAX_TEXT || kind >= SYNTAX_KIND_COUNT ? g_app.text_color :
-           (g_app.light_mode ? light[kind] : dark[kind]);
-}
-
-// Keep the native EDIT's storage, input, undo, navigation and caret. Painting
-// reads cached flat color bytes and only visits visible lines; no rich-text
-// formatting objects or allocations are needed.
-static void editor_paint(HWND window) {
-    editor_classify();
-    PAINTSTRUCT paint;
-    HDC target = BeginPaint(window, &paint);
-    HideCaret(window);
-    // Compose the frame off screen so clicks and typing never show the
-    // cleared background before the text is drawn over it.
-    HDC dc = 0;
-    HPAINTBUFFER buffer = BeginBufferedPaint(target, &paint.rcPaint, BPBF_COMPATIBLEBITMAP, 0, &dc);
-    if (!buffer) dc = target;
-    FillRect(dc, &paint.rcPaint, g_app.background_brush);
-    HFONT font = (HFONT)SendMessageW(window, WM_GETFONT, 0, 0);
-    HGDIOBJ previous = SelectObject(dc, font ? font : GetStockObject(SYSTEM_FONT));
-    SetBkMode(dc, OPAQUE);
-    RECT format;
-    SendMessageW(window, EM_GETRECT, 0, (LPARAM)&format);
-    IntersectClipRect(dc, format.left, format.top, format.right, format.bottom);
-    TEXTMETRICW metrics;
-    GetTextMetricsW(dc, &metrics);
-    DWORD selection_start = 0, selection_end = 0;
-    SendMessageW(window, EM_GETSEL, (WPARAM)&selection_start, (LPARAM)&selection_end);
-    b32 show_selection = GetFocus() == window ||
-        (g_app.finder_mode == SEARCH_FIND_CURRENT && g_app.finder && IsWindowVisible(g_app.finder));
-    int scroll_x = GetScrollPos(window, SB_HORZ);
-    u32 line = (u32)SendMessageW(window, EM_GETFIRSTVISIBLELINE, 0, 0);
-    u32 lines = (u32)SendMessageW(window, EM_GETLINECOUNT, 0, 0);
-    for (; line < lines; ++line) {
-        LRESULT first = SendMessageW(window, EM_LINEINDEX, line, 0);
-        if (first < 0 || (u32)first >= g_app.syntax_length) break;
-        u32 at = (u32)first;
-        DWORD position = (DWORD)SendMessageW(window, EM_POSFROMCHAR, at, 0);
-        int y = (s16)HIWORD(position);
-        if (y >= format.bottom) break;
-        if (y + metrics.tmHeight <= paint.rcPaint.top) continue;
-        u32 end = at + (u32)SendMessageW(window, EM_LINELENGTH, at, 0);
-        if (end > g_app.syntax_length) end = g_app.syntax_length;
-        // EDIT returns packed 16-bit coordinates, even for very long lines.
-        // Anchor at the full-width pixel scroll offset and unwrap only short
-        // run advances; otherwise far-offscreen text wraps over visible text.
-        int origin = format.left - scroll_x;
-        int x = origin + (s16)((u16)LOWORD(position) - (u16)origin);
-        while (at < end) {
-            if (x >= format.right) break;
-            b32 selected = show_selection && at >= selection_start && at < selection_end;
-            u8 kind = g_app.syntax_kinds[at];
-            u32 next = at + 1;
-            if (g_app.syntax_text[at] != L'\t') {
-                while (next < end && next - at < 128 && g_app.syntax_text[next] != L'\t' &&
-                       g_app.syntax_kinds[next] == kind &&
-                       (show_selection && next >= selection_start && next < selection_end) == selected) ++next;
-                // Do not split a UTF-16 surrogate pair at the drawing batch limit.
-                if (next < end && g_app.syntax_text[next - 1] >= 0xD800 &&
-                    g_app.syntax_text[next - 1] <= 0xDBFF &&
-                    g_app.syntax_text[next] >= 0xDC00 && g_app.syntax_text[next] <= 0xDFFF &&
-                    g_app.syntax_kinds[next] == kind &&
-                    (show_selection && next >= selection_start && next < selection_end) == selected) ++next;
-            }
-            DWORD after = 0;
-            int next_x;
-            if (next < g_app.syntax_length) after = (DWORD)SendMessageW(window, EM_POSFROMCHAR, next, 0);
-            if (next < g_app.syntax_length && (s16)HIWORD(after) == y) {
-                next_x = x + (s16)((u16)LOWORD(after) - (u16)LOWORD(position));
-            } else if (g_app.syntax_text[at] == L'\t') {
-                int width = MAX(1, metrics.tmAveCharWidth * 8);
-                next_x = x + width - (x - origin) % width;
-            } else {
-                SIZE extent;
-                GetTextExtentPoint32W(dc, g_app.syntax_text + at, (int)(next - at), &extent);
-                next_x = x + extent.cx;
-            }
-            if (next_x > format.left) {
-                if (g_app.syntax_text[at] != L'\t') {
-                    SetTextColor(dc, selected ? GetSysColor(COLOR_HIGHLIGHTTEXT) : editor_syntax_color(kind));
-                    SetBkColor(dc, selected ? GetSysColor(COLOR_HIGHLIGHT) : g_app.background_color);
-                    ExtTextOutW(dc, x, y, ETO_OPAQUE, 0, g_app.syntax_text + at, next - at, 0);
-                } else if (selected) {
-                    RECT tab = { x, y, next_x, y + metrics.tmHeight };
-                    FillRect(dc, &tab, GetSysColorBrush(COLOR_HIGHLIGHT));
-                }
-            }
-            x = next_x;
-            position = after;
-            at = next;
-        }
-        if (at == end && show_selection && end >= selection_start && end < selection_end) {
-            RECT newline = { x, y, x + metrics.tmAveCharWidth,
-                             y + metrics.tmHeight };
-            FillRect(dc, &newline, GetSysColorBrush(COLOR_HIGHLIGHT));
-        }
-    }
-    SelectObject(dc, previous);
-    if (buffer) EndBufferedPaint(buffer, TRUE);
-    ShowCaret(window);
-    EndPaint(window, &paint);
-}
-
-// EM_CHARFROMPOS packs the character and line into 16 bits each; recover the
-// full values from the first visible line and the line's start.
-static u32 editor_char_from_point(HWND window, POINT client) {
-    LRESULT result = SendMessageW(window, EM_CHARFROMPOS, 0, MAKELPARAM(client.x, client.y));
-    if (result == -1) return INVALID_INDEX;
-    u32 first_line = (u32)SendMessageW(window, EM_GETFIRSTVISIBLELINE, 0, 0);
-    u32 line = first_line + (u16)((u16)HIWORD(result) - (u16)first_line);
-    LRESULT start = SendMessageW(window, EM_LINEINDEX, (WPARAM)line, 0);
-    if (start < 0) return INVALID_INDEX;
-    u32 length = (u32)SendMessageW(window, EM_LINELENGTH, (WPARAM)start, 0);
-    u32 offset = (u16)((u16)LOWORD(result) - (u16)start);
-    return (u32)start + MIN(offset, length);
-}
-
-// Writes the UTF-8 identifier at (or just before) editor character
-// `position` and returns its length, or 0 when there is none. Reads only that
-// line into a stack buffer.
-static u32 editor_identifier_at(u32 position, char* out, u32 capacity) {
-    if (capacity) out[0] = 0;
-    if (g_app.editor_node == INVALID_INDEX || capacity < 2) return 0;
-    LRESULT line = SendMessageW(g_app.details, EM_LINEFROMCHAR, (WPARAM)position, 0);
-    LRESULT start = SendMessageW(g_app.details, EM_LINEINDEX, (WPARAM)line, 0);
-    if (line < 0 || start < 0 || (u32)start > position) return 0;
-    wchar_t text[2048];
-    u32 length = (u32)SendMessageW(g_app.details, EM_LINELENGTH, (WPARAM)start, 0);
-    if (length == 0 || length >= ARRAY_COUNT(text)) return 0;
-    text[0] = (wchar_t)ARRAY_COUNT(text); // EM_GETLINE reads the capacity from the buffer
-    length = (u32)SendMessageW(g_app.details, EM_GETLINE, (WPARAM)line, (LPARAM)text);
-    u32 at = position - (u32)start;
-    if (at > length) return 0;
-    if ((at == length || !syntax_identifier_continue(text[at])) && at > 0 && syntax_identifier_continue(text[at - 1]))
-        --at;
-    if (at >= length || !syntax_identifier_continue(text[at])) return 0;
-    u32 begin = at, end = at;
-    while (begin > 0 && syntax_identifier_continue(text[begin - 1])) --begin;
-    while (end < length && syntax_identifier_continue(text[end])) ++end;
-    while (begin < end && !syntax_identifier_start(text[begin])) ++begin; // "2x" is a number
-    if (begin == end) return 0;
-    int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text + begin, (int)(end - begin), out,
-                                    (int)capacity - 1, 0, 0);
-    if (bytes <= 0) {
-        out[0] = 0;
-        return 0;
-    }
-    out[bytes] = 0;
-    return (u32)bytes;
-}
-
-static void editor_context_menu(HWND window, LPARAM lparam) {
-    HMENU menu = g_app.editor_menu;
-    if (!menu) return;
-    DWORD selection_start = 0, selection_end = 0;
-    SendMessageW(window, EM_GETSEL, (WPARAM)&selection_start, (LPARAM)&selection_end);
-    POINT screen = { (s16)LOWORD(lparam), (s16)HIWORD(lparam) };
-    u32 position = selection_start;
-    if (screen.x == -1 && screen.y == -1) {
-        // Keyboard (Shift+F10 / menu key): open at the caret.
-        LRESULT caret = SendMessageW(window, EM_POSFROMCHAR, selection_start, 0);
-        screen.x = caret == -1 ? 0 : (s16)LOWORD(caret);
-        screen.y = caret == -1 ? 0 : (s16)HIWORD(caret);
-        ClientToScreen(window, &screen);
+    if (!ok || read == 0 || read >= GPU_LAYOUT_BYTES) return;
+    if (dock_load(&g_gpu.dock, str_make(g_gpu.layout_text, read), g_panel_names, GPU_PANEL_KINDS)) {
+        gpu_check_layout();
+        dock_document_group(&g_gpu.dock);
     } else {
-        // A right-click outside the selection moves the caret there first.
-        POINT client = screen;
-        ScreenToClient(window, &client);
-        u32 hit = editor_char_from_point(window, client);
-        if (hit != INVALID_INDEX && (hit < selection_start || hit >= selection_end || selection_start == selection_end)) {
-            position = hit;
-            SendMessageW(window, EM_SETSEL, hit, hit);
-            selection_start = selection_end = hit;
-        }
-    }
-    char name[SEARCH_MAX_QUERY + 1];
-    b32 identifier = editor_identifier_at(position, name, sizeof(name)) != 0;
-    b32 writable = !(GetWindowLongW(window, GWL_STYLE) & ES_READONLY);
-    b32 selected = selection_end > selection_start;
-    EnableMenuItem(menu, CMD_FIND_REFERENCES, MF_BYCOMMAND | (identifier && g_app.loaded ? MF_ENABLED : MF_GRAYED));
-    EnableMenuItem(menu, CMD_EDIT_UNDO,
-                   MF_BYCOMMAND | (writable && SendMessageW(window, EM_CANUNDO, 0, 0) ? MF_ENABLED : MF_GRAYED));
-    EnableMenuItem(menu, CMD_EDIT_CUT, MF_BYCOMMAND | (writable && selected ? MF_ENABLED : MF_GRAYED));
-    EnableMenuItem(menu, CMD_EDIT_COPY, MF_BYCOMMAND | (selected ? MF_ENABLED : MF_GRAYED));
-    EnableMenuItem(menu, CMD_EDIT_PASTE,
-                   MF_BYCOMMAND | (writable && IsClipboardFormatAvailable(CF_UNICODETEXT) ? MF_ENABLED : MF_GRAYED));
-    EnableMenuItem(menu, CMD_EDIT_DELETE, MF_BYCOMMAND | (writable && selected ? MF_ENABLED : MF_GRAYED));
-    UINT command = (UINT)TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
-                                        screen.x, screen.y, 0, window, 0);
-    switch (command) {
-        case CMD_FIND_REFERENCES: find_references_at(position); break;
-        case CMD_EDIT_UNDO:       SendMessageW(window, WM_UNDO, 0, 0); break;
-        case CMD_EDIT_CUT:        SendMessageW(window, WM_CUT, 0, 0); break;
-        case CMD_EDIT_COPY:       SendMessageW(window, WM_COPY, 0, 0); break;
-        case CMD_EDIT_PASTE:      SendMessageW(window, WM_PASTE, 0, 0); break;
-        case CMD_EDIT_DELETE:     SendMessageW(window, WM_CLEAR, 0, 0); break;
-        case CMD_EDIT_SELECT_ALL: SendMessageW(window, EM_SETSEL, 0, -1); break;
+        gpu_default_layout();
     }
 }
 
-static LRESULT CALLBACK editor_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam,
-                                    UINT_PTR subclass, DWORD_PTR data) {
-    (void)subclass;
-    (void)data;
-    if (message == WM_CONTEXTMENU && (HWND)wparam == window) {
-        editor_context_menu(window, lparam);
-        return 0;
-    }
-    if (message == WM_PAINT && g_app.editor_node != INVALID_INDEX && g_app.syntax_text) {
-        editor_paint(window);
-        return 0;
-    }
-    // editor_paint fills its own background; erasing first only flickers.
-    if (message == WM_ERASEBKGND && g_app.editor_node != INVALID_INDEX && g_app.syntax_text) return 1;
-    if (message == WM_SETTEXT || message == EM_REPLACESEL ||
-        message == WM_CUT || message == WM_PASTE || message == WM_CLEAR ||
-        message == WM_UNDO || message == EM_UNDO) g_app.syntax_dirty = 1;
-    // Mouse selection makes the native EDIT draw the changed line in plain
-    // text straight to the screen, which the compositor can present before
-    // the colored repaint. Suppress that drawing while it updates selection.
-    b32 quiet = g_app.editor_node != INVALID_INDEX && g_app.syntax_text && GetFocus() == window &&
-        (GetWindowLongPtrW(window, GWL_STYLE) & WS_VISIBLE) &&
-        (message == WM_LBUTTONDOWN || message == WM_LBUTTONUP || message == WM_LBUTTONDBLCLK ||
-         (message == WM_MOUSEMOVE && (wparam & MK_LBUTTON)) ||
-         (message == WM_TIMER && GetCapture() == window));
-    if (quiet) {
-        DWORD old_start = 0, old_end = 0, start = 0, end = 0;
-        SendMessageW(window, EM_GETSEL, (WPARAM)&old_start, (LPARAM)&old_end);
-        SendMessageW(window, WM_SETREDRAW, FALSE, 0);
-        LRESULT result = DefSubclassProc(window, message, wparam, lparam);
-        SendMessageW(window, WM_SETREDRAW, TRUE, 0);
-        SendMessageW(window, EM_GETSEL, (WPARAM)&start, (LPARAM)&end);
-        if (start != old_start || end != old_end) {
-            // The EDIT leaves its caret line stale while redraw is off. Reapply
-            // the unchanged selection with the caret on the moving end, which
-            // the native EDIT draws nothing for, then scroll it into view and
-            // repaint through this proc.
-            b32 caret_at_start = start != end && start != old_start && (end == old_start || end == old_end);
-            DefSubclassProc(window, EM_SETSEL, caret_at_start ? end : start, caret_at_start ? start : end);
-            SendMessageW(window, EM_SCROLLCARET, 0, 0);
-        } else {
-            RedrawWindow(window, 0, 0, RDW_INVALIDATE | RDW_UPDATENOW);
-        }
-        return result;
-    }
-    LRESULT result = DefSubclassProc(window, message, wparam, lparam);
-    switch (message) {
-        case WM_SETTEXT: case EM_REPLACESEL: case WM_CHAR: case WM_KEYDOWN:
-        case WM_CUT: case WM_PASTE: case WM_CLEAR: case WM_UNDO: case EM_UNDO:
-        case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK:
-        case WM_VSCROLL: case WM_HSCROLL: case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL:
-        case EM_SETSEL: case EM_LINESCROLL: case EM_SCROLL: case EM_SCROLLCARET:
-        case WM_SETFOCUS: case WM_KILLFOCUS: case WM_SIZE: case WM_TIMER:
-            // The native EDIT draws plain text directly during these messages;
-            // repaint now so that uncolored frame is replaced before it shows.
-            RedrawWindow(window, 0, 0, RDW_INVALIDATE | RDW_UPDATENOW);
-            break;
-        case WM_MOUSEMOVE:
-            if (wparam & MK_LBUTTON) RedrawWindow(window, 0, 0, RDW_INVALIDATE | RDW_UPDATENOW);
-            break;
-    }
-    return result;
+static b32 gpu_layout_save(void) {
+    if (!g_gpu.layout_file || !g_gpu.layout_file[0] || !g_gpu.layout_text) return 0;
+    u32 length = dock_save(&g_gpu.dock, g_panel_names, GPU_PANEL_KINDS, g_gpu.layout_text, GPU_LAYOUT_BYTES);
+    if (length >= GPU_LAYOUT_BYTES) return 0;
+    HANDLE file = CreateFileW(g_gpu.layout_file, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+    if (file == INVALID_HANDLE_VALUE) return 0;
+    DWORD written = 0;
+    BOOL ok = WriteFile(file, g_gpu.layout_text, length, &written, 0);
+    CloseHandle(file);
+    return ok && written == length;
 }
 
-static b32 editor_capture_active(void) {
-    if (!g_app.editor_dirty || g_app.active_editor_tab >= g_app.editor_tab_count ||
-        g_app.editor_node == INVALID_INDEX) return 1;
-    EditorTab* tab = &g_app.editor_tab_list[g_app.active_editor_tab];
-    if (!tab->snapshot) {
-        u32 slot = INVALID_INDEX;
-        for (u32 i = 0; i < EDITOR_TAB_CAPACITY; ++i) {
-            if (!g_app.editor_buffer_used[i]) {
-                slot = i;
-                break;
-            }
-        }
-        if (slot == INVALID_INDEX) return 0;
-        tab->snapshot = g_app.editor_buffers[slot];
-        if (!tab->snapshot) return 0;
-        tab->buffer_slot = slot;
-        g_app.editor_buffer_used[slot] = 1;
-    }
-    GetWindowTextW(g_app.details, tab->snapshot, TEXT_PREVIEW_MAX_BYTES + 1);
-    tab->dirty = 1;
-    editor_update_tab_label(g_app.active_editor_tab);
-    update_title();
-    return 1;
-}
-
-static b32 editor_select_tab(u32 index) {
-    if (index >= g_app.editor_tab_count || !editor_capture_active()) return 0;
-    EditorTab* tab = &g_app.editor_tab_list[index];
-    g_app.active_editor_tab = index;
-    g_app.editor_node = tab->node;
-    g_app.editor_dirty = tab->dirty;
-    g_app.updating_details = 1;
-    SendMessageW(g_app.details, EM_SETREADONLY, FALSE, 0);
-    if (tab->dirty && tab->snapshot) {
-        SetWindowTextW(g_app.details, tab->snapshot);
-    } else {
-        Arena* ui = &g_app.memory.ui;
-        ArenaMark mark = arena_mark(ui);
-        String path = tree_node_path(&g_app.tree, &g_app.sol, tab->node);
-        b32 editable = 0;
-        String text = read_text_preview(ui, path, &editable);
-        set_window_text_utf8(g_app.details, text);
-        if (!editable) {
-            SendMessageW(g_app.details, EM_SETREADONLY, TRUE, 0);
-            g_app.editor_node = INVALID_INDEX;
-        }
-        arena_restore(mark);
-    }
-    g_app.updating_details = 0;
-    TabCtrl_SetCurSel(g_app.editor_tabs, (int)index);
-    update_title();
-    return 1;
-}
-
-static b32 editor_open_tab(u32 node) {
-    s32 found = editor_find_tab(node);
-    if (found >= 0) return editor_select_tab((u32)found);
-    if (g_app.editor_tab_count >= EDITOR_TAB_CAPACITY || !editor_capture_active()) return 0;
-    Arena* ui = &g_app.memory.ui;
-    ArenaMark mark = arena_mark(ui);
-    String path = tree_node_path(&g_app.tree, &g_app.sol, node);
-    b32 editable = 0;
-    read_text_preview(ui, path, &editable);
-    arena_restore(mark);
-    if (!editable) return 0;
-
-    u32 index = g_app.editor_tab_count++;
-    EditorTab* tab = &g_app.editor_tab_list[index];
-    tab->node = node;
-    tab->buffer_slot = INVALID_INDEX;
-    tab->snapshot = 0;
-    tab->dirty = 0;
-    wchar_t text[256];
-    utf8_to_wide(g_app.tree.nodes[node].label, text, ARRAY_COUNT(text));
-    TCITEMW item;
-    ZeroMemory(&item, sizeof(item));
-    item.mask = TCIF_TEXT;
-    item.pszText = text;
-    TabCtrl_InsertItem(g_app.editor_tabs, (int)index, &item);
-    return editor_select_tab(index);
-}
-
-static b32 editor_save_error(void) {
-    MessageBoxW(g_app.window, L"Unable to save the current file.", L"Jooballin IDE",
-                MB_OK | MB_ICONERROR);
-    return 0;
-}
-
-static b32 editor_save_tab(u32 index) {
-    if (index >= g_app.editor_tab_count || !g_app.loaded) return editor_save_error();
-    if (index == g_app.active_editor_tab && !editor_capture_active()) return editor_save_error();
-    EditorTab* tab = &g_app.editor_tab_list[index];
-    if (!tab->dirty || !tab->snapshot) return 1;
-    String path = tree_node_path(&g_app.tree, &g_app.sol, tab->node);
-    int path_len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.data, (int)path.len,
-                                       g_app.wide_buffer, PATH_CAPACITY - 1);
-    if (path_len <= 0) return editor_save_error();
-    g_app.wide_buffer[path_len] = 0;
-
-    Arena* ui = &g_app.memory.ui;
-    ArenaMark mark = arena_mark(ui);
-    int length = (int)wcslen(tab->snapshot);
-    int bytes = length ? WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, tab->snapshot, length,
-                                              0, 0, 0, 0) : 0;
-    if (length && bytes <= 0) {
-        arena_restore(mark);
-        return editor_save_error();
-    }
-    char* utf8 = (char*)arena_push(ui, (u64)bytes + 1, 1);
-    if (!utf8 || (bytes && WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, tab->snapshot, length,
-                                               utf8, bytes, 0, 0) != bytes)) {
-        arena_restore(mark);
-        return editor_save_error();
-    }
-
-    HANDLE file = CreateFileW(g_app.wide_buffer, GENERIC_WRITE, FILE_SHARE_READ,
-                              0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
-    if (file == INVALID_HANDLE_VALUE) {
-        arena_restore(mark);
-        return editor_save_error();
-    }
-    u32 written_total = 0;
-    b32 success = 1;
-    while (written_total < (u32)bytes) {
-        DWORD written = 0;
-        if (!WriteFile(file, utf8 + written_total, (DWORD)((u32)bytes - written_total), &written, 0) ||
-            written == 0) {
-            success = 0;
-            break;
-        }
-        written_total += written;
-    }
-    if (!CloseHandle(file)) success = 0;
-    arena_restore(mark);
-    if (!success) return editor_save_error();
-    tab->dirty = 0;
-    if (index == g_app.active_editor_tab) g_app.editor_dirty = 0;
-    editor_update_tab_label(index);
-    update_title();
-    return 1;
-}
-
-static b32 editor_save(void) {
-    return g_app.active_editor_tab < g_app.editor_tab_count
-               ? editor_save_tab(g_app.active_editor_tab)
-               : 0;
-}
-
-static b32 editor_confirm_changes(void) {
-    if (!editor_capture_active()) return 0;
-    b32 dirty = 0;
-    for (u32 i = 0; i < g_app.editor_tab_count; ++i) dirty |= g_app.editor_tab_list[i].dirty;
-    if (!dirty) return 1;
-    int choice = MessageBoxW(g_app.window, L"Save changes to open files before continuing?",
-                             L"Unsaved Changes", MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON3);
-    if (choice != IDYES && choice != IDNO) return 0;
-    for (u32 i = 0; i < g_app.editor_tab_count; ++i) {
-        EditorTab* tab = &g_app.editor_tab_list[i];
-        if (!tab->dirty) continue;
-        if (choice == IDYES) {
-            if (!editor_save_tab(i)) return 0;
-        } else {
-            if (tab->buffer_slot < EDITOR_TAB_CAPACITY) g_app.editor_buffer_used[tab->buffer_slot] = 0;
-            tab->dirty = 0;
-            tab->snapshot = 0;
-            tab->buffer_slot = INVALID_INDEX;
-            editor_update_tab_label(i);
-        }
-    }
-    if (g_app.active_editor_tab < g_app.editor_tab_count) {
-        g_app.editor_dirty = g_app.editor_tab_list[g_app.active_editor_tab].dirty;
-    }
-    update_title();
-    return 1;
-}
-
-static void editor_clear_tabs(void) {
-    TabCtrl_DeleteAllItems(g_app.editor_tabs);
-    for (u32 i = 0; i < g_app.editor_tab_count; ++i) {
-        u32 slot = g_app.editor_tab_list[i].buffer_slot;
-        if (slot < EDITOR_TAB_CAPACITY) g_app.editor_buffer_used[slot] = 0;
-        g_app.editor_tab_list[i].snapshot = 0;
-    }
-    g_app.editor_tab_count = 0;
-    g_app.active_editor_tab = INVALID_INDEX;
-    g_app.editor_node = INVALID_INDEX;
-    g_app.editor_dirty = 0;
-    SendMessageW(g_app.details, EM_SETREADONLY, TRUE, 0);
-}
-
-static void editor_close_active_tab(void) {
-    u32 index = g_app.active_editor_tab;
-    if (index >= g_app.editor_tab_count || !editor_capture_active()) return;
-    EditorTab* tab = &g_app.editor_tab_list[index];
-    if (tab->dirty) {
-        int choice = MessageBoxW(g_app.window, L"Save changes to this file before closing its tab?",
-                                 L"Unsaved Changes", MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON3);
-        if (choice == IDCANCEL) return;
-        if (choice == IDYES && !editor_save_tab(index)) return;
-    }
-    if (tab->buffer_slot < EDITOR_TAB_CAPACITY) g_app.editor_buffer_used[tab->buffer_slot] = 0;
-    TabCtrl_DeleteItem(g_app.editor_tabs, (int)index);
-    for (u32 i = index + 1; i < g_app.editor_tab_count; ++i) {
-        g_app.editor_tab_list[i - 1] = g_app.editor_tab_list[i];
-    }
-    --g_app.editor_tab_count;
-    if (g_app.active_editor_tab >= g_app.editor_tab_count && g_app.editor_tab_count) {
-        g_app.active_editor_tab = g_app.editor_tab_count - 1;
-    }
-    if (!g_app.editor_tab_count) {
-        g_app.active_editor_tab = INVALID_INDEX;
-        g_app.editor_node = INVALID_INDEX;
-        g_app.editor_dirty = 0;
-        SendMessageW(g_app.details, EM_SETREADONLY, TRUE, 0);
-        SetWindowTextW(g_app.details, L"");
-    } else {
-        editor_update_tab_labels();
-        editor_select_tab(g_app.active_editor_tab);
-    }
-    update_title();
-}
-
-static void update_details(u32 node_index) {
-    Arena* ui = &g_app.memory.ui;
-    if (!editor_capture_active()) return;
-    ArenaMark mark = arena_mark(ui);
-    if (g_app.loaded && node_index < g_app.tree.count) {
-        TreeNode* node = &g_app.tree.nodes[node_index];
-        if ((node->kind == NODE_FILE || node->kind == NODE_SOLUTION_FILE) &&
-            is_text_file(tree_node_path(&g_app.tree, &g_app.sol, node_index))) {
-            if (editor_open_tab(node_index)) {
-                arena_restore(mark);
-                return;
-            }
-        }
-    }
-    g_app.editor_node = INVALID_INDEX;
-    g_app.editor_dirty = 0;
-    g_app.updating_details = 1;
-    SendMessageW(g_app.details, EM_SETREADONLY, TRUE, 0);
-    char* start = (char*)arena_push(ui, 0, 1);
-    if (g_app.loaded && node_index < g_app.tree.count) {
-        TreeNode* node = &g_app.tree.nodes[node_index];
-        Solution* sol = &g_app.sol;
-        append_line(ui, STR("Name"), node->label);
-        append_line(ui, STR("Kind"), str_cstr(kind_display_names[node->kind]));
-        String path = tree_node_path(&g_app.tree, sol, node_index);
-        if (path.len) append_line(ui, STR("Full Path"), path);
-        char number[32];
-        snprintf(number, sizeof(number), "%u", node->child_count);
-        append_line(ui, STR("Children"), str_cstr(number));
-
-        if ((node->kind == NODE_PROJECT || node->kind == NODE_PROJECT_UNAVAILABLE) &&
-            node->ref < sol->project_count) {
-            Project* project = &sol->projects[node->ref];
-            if (project->guid.len) append_line(ui, STR("Project Guid"), project->guid);
-            if (project->type_guid.len) append_line(ui, STR("Project Type"), project->type_guid);
-            if (project->load_error.len) append_line(ui, STR("Load Error"), project->load_error);
-            for (u32 i = 0; i < project->property_count; ++i) {
-                ProjectProperty* p = &sol->properties[project->first_property + i];
-                append_line(ui, p->name, p->value);
-            }
-        } else if (node->kind == NODE_FILE && node->ref < sol->item_count) {
-            ProjectItem* item = &sol->items[node->ref];
-            append_line(ui, STR("Item Type"), item->item_type);
-            append_line(ui, STR("Include"), item->include);
-            if (item->virtual_dir.len) append_line(ui, STR("Shown In"), item->virtual_dir);
-        } else if (node->kind == NODE_REFERENCE && node->ref < sol->reference_count) {
-            ProjectReference* r = &sol->references[node->ref];
-            if (r->detail.len) append_line(ui, STR("Detail"), r->detail);
-        } else if (node->kind == NODE_TARGET && node->ref < sol->target_count) {
-            ProjectTarget* t = &sol->targets[node->ref];
-            if (t->depends_on.len) append_line(ui, STR("Ordering"), t->depends_on);
-        } else if (node->kind == NODE_SOLUTION) {
-            snprintf(number, sizeof(number), "%u", sol->project_count);
-            append_line(ui, STR("Projects"), str_cstr(number));
-            snprintf(number, sizeof(number), "%u", g_app.tree.file_count);
-            append_line(ui, STR("Files"), str_cstr(number));
-            append_line(ui, STR("Format"), sol->format == SOLUTION_FORMAT_SLNX ? STR(".slnx (XML)") : STR(".sln"));
-        }
-    }
-    char* end = (char*)arena_push(ui, 0, 1);
-    set_window_text_utf8(g_app.details, str_make(start, (u32)(end - start)));
-    g_app.updating_details = 0;
-    arena_restore(mark);
-    update_title();
+// View > Reset Layout: the default layout with the open documents in it.
+static void gpu_reset_layout(void) {
+    g_gpu.ui_dock.drag_panel = INVALID_INDEX;
+    gpu_default_layout();
+    gpu_place_document_panels();
+    gpu_dirty();
 }
 
 // ---------------------------------------------------------------------------
-// Loading.
+// Panels and documents.
 
-static void finder_reset_results(void);
-static void recent_add(String path);
-
-static void close_solution(void) {
-    if (!editor_confirm_changes()) return;
-    editor_clear_tabs();
-    g_app.loaded = 0;
-    g_app.current_file = INVALID_INDEX;
-    g_app.reveal_node = INVALID_INDEX;
-    search_index_cancel(&g_app.search);
-    finder_reset_results();
-    g_app.pending_head = g_app.pending_tail = INVALID_INDEX;
-    g_app.expanding_all = g_app.collapsing_all = 0;
-    g_app.pending_load = 0;
-    g_app.discard_load = 1;
-    g_app.rebuild_index = 0;
-    g_app.index_watch = 0;
-    g_app.path_utf8[0] = 0;
-    g_app.retiring = g_app.inserted_count != 0;
-    if (!g_app.loader && !g_app.retiring) {
-        g_app.view_nodes = 0;
-        g_app.inserted_nodes = 0;
-        memory_reset_solution(&g_app.memory);
-    }
-    update_details(INVALID_INDEX);
-    update_status();
-    update_title();
+// Focus ids of panel contents (stable whatever group shows them).
+static UiId gpu_document_id(const GpuDocument* doc) {
+    u64 slot = doc == &g_gpu.welcome ? (u64)GPU_DOCUMENT_SLOTS : (u64)(doc - g_gpu.documents);
+    return ui_part_id(0x646F63756D656E74ull, slot);
 }
 
-static DWORD WINAPI load_worker(void*) {
-    HRESULT com = CoInitializeEx(0, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    g_app.load_ok = solution_load(&g_app.memory, str_cstr(g_app.worker_path),
-                                 solution_default_capacity(), &g_app.sol);
-    JobCounter icons = {};
-    if (g_app.load_ok) {
-        // Shell extension lookups can serialize internally. Overlap one batch
-        // with tree/index setup, without exposing a partially filled cache.
-        jobs_submit(JOB_FINE, load_file_icons, 0, &icons, 0);
-    }
-    if (g_app.load_ok) {
-        u64 start = platform_ticks();
-        g_app.load_ok = tree_build(&g_app.tree, &g_app.sol, &g_app.memory);
-        g_app.tree_ms = platform_ticks_to_ms(platform_ticks() - start);
-    }
-    if (g_app.load_ok) {
-        u64 start = platform_ticks();
-        g_app.view_nodes = ARENA_PUSH_ARRAY_NOZERO(&g_app.memory.scratch, ViewNode, g_app.tree.count);
-        g_app.inserted_nodes = ARENA_PUSH_ARRAY_NOZERO(&g_app.memory.scratch, u32, g_app.tree.count);
-        g_app.load_ok = g_app.view_nodes != 0 && g_app.inserted_nodes != 0;
-        if (g_app.load_ok) {
-            for (u32 i = 0; i < g_app.tree.count; ++i) {
-                ViewNode* view = &g_app.view_nodes[i];
-                view->item = 0;
-                view->previous_sibling = INVALID_INDEX;
-                view->next_child = g_app.tree.nodes[i].last_child;
-                view->next_pending = INVALID_INDEX;
-                view->queued = 0;
-                view->expand_requested = 0;
-            }
-            for (u32 i = 0; i < g_app.tree.count; ++i) {
-                u32 next = g_app.tree.nodes[i].next_sibling;
-                if (next != INVALID_INDEX) g_app.view_nodes[next].previous_sibling = i;
-            }
-        }
-        g_app.view_ms = platform_ticks_to_ms(platform_ticks() - start);
-    }
-    if (g_app.load_ok) {
-        // Index files and symbols in the background; the cache lives next to
-        // the solution in a hidden .jooballin directory.
-        char cache[PATH_CAPACITY];
-        String sln = g_app.sol.path;
-        String dir = path_directory(sln);
-        String name = path_file_name(sln);
-        int written = snprintf(cache, sizeof(cache), "%.*s%c.jooballin%c%.*s.index", (int)dir.len, dir.data, PATH_SEP,
-                               PATH_SEP, (int)name.len, name.data);
-        String cache_path = written > 0 && written < (int)sizeof(cache) && dir.len ? str_make(cache, (u32)written)
-                                                                                   : str_make("", 0);
-        ArenaMark mark = arena_mark(&g_app.memory.scratch);
-        g_app.index_cpu_ok = platform_cpu_usage(&g_app.memory.scratch, &g_app.index_cpu);
-        arena_restore(mark);
-        g_app.index_watch = 1;
-        u64 start = platform_ticks();
-        if (g_app.worker_rebuild_index) search_index_rebuild(&g_app.search, &g_app.tree, &g_app.sol, cache_path);
-        else search_index_begin(&g_app.search, &g_app.tree, &g_app.sol, cache_path);
-        g_app.index_setup_ms = platform_ticks_to_ms(platform_ticks() - start);
-    }
-    jobs_wait(&icons, 0, 1);
-    if (SUCCEEDED(com)) CoUninitialize();
+static UiId gpu_explorer_id(u32 view) {
+    return ui_part_id(0x6578706C6F726572ull, view);
+}
+
+// The document a panel shows (a file or the welcome page), or null.
+static GpuDocument* gpu_panel_document(u32 panel) {
+    Dock* d = &g_gpu.dock;
+    if (!dock_panel_used(d, panel)) return 0;
+    if (d->panel_kind[panel] == GPU_PANEL_DOCUMENT) return &g_gpu.documents[d->panel_instance[panel]];
+    if (d->panel_kind[panel] == GPU_PANEL_WELCOME) return &g_gpu.welcome;
     return 0;
 }
 
-static void start_load(void) {
-    editor_reset_symbols();
-    memcpy(g_app.worker_path, g_app.path_utf8, strlen(g_app.path_utf8) + 1);
-    g_app.worker_rebuild_index = g_app.rebuild_index;
-    g_app.rebuild_index = 0;
-    g_app.index_watch = 0;
-    g_app.pending_load = 0;
-    g_app.discard_load = 0;
-    g_app.load_ok = 0;
-    g_app.view_nodes = 0;
-    g_app.inserted_nodes = 0;
-    memory_reset_solution(&g_app.memory);
-    g_app.loader = CreateThread(0, 0, load_worker, 0, 0, 0);
-    if (!g_app.loader) {
-        MessageBoxW(g_app.window, L"Unable to start the solution loader.", L"Jooballin IDE", MB_OK | MB_ICONERROR);
-    }
-    update_status();
+// The file activated last (not the welcome page), or null.
+static GpuDocument* gpu_active_document(void) {
+    u32 panel = g_gpu.dock.active_document;
+    if (!dock_panel_used(&g_gpu.dock, panel) || g_gpu.dock.panel_kind[panel] != GPU_PANEL_DOCUMENT) return 0;
+    return &g_gpu.documents[g_gpu.dock.panel_instance[panel]];
 }
 
-// Returns 0 when nothing was started or queued (bad path, or the user kept
-// unsaved edits).
-static b32 load_solution(String path) {
-    if (!path.len || path.len >= PATH_CAPACITY) return 0;
-    if (!editor_confirm_changes()) return 0;
-    editor_clear_tabs();
-    // A queued rebuild only survives a reload of the same solution.
-    if (strlen(g_app.path_utf8) != path.len || memcmp(g_app.path_utf8, path.data, path.len) != 0) {
-        g_app.rebuild_index = 0;
+static u32 gpu_document_count(void) {
+    u32 count = 0;
+    for (u32 i = 0; i < GPU_DOCUMENT_SLOTS; ++i) count += g_gpu.documents[i].used ? 1u : 0u;
+    return count;
+}
+
+// Moves the keyboard focus into a panel.
+static void gpu_focus_panel(u32 panel) {
+    Dock* d = &g_gpu.dock;
+    if (!dock_panel_used(d, panel)) return;
+    GpuDocument* doc = gpu_panel_document(panel);
+    if (doc) ui_set_focus(&g_gpu.ui, gpu_document_id(doc));
+    else if (d->panel_kind[panel] == GPU_PANEL_EXPLORER) ui_set_focus(&g_gpu.ui, gpu_explorer_id(d->panel_instance[panel]));
+}
+
+static void gpu_activate_panel(u32 panel) {
+    dock_activate(&g_gpu.dock, panel);
+    GpuDocument* doc = gpu_panel_document(panel);
+    if (doc) doc->last_used = ++g_gpu.document_clock;
+    if (dock_panel_used(&g_gpu.dock, panel) && g_gpu.dock.panel_kind[panel] == GPU_PANEL_EXPLORER) {
+        g_gpu.explorer_view = g_gpu.dock.panel_instance[panel];
     }
-    g_app.request_start = platform_ticks();
-    memmove(g_app.path_utf8, path.data, path.len);
-    g_app.path_utf8[path.len] = 0;
-    g_app.loaded = 0;
-    g_app.current_file = INVALID_INDEX;
-    g_app.reveal_node = INVALID_INDEX;
-    finder_reset_results();
-    g_app.pending_head = g_app.pending_tail = INVALID_INDEX;
-    g_app.expanding_all = g_app.collapsing_all = 0;
-    g_app.retiring = g_app.inserted_count != 0;
-    update_details(INVALID_INDEX);
-    update_title();
-    if (g_app.loader || g_app.retiring) {
-        // The worker owns all solution arenas until its handle is signaled.
-        // Coalesce repeated opens/reloads to the latest requested path.
-        g_app.pending_load = 1;
-        g_app.discard_load = 1;
-        set_window_text_utf8(g_app.status, STR("Waiting for the previous load; latest solution queued..."));
-    } else {
-        start_load();
+    gpu_dirty();
+}
+
+// A panel of a kind placed where documents go (made when missing).
+static u32 gpu_show_document_panel(u32 kind) {
+    Dock* d = &g_gpu.dock;
+    u32 panel = dock_find(d, kind, 0);
+    if (panel == INVALID_INDEX) {
+        panel = dock_panel_add(d, kind, 0, DOCK_PANEL_DOCUMENT);
+        if (panel == INVALID_INDEX) return INVALID_INDEX;
+        if (!dock_place_document(d, panel)) {
+            dock_panel_remove(d, panel);
+            return INVALID_INDEX;
+        }
+    }
+    gpu_activate_panel(panel);
+    return panel;
+}
+
+static void gpu_remove_kind(u32 kind) {
+    for (u32 panel = dock_find(&g_gpu.dock, kind, 0); panel != INVALID_INDEX; panel = dock_find(&g_gpu.dock, kind, 0)) {
+        dock_panel_remove(&g_gpu.dock, panel);
+    }
+    gpu_dirty();
+}
+
+static void gpu_show_welcome(void) {
+    g_gpu.welcome.panel = gpu_show_document_panel(GPU_PANEL_WELCOME);
+}
+
+static void gpu_close_document(GpuDocument* doc) {
+    if (doc == &g_gpu.welcome) {
+        gpu_remove_kind(GPU_PANEL_WELCOME);
+        g_gpu.welcome.panel = INVALID_INDEX;
+        return;
+    }
+    dock_panel_remove(&g_gpu.dock, doc->panel);
+    doc->used = 0;
+    doc->panel = INVALID_INDEX;
+    if (g_gpu.find_document == doc) g_gpu.find_document = 0;
+    gpu_dirty();
+}
+
+static void gpu_close_all_documents(void) {
+    for (u32 i = 0; i < GPU_DOCUMENT_SLOTS; ++i) {
+        if (g_gpu.documents[i].used) gpu_close_document(&g_gpu.documents[i]);
+    }
+    gpu_remove_kind(GPU_PANEL_DETAILS);
+}
+
+// A free document slot, closing the least recently used document without
+// unsaved changes when all are taken. INVALID_INDEX when every one has changes.
+static u32 gpu_free_slot(void) {
+    for (u32 i = 0; i < GPU_DOCUMENT_SLOTS; ++i) {
+        if (!g_gpu.documents[i].used) return i;
+    }
+    u32 oldest = INVALID_INDEX;
+    for (u32 i = 0; i < GPU_DOCUMENT_SLOTS; ++i) {
+        GpuDocument* doc = &g_gpu.documents[i];
+        if (editor_dirty(&doc->editor)) continue;
+        if (oldest == INVALID_INDEX || doc->last_used < g_gpu.documents[oldest].last_used) oldest = i;
+    }
+    if (oldest == INVALID_INDEX) return INVALID_INDEX;
+    gpu_close_document(&g_gpu.documents[oldest]);
+    return oldest;
+}
+
+static b32 gpu_any_unsaved(void) {
+    for (u32 i = 0; i < GPU_DOCUMENT_SLOTS; ++i) {
+        if (g_gpu.documents[i].used && editor_dirty(&g_gpu.documents[i].editor)) return 1;
+    }
+    return 0;
+}
+
+static u32 gpu_file_icon(String path) {
+    // The icon table belongs to the loader while it runs.
+    if (g_gpu.workspace.thread_running) return g_gpu.icons.stock[WIN32_ICON_FILE];
+    return win32_icons_file(&g_gpu.icons, path, 1);
+}
+
+// Opens `text` (copied) in a new tab named `path`.
+static b32 gpu_open_text(String path, u32 node, String text, const char** error) {
+    *error = 0;
+    if (text.len > GPU_DOCUMENT_BYTES) {
+        *error = "File is too large to open here.";
+        return 0;
+    }
+    u32 slot = gpu_free_slot();
+    if (slot == INVALID_INDEX) {
+        *error = "Every tab has unsaved changes; save or close one first.";
+        return 0;
+    }
+    GpuDocument* doc = &g_gpu.documents[slot];
+    if (!editor_set_text(&doc->editor, text)) {
+        *error = "File has too many lines to open here.";
+        return 0;
+    }
+    Dock* d = &g_gpu.dock;
+    u32 panel = dock_panel_add(d, GPU_PANEL_DOCUMENT, slot, DOCK_PANEL_DOCUMENT);
+    if (panel != INVALID_INDEX && !dock_place_document(d, panel)) {
+        dock_panel_remove(d, panel);
+        panel = INVALID_INDEX;
+    }
+    if (panel == INVALID_INDEX) {
+        *error = "There is no room for another tab.";
+        return 0;
+    }
+    u32 path_len = MIN(path.len, (u32)GPU_DOCUMENT_PATH - 1);
+    memcpy(doc->path, path.data, path_len);
+    doc->path[path_len] = 0;
+    doc->node = node;
+    doc->language = (u32)syntax_language_from_path(path);
+    ui_editor_view_init(&doc->view);
+    doc->icon = gpu_file_icon(path);
+    doc->used = 1;
+    doc->panel = panel;
+    gpu_activate_panel(panel);
+    return 1;
+}
+
+// Opens a file in a tab (or activates the tab already showing it).
+static b32 gpu_open_file(String path, u32 node, const char** error) {
+    *error = 0;
+    for (u32 i = 0; i < GPU_DOCUMENT_SLOTS; ++i) {
+        GpuDocument* doc = &g_gpu.documents[i];
+        if (doc->used && ((node != INVALID_INDEX && doc->node == node) || str_cstr(doc->path) == path)) {
+            gpu_activate_panel(doc->panel);
+            return 1;
+        }
+    }
+    if (path.len >= GPU_DOCUMENT_PATH) {
+        *error = "The path of this file is too long.";
+        return 0;
+    }
+    Arena* temp = &g_gpu.ui_memory.temp;
+    ArenaMark mark = arena_mark(temp);
+    String text;
+    b32 ok = workspace_read_text(temp, &g_gpu.ui_memory.scratch, path, GPU_DOCUMENT_BYTES, &text, error) &&
+             gpu_open_text(path, node, text, error);
+    arena_restore(mark);
+    return ok;
+}
+
+// Opens a file chosen outside the solution (dialog, drop, command line).
+static void gpu_open_file_path(String path) {
+    const char* error = 0;
+    if (gpu_open_file(path, INVALID_INDEX, &error)) return;
+    char first[160];
+    snprintf(first, sizeof(first), "%s\n", error ? error : "Unable to open this file.");
+    gpu_show_error(first, path);
+}
+
+// Writes a document to its file: to a temporary file next to it first, which
+// then replaces the original, so a failed save never leaves half a file.
+static b32 gpu_save_document(GpuDocument* doc) {
+    String text = editor_text(&doc->editor);
+    Arena* temp = &g_gpu.ui_memory.temp;
+    Arena* scratch = &g_gpu.ui_memory.scratch;
+    ArenaMark mark = arena_mark(temp);
+    String path = str_cstr(doc->path);
+    String saving = str_concat(temp, path, STR(".jooballin-save"));
+    PlatformFile file;
+    ArenaMark scratch_mark = arena_mark(scratch);
+    b32 ok = saving.len && platform_file_create(scratch, saving, &file);
+    if (ok) {
+        ok = platform_file_write(&file, text.data, text.len);
+        platform_file_close(&file);
+        ok = ok && platform_replace_file(scratch, saving, path);
+        if (!ok) platform_delete_file(scratch, saving);
+    }
+    arena_restore(scratch_mark);
+    arena_restore(mark);
+    if (!ok) {
+        gpu_show_error("Unable to save\n", path);
+        return 0;
+    }
+    editor_mark_saved(&doc->editor);
+    gpu_dirty();
+    return 1;
+}
+
+static b32 gpu_save_all(void) {
+    for (u32 i = 0; i < GPU_DOCUMENT_SLOTS; ++i) {
+        GpuDocument* doc = &g_gpu.documents[i];
+        if (doc->used && editor_dirty(&doc->editor) && !gpu_save_document(doc)) return 0;
     }
     return 1;
 }
 
-static void finish_load(void) {
-    if (!g_app.loader || WaitForSingleObject(g_app.loader, 0) != WAIT_OBJECT_0) return;
-    CloseHandle(g_app.loader);
-    g_app.loader = 0;
-    if (g_app.pending_load) {
-        start_load();
-        return;
-    }
-
-    if (g_app.discard_load) {
-        g_app.index_watch = 0;
-        search_index_cancel(&g_app.search);
-        g_app.view_nodes = 0;
-        g_app.inserted_nodes = 0;
-        memory_reset_solution(&g_app.memory);
-        return;
-    }
-    g_app.loaded = g_app.load_ok;
-    show_tree();
-    g_app.ready_ms = platform_ticks_to_ms(platform_ticks() - g_app.request_start);
-    update_details(g_app.loaded ? 0 : INVALID_INDEX);
-    update_status();
-    update_title();
-
-    if (!g_app.loaded) {
-        wchar_t message[1024];
-        Arena* ui = &g_app.memory.ui;
-        ArenaMark mark = arena_mark(ui);
-        String text = str_concat(ui, STR("Unable to open solution:\n"), str_cstr(g_app.path_utf8));
-        utf8_to_wide(text, message, 1024);
-        arena_restore(mark);
-        MessageBoxW(g_app.window, message, L"Jooballin IDE", MB_OK | MB_ICONERROR);
+// Asks before closing document `slot` (command 0), or before `command`
+// closes every document, throws away unsaved changes. Returns 1 when it may
+// go ahead now; otherwise the question is shown and the answer continues it.
+static b32 gpu_check_unsaved(u32 command, s32 slot) {
+    if (g_gpu.unsaved_answered) return 1;
+    b32 dirty = slot >= 0 ? editor_dirty(&g_gpu.documents[slot].editor) : gpu_any_unsaved();
+    if (!dirty) return 1;
+    g_gpu.prompt_open = 1;
+    g_gpu.prompt_document = slot;
+    g_gpu.prompt_command = command;
+    if (slot >= 0) {
+        String name = path_file_name(str_cstr(g_gpu.documents[slot].path));
+        snprintf(g_gpu.prompt_text, sizeof(g_gpu.prompt_text), "Save changes to %.*s before closing it?",
+                 (int)MIN(name.len, 400u), name.data);
     } else {
-        recent_add(str_cstr(g_app.path_utf8));
+        snprintf(g_gpu.prompt_text, sizeof(g_gpu.prompt_text), "Save changes to open files before continuing?");
+    }
+    gpu_dirty();
+    return 0;
+}
+
+// Closes a panel's tab: documents ask about unsaved changes first.
+static void gpu_request_close_panel(u32 panel) {
+    Dock* d = &g_gpu.dock;
+    if (!dock_panel_used(d, panel)) return;
+    u32 kind = d->panel_kind[panel];
+    if (kind == GPU_PANEL_DOCUMENT) {
+        s32 slot = (s32)d->panel_instance[panel];
+        if (gpu_check_unsaved(0, slot)) gpu_close_document(&g_gpu.documents[slot]);
+    } else if (kind == GPU_PANEL_WELCOME) {
+        gpu_close_document(&g_gpu.welcome);
+    } else {
+        if (kind == GPU_PANEL_EXPLORER && g_gpu.explorer_view == d->panel_instance[panel]) g_gpu.explorer_view = 0;
+        dock_panel_remove(d, panel);
+        gpu_dirty();
     }
 }
 
-static b32 reveal_step(void);
-static void finder_poll(void);
-static void apply_finder_theme(void);
+static void gpu_post_command(u32 command);
+
+// The answer to the unsaved changes question: 1 Save, 2 Don't Save, 3 Cancel.
+static void gpu_answer_unsaved(u32 answer) {
+    g_gpu.prompt_open = 0;
+    if (answer == 3 || answer == 0) return;
+    s32 slot = g_gpu.prompt_document;
+    if (slot >= 0 && slot < GPU_DOCUMENT_SLOTS && g_gpu.documents[slot].used) {
+        if (answer == 1 && !gpu_save_document(&g_gpu.documents[slot])) return;
+        gpu_close_document(&g_gpu.documents[slot]);
+        return;
+    }
+    if (answer == 1 && !gpu_save_all()) return;
+    // The command runs from the message loop (it may show dialogs).
+    g_gpu.unsaved_answered = 1;
+    if (g_gpu.prompt_command == GPU_CMD_EXIT || g_gpu.prompt_command == GPU_CMD_CLOSE) g_gpu.exit_confirmed = 1;
+    gpu_post_command(g_gpu.prompt_command);
+}
+
+// ---------------------------------------------------------------------------
+// Solution Explorer.
+
+// The Explorer of a view, or null while it has none.
+static Explorer* gpu_view_explorer(u32 view) {
+    Workspace* ws = &g_gpu.workspace;
+    if (!workspace_ready(ws) || view >= GPU_EXPLORER_VIEWS) return 0;
+    if (view == 0) return &ws->explorer;
+    return g_gpu.explorers[view].ready ? &g_gpu.explorers[view].explorer : 0;
+}
+
+// Forgets every view's rows (a solution is about to load or close).
+static void gpu_reset_views(void) {
+    for (u32 v = 0; v < GPU_EXPLORER_VIEWS; ++v) {
+        GpuExplorerView* view = &g_gpu.explorers[v];
+        view->ready = 0;
+        memset(&view->explorer, 0, sizeof(view->explorer));
+        ui_tree_view_init(&view->tree);
+        view->selected_node = INVALID_INDEX;
+    }
+    g_gpu.selected_node = INVALID_INDEX;
+}
+
+static void gpu_set_details(u32 node, const char* error) {
+    g_gpu.details_node = node;
+    g_gpu.details_error = error;
+    g_gpu.details_scroll = 0.0f;
+    ArenaMark mark = arena_mark(&g_gpu.ui_memory.temp);
+    String text = workspace_details(&g_gpu.workspace, &g_gpu.ui_memory.temp, node);
+    g_gpu.details_length = MIN(text.len, (u32)GPU_DETAILS_BYTES);
+    memcpy(g_gpu.details, text.data, g_gpu.details_length);
+    arena_restore(mark);
+    gpu_dirty();
+}
+
+// Shows a node: text files open in a tab, anything else shows its details.
+static void gpu_select_node(u32 node) {
+    Workspace* ws = &g_gpu.workspace;
+    g_gpu.selected_node = node;
+    if (!workspace_ready(ws) || node >= ws->tree.count) return;
+    TreeNode* n = &ws->tree.nodes[node];
+    const char* error = 0;
+    if (n->kind == NODE_FILE || n->kind == NODE_SOLUTION_FILE) {
+        String path = tree_node_path(&ws->tree, &ws->sol, node);
+        if (workspace_is_text_file(path) && gpu_open_file(path, node, &error)) return;
+    }
+    gpu_set_details(node, error);
+    gpu_show_document_panel(GPU_PANEL_DETAILS);
+}
+
+// Keeps a view's selected row on its selected node after rows changed.
+static void gpu_sync_tree_selection(u32 view) {
+    Explorer* e = gpu_view_explorer(view);
+    GpuExplorerView* v = &g_gpu.explorers[view];
+    v->tree.selected = e ? explorer_row(e, v->selected_node) : INVALID_INDEX;
+    gpu_dirty();
+}
+
+static u32 gpu_node_icon(u32 node, b32 expanded) {
+    Workspace* ws = &g_gpu.workspace;
+    const TreeNode* n = &ws->tree.nodes[node];
+    const u32* stock = g_gpu.icons.stock;
+    switch (n->kind) {
+    case NODE_SOLUTION: return stock[WIN32_ICON_SOLUTION];
+    case NODE_SOLUTION_FOLDER:
+    case NODE_FOLDER:
+    case NODE_GROUP: return stock[expanded ? WIN32_ICON_FOLDER_OPEN : WIN32_ICON_FOLDER];
+    case NODE_PROJECT: return stock[WIN32_ICON_PROJECT];
+    case NODE_PROJECT_UNAVAILABLE:
+    case NODE_DIAGNOSTIC: return stock[WIN32_ICON_WARNING];
+    case NODE_REFERENCE: return stock[WIN32_ICON_REFERENCE];
+    case NODE_SOLUTION_FILE:
+    case NODE_FILE: return win32_icons_file(&g_gpu.icons, n->label, 0);
+    default: return stock[WIN32_ICON_INFO];
+    }
+}
+
+static void gpu_tree_row(void* user, u32 row, UiTreeRow* out) {
+    const Explorer* e = (const Explorer*)user;
+    u32 node = e->rows[row];
+    const TreeNode* n = &g_gpu.workspace.tree.nodes[node];
+    b32 expanded = e->expanded[node] != 0;
+    out->label = n->label;
+    out->depth = e->depths[row];
+    out->flags = 0;
+    if (n->child_count) out->flags |= UI_TREE_HAS_CHILDREN;
+    if (expanded) out->flags |= UI_TREE_EXPANDED;
+    if (n->kind == NODE_PROJECT_UNAVAILABLE) out->flags |= UI_TREE_DIM;
+    out->icon = win32_icons_image(&g_gpu.icons, gpu_node_icon(node, expanded), &g_gpu.atlas,
+                                  (u32)g_gpu.ui.m.icon_size);
+}
+
+static void gpu_workspace_loaded(void) {
+    Workspace* ws = &g_gpu.workspace;
+    if (ws->state == WORKSPACE_READY) {
+        recent_add(&g_gpu.recent, str_cstr(ws->path));
+        gpu_recent_save();
+        if (g_gpu.search_ready) symbol_colors_reset(&g_gpu.symbol_colors, &g_gpu.search);
+        ++g_gpu.symbols_epoch;
+        for (u32 v = 0; v < GPU_EXPLORER_VIEWS; ++v) {
+            ui_tree_view_init(&g_gpu.explorers[v].tree);
+            g_gpu.explorers[v].tree.selected = 0;
+            g_gpu.explorers[v].selected_node = 0;
+        }
+        g_gpu.selected_node = 0;
+        gpu_set_details(0, 0);
+        gpu_show_document_panel(GPU_PANEL_DETAILS);
+        u32 explorer = dock_find(&g_gpu.dock, GPU_PANEL_EXPLORER, g_gpu.explorer_view);
+        if (explorer == INVALID_INDEX) explorer = dock_find(&g_gpu.dock, GPU_PANEL_EXPLORER, 0);
+        if (explorer != INVALID_INDEX) gpu_activate_panel(explorer);
+        ui_set_focus(&g_gpu.ui, gpu_explorer_id(g_gpu.explorer_view));
+        if (g_gpu.window.hwnd && !g_gpu.index_timer) {
+            g_gpu.index_timer = SetTimer(g_gpu.window.hwnd, GPU_TIMER_INDEX, GPU_INDEX_TIMER_MS, 0) != 0;
+        }
+    } else if (ws->state == WORKSPACE_FAILED) {
+        gpu_show_error("Unable to open solution:\n", str_cstr(ws->path));
+    }
+    gpu_dirty();
+}
+
+static void gpu_poll_workspace(void) {
+    if (workspace_poll(&g_gpu.workspace) && g_gpu.workspace.state != WORKSPACE_LOADING) gpu_workspace_loaded();
+}
+
+static void gpu_close_finder(void);
+
+static void gpu_open_solution(String path) {
+    gpu_close_finder();
+    finder_reset(&g_gpu.finder);
+    gpu_close_all_documents();
+    gpu_close_document(&g_gpu.welcome);
+    gpu_reset_views();
+    g_gpu.details_node = INVALID_INDEX;
+    if (!workspace_open(&g_gpu.workspace, path)) gpu_show_error("Unable to open solution:\n", path);
+    gpu_dirty();
+}
+
+static b32 gpu_is_solution_path(String path) {
+    String ext = path_extension(path);
+    return str_eq_nocase(ext, STR(".sln")) || str_eq_nocase(ext, STR(".slnx"));
+}
+
+// Opens a path given by the user: solutions load, other files open in tabs.
+static void gpu_open_path(const wchar_t* path) {
+    ArenaMark mark = arena_mark(&g_gpu.ui_memory.temp);
+    String utf8 = gpu_to_utf8(&g_gpu.ui_memory.temp, path);
+    String absolute = utf8.len ? platform_absolute_path(&g_gpu.ui_memory.temp, &g_gpu.ui_memory.scratch, utf8) : utf8;
+    if (absolute.len) {
+        if (!gpu_is_solution_path(absolute)) {
+            gpu_open_file_path(absolute);
+        } else if (gpu_check_unsaved(GPU_CMD_OPEN_PENDING, -1)) {
+            gpu_open_solution(absolute);
+        } else if (path != g_gpu.pending_path) {
+            // Kept for when the question is answered.
+            u32 n = 0;
+            while (path[n] && n + 1 < WORKSPACE_PATH_CAPACITY) {
+                g_gpu.pending_path[n] = path[n];
+                ++n;
+            }
+            g_gpu.pending_path[n] = 0;
+        }
+    }
+    arena_restore(mark);
+}
+
+// Runs on the loader thread once the tree is built.
+static void gpu_workspace_worker(Workspace* ws, void* user) {
+    (void)user;
+    win32_icons_add_solution(&g_gpu.icons, &ws->sol);
+    // The other Solution Explorer views get their own expanded nodes.
+    for (u32 v = 1; v < GPU_EXPLORER_VIEWS; ++v) {
+        GpuExplorerView* view = &g_gpu.explorers[v];
+        view->ready = explorer_init(&view->explorer, &ws->memory->scratch, &ws->tree);
+    }
+}
+
+static void gpu_workspace_notify(Workspace* ws, void* user) {
+    (void)ws;
+    (void)user;
+    HWND hwnd = g_gpu.window.hwnd;
+    if (hwnd) PostMessageW(hwnd, GPU_WM_WORKSPACE, 0, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Finder.
+
+static UiId gpu_finder_field_id(void) {
+    return ui_id(&g_gpu.ui, STR("finder field"));
+}
+
+static void gpu_finder_post(void) {
+    finder_query(&g_gpu.finder, &g_gpu.search, g_gpu.finder.mode, ui_text_field_string(&g_gpu.finder_field),
+                 workspace_ready(&g_gpu.workspace));
+    ui_list_view_init(&g_gpu.finder_list);
+    gpu_dirty();
+}
+
+// Shows the finder in `mode`. `text` (may be null) replaces the query; a
+// mode switch without text clears it; reopening keeps it, selected.
+static void gpu_show_finder(u32 mode, const char* text) {
+    if (!g_gpu.search_ready) return;
+    b32 switched = g_gpu.finder.mode != mode;
+    if (!g_gpu.finder_open) g_gpu.finder_return = g_gpu.ui.focus;
+    g_gpu.finder_open = 1;
+    g_gpu.finder.mode = mode;
+    if (text) ui_text_field_set(&g_gpu.finder_field, str_cstr(text));
+    else if (switched) ui_text_field_set(&g_gpu.finder_field, STR(""));
+    else ui_text_field_set(&g_gpu.finder_field, ui_text_field_string(&g_gpu.finder_field));
+    ui_set_focus(&g_gpu.ui, gpu_finder_field_id());
+    gpu_finder_post();
+    if (g_gpu.window.hwnd && !g_gpu.finder_timer) {
+        g_gpu.finder_timer = SetTimer(g_gpu.window.hwnd, GPU_TIMER_FINDER, GPU_FINDER_TIMER_MS, 0) != 0;
+    }
+}
+
+static void gpu_close_finder(void) {
+    if (!g_gpu.finder_open) return;
+    g_gpu.finder_open = 0;
+    if (ui_has_focus(&g_gpu.ui, gpu_finder_field_id())) ui_set_focus(&g_gpu.ui, g_gpu.finder_return);
+    if (g_gpu.finder_timer && g_gpu.window.hwnd) KillTimer(g_gpu.window.hwnd, GPU_TIMER_FINDER);
+    g_gpu.finder_timer = 0;
+    gpu_dirty();
+}
+
+// Byte offset on `line` (UTF-8) of a UTF-16 column.
+static u32 gpu_utf16_to_byte(String line, u32 column) {
+    u32 units = 0;
+    u32 i = 0;
+    while (i < line.len && units < column) {
+        u8 c = (u8)line.data[i];
+        u32 length = c < 0x80 ? 1u : c < 0xE0 ? 2u : c < 0xF0 ? 3u : 4u;
+        units += length == 4 ? 2u : 1u;
+        i = MIN(i + length, line.len);
+    }
+    return i;
+}
+
+// Selects a result's file in the tree, opens it and shows the match.
+static void gpu_open_target(const FinderTarget* target) {
+    Workspace* ws = &g_gpu.workspace;
+    if (!workspace_ready(ws) || target->node >= ws->tree.count) return;
+    u32 view = g_gpu.explorer_view;
+    Explorer* explorer = gpu_view_explorer(view);
+    if (explorer) {
+        u32 row = explorer_reveal(explorer, target->node);
+        g_gpu.explorers[view].tree.selected = row;
+        g_gpu.explorers[view].tree.reveal = row;
+        g_gpu.explorers[view].selected_node = target->node;
+    }
+    gpu_select_node(target->node);
+    GpuDocument* doc = gpu_active_document();
+    if (doc && doc->node == target->node && target->line) {
+        EditorBuffer* e = &doc->editor;
+        u32 line = MIN(target->line, e->line_count) - 1;
+        String text = editor_line(e, line);
+        u32 start = gpu_utf16_to_byte(text, target->column);
+        String rest = str_make(text.data + start, text.len - start);
+        u32 end = start + gpu_utf16_to_byte(rest, target->length);
+        u32 base = editor_line_start(e, line);
+        editor_set_caret(e, base + end, base + start);
+        // The match shows a few lines below the top.
+        f32 line_h = MAX(ceilf(g_gpu.ui.font[UI_FONT_CODE].line_height), 1.0f);
+        doc->view.scroll_y = (f32)(line > 5 ? line - 5 : 0) * line_h;
+        doc->view.reveal = 1;
+        g_gpu.finder_return = gpu_document_id(doc);
+    } else {
+        g_gpu.finder_return = gpu_explorer_id(view);
+    }
+    gpu_dirty();
+}
+
+static String gpu_finder_cell(void* user, u32 row, u32 column, char* buffer, u32 capacity) {
+    (void)user;
+    return finder_cell(&g_gpu.finder, &g_gpu.search, row, column, buffer, capacity);
+}
+
+static void gpu_finder(Ui* ui, UiRect screen) {
+    if (!g_gpu.finder_open) return;
+    const UiColors* c = &ui->colors;
+    const UiMetrics* m = &ui->m;
+    UiInput* input = &ui->vp->input;
+    Finder* f = &g_gpu.finder;
+    b32 loaded = workspace_ready(&g_gpu.workspace);
+    // A press outside closes it; the press still reaches what is there.
+    if (input->buttons_pressed && ui_width(g_gpu.finder_rect) > 0.0f &&
+        !ui_contains(g_gpu.finder_rect, input->mouse_x, input->mouse_y)) {
+        gpu_close_finder();
+        return;
+    }
+    if (!loaded) finder_reset(f);
+    u32 previous_layer = ui_set_layer(ui, UI_LAYER_POPUP);
+    f32 pad = m->padding;
+    f32 w = MIN(floorf(1100.0f * m->scale), ui_width(screen) - 4.0f * pad);
+    f32 top = screen.y0 + m->title_height + floorf(24.0f * m->scale);
+    f32 h = MIN(floorf(640.0f * m->scale), screen.y1 - top - 2.0f * pad);
+    f32 x = floorf(screen.x0 + (ui_width(screen) - w) * 0.5f);
+    UiRect box = ui_rect(x, top, x + w, top + MAX(h, 0.0f));
+    g_gpu.finder_rect = box;
+    ui_register_hit(ui, ui_id(ui, STR("finder")), box, 0);
+    ui_fill(ui, box, c->popup_border);
+    UiRect inner = ui_shrink(box, m->border);
+    ui_fill(ui, inner, c->popup);
+
+    UiRect caption = ui_cut_top(&inner, m->tab_height);
+    UiRect close = ui_cut_right(&caption, m->tab_height);
+    UiResponse close_resp = ui_interact(ui, ui_id(ui, STR("finder close")), close, 0);
+    if (close_resp.hovered) ui_fill(ui, close, c->hover);
+    ui_icon(ui, close, UI_ICON_CLOSE, c->text);
+    ui_cut_left(&caption, pad);
+    ui_text(ui, UI_FONT_UI, caption, str_cstr(finder_title(f->mode)), c->text, UI_ALIGN_LEFT);
+    UiRect body = ui_shrink(inner, pad);
+    body.y0 = inner.y0;
+    UiRect field = ui_cut_top(&body, m->button_height);
+    ui_cut_top(&body, pad * 0.5f);
+    UiRect status = ui_cut_bottom(&body, m->row_height);
+
+    if (loaded && finder_poll(f, &g_gpu.search)) {
+        g_gpu.finder_list.selected = f->selected;
+        g_gpu.finder_list.reveal = f->selected;
+    }
+    u32 result = ui_text_field(ui, gpu_finder_field_id(), field, &g_gpu.finder_field,
+                               str_cstr(finder_placeholder(f->mode)));
+    if (result & UI_TEXT_CHANGED) gpu_finder_post();
+    // The field keeps the keyboard; arrows and pages move through the results.
+    if (ui_has_focus(ui, gpu_finder_field_id())) {
+        s32 page = (s32)g_gpu.finder_list.page_rows;
+        if (ui_key(ui, UI_KEY_DOWN, 0)) ui_list_view_move(&g_gpu.finder_list, 1, f->count);
+        if (ui_key(ui, UI_KEY_UP, 0)) ui_list_view_move(&g_gpu.finder_list, -1, f->count);
+        if (ui_key(ui, UI_KEY_PAGE_DOWN, 0)) ui_list_view_move(&g_gpu.finder_list, page, f->count);
+        if (ui_key(ui, UI_KEY_PAGE_UP, 0)) ui_list_view_move(&g_gpu.finder_list, -page, f->count);
+    }
+    UiListColumn columns[FINDER_COLUMNS];
+    b32 located = f->mode == SEARCH_FIND_ALL || f->mode == SEARCH_REFERENCES;
+    const f32 weights[3][FINDER_COLUMNS] = { { 28.0f, 20.0f, 52.0f }, { 38.0f, 18.0f, 44.0f }, { 20.0f, 35.0f, 45.0f } };
+    const f32* weight = located ? weights[2] : f->mode == SEARCH_FILES ? weights[0] : weights[1];
+    for (u32 i = 0; i < FINDER_COLUMNS; ++i) {
+        columns[i].title = finder_column_title(f->mode, i);
+        columns[i].weight = weight[i];
+    }
+    UiListResult list;
+    ui_list_view(ui, ui_id(ui, STR("finder list")), body, &g_gpu.finder_list, f->count, columns, FINDER_COLUMNS,
+                 gpu_finder_cell, 0, 0, &list);
+    f->selected = g_gpu.finder_list.selected;
+    char text[256];
+    u32 length = finder_status(f, &g_gpu.search, loaded, g_gpu.workspace.state == WORKSPACE_LOADING, text,
+                               sizeof(text));
+    ui_text(ui, UI_FONT_UI, status, str_make(text, length), c->text_dim, UI_ALIGN_LEFT);
+    ui_set_layer(ui, previous_layer);
+
+    u32 open = INVALID_INDEX;
+    if (list.activated != INVALID_INDEX) open = list.activated;
+    else if ((result & UI_TEXT_SUBMITTED) && f->selected != INVALID_INDEX) open = f->selected;
+    if (open != INVALID_INDEX) {
+        FinderTarget target;
+        if (finder_target(f, &g_gpu.search, open, &target)) {
+            // The target decides where the keyboard goes once the finder closes.
+            gpu_open_target(&target);
+            gpu_close_finder();
+        }
+    } else if ((result & UI_TEXT_CANCELLED) || close_resp.clicked) {
+        gpu_close_finder();
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Antivirus exclusion. Microsoft Defender scans every file the indexer opens;
-// on a large solution that can cost more CPU than the indexing itself and
-// leave the indexer waiting. When a finished index run shows that
-// (exclusion_worth_offering), the IDE offers once per solution to exclude the
-// solution's source folders; File > Exclude Solution Folders from Defender
-// offers it on demand. The exclusion is added by PowerShell's
-// Add-MpPreference, run elevated, so Windows asks for administrator approval.
-
-#define DEFENDER_SECTION L"DefenderPrompt"
-#define DEFENDER_MESSAGE_CAPACITY 8192
+// on a large solution that can cost more CPU than indexing itself. When a
+// finished index run shows that (exclusion_worth_offering), the IDE offers
+// once per solution to exclude the solution's source folders; File >
+// Exclude Solution Folders from Defender offers it on demand. PowerShell's
+// Add-MpPreference adds the exclusion, run elevated, so Windows asks for
+// administrator approval. Declined offers are remembered next to the recent
+// solutions.
 
 // INI keys cannot hold arbitrary paths; a hash of the folded path can.
-static void defender_prompt_key(wchar_t* key, u32 capacity) {
+static void gpu_defender_key(wchar_t* key, u32 capacity) {
     u64 hash = 1469598103934665603ull;
-    for (const char* c = g_app.path_utf8; *c; ++c) {
+    for (const char* c = g_gpu.workspace.path; *c; ++c) {
         char folded = *c >= 'A' && *c <= 'Z' ? (char)(*c + ('a' - 'A')) : *c == '/' ? '\\' : *c;
         hash = (hash ^ (u8)folded) * 1099511628211ull;
     }
     swprintf(key, capacity, L"%016llx", (unsigned long long)hash);
 }
 
-// Declined prompts are remembered next to the recent solutions.
-static b32 defender_prompt_declined(void) {
-    if (!g_app.recent_storage_ready) return 0;
+static b32 gpu_defender_declined(void) {
+    if (!g_gpu.recent_file || !g_gpu.recent_file[0]) return 0;
     wchar_t key[32], value[16];
-    defender_prompt_key(key, ARRAY_COUNT(key));
-    return GetPrivateProfileStringW(DEFENDER_SECTION, key, L"", value, ARRAY_COUNT(value), g_app.recent_file_path) != 0;
+    gpu_defender_key(key, ARRAY_COUNT(key));
+    return GetPrivateProfileStringW(GPU_DEFENDER_SECTION, key, L"", value, ARRAY_COUNT(value), g_gpu.recent_file) != 0;
 }
 
-static void defender_prompt_decline(void) {
-    if (!g_app.recent_storage_ready) return;
+static void gpu_defender_decline(void) {
+    if (!g_gpu.recent_file || !g_gpu.recent_file[0]) return;
     wchar_t key[32];
-    defender_prompt_key(key, ARRAY_COUNT(key));
-    WritePrivateProfileStringW(DEFENDER_SECTION, key, L"declined", g_app.recent_file_path);
+    gpu_defender_key(key, ARRAY_COUNT(key));
+    WritePrivateProfileStringW(GPU_DEFENDER_SECTION, key, L"declined", g_gpu.recent_file);
 }
 
 // Folders that must never be excluded, nor any folder containing them.
-static u32 defender_protected_dirs(Arena* arena, String* out, u32 capacity) {
+static u32 gpu_defender_protected(Arena* arena, String* out, u32 capacity) {
     static const wchar_t* const variables[] = {
         L"USERPROFILE", L"SystemRoot", L"ProgramFiles", L"ProgramFiles(x86)", L"ProgramW6432",
         L"ProgramData", L"PUBLIC", L"TEMP", L"OneDrive",
@@ -1540,37 +1192,92 @@ static u32 defender_protected_dirs(Arena* arena, String* out, u32 capacity) {
     for (u32 i = 0; i < ARRAY_COUNT(variables) && count < capacity; ++i) {
         DWORD len = GetEnvironmentVariableW(variables[i], path, ARRAY_COUNT(path));
         if (len == 0 || len >= ARRAY_COUNT(path)) continue;
-        String dir = wide_to_utf8(arena, path);
+        String dir = gpu_to_utf8(arena, path);
         if (dir.len) out[count++] = dir;
     }
     DWORD len = GetEnvironmentVariableW(L"USERPROFILE", path, ARRAY_COUNT(path));
     if (len == 0 || len + 16 >= ARRAY_COUNT(path)) return count;
     for (u32 i = 0; i < ARRAY_COUNT(profile_folders) && count < capacity; ++i) {
         swprintf(path + len, ARRAY_COUNT(path) - len, L"\\%ls", profile_folders[i]);
-        String dir = wide_to_utf8(arena, path);
+        String dir = gpu_to_utf8(arena, path);
         if (dir.len) out[count++] = dir;
     }
     return count;
 }
 
-// The folders holding the solution's source files (see exclusions.h). The
-// roots point into the index and the solution path; `arena` holds the
-// protected folders and must outlive the roots.
-static void defender_roots(Arena* arena, ExclusionRoots* roots) {
+// The folders holding the solution's source files (exclusions.h). The roots
+// point into the index, the solution path and `arena`.
+static void gpu_defender_roots(Arena* arena, ExclusionRoots* roots) {
     String* protected_dirs = ARENA_PUSH_ARRAY_NOZERO(arena, String, 16);
-    u32 protected_count = protected_dirs ? defender_protected_dirs(arena, protected_dirs, 16) : 0;
-    exclusion_roots_begin(roots, path_directory(str_cstr(g_app.path_utf8)), protected_dirs, protected_count);
-    SearchIndex* x = &g_app.search;
+    u32 protected_count = protected_dirs ? gpu_defender_protected(arena, protected_dirs, 16) : 0;
+    exclusion_roots_begin(roots, path_directory(str_cstr(g_gpu.workspace.path)), protected_dirs, protected_count);
+    SearchIndex* x = &g_gpu.search;
     for (u32 f = 0; f < x->file_count; ++f) {
         if (x->file_lang[f] != SOURCE_NONE) exclusion_roots_add_file(roots, search_file_path(x, f));
     }
     exclusion_roots_finish(roots);
 }
 
+static void gpu_defender_append(u32* length, const char* text) {
+    int n = snprintf(g_gpu.defender_text + *length, GPU_DEFENDER_BYTES - *length, "%s", text);
+    if (n > 0) *length = MIN(*length + (u32)n, (u32)GPU_DEFENDER_BYTES - 1);
+}
+
+// Offers the exclusion: unprompted with the evidence of the index run that
+// warranted it, or on request (evidence = 0).
+static void gpu_defender_offer(const ExclusionEvidence* evidence) {
+    if (!workspace_ready(&g_gpu.workspace) || !g_gpu.search_ready) return;
+    if (g_gpu.defender_process) {
+        gpu_show_error("Microsoft Defender exclusions are already being added.", STR(""));
+        return;
+    }
+    Arena* temp = &g_gpu.ui_memory.temp;
+    ArenaMark mark = arena_mark(temp);
+    ExclusionRoots roots;
+    gpu_defender_roots(temp, &roots);
+    if (!roots.count) {
+        if (!evidence) {
+            gpu_show_error("The solution's files are only in folders that should not be excluded (such as your user "
+                           "profile, Downloads or Program Files), so no folders can be suggested.",
+                           STR(""));
+        }
+        arena_restore(mark);
+        return;
+    }
+    u32 length = 0;
+    g_gpu.defender_text[0] = 0;
+    if (evidence) {
+        char line[512];
+        snprintf(line, sizeof(line),
+                 "Microsoft Defender used %.1f s of CPU time scanning files while Jooballin IDE indexed %u source "
+                 "files (the IDE itself used %.1f s).\n\n",
+                 (f64)evidence->antimalware_ms / 1000.0, evidence->files_parsed, (f64)evidence->process_ms / 1000.0);
+        gpu_defender_append(&length, line);
+    }
+    gpu_defender_append(&length, "Excluding these folders from real-time scanning usually makes indexing (and "
+                                 "building) much faster:\n\n");
+    for (u32 i = 0; i < roots.count; ++i) {
+        char line[1100];
+        snprintf(line, sizeof(line), "    %.*s\n", (int)MIN(roots.roots[i].len, 1000u), roots.roots[i].data);
+        gpu_defender_append(&length, line);
+    }
+    gpu_defender_append(&length, "\nFiles in excluded folders are no longer scanned for malware, so only exclude "
+                                 "folders whose contents you trust. Windows will ask for administrator permission."
+                                 "\n\nExclude these folders now?");
+    if (evidence) {
+        gpu_defender_append(&length, "\n\n(No stops asking for this solution. File > Exclude Solution Folders from "
+                                     "Defender offers this again at any time.)");
+    }
+    arena_restore(mark);
+    g_gpu.defender_open = 1;
+    g_gpu.defender_unprompted = evidence != 0;
+    gpu_dirty();
+}
+
 // Appends a UTF-8 path as a PowerShell single-quoted string. Doubling is the
 // only escape such a string has; it applies to the typographic single quotes
 // PowerShell also accepts as delimiters.
-static b32 defender_append_quoted(wchar_t* out, u32 capacity, u32* len, String path) {
+static b32 gpu_defender_quoted(wchar_t* out, u32 capacity, u32* len, String path) {
     wchar_t wide[1024];
     int n = path.len ? MultiByteToWideChar(CP_UTF8, 0, path.data, (int)path.len, wide, (int)ARRAY_COUNT(wide)) : 0;
     if (n <= 0) return 0;
@@ -1586,7 +1293,7 @@ static b32 defender_append_quoted(wchar_t* out, u32 capacity, u32* len, String p
     return 1;
 }
 
-static b32 defender_append(wchar_t* out, u32 capacity, u32* len, const wchar_t* text) {
+static b32 gpu_defender_wide(wchar_t* out, u32 capacity, u32* len, const wchar_t* text) {
     u32 n = (u32)wcslen(text);
     if (*len + n >= capacity) return 0;
     memcpy(out + *len, text, (n + 1) * sizeof(wchar_t));
@@ -1594,32 +1301,33 @@ static b32 defender_append(wchar_t* out, u32 capacity, u32* len, const wchar_t* 
     return 1;
 }
 
-static void defender_exclude(const ExclusionRoots* roots) {
-    Arena* ui = &g_app.memory.ui;
-    ArenaMark mark = arena_mark(ui);
-    const u32 capacity = DEFENDER_MESSAGE_CAPACITY;
-    wchar_t* params = ARENA_PUSH_ARRAY_NOZERO(ui, wchar_t, capacity);
+static void gpu_defender_exclude(void) {
+    Arena* temp = &g_gpu.ui_memory.temp;
+    ArenaMark mark = arena_mark(temp);
+    ExclusionRoots roots;
+    gpu_defender_roots(temp, &roots);
+    const u32 capacity = GPU_DEFENDER_BYTES;
+    wchar_t* params = ARENA_PUSH_ARRAY_NOZERO(temp, wchar_t, capacity);
     u32 len = 0;
-    b32 ok = params != 0 &&
-             defender_append(params, capacity, &len,
-                             L"-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -Command \"try { "
-                             L"Add-MpPreference -ExclusionPath ");
-    for (u32 i = 0; ok && i < roots->count; ++i) {
-        ok = (i == 0 || defender_append(params, capacity, &len, L",")) &&
-             defender_append_quoted(params, capacity, &len, roots->roots[i]);
+    b32 ok = params != 0 && roots.count != 0 &&
+             gpu_defender_wide(params, capacity, &len,
+                               L"-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -Command \"try { "
+                               L"Add-MpPreference -ExclusionPath ");
+    for (u32 i = 0; ok && i < roots.count; ++i) {
+        ok = (i == 0 || gpu_defender_wide(params, capacity, &len, L",")) &&
+             gpu_defender_quoted(params, capacity, &len, roots.roots[i]);
     }
-    ok = ok && defender_append(params, capacity, &len, L" -ErrorAction Stop; exit 0 } catch { exit 1 }\"");
+    ok = ok && gpu_defender_wide(params, capacity, &len, L" -ErrorAction Stop; exit 0 } catch { exit 1 }\"");
     if (!ok) {
         arena_restore(mark);
-        MessageBoxW(g_app.window, L"The folder paths are too long to pass to Microsoft Defender.", L"Jooballin IDE",
-                    MB_OK | MB_ICONERROR);
+        gpu_show_error("The folder paths are too long to pass to Microsoft Defender.", STR(""));
         return;
     }
     SHELLEXECUTEINFOW info;
     ZeroMemory(&info, sizeof(info));
     info.cbSize = sizeof(info);
     info.fMask = SEE_MASK_NOCLOSEPROCESS;
-    info.hwnd = g_app.window;
+    info.hwnd = g_gpu.window.hwnd;
     info.lpVerb = L"runas";
     info.lpFile = L"powershell.exe";
     info.lpParameters = params;
@@ -1628,1815 +1336,1600 @@ static void defender_exclude(const ExclusionRoots* roots) {
     DWORD error = started ? 0 : GetLastError();
     arena_restore(mark);
     if (started) {
-        g_app.defender_process = info.hProcess;
-        SetWindowTextW(g_app.status, L"Adding Microsoft Defender exclusions...");
-    } else if (error != ERROR_CANCELLED) { // declining the elevation prompt is an answer, not an error
-        MessageBoxW(g_app.window, L"Unable to start PowerShell to add the Microsoft Defender exclusions.",
-                    L"Jooballin IDE", MB_OK | MB_ICONERROR);
+        g_gpu.defender_process = info.hProcess;
+        if (g_gpu.window.hwnd && !g_gpu.index_timer) {
+            g_gpu.index_timer = SetTimer(g_gpu.window.hwnd, GPU_TIMER_INDEX, GPU_INDEX_TIMER_MS, 0) != 0;
+        }
+    } else if (error != ERROR_CANCELLED) {   // declining the elevation prompt is an answer, not an error
+        gpu_show_error("Unable to start PowerShell to add the Microsoft Defender exclusions.", STR(""));
     }
 }
 
 // Reports the outcome of the elevated PowerShell once it exits.
-static void defender_poll(void) {
-    if (WaitForSingleObject(g_app.defender_process, 0) != WAIT_OBJECT_0) return;
+static void gpu_defender_poll(void) {
+    if (!g_gpu.defender_process || WaitForSingleObject(g_gpu.defender_process, 0) != WAIT_OBJECT_0) return;
     DWORD code = 1;
-    if (!GetExitCodeProcess(g_app.defender_process, &code)) code = 1;
-    CloseHandle(g_app.defender_process);
-    g_app.defender_process = 0;
+    if (!GetExitCodeProcess(g_gpu.defender_process, &code)) code = 1;
+    CloseHandle(g_gpu.defender_process);
+    g_gpu.defender_process = 0;
     if (code == 0) {
-        MessageBoxW(g_app.window,
-                    L"The folders were excluded from Microsoft Defender real-time scanning.\n\n"
-                    L"Use File > Rebuild Symbol Index to index the solution again without scanning.",
-                    L"Jooballin IDE", MB_OK | MB_ICONINFORMATION);
+        gpu_show_error("The folders were excluded from Microsoft Defender real-time scanning.\n\nUse File > Rebuild "
+                       "Symbol Index to index the solution again without scanning.",
+                       STR(""));
     } else {
-        MessageBoxW(g_app.window,
-                    L"Microsoft Defender did not accept the exclusions. Defender settings may be managed by "
-                    L"your organization; ask your administrator to exclude the solution folders.",
-                    L"Jooballin IDE", MB_OK | MB_ICONWARNING);
+        gpu_show_error("Microsoft Defender did not accept the exclusions. Defender settings may be managed by your "
+                       "organization; ask your administrator to exclude the solution folders.",
+                       STR(""));
     }
 }
 
-// Offers the exclusion: unprompted with the evidence of the index run that
-// warranted it, or on request (evidence = 0).
-static void defender_offer(const ExclusionEvidence* evidence) {
-    if (!g_app.loaded || g_app.loader) return;
-    if (g_app.defender_process) {
-        MessageBoxW(g_app.window, L"Microsoft Defender exclusions are already being added.", L"Jooballin IDE",
-                    MB_OK | MB_ICONINFORMATION);
-        return;
-    }
-    Arena* ui = &g_app.memory.ui;
-    ArenaMark mark = arena_mark(ui);
-    ExclusionRoots roots;
-    defender_roots(ui, &roots);
-    const u32 capacity = DEFENDER_MESSAGE_CAPACITY;
-    wchar_t* text = ARENA_PUSH_ARRAY_NOZERO(ui, wchar_t, capacity);
-    if (!text) {
-        arena_restore(mark);
-        return;
-    }
-    if (!roots.count) {
-        arena_restore(mark);
-        if (!evidence) {
-            MessageBoxW(g_app.window,
-                        L"The solution's files are only in folders that should not be excluded (such as your user "
-                        L"profile, Downloads or Program Files), so no folders can be suggested.",
-                        L"Jooballin IDE", MB_OK | MB_ICONINFORMATION);
-        }
-        return;
-    }
-    u32 len = 0;
-    if (evidence) {
-        swprintf(text, capacity,
-                 L"Microsoft Defender used %.1f s of CPU time scanning files while Jooballin IDE indexed %u source "
-                 L"files (the IDE itself used %.1f s).\n\n",
-                 (f64)evidence->antimalware_ms / 1000.0, evidence->files_parsed, (f64)evidence->process_ms / 1000.0);
-        len = (u32)wcslen(text);
-    }
-    defender_append(text, capacity, &len,
-                    L"Excluding these folders from real-time scanning usually makes indexing (and building) much "
-                    L"faster:\n\n");
-    for (u32 i = 0; i < roots.count; ++i) {
-        wchar_t path[1024];
-        utf8_to_wide(roots.roots[i], path, (int)ARRAY_COUNT(path));
-        defender_append(text, capacity, &len, L"    ");
-        defender_append(text, capacity, &len, path);
-        defender_append(text, capacity, &len, L"\n");
-    }
-    defender_append(text, capacity, &len,
-                    L"\nFiles in excluded folders are no longer scanned for malware, so only exclude folders whose "
-                    L"contents you trust. Windows will ask for administrator permission.\n\nExclude these folders "
-                    L"now?");
-    if (evidence) {
-        defender_append(text, capacity, &len,
-                        L"\n\n(No stops asking for this solution. File > Exclude Solution Folders from Defender "
-                        L"offers this again at any time.)");
-    }
-    int choice = MessageBoxW(g_app.window, text, L"Speed up indexing", MB_YESNO | MB_ICONQUESTION);
-    // The roots borrow index memory: use them before anything can reload.
-    if (choice == IDYES && g_app.loaded && !g_app.loader) defender_exclude(&roots);
-    else if (choice != IDYES && evidence) defender_prompt_decline();
-    arena_restore(mark);
-}
-
-// Evaluates a finished index run once and offers the exclusion when the
+// Judges a finished index run once and offers the exclusion when the
 // antivirus scanner cost a lot.
-static void defender_check_index(void) {
-    SearchProgress progress;
-    search_progress(&g_app.search, &progress);
-    if (progress.state != SEARCH_STATE_READY) return;
-    g_app.index_watch = 0;
-    if (!g_app.index_cpu_ok) return;
-    PlatformCpuUsage now;
-    if (!platform_cpu_usage(&g_app.memory.ui, &now)) return;
+static void gpu_defender_check_index(void) {
     ExclusionEvidence evidence;
-    evidence.files_parsed = progress.files_parsed;
-    evidence.process_ms = now.process_ms - g_app.index_cpu.process_ms;
-    evidence.antimalware_ms =
-        now.antimalware_ms > g_app.index_cpu.antimalware_ms ? now.antimalware_ms - g_app.index_cpu.antimalware_ms : 0;
-    evidence.antimalware_running = now.antimalware_running && g_app.index_cpu.antimalware_running;
-    if (exclusion_worth_offering(&evidence) && !defender_prompt_declined()) defender_offer(&evidence);
+    if (!workspace_take_index_evidence(&g_gpu.workspace, &g_gpu.ui_memory.temp, &evidence)) return;
+    if (exclusion_worth_offering(&evidence) && !gpu_defender_declined()) gpu_defender_offer(&evidence);
 }
 
-static void work_slice(void) {
-    finder_poll();
-    if (g_app.defender_process) defender_poll();
-    if (g_app.index_watch && g_app.loaded && !g_app.loader) defender_check_index();
-    // The solution loader can replace index arrays; wait for its join before
-    // borrowing any published symbol names on the UI thread.
-    if (g_app.loaded && !g_app.loader) editor_index_slice();
-    if (g_app.retiring) {
-        u64 start = platform_ticks();
-        u32 operations = 0;
-        SendMessageW(g_app.treeview, WM_SETREDRAW, FALSE, 0);
-        // Reverse insertion order guarantees children are deleted before their
-        // parents, avoiding an unbounded recursive native DeleteAllItems.
-        while (g_app.inserted_count && operations++ < 512) {
-            u32 node = g_app.inserted_nodes[--g_app.inserted_count];
-            TreeView_DeleteItem(g_app.treeview, g_app.view_nodes[node].item);
-            if (platform_ticks_to_ms(platform_ticks() - start) >= 3.0) break;
-        }
-        SendMessageW(g_app.treeview, WM_SETREDRAW, TRUE, 0);
-        InvalidateRect(g_app.treeview, 0, FALSE);
-        if (!g_app.inserted_count) {
-            g_app.retiring = 0;
-            if (g_app.pending_load) start_load();
-            else {
-                g_app.view_nodes = 0;
-                g_app.inserted_nodes = 0;
-                memory_reset_solution(&g_app.memory);
-            }
-        }
+// ---------------------------------------------------------------------------
+// Commands.
+
+static void gpu_zoom(f32 points) {
+    f32 size = points;
+    if (size < GPU_MIN_CODE_POINTS) size = GPU_MIN_CODE_POINTS;
+    if (size > GPU_MAX_CODE_POINTS) size = GPU_MAX_CODE_POINTS;
+    g_gpu.code_points = size;
+    g_gpu.ui.font_points[UI_FONT_CODE] = size;
+    gpu_dirty();
+}
+
+// The editor the Edit menu acts on: the active document's tab, or the
+// welcome page.
+static GpuDocument* gpu_edit_document(void) {
+    return gpu_panel_document(g_gpu.dock.active_document);
+}
+
+static void gpu_edit(u32 command) {
+    GpuDocument* doc = gpu_edit_document();
+    if (!doc) return;
+    EditorBuffer* e = &doc->editor;
+    b32 read_only = doc == &g_gpu.welcome;
+    switch (command) {
+    case GPU_CMD_COPY: ui_editor_copy(&g_gpu.ui, e); break;
+    case GPU_CMD_SELECT_ALL: editor_select_all(e); break;
+    default:
+        if (read_only) break;
+        if (command == GPU_CMD_UNDO) editor_undo(e);
+        else if (command == GPU_CMD_REDO) editor_redo(e);
+        else if (command == GPU_CMD_CUT) {
+            ui_editor_copy(&g_gpu.ui, e);
+            editor_cut(e);
+        } else if (command == GPU_CMD_PASTE) ui_editor_paste(&g_gpu.ui, e);
+        else if (command == GPU_CMD_DELETE) editor_delete(e, 1, 0);
+        break;
+    }
+    doc->view.reveal = 1;
+    gpu_dirty();
+}
+
+// The identifier at the active document's caret, copied into `out`.
+static b32 gpu_caret_word(char* out, u32 capacity) {
+    out[0] = 0;
+    GpuDocument* doc = gpu_active_document();
+    if (!doc) return 0;
+    EditorBuffer* e = &doc->editor;
+    u32 from, to;
+    editor_word_at(e, e->carets[e->primary].head, &from, &to);
+    if (to == from || to - from >= capacity) return 0;
+    editor_copy(e, from, to, out);
+    out[to - from] = 0;
+    if (out[0] >= '0' && out[0] <= '9') out[0] = 0;
+    return out[0] != 0;
+}
+
+// Find in the active document.
+static UiId gpu_find_field_id(void) {
+    return ui_id(&g_gpu.ui, STR("find field"));
+}
+
+static void gpu_open_find(void) {
+    GpuDocument* doc = gpu_active_document();
+    if (!doc) return;
+    EditorBuffer* e = &doc->editor;
+    const EditorCaret* c = &e->carets[e->primary];
+    // A one-line selection, else the word at the caret, becomes the query.
+    char text[GPU_FIND_BYTES];
+    u32 from = editor_caret_start(c), to = editor_caret_end(c);
+    if (from == to || editor_line_of(e, from) != editor_line_of(e, to)) editor_word_at(e, c->head, &from, &to);
+    if (to > from && to - from < sizeof(text)) {
+        editor_copy(e, from, to, text);
+        ui_text_field_set(&g_gpu.find_field, str_make(text, to - from));
+    } else {
+        ui_text_field_set(&g_gpu.find_field, ui_text_field_string(&g_gpu.find_field));
+    }
+    g_gpu.find_open = 1;
+    g_gpu.find_document = 0;
+    ui_set_focus(&g_gpu.ui, gpu_find_field_id());
+    gpu_dirty();
+}
+
+static void gpu_close_find(void) {
+    if (!g_gpu.find_open) return;
+    g_gpu.find_open = 0;
+    GpuDocument* doc = gpu_active_document();
+    if (ui_has_focus(&g_gpu.ui, gpu_find_field_id()) && doc) ui_set_focus(&g_gpu.ui, gpu_document_id(doc));
+    gpu_dirty();
+}
+
+// Selects the next (or previous) match after the primary caret.
+static void gpu_find_step(b32 forward) {
+    GpuDocument* doc = gpu_active_document();
+    String needle = ui_text_field_string(&g_gpu.find_field);
+    if (!doc || !needle.len) return;
+    EditorBuffer* e = &doc->editor;
+    const EditorCaret* c = &e->carets[e->primary];
+    u32 at = editor_find(e, needle, forward ? editor_caret_end(c) : editor_caret_start(c), forward);
+    if (at == INVALID_INDEX) return;
+    editor_set_caret(e, at + needle.len, at);
+    doc->view.reveal = 1;
+    gpu_dirty();
+}
+
+// View > Renderer Statistics: shows the panel along the right edge, or
+// closes it.
+static void gpu_toggle_statistics(void) {
+    Dock* d = &g_gpu.dock;
+    u32 panel = dock_find(d, GPU_PANEL_STATISTICS, 0);
+    if (panel != INVALID_INDEX) {
+        dock_panel_remove(d, panel);
         return;
     }
-    finish_load();
-    if (!g_app.loaded) return;
-    u64 start = platform_ticks();
-    u32 operations = 0;
-    while ((g_app.expanding_all || g_app.collapsing_all) && operations++ < 512) {
-        if (g_app.expansion_cursor >= g_app.tree.count) {
-            g_app.collapsing_all = 0;
-            if (g_app.pending_head == INVALID_INDEX) g_app.expanding_all = 0;
-            break;
-        }
-        u32 node = g_app.collapsing_all
-                       ? g_app.tree.count - 1 - g_app.expansion_cursor++
-                       : g_app.expansion_cursor++;
-        if (g_app.collapsing_all) g_app.view_nodes[node].expand_requested = node == 0;
-        HTREEITEM item = g_app.view_nodes[node].item;
-        if (item) {
-            if (g_app.collapsing_all) {
-                if (node != 0) TreeView_Expand(g_app.treeview, item, TVE_COLLAPSE);
-                else expand_item(item);
-            } else {
-                expand_item(item);
-            }
-        }
-        if (platform_ticks_to_ms(platform_ticks() - start) >= 3.0) break;
+    panel = dock_panel_add(d, GPU_PANEL_STATISTICS, 0, 0);
+    if (panel != INVALID_INDEX && !dock_place_edge(d, panel, 0, DOCK_RIGHT, 0.22f)) dock_panel_remove(d, panel);
+}
+
+// View > Solution Explorer shows (or makes) the first view; New Solution
+// Explorer View adds the next free one beside it.
+static void gpu_show_explorer(b32 another) {
+    Dock* d = &g_gpu.dock;
+    u32 first = INVALID_INDEX;
+    u32 free_view = INVALID_INDEX;
+    for (u32 v = 0; v < GPU_EXPLORER_VIEWS; ++v) {
+        u32 panel = dock_find(d, GPU_PANEL_EXPLORER, v);
+        if (panel != INVALID_INDEX && first == INVALID_INDEX) first = panel;
+        if (panel == INVALID_INDEX && free_view == INVALID_INDEX) free_view = v;
     }
-    if (g_app.pending_head != INVALID_INDEX) populate_slice();
-    if (g_app.reveal_node != INVALID_INDEX) reveal_step();
+    if (!another && first != INVALID_INDEX) {
+        gpu_activate_panel(first);
+        gpu_focus_panel(first);
+        return;
+    }
+    if (free_view == INVALID_INDEX) return;
+    u32 panel = dock_panel_add(d, GPU_PANEL_EXPLORER, free_view, 0);
+    if (panel == INVALID_INDEX) return;
+    b32 placed = first != INVALID_INDEX && d->panel_node[first] != INVALID_INDEX
+                     ? dock_place(d, panel, d->panel_node[first], DOCK_BOTTOM, 0, 0.5f)
+                     : dock_place_edge(d, panel, 0, DOCK_LEFT, 0.22f);
+    if (!placed) {
+        dock_panel_remove(d, panel);
+        return;
+    }
+    // A new view starts like the first one: same expanded nodes and selection.
+    GpuExplorerView* view = &g_gpu.explorers[free_view];
+    Explorer* e = gpu_view_explorer(free_view);
+    Explorer* source = gpu_view_explorer(0);
+    if (e && source && e != source) {
+        memcpy(e->expanded, source->expanded, g_gpu.workspace.tree.count);
+        explorer_rebuild(e);
+    }
+    ui_tree_view_init(&view->tree);
+    view->selected_node = g_gpu.selected_node;
+    gpu_sync_tree_selection(free_view);
+    gpu_activate_panel(panel);
+    gpu_focus_panel(panel);
 }
 
-static void load_solution_wide(const wchar_t* path) {
-    Arena* ui = &g_app.memory.ui;
-    ArenaMark mark = arena_mark(ui);
-    String utf8 = wide_to_utf8(ui, path);
-    load_solution(utf8);
-    arena_restore(mark);
-}
-
-static void open_dialog(void) {
-    wchar_t* file = g_app.wide_buffer;
-    file[0] = 0;
+static b32 gpu_file_dialog(const wchar_t* title, const wchar_t* filter, wchar_t* path) {
+    path[0] = 0;
     OPENFILENAMEW ofn;
     ZeroMemory(&ofn, sizeof(ofn));
     ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = g_app.window;
-    ofn.lpstrFilter = L"Solution Files (*.sln;*.slnx)\0*.sln;*.slnx\0All Files (*.*)\0*.*\0";
-    ofn.lpstrFile = file;
-    ofn.nMaxFile = PATH_CAPACITY;
-    ofn.lpstrTitle = L"Open Solution";
+    ofn.hwndOwner = g_gpu.window.hwnd;
+    ofn.lpstrFilter = filter;
+    ofn.lpstrFile = path;
+    ofn.nMaxFile = WORKSPACE_PATH_CAPACITY;
+    ofn.lpstrTitle = title;
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_EXPLORER;
-    if (GetOpenFileNameW(&ofn)) load_solution_wide(file);
+    return GetOpenFileNameW(&ofn) != 0;
 }
 
-static b32 recent_path_to_wide(const char* path) {
-    int needed = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, 0, 0);
-    if (needed <= 0 || needed > PATH_CAPACITY) return 0;
-    return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1,
-                               g_app.wide_buffer, PATH_CAPACITY) == needed;
+static void gpu_execute(u32 command) {
+    g_gpu.last_command = command;
+    HWND hwnd = g_gpu.window.hwnd;
+    Workspace* ws = &g_gpu.workspace;
+    if (command > GPU_CMD_CLOSE_WINDOW_BASE && command < GPU_CMD_CLOSE_WINDOW_BASE + DOCK_MAX_WINDOWS) {
+        gpu_close_window(command - GPU_CMD_CLOSE_WINDOW_BASE);
+        return;
+    }
+    if (command >= GPU_CMD_RECENT_BASE && command < GPU_CMD_RECENT_BASE + WORKSPACE_RECENT_CAPACITY) {
+        u32 index = command - GPU_CMD_RECENT_BASE;
+        if (index < g_gpu.recent.count && gpu_check_unsaved(command, -1)) {
+            // The list changes when the solution loads; open a copy.
+            ArenaMark mark = arena_mark(&g_gpu.ui_memory.temp);
+            String path = recent_get(&g_gpu.recent, index);
+            char* copy = (char*)arena_push(&g_gpu.ui_memory.temp, (u64)path.len + 1, 1);
+            if (copy) {
+                memcpy(copy, path.data, path.len);
+                copy[path.len] = 0;
+                gpu_open_solution(str_make(copy, path.len));
+            }
+            arena_restore(mark);
+        }
+        g_gpu.unsaved_answered = 0;
+        gpu_dirty();
+        return;
+    }
+    switch (command) {
+    case GPU_CMD_OPEN_SOLUTION:
+        if (!gpu_check_unsaved(command, -1)) break;
+        if (gpu_file_dialog(L"Open Solution", L"Solution Files (*.sln;*.slnx)\0*.sln;*.slnx\0All Files (*.*)\0*.*\0",
+                            g_gpu.wide)) {
+            gpu_open_path(g_gpu.wide);
+        }
+        break;
+    case GPU_CMD_OPEN_FILE:
+        if (gpu_file_dialog(L"Open File", L"All Files (*.*)\0*.*\0", g_gpu.wide)) gpu_open_path(g_gpu.wide);
+        break;
+    case GPU_CMD_RELOAD:
+    case GPU_CMD_REBUILD_INDEX:
+        if (ws->path[0] && gpu_check_unsaved(command, -1)) {
+            gpu_close_finder();
+            finder_reset(&g_gpu.finder);
+            gpu_close_all_documents();
+            gpu_reset_views();
+            g_gpu.details_node = INVALID_INDEX;
+            workspace_reload(ws, command == GPU_CMD_REBUILD_INDEX);
+        }
+        break;
+    case GPU_CMD_CLOSE_SOLUTION:
+        if (!gpu_check_unsaved(command, -1)) break;
+        gpu_close_finder();
+        finder_reset(&g_gpu.finder);
+        gpu_close_all_documents();
+        workspace_close(ws);
+        gpu_reset_views();
+        g_gpu.details_node = INVALID_INDEX;
+        gpu_show_welcome();
+        break;
+    case GPU_CMD_CLOSE_TAB:
+        gpu_request_close_panel(g_gpu.dock.active_document);
+        break;
+    case GPU_CMD_SAVE:
+        if (gpu_active_document()) gpu_save_document(gpu_active_document());
+        break;
+    case GPU_CMD_SAVE_ALL: gpu_save_all(); break;
+    case GPU_CMD_UNDO:
+    case GPU_CMD_REDO:
+    case GPU_CMD_CUT:
+    case GPU_CMD_COPY:
+    case GPU_CMD_PASTE:
+    case GPU_CMD_DELETE:
+    case GPU_CMD_SELECT_ALL: gpu_edit(command); break;
+    case GPU_CMD_FIND: gpu_open_find(); break;
+    case GPU_CMD_FIND_NEXT: gpu_find_step(1); break;
+    case GPU_CMD_FIND_PREVIOUS: gpu_find_step(0); break;
+    case GPU_CMD_OPEN_PENDING:
+        if (g_gpu.pending_path[0]) gpu_open_path(g_gpu.pending_path);
+        g_gpu.pending_path[0] = 0;
+        break;
+    case GPU_CMD_EXPAND_ALL:
+    case GPU_CMD_COLLAPSE_ALL: {
+        u32 view = g_gpu.explorer_view;
+        Explorer* e = gpu_view_explorer(view);
+        if (!e) break;
+        GpuExplorerView* v = &g_gpu.explorers[view];
+        if (command == GPU_CMD_EXPAND_ALL) {
+            explorer_expand_all(e);
+        } else {
+            explorer_collapse_all(e);
+            if (explorer_row(e, v->selected_node) == INVALID_INDEX) v->selected_node = 0;
+        }
+        gpu_sync_tree_selection(view);
+        v->tree.reveal = v->tree.selected;
+        break;
+    }
+    case GPU_CMD_OPEN_SELECTED: {
+        u32 node = g_gpu.explorers[g_gpu.explorer_view].selected_node;
+        if (workspace_ready(ws) && node != INVALID_INDEX) gpu_select_node(node);
+        break;
+    }
+    case GPU_CMD_RESET_LAYOUT:
+        gpu_reset_layout();
+        gpu_post_sync();
+        break;
+    case GPU_CMD_SHOW_EXPLORER:
+    case GPU_CMD_NEW_EXPLORER: gpu_show_explorer(command == GPU_CMD_NEW_EXPLORER); break;
+    case GPU_CMD_PANEL_CLOSE: gpu_request_close_panel(g_gpu.context_panel); break;
+    case GPU_CMD_PANEL_AUTO_HIDE:
+        if (dock_panel_used(&g_gpu.dock, g_gpu.context_panel)) dock_auto_hide(&g_gpu.dock, g_gpu.dock.panel_node[g_gpu.context_panel]);
+        break;
+    case GPU_CMD_PANEL_DOCK: dock_restore(&g_gpu.dock, g_gpu.context_panel); break;
+    case GPU_CMD_PANEL_GROUP_RIGHT:
+    case GPU_CMD_PANEL_GROUP_BELOW: {
+        u32 panel = g_gpu.context_panel;
+        if (dock_panel_used(&g_gpu.dock, panel) && g_gpu.dock.panel_node[panel] != INVALID_INDEX) {
+            dock_place(&g_gpu.dock, panel, g_gpu.dock.panel_node[panel],
+                       command == GPU_CMD_PANEL_GROUP_RIGHT ? DOCK_RIGHT : DOCK_BOTTOM, 0, 0.5f);
+            gpu_focus_panel(panel);
+        }
+        break;
+    }
+    case GPU_CMD_EXIT:
+    case GPU_CMD_CLOSE:
+        if (hwnd) PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        break;
+    case GPU_CMD_ZOOM_IN: gpu_zoom(g_gpu.code_points + 1.0f); break;
+    case GPU_CMD_ZOOM_OUT: gpu_zoom(g_gpu.code_points - 1.0f); break;
+    case GPU_CMD_ZOOM_RESET: gpu_zoom(10.0f); break;
+    case GPU_CMD_DARK_MODE: ui_set_theme(&g_gpu.ui, !g_gpu.ui.light); break;
+    case GPU_CMD_STATISTICS: gpu_toggle_statistics(); break;
+    case GPU_CMD_ABOUT: g_gpu.about_open = 1; break;
+    case GPU_CMD_OPEN_ANY_FILE: gpu_show_finder(SEARCH_FILES, 0); break;
+    case GPU_CMD_GOTO_SYMBOL: gpu_show_finder(SEARCH_SYMBOLS, 0); break;
+    case GPU_CMD_FIND_IN_FILES: gpu_show_finder(SEARCH_FIND_ALL, 0); break;
+    case GPU_CMD_FIND_REFERENCES: gpu_show_finder(SEARCH_REFERENCES, 0); break;
+    case GPU_CMD_FIND_REFERENCES_AT: {
+        char word[SEARCH_MAX_QUERY + 1];
+        gpu_show_finder(SEARCH_REFERENCES, gpu_caret_word(word, sizeof(word)) ? word : 0);
+        break;
+    }
+    case GPU_CMD_DEFENDER_EXCLUDE: gpu_defender_offer(0); break;
+    case GPU_CMD_DEFENDER_RUN:
+        if (workspace_ready(ws)) gpu_defender_exclude();
+        break;
+    case GPU_CMD_MINIMIZE: ShowWindow(hwnd, SW_MINIMIZE); break;
+    case GPU_CMD_MAXIMIZE: ShowWindow(hwnd, SW_MAXIMIZE); break;
+    case GPU_CMD_RESTORE: ShowWindow(hwnd, SW_RESTORE); break;
+    default: break;
+    }
+    g_gpu.unsaved_answered = 0;
+    gpu_dirty();
 }
 
-static void update_recent_menu(void) {
-    if (!g_app.recent_menu) return;
-    RemoveMenu(g_app.recent_menu, CMD_RECENT_BASE + RECENT_CAPACITY, MF_BYCOMMAND);
-    for (u32 i = 0; i < RECENT_CAPACITY; ++i) {
-        RemoveMenu(g_app.recent_menu, CMD_RECENT_BASE + i, MF_BYCOMMAND);
-    }
-
-    u32 visible_count = 0;
-    for (u32 i = 0; i < g_app.recent_count; ++i) {
-        if (!recent_path_to_wide(g_app.recent_paths + (u64)i * PATH_CAPACITY)) continue;
-        AppendMenuW(g_app.recent_menu, MF_STRING, CMD_RECENT_BASE + i, g_app.wide_buffer);
-        ++visible_count;
-    }
-    if (!visible_count) {
-        AppendMenuW(g_app.recent_menu, MF_STRING | MF_GRAYED,
-                    CMD_RECENT_BASE + RECENT_CAPACITY, L"No Recent Solutions");
-    }
-    DrawMenuBar(g_app.window);
+// Commands chosen while building a frame run after it, from the message loop,
+// so they can show native dialogs or resize the window.
+static void gpu_post_command(u32 command) {
+    if (command && g_gpu.window.hwnd) PostMessageW(g_gpu.window.hwnd, GPU_WM_COMMAND, command, 0);
 }
 
-static void recent_insert(String path) {
-    if (!g_app.recent_paths || !path.len || path.len >= PATH_CAPACITY) return;
-    u32 found = g_app.recent_count;
-    for (u32 i = 0; i < g_app.recent_count; ++i) {
-        if (strlen(g_app.recent_paths + (u64)i * PATH_CAPACITY) == path.len &&
-            memcmp(g_app.recent_paths + (u64)i * PATH_CAPACITY, path.data, path.len) == 0) {
-            found = i;
+// ---------------------------------------------------------------------------
+// Frame.
+
+static f32 gpu_round(f32 value) {
+    return floorf(value + 0.5f);
+}
+
+static void gpu_panel_line(Ui* ui, UiRect* area, u32 color, const char* text) {
+    f32 h = ceilf(ui->font[UI_FONT_UI].line_height);
+    ui_text(ui, UI_FONT_UI, ui_cut_top(area, h), str_cstr(text), color, UI_ALIGN_LEFT);
+}
+
+static void gpu_panel_heading(Ui* ui, UiRect* area, const char* text) {
+    f32 h = ceilf(ui->font[UI_FONT_UI].line_height);
+    ui_cut_top(area, h * 0.5f);
+    ui_text(ui, UI_FONT_UI, ui_cut_top(area, h * 1.3f), str_cstr(text), ui->colors.accent, UI_ALIGN_LEFT);
+}
+
+static void gpu_stats_panel(Ui* ui, UiRect r) {
+    const UiColors* c = &ui->colors;
+    ui_fill(ui, r, c->panel);
+    ui_set_clip(ui, r);
+    UiRect area = ui_shrink(r, ui->m.padding);
+    const RendererInfo* info = renderer_info(g_gpu.renderer);
+    const GlyphAtlasStats* glyphs = &g_gpu.atlas.stats;
+    char line[256];
+    gpu_panel_heading(ui, &area, "RENDERER");
+    gpu_panel_line(ui, &area, c->text, info->software ? "Direct3D 11 (WARP software)" : "Direct3D 11 (hardware)");
+    gpu_panel_line(ui, &area, c->text_dim, info->adapter);
+    snprintf(line, sizeof(line), "Feature level %u_%u", info->feature_level >> 12, (info->feature_level >> 8) & 0xF);
+    gpu_panel_line(ui, &area, c->text_dim, line);
+    snprintf(line, sizeof(line), "DPI %u (%u%%)", g_gpu.window.dpi, (u32)gpu_round(ui->m.scale * 100.0f));
+    gpu_panel_line(ui, &area, c->text_dim, line);
+
+    gpu_panel_heading(ui, &area, "LAST FRAME");
+    snprintf(line, sizeof(line), "Build %.3f ms, submit %.3f ms", g_gpu.build_ms, g_gpu.submit_ms);
+    gpu_panel_line(ui, &area, c->text, line);
+    snprintf(line, sizeof(line), "%u quads", g_gpu.quads);
+    gpu_panel_line(ui, &area, c->text, line);
+    snprintf(line, sizeof(line), "Frame memory %.1f of %u KB", (f64)g_gpu.frame_bytes / 1024.0,
+             (u32)(ui_memory_frame(&g_gpu.ui_memory)->capacity / 1024));
+    gpu_panel_line(ui, &area, c->text_dim, line);
+    snprintf(line, sizeof(line), "%u frames drawn", g_gpu.window.frames);
+    gpu_panel_line(ui, &area, c->text_dim, line);
+    if (g_gpu.overflowed) gpu_panel_line(ui, &area, c->close_hover, "Draw list full: quads dropped");
+
+    gpu_panel_heading(ui, &area, "GLYPH ATLAS");
+    snprintf(line, sizeof(line), "%u x %u, 8-bit coverage", g_gpu.atlas.width, g_gpu.atlas.height);
+    gpu_panel_line(ui, &area, c->text, line);
+    snprintf(line, sizeof(line), "%u glyphs cached, %u rasterized", glyphs->glyphs, glyphs->rasterized);
+    gpu_panel_line(ui, &area, c->text, line);
+    snprintf(line, sizeof(line), "%u shelves evicted, %u failures", glyphs->evicted_shelves, glyphs->failures);
+    gpu_panel_line(ui, &area, c->text_dim, line);
+    snprintf(line, sizeof(line), "%u icons, image page %u x %u", g_gpu.icons.slot_count, g_gpu.atlas.image_width,
+             g_gpu.atlas.image_height);
+    gpu_panel_line(ui, &area, c->text_dim, line);
+
+    gpu_panel_heading(ui, &area, "FONTS");
+    gpu_panel_line(ui, &area, c->text, g_gpu.font_files[UI_FONT_UI]);
+    snprintf(line, sizeof(line), "%s, %.0f pt", g_gpu.font_files[UI_FONT_CODE], (f64)g_gpu.code_points);
+    gpu_panel_line(ui, &area, c->text, line);
+    gpu_panel_line(ui, &area, c->text_dim,
+                   g_gpu.font_loaded[UI_FONT_ICON] ? g_gpu.font_files[UI_FONT_ICON] : "(no symbol font)");
+    ui_reset_clip(ui);
+}
+
+static const UiMenuItem g_document_context[] = {
+    { STR("Find All &References"), STR("Alt+Shift+F"), GPU_CMD_FIND_REFERENCES_AT, 0, 0, 0 },
+    { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
+    { STR("&Undo"), STR("Ctrl+Z"), GPU_CMD_UNDO, 0, 0, 0 },
+    { STR("&Redo"), STR("Ctrl+Y"), GPU_CMD_REDO, 0, 0, 0 },
+    { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
+    { STR("Cu&t"), STR("Ctrl+X"), GPU_CMD_CUT, 0, 0, 0 },
+    { STR("&Copy"), STR("Ctrl+C"), GPU_CMD_COPY, 0, 0, 0 },
+    { STR("&Paste"), STR("Ctrl+V"), GPU_CMD_PASTE, 0, 0, 0 },
+    { STR("&Delete"), STR("Del"), GPU_CMD_DELETE, 0, 0, 0 },
+    { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
+    { STR("Select &All"), STR("Ctrl+A"), GPU_CMD_SELECT_ALL, 0, 0, 0 },
+};
+
+// Syntax colors of a document drawn this frame (made again only when its
+// text or the solution's declared names changed).
+static const GpuKinds* gpu_classify(GpuDocument* doc) {
+    GpuKinds* entry = 0;
+    for (u32 i = 0; i < GPU_KINDS_CACHE; ++i) {
+        GpuKinds* k = &g_gpu.kinds[i];
+        if (k->document == doc) {
+            entry = k;
             break;
         }
+        if (!entry || k->used < entry->used) entry = k;
     }
-    if (found < g_app.recent_count) {
-        for (u32 i = found; i > 0; --i) {
-            memmove(g_app.recent_paths + (u64)i * PATH_CAPACITY,
-                    g_app.recent_paths + (u64)(i - 1) * PATH_CAPACITY,
-                    strlen(g_app.recent_paths + (u64)(i - 1) * PATH_CAPACITY) + 1);
+    entry->used = ++g_gpu.kinds_clock;
+    if (entry->document == doc && entry->version == doc->editor.version && entry->epoch == g_gpu.symbols_epoch) {
+        return entry;
+    }
+    String text = editor_text(&doc->editor);
+    syntax_classify_utf8(text.data, text.len, (SyntaxLanguage)doc->language, g_gpu.kinds_wide, g_gpu.kinds_scratch,
+                         entry->kinds);
+    b32 code = doc->language == SYNTAX_LANG_C || doc->language == SYNTAX_LANG_CSHARP;
+    if (code && g_gpu.search_ready && workspace_ready(&g_gpu.workspace)) {
+        symbol_colors_apply(&g_gpu.symbol_colors, &g_gpu.search, text.data, text.len, entry->kinds);
+    }
+    entry->document = doc;
+    entry->version = doc->editor.version;
+    entry->epoch = g_gpu.symbols_epoch;
+    entry->length = text.len;
+    return entry;
+}
+
+static f32 gpu_button(Ui* ui, UiRect* row, const char* label, UiId id, b32* clicked) {
+    const UiColors* c = &ui->colors;
+    f32 w = ui_text_width(ui, UI_FONT_UI, str_cstr(label)) + 2.0f * ui->m.padding;
+    UiRect b = ui_cut_left(row, w);
+    UiResponse resp = ui_interact(ui, id, b, 0);
+    ui_fill(ui, b, resp.held ? c->pressed : resp.hovered ? c->hover : c->button);
+    ui_text(ui, UI_FONT_UI, b, str_cstr(label), resp.held ? c->accent_text : c->text, UI_ALIGN_CENTER);
+    *clicked = resp.clicked;
+    return w;
+}
+
+// The find bar over the active document.
+static void gpu_find_bar(Ui* ui, UiRect r, GpuDocument* doc) {
+    const UiColors* c = &ui->colors;
+    const UiMetrics* m = &ui->m;
+    ui_fill(ui, r, c->panel);
+    UiRect row = ui_shrink(r, m->padding * 0.5f);
+    UiRect field = ui_cut_left(&row, MIN(floorf(320.0f * m->scale), ui_width(row) * 0.5f));
+    u32 result = ui_text_field(ui, gpu_find_field_id(), field, &g_gpu.find_field, STR("Find"));
+    b32 focused = ui_has_focus(ui, gpu_find_field_id());
+    if (focused && ui_key(ui, UI_KEY_ENTER, UI_MOD_SHIFT)) gpu_find_step(0);
+    else if (result & UI_TEXT_SUBMITTED) gpu_find_step(1);
+    if (result & UI_TEXT_CANCELLED) {
+        gpu_close_find();
+        return;
+    }
+    String needle = ui_text_field_string(&g_gpu.find_field);
+    if ((result & UI_TEXT_CHANGED) || g_gpu.find_document != doc || g_gpu.find_version != doc->editor.version) {
+        g_gpu.find_count = editor_count_matches(&doc->editor, needle, 100000);
+        g_gpu.find_document = doc;
+        g_gpu.find_version = doc->editor.version;
+    }
+    ui_cut_left(&row, m->padding);
+    b32 previous = 0, next = 0, close = 0;
+    gpu_button(ui, &row, "Previous", ui_id(ui, STR("find previous")), &previous);
+    ui_cut_left(&row, m->padding * 0.5f);
+    gpu_button(ui, &row, "Next", ui_id(ui, STR("find next")), &next);
+    ui_cut_left(&row, m->padding);
+    UiRect close_rect = ui_cut_right(&row, ui_height(row));
+    UiResponse close_resp = ui_interact(ui, ui_id(ui, STR("find close")), close_rect, 0);
+    if (close_resp.hovered) ui_fill(ui, close_rect, c->hover);
+    ui_icon(ui, close_rect, UI_ICON_CLOSE, c->text);
+    close = close_resp.clicked;
+    char status[64];
+    int n = !needle.len ? 0
+            : g_gpu.find_count == 0 ? snprintf(status, sizeof(status), "No results")
+            : snprintf(status, sizeof(status), "%u match%s", g_gpu.find_count, g_gpu.find_count == 1 ? "" : "es");
+    ui_text(ui, UI_FONT_UI, row, str_make(status, (u32)MAX(n, 0)), c->text_dim, UI_ALIGN_LEFT);
+    if (previous) gpu_find_step(0);
+    if (next) gpu_find_step(1);
+    if (close) gpu_close_find();
+}
+
+static u32 gpu_document_view(Ui* ui, UiRect r, GpuDocument* doc) {
+    UiInput* input = &ui->vp->input;
+    UiId id = gpu_document_id(doc);
+    b32 welcome = doc == &g_gpu.welcome;
+    b32 active = doc == gpu_active_document();
+    // Ctrl + wheel over the text zooms.
+    if (input->wheel != 0.0f && (input->modifiers & UI_MOD_CTRL) && ui_mouse_over(ui, r)) {
+        gpu_zoom(g_gpu.code_points + input->wheel);
+        input->wheel = 0.0f;
+    }
+    // Find works on the active document.
+    b32 find = g_gpu.find_open && active;
+    if (find) gpu_find_bar(ui, ui_cut_top(&r, ui->m.button_height + ui->m.padding), doc);
+    const GpuKinds* kinds = gpu_classify(doc);
+    doc->view.find = find ? ui_text_field_string(&g_gpu.find_field) : str_make("", 0);
+    doc->view.read_only = welcome;
+    UiEditorResult result;
+    ui_editor(ui, id, r, &doc->editor, &doc->view, kinds->kinds, kinds->length, &result);
+    if (result.changed) gpu_dirty();
+    if (result.context) ui_open_context_menu(ui, id, result.context_x, result.context_y, 0);
+    if (ui_has_focus(ui, id) && ui_key(ui, UI_KEY_MENU, 0)) {
+        ui_open_context_menu(ui, id, r.x0 + ui->m.padding * 4.0f, r.y0 + ui->m.padding * 4.0f, 1);
+    }
+    UiMenuItem items[ARRAY_COUNT(g_document_context)];
+    memcpy(items, g_document_context, sizeof(items));
+    char word[SEARCH_MAX_QUERY + 1];
+    if (welcome || !workspace_ready(&g_gpu.workspace) || !gpu_caret_word(word, sizeof(word))) {
+        items[0].flags = UI_MENU_DISABLED;
+    }
+    if (welcome) {
+        for (u32 i = 2; i < ARRAY_COUNT(items); ++i) {
+            u32 command = items[i].command;
+            if (command && command != GPU_CMD_COPY && command != GPU_CMD_SELECT_ALL) items[i].flags = UI_MENU_DISABLED;
         }
-    } else if (g_app.recent_count < RECENT_CAPACITY) {
-        ++g_app.recent_count;
-        for (u32 i = g_app.recent_count - 1; i > 0; --i) {
-            memmove(g_app.recent_paths + (u64)i * PATH_CAPACITY,
-                    g_app.recent_paths + (u64)(i - 1) * PATH_CAPACITY,
-                    strlen(g_app.recent_paths + (u64)(i - 1) * PATH_CAPACITY) + 1);
+    }
+    return ui_context_menu(ui, id, items, ARRAY_COUNT(items));
+}
+
+// "Name: value" lines of the selected node, names in one column.
+static void gpu_details_view(Ui* ui, UiRect r) {
+    const UiColors* c = &ui->colors;
+    ui_fill(ui, r, c->background);
+    UiRect area = ui_shrink(r, ui->m.padding);
+    f32 line_h = ceilf(ui->font[UI_FONT_UI].line_height * 1.25f);
+    String text = str_make(g_gpu.details, g_gpu.details_length);
+    u32 lines = g_gpu.details_error ? 2u : 0u;
+    f32 name_w = 0.0f;
+    for (u32 i = 0; i < text.len;) {
+        u32 end = str_find_char(text, '\n', i);
+        if (end == INVALID_INDEX) end = text.len;
+        u32 colon = str_find(str_make(text.data + i, end - i), STR(": "), 0);
+        if (colon != INVALID_INDEX) name_w = MAX(name_w, ui_text_width(ui, UI_FONT_UI, str_make(text.data + i, colon)));
+        ++lines;
+        i = end + 1;
+    }
+    name_w += ui->m.padding * 2.0f;
+    f32 content = (f32)lines * line_h;
+    ui_wheel_scroll(ui, r, 3.0f * line_h, content - ui_height(area), &g_gpu.details_scroll);
+    ui_set_clip(ui, r);
+    f32 y = area.y0 - floorf(g_gpu.details_scroll);
+    for (u32 i = 0; i < text.len;) {
+        u32 end = str_find_char(text, '\n', i);
+        if (end == INVALID_INDEX) end = text.len;
+        String line = str_make(text.data + i, end - i);
+        u32 colon = str_find(line, STR(": "), 0);
+        UiRect row = ui_rect(area.x0, y, area.x1, y + line_h);
+        if (y + line_h > r.y0 && y < r.y1) {
+            if (colon != INVALID_INDEX) {
+                ui_text(ui, UI_FONT_UI, row, str_make(line.data, colon), c->text_dim, UI_ALIGN_LEFT);
+                ui_text(ui, UI_FONT_UI, ui_rect(row.x0 + name_w, row.y0, row.x1, row.y1),
+                        str_make(line.data + colon + 2, line.len - colon - 2), c->text, UI_ALIGN_LEFT);
+            } else {
+                ui_text(ui, UI_FONT_UI, row, line, c->text, UI_ALIGN_LEFT);
+            }
         }
+        y += line_h;
+        i = end + 1;
+    }
+    if (g_gpu.details_error) {
+        y += line_h;
+        ui_text(ui, UI_FONT_UI, ui_rect(area.x0, y, area.x1, y + line_h), str_cstr(g_gpu.details_error), c->text_dim,
+                UI_ALIGN_LEFT);
+    }
+    ui_reset_clip(ui);
+}
+
+static const UiMenuItem g_explorer_context[] = {
+    { STR("&Open"), STR("Enter"), GPU_CMD_OPEN_SELECTED, 0, 0, 0 },
+    { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
+    { STR("&Expand All"), STR(""), GPU_CMD_EXPAND_ALL, 0, 0, 0 },
+    { STR("&Collapse All"), STR(""), GPU_CMD_COLLAPSE_ALL, 0, 0, 0 },
+};
+
+static u32 gpu_explorer(Ui* ui, UiRect r, u32 view) {
+    const UiColors* c = &ui->colors;
+    Workspace* ws = &g_gpu.workspace;
+    ui_fill(ui, r, c->panel);
+    Explorer* e = gpu_view_explorer(view);
+    if (!e) {
+        UiRect text = ui_shrink(r, ui->m.padding);
+        text.y1 = text.y0 + ui->m.row_height;
+        const char* message = ws->state == WORKSPACE_LOADING ? "Loading..."
+                              : workspace_ready(ws)          ? "Not enough memory for another view"
+                                                             : "No solution open";
+        ui_text(ui, UI_FONT_UI, text, str_cstr(message), c->text_dim, UI_ALIGN_LEFT);
+        return 0;
+    }
+    GpuExplorerView* v = &g_gpu.explorers[view];
+    UiId id = gpu_explorer_id(view);
+    UiTreeResult result;
+    ui_tree_view(ui, id, r, &v->tree, e->row_count, gpu_tree_row, e, &result);
+    if (result.selected != INVALID_INDEX) {
+        v->selected_node = e->rows[result.selected];
+        g_gpu.explorer_view = view;
+        gpu_select_node(v->selected_node);
+    }
+    if (result.toggled != INVALID_INDEX) {
+        explorer_toggle(e, e->rows[result.toggled]);
+        gpu_sync_tree_selection(view);
+    }
+    if (result.activated != INVALID_INDEX) {
+        u32 node = e->rows[result.activated];
+        if (ws->tree.nodes[node].child_count) {
+            explorer_toggle(e, node);
+            gpu_sync_tree_selection(view);
+        } else {
+            gpu_select_node(node);
+        }
+    }
+    if (result.context != INVALID_INDEX) {
+        g_gpu.explorer_view = view;
+        ui_open_context_menu(ui, id, result.context_x, result.context_y, result.context_keyboard);
+    }
+    return ui_context_menu(ui, id, g_explorer_context, ARRAY_COUNT(g_explorer_context));
+}
+
+// Draws a panel's content; returns the command chosen in it.
+static u32 gpu_panel_view(Ui* ui, u32 panel, UiRect r) {
+    Dock* d = &g_gpu.dock;
+    u32 command = 0;
+    u32 kind = d->panel_kind[panel];
+    UiId focus_id = 0;
+    GpuDocument* doc = gpu_panel_document(panel);
+    if (doc) {
+        command = gpu_document_view(ui, r, doc);
+        focus_id = gpu_document_id(doc);
+    } else if (kind == GPU_PANEL_EXPLORER) {
+        command = gpu_explorer(ui, r, d->panel_instance[panel]);
+        focus_id = gpu_explorer_id(d->panel_instance[panel]);
+    } else if (kind == GPU_PANEL_DETAILS) {
+        if (workspace_ready(&g_gpu.workspace) && g_gpu.details_node != INVALID_INDEX) gpu_details_view(ui, r);
+        else ui_fill(ui, r, ui->colors.background);
     } else {
-        for (u32 i = RECENT_CAPACITY - 1; i > 0; --i) {
-            memmove(g_app.recent_paths + (u64)i * PATH_CAPACITY,
-                    g_app.recent_paths + (u64)(i - 1) * PATH_CAPACITY,
-                    strlen(g_app.recent_paths + (u64)(i - 1) * PATH_CAPACITY) + 1);
-        }
+        gpu_stats_panel(ui, r);
     }
-    char* first = g_app.recent_paths;
-    memmove(first, path.data, path.len);
-    first[path.len] = 0;
-    update_recent_menu();
+    // Working in a panel makes it the active one.
+    if (focus_id && ui_has_focus(ui, focus_id) && d->active_panel != panel) gpu_activate_panel(panel);
+    return command;
 }
 
-static void save_recent_solutions(void) {
-    if (!g_app.recent_storage_ready) return;
-    for (u32 i = 0; i < RECENT_CAPACITY; ++i) {
-        wchar_t key[] = L"Recent0";
-        key[6] = (wchar_t)(L'0' + i);
-        const wchar_t* value = 0;
-        if (i < g_app.recent_count &&
-            recent_path_to_wide(g_app.recent_paths + (u64)i * PATH_CAPACITY)) {
-            value = g_app.wide_buffer;
-        } else if (i < g_app.recent_count) {
-            g_app.recent_storage_ready = 0;
-            g_app.recent_storage_error = 1;
-            SetWindowTextW(g_app.status, L"Unable to save recent solutions.");
-            return;
-        }
-        if (!WritePrivateProfileStringW(L"Recent", key, value, g_app.recent_file_path)) {
-            g_app.recent_storage_ready = 0;
-            g_app.recent_storage_error = 1;
-            SetWindowTextW(g_app.status, L"Unable to save recent solutions.");
-            return;
-        }
-    }
-    // Flushing the profile cache returns zero even on success.
-    WritePrivateProfileStringW(0, 0, 0, g_app.recent_file_path);
-}
-
-static void recent_add(String path) {
-    recent_insert(path);
-    save_recent_solutions();
-}
-
-static void load_recent_solutions(void) {
-    g_app.recent_paths = (char*)arena_push_zero(&g_app.memory.permanent,
-                                                (u64)RECENT_CAPACITY * PATH_CAPACITY, 1);
-    g_app.recent_file_path = ARENA_PUSH_ARRAY(&g_app.memory.permanent, wchar_t, PATH_CAPACITY);
-    if (!g_app.recent_paths || !g_app.recent_file_path) {
-        g_app.recent_storage_error = 1;
-        return;
-    }
-
-    if (FAILED(SHGetFolderPathW(0, CSIDL_LOCAL_APPDATA | CSIDL_FLAG_CREATE, 0,
-                                SHGFP_TYPE_CURRENT, g_app.wide_buffer))) {
-        g_app.recent_storage_error = 1;
-        return;
-    }
-    u32 base_len = (u32)wcslen(g_app.wide_buffer);
-    if (base_len + (u32)wcslen(L"\\JooballinIDE\\recent.ini") >= PATH_CAPACITY) {
-        g_app.recent_storage_error = 1;
-        return;
-    }
-    memcpy(g_app.recent_file_path, g_app.wide_buffer, (base_len + 1) * sizeof(wchar_t));
-    memcpy(g_app.recent_file_path + base_len, L"\\JooballinIDE", sizeof(L"\\JooballinIDE"));
-    if (!CreateDirectoryW(g_app.recent_file_path, 0) && GetLastError() != ERROR_ALREADY_EXISTS) {
-        g_app.recent_storage_error = 1;
-        return;
-    }
-    base_len = (u32)wcslen(g_app.recent_file_path);
-    memcpy(g_app.recent_file_path + base_len, L"\\recent.ini", sizeof(L"\\recent.ini"));
-    g_app.recent_storage_ready = 1;
-
-    for (u32 n = RECENT_CAPACITY; n > 0; --n) {
-        u32 i = n - 1;
-        wchar_t key[] = L"Recent0";
-        key[6] = (wchar_t)(L'0' + i);
-        DWORD length = GetPrivateProfileStringW(L"Recent", key, L"", g_app.wide_buffer,
-                                                PATH_CAPACITY, g_app.recent_file_path);
-        int bytes = length && length < (DWORD)(PATH_CAPACITY - 1)
-                        ? WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, g_app.wide_buffer,
-                                              (int)length + 1, g_app.path_utf8, PATH_CAPACITY,
-                                              0, 0)
-                        : 0;
-        if (bytes > 0) {
-            recent_insert(str_cstr(g_app.path_utf8));
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Layout.
-
-static void layout(void) {
-    RECT client;
-    GetClientRect(g_app.window, &client);
-    SendMessageW(g_app.status, WM_SIZE, 0, 0);
-    RECT status_rect;
-    GetWindowRect(g_app.status, &status_rect);
-    s32 status_height = status_rect.bottom - status_rect.top;
-    s32 width = client.right - client.left;
-    s32 height = client.bottom - client.top - status_height;
-    if (height < 0) height = 0;
-
-    s32 min_pane = 120;
-    if (g_app.splitter_x > width - min_pane) g_app.splitter_x = width - min_pane;
-    if (g_app.splitter_x < min_pane) g_app.splitter_x = min_pane;
-
-    s32 left = g_app.splitter_x;
-    HDC dc = GetDC(g_app.header);
-    HFONT font = (HFONT)SendMessageW(g_app.header, WM_GETFONT, 0, 0);
-    HGDIOBJ old_font = font ? SelectObject(dc, font) : 0;
-    TEXTMETRICW metrics;
-    GetTextMetricsW(dc, &metrics);
-    s32 header_height = metrics.tmHeight + MulDiv(12, GetDeviceCaps(dc, LOGPIXELSY), 96);
-    if (old_font) SelectObject(dc, old_font);
-    ReleaseDC(g_app.header, dc);
-    s32 tree_height = height - header_height;
-    if (tree_height < 0) tree_height = 0;
-    MoveWindow(g_app.header, 0, 0, left, header_height, TRUE);
-    MoveWindow(g_app.treeview, 0, header_height, left, tree_height, TRUE);
-    s32 right = left + SPLITTER_WIDTH;
-    s32 right_width = width - right;
-    if (right_width < 0) right_width = 0;
-    HDC tabs_dc = GetDC(g_app.editor_tabs);
-    s32 tabs_height = MAX(24, MulDiv(28, GetDeviceCaps(tabs_dc, LOGPIXELSY), 96));
-    ReleaseDC(g_app.editor_tabs, tabs_dc);
-    MoveWindow(g_app.editor_tabs, right, 0, right_width, tabs_height, TRUE);
-    MoveWindow(g_app.details, right, tabs_height - 2, right_width, MAX(0, height - tabs_height + 2), TRUE);
-}
-
-static void set_font(HWND window) {
-    if (g_app.font) SendMessageW(window, WM_SETFONT, (WPARAM)g_app.font, TRUE);
-}
-
-static b32 apply_theme(b32 light_mode) {
-    COLORREF background = light_mode ? GetSysColor(COLOR_WINDOW) : RGB(30, 30, 30);
-    COLORREF surface = light_mode ? GetSysColor(COLOR_BTNFACE) : RGB(45, 45, 48);
-    HBRUSH background_brush = CreateSolidBrush(background);
-    HBRUSH surface_brush = CreateSolidBrush(surface);
-    if (!background_brush || !surface_brush) {
-        if (background_brush) DeleteObject(background_brush);
-        if (surface_brush) DeleteObject(surface_brush);
-        return 0;
-    }
-    HBRUSH old_background = g_app.background_brush;
-    HBRUSH old_surface = g_app.surface_brush;
-    g_app.light_mode = light_mode;
-    g_app.background_color = background;
-    g_app.surface_color = surface;
-    g_app.text_color = light_mode ? GetSysColor(COLOR_WINDOWTEXT) : RGB(230, 230, 230);
-    g_app.background_brush = background_brush;
-    g_app.surface_brush = surface_brush;
-
-    SetWindowTheme(g_app.treeview, light_mode ? L"Explorer" : L"DarkMode_Explorer", 0);
-    SetWindowTheme(g_app.editor_tabs, light_mode ? L"Explorer" : L"DarkMode_Explorer", 0);
-    TreeView_SetBkColor(g_app.treeview, background);
-    TreeView_SetTextColor(g_app.treeview, g_app.text_color);
-    TreeView_SetLineColor(g_app.treeview, light_mode ? GetSysColor(COLOR_GRAYTEXT) : RGB(128, 128, 128));
-    SetWindowTheme(g_app.details, light_mode ? 0 : L"DarkMode_Explorer", 0);
-    SetWindowTheme(g_app.status, light_mode ? 0 : L"", light_mode ? 0 : L"");
-    SendMessageW(g_app.status, SB_SETBKCOLOR, 0, surface);
-    BOOL dark = !light_mode;
-    // Older Windows versions simply reject these optional title-bar attributes.
-    if (FAILED(DwmSetWindowAttribute(g_app.window, 20, &dark, sizeof(dark)))) {
-        DwmSetWindowAttribute(g_app.window, 19, &dark, sizeof(dark));
-    }
-    CheckMenuItem(GetMenu(g_app.window), CMD_DARK_MODE,
-                  MF_BYCOMMAND | (light_mode ? MF_UNCHECKED : MF_CHECKED));
-    RedrawWindow(g_app.window, 0, 0, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
-    apply_finder_theme();
-    if (old_background) DeleteObject(old_background);
-    if (old_surface) DeleteObject(old_surface);
-    return 1;
-}
-
-static LRESULT CALLBACK status_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam,
-                                    UINT_PTR subclass_id, DWORD_PTR reference) {
-    (void)reference;
-    if (message == WM_PAINT && !g_app.light_mode && g_app.surface_brush) {
-        PAINTSTRUCT paint;
-        HDC dc = BeginPaint(window, &paint);
-        RECT rect;
-        GetClientRect(window, &rect);
-        FillRect(dc, &rect, g_app.surface_brush);
-        ArenaMark mark = arena_mark(&g_app.memory.ui);
-        u32 length = LOWORD(SendMessageW(window, SB_GETTEXTLENGTHW, 0, 0));
-        wchar_t* text = ARENA_PUSH_ARRAY(&g_app.memory.ui, wchar_t, length + 1);
-        if (text) {
-            SendMessageW(window, SB_GETTEXTW, 0, (LPARAM)text);
-            HGDIOBJ old_font = g_app.font ? SelectObject(dc, g_app.font) : 0;
-            SetTextColor(dc, g_app.text_color);
-            SetBkMode(dc, TRANSPARENT);
-            rect.left += 4;
-            rect.right -= GetSystemMetrics(SM_CXVSCROLL);
-            DrawTextW(dc, text, -1, &rect, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
-            if (old_font) SelectObject(dc, old_font);
-        }
-        arena_restore(mark);
-        EndPaint(window, &paint);
-        return 0;
-    }
-    if (message == WM_NCDESTROY) RemoveWindowSubclass(window, status_proc, subclass_id);
-    return DefSubclassProc(window, message, wparam, lparam);
-}
-
-// ---------------------------------------------------------------------------
-// Open Any File / Go To Symbol.
-
-static b32 app_init_search(void) {
-    SearchConfig config = search_default_config(platform_logical_processor_count());
-    if (search_memory_required(config) > arena_remaining(&g_app.memory.search)) return 0;
-    return search_init(&g_app.search, &g_app.memory.search, config);
-}
-
-static void app_shutdown_search(void) {
-    search_shutdown(&g_app.search);
-}
-
-static b32 finder_visible(void) {
-    return g_app.finder && IsWindowVisible(g_app.finder);
-}
-
-static b32 finder_text_mode(void) {
-    return g_app.finder_mode == SEARCH_FIND_CURRENT || g_app.finder_mode == SEARCH_FIND_ALL;
-}
-
-static b32 finder_reference_mode(void) {
-    return g_app.finder_mode == SEARCH_REFERENCES;
-}
-
-static void finder_layout(void);
-
-static void finder_reset_results(void) {
-    g_app.finder_count = 0;
-    g_app.finder_fresh = 1;
-    if (g_app.finder_list) {
-        ListView_SetItemCountEx(g_app.finder_list, 0, 0);
-        InvalidateRect(g_app.finder_list, 0, TRUE);
-    }
-}
-
-static void finder_set_status(const char* text) {
-    if (!g_app.finder_status || strcmp(text, g_app.finder_status_text) == 0) return;
-    snprintf(g_app.finder_status_text, sizeof(g_app.finder_status_text), "%s", text);
-    set_window_text_utf8(g_app.finder_status, str_cstr(text));
-    finder_layout();
-}
-
-static wchar_t finder_fold(wchar_t c) {
-    return c >= L'A' && c <= L'Z' ? (wchar_t)(c + (L'a' - L'A')) : c;
-}
-
-static u32 finder_scan_current(const wchar_t* query, u32 query_len, u32 threshold, b32 forward,
-                               u32* candidate, u32* first, u32* last) {
-    u32 prefix[SEARCH_MAX_QUERY];
-    *candidate = INVALID_INDEX;
-    *first = INVALID_INDEX;
-    *last = INVALID_INDEX;
-    if (!query_len || query_len > SEARCH_MAX_QUERY || g_app.editor_node == INVALID_INDEX) return 0;
-    g_app.syntax_length = (u32)GetWindowTextW(g_app.details, g_app.syntax_text, TEXT_PREVIEW_MAX_BYTES + 1);
-    g_app.syntax_dirty = 1;
-    prefix[0] = 0;
-    u32 matched = 0;
-    for (u32 i = 1; i < query_len; ++i) {
-        while (matched && finder_fold(query[matched]) != finder_fold(query[i])) matched = prefix[matched - 1];
-        if (finder_fold(query[matched]) == finder_fold(query[i])) ++matched;
-        prefix[i] = matched;
-    }
+// Re-adds the open documents' panels where documents go (after the layout
+// was replaced), most recently used last so it is shown.
+static void gpu_place_document_panels(void) {
+    Dock* d = &g_gpu.dock;
+    if (g_gpu.workspace.state == WORKSPACE_EMPTY) gpu_show_welcome();
+    if (g_gpu.details_node != INVALID_INDEX && workspace_ready(&g_gpu.workspace)) gpu_show_document_panel(GPU_PANEL_DETAILS);
+    u32 order[GPU_DOCUMENT_SLOTS];
     u32 count = 0;
-    matched = 0;
-    for (u32 i = 0; i < g_app.syntax_length; ++i) {
-        while (matched && finder_fold(query[matched]) != finder_fold(g_app.syntax_text[i])) {
-            matched = prefix[matched - 1];
+    for (u32 i = 0; i < GPU_DOCUMENT_SLOTS; ++i) {
+        if (!g_gpu.documents[i].used) continue;
+        u32 at = count++;
+        while (at > 0 && g_gpu.documents[order[at - 1]].last_used > g_gpu.documents[i].last_used) {
+            order[at] = order[at - 1];
+            --at;
         }
-        if (finder_fold(query[matched]) == finder_fold(g_app.syntax_text[i])) ++matched;
-        if (matched == query_len) {
-            u32 start = i + 1 - query_len;
-            if (*first == INVALID_INDEX) *first = start;
-            *last = start;
-            if (forward) {
-                if (*candidate == INVALID_INDEX && start >= threshold) *candidate = start;
-            } else if (start < threshold) {
-                *candidate = start;
-            }
-            ++count;
-            matched = prefix[matched - 1];
-        }
+        order[at] = i;
     }
-    return count;
-}
-
-static u32 finder_current_query(wchar_t* query) {
-    s32 length = GetWindowTextW(g_app.finder_edit, query, SEARCH_MAX_QUERY + 1);
-    return length > 0 ? (u32)length : 0;
-}
-
-static void finder_update_current(void) {
-    if (g_app.finder_mode != SEARCH_FIND_CURRENT) return;
-    wchar_t query[SEARCH_MAX_QUERY + 1];
-    u32 query_len = finder_current_query(query);
-    u32 candidate, first, last;
-    g_app.finder_count = finder_scan_current(query, query_len, INVALID_INDEX, 1,
-                                             &candidate, &first, &last);
-    (void)candidate;
-    (void)first;
-    (void)last;
-    finder_update_status();
-}
-
-static void finder_navigate_current(b32 forward) {
-    if (g_app.editor_node == INVALID_INDEX) return;
-    wchar_t query[SEARCH_MAX_QUERY + 1];
-    u32 query_len = finder_current_query(query);
-    if (!query_len) return;
-    DWORD selection_start = 0, selection_end = 0;
-    SendMessageW(g_app.details, EM_GETSEL, (WPARAM)&selection_start, (LPARAM)&selection_end);
-    u32 threshold = (u32)selection_start;
-    if (forward && selection_end > selection_start) ++threshold;
-    u32 candidate, first, last;
-    g_app.finder_count = finder_scan_current(query, query_len, threshold, forward,
-                                             &candidate, &first, &last);
-    if (candidate == INVALID_INDEX) candidate = forward ? first : last;
-    finder_update_status();
-    if (candidate == INVALID_INDEX) return;
-    SendMessageW(g_app.details, EM_SETSEL, candidate, candidate + query_len);
-    SendMessageW(g_app.details, EM_SCROLLCARET, 0, 0);
-}
-
-static void finder_update_status(void) {
-    char text[256];
-    if (g_app.finder_mode == SEARCH_FIND_CURRENT) {
-        if (!g_app.loaded || g_app.editor_node == INVALID_INDEX) {
-            finder_set_status("Open a file to search.");
+    for (u32 i = 0; i < count; ++i) {
+        GpuDocument* doc = &g_gpu.documents[order[i]];
+        u32 panel = dock_panel_add(d, GPU_PANEL_DOCUMENT, order[i], DOCK_PANEL_DOCUMENT);
+        if (panel != INVALID_INDEX && dock_place_document(d, panel)) {
+            doc->panel = panel;
+            dock_activate(d, panel);
         } else {
-            snprintf(text, sizeof(text), "%u match%s", g_app.finder_count,
-                     g_app.finder_count == 1 ? "" : "es");
-            finder_set_status(text);
-        }
-        return;
-    }
-    if (!g_app.loaded) {
-        snprintf(text, sizeof(text), "%s", g_app.loader ? "Loading solution..." : "No solution is open.");
-        finder_set_status(text);
-        return;
-    }
-    SearchProgress progress;
-    search_progress(&g_app.search, &progress);
-    if (finder_reference_mode()) {
-        const SearchReferenceInfo* info = &g_app.finder_ref_info;
-        char indexing[96];
-        indexing[0] = 0;
-        if (progress.state == SEARCH_STATE_INDEXING) {
-            snprintf(indexing, sizeof(indexing), " | indexing %u of %u source files", progress.files_done,
-                     progress.source_files);
-        }
-        if (!g_app.finder_query[0]) {
-            snprintf(text, sizeof(text), "Put the caret on an identifier and press Alt+Shift+F, or type one%s",
-                     indexing);
-        } else if (info->total > g_app.finder_count) {
-            snprintf(text, sizeof(text), "%u references in %u+ files%s (first %u shown) | scan %.2f ms%s%s",
-                     info->total, info->files, g_app.finder_searching ? " so far" : "", g_app.finder_count,
-                     info->scan_ms, indexing, progress.truncated ? " | TRUNCATED: index capacity exhausted" : "");
-        } else {
-            snprintf(text, sizeof(text), "%u reference%s in %u file%s%s | scan %.2f ms | %u identifiers indexed%s%s",
-                     g_app.finder_count, g_app.finder_count == 1 ? "" : "s", info->files, info->files == 1 ? "" : "s",
-                     g_app.finder_searching ? " so far" : "", info->scan_ms, progress.references, indexing,
-                     progress.truncated ? " | TRUNCATED: index capacity exhausted" : "");
-        }
-        finder_set_status(text);
-        return;
-    }
-    char matches[64];
-    if (g_app.finder_count == SEARCH_MAX_RESULTS && finder_text_mode()) {
-        snprintf(matches, sizeof(matches), "at least %u matches", g_app.finder_count);
-    } else if (g_app.finder_count == SEARCH_MAX_RESULTS) {
-        snprintf(matches, sizeof(matches), "best %u matches", g_app.finder_count);
-    } else {
-        snprintf(matches, sizeof(matches), "%u match%s", g_app.finder_count, g_app.finder_count == 1 ? "" : "es");
-    }
-    if (finder_text_mode()) {
-        snprintf(text, sizeof(text), "%s%s | %s | %u files indexed",
-                 matches, g_app.finder_searching ? " so far" : "",
-                 g_app.finder_mode == SEARCH_FIND_CURRENT ? "current file" : "all files",
-                 progress.files);
-    } else if (progress.state == SEARCH_STATE_INDEXING) {
-        snprintf(text, sizeof(text), "%s%s | indexing %u of %u source files | %u files, %u symbols",
-                 matches, g_app.finder_searching ? " so far" : "", progress.files_done, progress.source_files,
-                 progress.files, progress.symbols);
-    } else {
-        snprintf(text, sizeof(text), "%s%s | %u files, %u symbols indexed%s", matches,
-                 g_app.finder_searching ? " so far" : "", progress.files, progress.symbols,
-                 progress.truncated ? " | TRUNCATED: index capacity exhausted" : "");
-    }
-    finder_set_status(text);
-}
-
-static void finder_post_query(void) {
-    if (!g_app.finder_edit) return;
-    if (g_app.finder_mode == SEARCH_FIND_CURRENT) {
-        finder_update_current();
-        return;
-    }
-    Arena* ui = &g_app.memory.ui;
-    ArenaMark mark = arena_mark(ui);
-    s32 length = GetWindowTextLengthW(g_app.finder_edit);
-    wchar_t* wide = ARENA_PUSH_ARRAY(ui, wchar_t, length + 1);
-    if (wide) {
-        GetWindowTextW(g_app.finder_edit, wide, length + 1);
-        String text = wide_to_utf8(ui, wide);
-        if (finder_reference_mode()) {
-            if (!g_app.loaded) text = str_make("", 0);
-            String name = str_trim(text);
-            u32 copy = MIN(name.len, (u32)SEARCH_MAX_QUERY);
-            if (copy) memcpy(g_app.finder_query, name.data, copy);
-            g_app.finder_query[copy] = 0;
-            finder_reset_results();
-            memset(&g_app.finder_ref_info, 0, sizeof(g_app.finder_ref_info));
-            g_app.finder_searching = copy != 0;
-            search_references_query(&g_app.search, str_make(g_app.finder_query, copy));
-        } else if (finder_text_mode()) {
-            if (!g_app.loaded) text = str_make("", 0);
-            u32 copy = MIN(text.len, (u32)SEARCH_MAX_QUERY);
-            while (copy && copy < text.len && ((u8)text.data[copy] & 0xC0) == 0x80) --copy;
-            if (copy) memcpy(g_app.finder_query, text.data, copy);
-            g_app.finder_query[copy] = 0;
-            finder_reset_results();
-            g_app.finder_searching = text.len != 0;
-            u32 file = g_app.finder_mode == SEARCH_FIND_CURRENT ? g_app.current_file : INVALID_INDEX;
-            search_find_query(&g_app.search, (SearchMode)g_app.finder_mode, file, text);
-        } else {
-            search_query(&g_app.search, (SearchMode)g_app.finder_mode, text);
+            // No room: the document closes (the layout has room for every slot).
+            if (panel != INVALID_INDEX) dock_panel_remove(d, panel);
+            doc->used = 0;
+            doc->panel = INVALID_INDEX;
         }
     }
-    arena_restore(mark);
-    g_app.finder_fresh = 1;
 }
 
-static void finder_select(s32 index) {
-    if (!g_app.finder_count) return;
-    if (index < 0) index = 0;
-    if (index >= (s32)g_app.finder_count) index = (s32)g_app.finder_count - 1;
-    ListView_SetItemState(g_app.finder_list, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
-    ListView_SetItemState(g_app.finder_list, index, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
-    ListView_EnsureVisible(g_app.finder_list, index, FALSE);
-}
-
-// Pulls new results from the search thread (called by the work timer).
-static void finder_poll(void) {
-    if (!finder_visible()) return;
-    if (g_app.loaded && g_app.finder_mode != SEARCH_FIND_CURRENT) {
-        u32 version = 0;
-        b32 searching = 0;
-        if (atomic_load_u32(&g_app.search.results_version) != g_app.finder_version || g_app.finder_searching) {
-            s32 selected = ListView_GetNextItem(g_app.finder_list, -1, LVNI_SELECTED);
-            u32 item = INVALID_INDEX, line = 0, column = 0;
-            u64 key = ~(u64)0;
-            b32 references = finder_reference_mode();
-            if (selected >= 0 && (u32)selected < g_app.finder_count) {
-                if (references) {
-                    key = g_app.finder_refs[selected];
-                } else {
-                    SearchResult* result = &g_app.finder_results[selected];
-                    item = result->item;
-                    line = result->line;
-                    column = result->column;
-                }
-            }
-            u32 count = references
-                ? search_reference_results(&g_app.search, g_app.finder_refs, SEARCH_MAX_REFERENCES, &version,
-                                           &searching, &g_app.finder_ref_info)
-                : search_results(&g_app.search, g_app.finder_results, SEARCH_MAX_RESULTS, &version, &searching);
-            if (version != g_app.finder_version) {
-                g_app.finder_version = version;
-                g_app.finder_count = count;
-                ListView_SetItemCountEx(g_app.finder_list, count, LVSICF_NOSCROLL | LVSICF_NOINVALIDATEALL);
-                InvalidateRect(g_app.finder_list, 0, FALSE);
-                if (g_app.finder_fresh) {
-                    finder_select(0);
-                    if (count) g_app.finder_fresh = 0;
-                } else {
-                    s32 keep = -1;
-                    for (u32 i = 0; i < count; ++i) {
-                        b32 same;
-                        if (references) {
-                            same = g_app.finder_refs[i] == key;
-                        } else {
-                            SearchResult* result = &g_app.finder_results[i];
-                            same = result->item == item && result->line == line && result->column == column;
-                        }
-                        if (same) {
-                            keep = (s32)i;
-                            break;
-                        }
-                    }
-                    if (keep >= 0) finder_select(keep);
-                    else ListView_SetItemState(g_app.finder_list, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
-                }
-            }
-            g_app.finder_searching = searching;
-        }
+static void gpu_dock_panel_info(void* user, u32 panel, UiDockPanel* out) {
+    (void)user;
+    Dock* d = &g_gpu.dock;
+    Ui* ui = &g_gpu.ui;
+    switch (d->panel_kind[panel]) {
+    case GPU_PANEL_DOCUMENT: {
+        GpuDocument* doc = &g_gpu.documents[d->panel_instance[panel]];
+        out->label = path_file_name(str_cstr(doc->path));
+        out->icon = win32_icons_image(&g_gpu.icons, doc->icon, &g_gpu.atlas, (u32)ui->m.icon_size);
+        out->flags = editor_dirty(&doc->editor) ? (u32)UI_TAB_DIRTY : 0u;
+        break;
     }
-    finder_update_status();
-}
-
-static s32 finder_pixels(s32 value) {
-    HDC dc = GetDC(g_app.finder);
-    s32 dpi = GetDeviceCaps(dc, LOGPIXELSX);
-    ReleaseDC(g_app.finder, dc);
-    return MulDiv(value, dpi, 96);
-}
-
-static RECT finder_frame(s32 width, s32 height) {
-    RECT frame = { 0, 0, finder_pixels(width), finder_pixels(height) };
-    AdjustWindowRectEx(&frame, WS_POPUP | WS_CAPTION | WS_THICKFRAME, FALSE, WS_EX_TOOLWINDOW);
-    return frame;
-}
-
-static RECT finder_work_area(HWND owner) {
-    MONITORINFO monitor;
-    ZeroMemory(&monitor, sizeof(monitor));
-    monitor.cbSize = sizeof(monitor);
-    GetMonitorInfoW(MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST), &monitor);
-    return monitor.rcWork;
-}
-
-static void finder_layout(void) {
-    if (!g_app.finder) return;
-    RECT client;
-    GetClientRect(g_app.finder, &client);
-    s32 width = client.right - client.left;
-    s32 height = client.bottom - client.top;
-    s32 pad = finder_pixels(12);
-    s32 gap = finder_pixels(8);
-    s32 content_width = MAX(1, width - 2 * pad);
-    HDC dc = GetDC(g_app.finder_status);
-    HGDIOBJ old_font = g_app.font ? SelectObject(dc, g_app.font) : 0;
-    TEXTMETRICW metrics;
-    GetTextMetricsW(dc, &metrics);
-    wchar_t status[256];
-    GetWindowTextW(g_app.finder_status, status, ARRAY_COUNT(status));
-    RECT text = { 0, 0, content_width, 0 };
-    DrawTextW(dc, status, -1, &text, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
-    if (old_font) SelectObject(dc, old_font);
-    ReleaseDC(g_app.finder_status, dc);
-    s32 edit_height = MAX(finder_pixels(34), metrics.tmHeight + finder_pixels(12));
-    if (g_app.finder_mode == SEARCH_FIND_CURRENT) {
-        s32 button_width = finder_pixels(72);
-        s32 button_height = MAX(finder_pixels(28), metrics.tmHeight + finder_pixels(8));
-        s32 row_top = pad + edit_height + gap;
-        MoveWindow(g_app.finder_edit, pad, pad, content_width, edit_height, TRUE);
-        MoveWindow(g_app.finder_prev, width - pad - 2 * button_width - gap, row_top,
-                   button_width, button_height, TRUE);
-        MoveWindow(g_app.finder_next, width - pad - button_width, row_top,
-                   button_width, button_height, TRUE);
-        MoveWindow(g_app.finder_status, pad, row_top, content_width - 2 * button_width - 2 * gap,
-                   button_height, TRUE);
-        ShowWindow(g_app.finder_list, SW_HIDE);
-        ShowWindow(g_app.finder_prev, SW_SHOW);
-        ShowWindow(g_app.finder_next, SW_SHOW);
-        return;
+    case GPU_PANEL_WELCOME: out->label = STR("Welcome"); break;
+    case GPU_PANEL_DETAILS: out->label = STR("Details"); break;
+    case GPU_PANEL_EXPLORER: {
+        static const String names[GPU_EXPLORER_VIEWS] = {
+            STR("Solution Explorer"), STR("Solution Explorer (2)"), STR("Solution Explorer (3)"),
+            STR("Solution Explorer (4)"),
+        };
+        out->label = names[MIN(d->panel_instance[panel], (u32)GPU_EXPLORER_VIEWS - 1)];
+        break;
     }
-    ShowWindow(g_app.finder_list, SW_SHOW);
-    ShowWindow(g_app.finder_prev, SW_HIDE);
-    ShowWindow(g_app.finder_next, SW_HIDE);
-    s32 status_height = MAX(metrics.tmHeight, text.bottom);
-    MoveWindow(g_app.finder_edit, pad, pad, content_width, edit_height, TRUE);
-    s32 list_top = pad + edit_height + gap;
-    s32 list_height = height - list_top - gap - status_height - pad;
-    if (list_height < 0) list_height = 0;
-    MoveWindow(g_app.finder_list, pad, list_top, content_width, list_height, TRUE);
-    MoveWindow(g_app.finder_status, pad, list_top + list_height + gap, content_width, status_height, TRUE);
-    RECT list_client;
-    GetClientRect(g_app.finder_list, &list_client);
-    s32 list_width = MAX(0, list_client.right);
-    s32 first_percent = g_app.finder_mode == SEARCH_FILES ? 28
-                        : finder_text_mode() || finder_reference_mode() ? 20 : 38;
-    s32 second_percent = g_app.finder_mode == SEARCH_FILES ? 20
-                         : g_app.finder_mode == SEARCH_FIND_ALL || finder_reference_mode() ? 35 : 18;
-    s32 first = list_width * first_percent / 100;
-    s32 second = list_width * second_percent / 100;
-    ListView_SetColumnWidth(g_app.finder_list, 0, first);
-    ListView_SetColumnWidth(g_app.finder_list, 1, second);
-    ListView_SetColumnWidth(g_app.finder_list, 2, list_width - first - second);
-}
-
-static void finder_hide(void) {
-    if (finder_visible()) {
-        ShowWindow(g_app.finder, SW_HIDE);
-        InvalidateRect(g_app.details, 0, FALSE);
+    default: out->label = STR("Renderer Statistics"); break;
     }
-}
-
-// Shows the finder in `mode`. `text` (may be null) replaces the query; a
-// mode switch without text clears it.
-static void show_finder_text(SearchMode mode, const wchar_t* text) {
-    if (!g_app.finder) return;
-    b32 switched = g_app.finder_mode != (u32)mode;
-    b32 compact_changed = (g_app.finder_mode == SEARCH_FIND_CURRENT) != (mode == SEARCH_FIND_CURRENT);
-    g_app.finder_mode = (u32)mode;
-    SendMessageW(g_app.finder_edit, EM_SETCUEBANNER, TRUE,
-                 (LPARAM)(mode == SEARCH_FILES ? L"Open any file: type a name or part of a path"
-                   : mode == SEARCH_SYMBOLS ? L"Go to symbol: type a name, or Type::member"
-                   : mode == SEARCH_FIND_CURRENT ? L"Find in the active file"
-                   : mode == SEARCH_REFERENCES ? L"Find all references: an exact identifier"
-                                               : L"Find in all solution files"));
-    if (text) SetWindowTextW(g_app.finder_edit, text); // EN_CHANGE posts the query
-    else if (switched) SetWindowTextW(g_app.finder_edit, L"");
-    const wchar_t* title = mode == SEARCH_FILES ? L"Open Any File"
-                           : mode == SEARCH_SYMBOLS ? L"Go To Symbol"
-                           : mode == SEARCH_FIND_CURRENT ? L"Find"
-                           : mode == SEARCH_REFERENCES ? L"Find All References"
-                                                       : L"Find in Files";
-    SetWindowTextW(g_app.finder, title);
-    b32 located = mode == SEARCH_FIND_ALL || mode == SEARCH_REFERENCES;
-    const wchar_t* labels[3] = {
-        mode == SEARCH_FILES || finder_text_mode() || located ? L"File" : L"Symbol",
-        located ? L"Location" : mode == SEARCH_FILES ? L"Project"
-                              : finder_text_mode() ? L"Location" : L"Kind",
-        located ? L"Source" : mode == SEARCH_FILES ? L"Folder" : L"Location",
-    };
-    for (s32 column = 0; column < 3; ++column) {
-        LVCOLUMNW info;
-        ZeroMemory(&info, sizeof(info));
-        info.mask = LVCF_TEXT;
-        info.pszText = (wchar_t*)labels[column];
-        ListView_SetColumn(g_app.finder_list, column, &info);
-    }
-    RECT owner_frame;
-    GetWindowRect(g_app.window, &owner_frame);
-    RECT work = finder_work_area(g_app.window);
-    RECT desired = finder_frame(mode == SEARCH_FIND_CURRENT ? 520 : FINDER_WIDTH,
-                                mode == SEARCH_FIND_CURRENT ? 126 : FINDER_HEIGHT);
-    s32 width = desired.right - desired.left;
-    s32 height = desired.bottom - desired.top;
-    RECT frame = owner_frame;
-    if (g_app.finder_positioned) {
-        GetWindowRect(g_app.finder, &frame);
-        if (!compact_changed) {
-            width = frame.right - frame.left;
-            height = frame.bottom - frame.top;
-        }
-    }
-    s32 x = g_app.finder_positioned ? frame.left : owner_frame.left + (owner_frame.right - owner_frame.left - width) / 2;
-    s32 y = g_app.finder_positioned ? frame.top : owner_frame.top + finder_pixels(60);
-    width = MIN(width, work.right - work.left);
-    height = MIN(height, work.bottom - work.top);
-    x = MAX(work.left, MIN(x, work.right - width));
-    y = MAX(work.top, MIN(y, work.bottom - height));
-    SetWindowPos(g_app.finder, HWND_TOP, x, y, width, height, SWP_SHOWWINDOW);
-    g_app.finder_positioned = 1;
-    finder_layout();
-    SetForegroundWindow(g_app.finder);
-    SetFocus(g_app.finder_edit);
-    SendMessageW(g_app.finder_edit, EM_SETSEL, 0, -1);
-    finder_post_query();
-    finder_poll();
-    InvalidateRect(g_app.details, 0, FALSE);
-}
-
-static void show_finder(SearchMode mode) {
-    show_finder_text(mode, 0);
-}
-
-// Find All References of the identifier at editor character `position`.
-// Without one the finder still opens, keeping the previous query.
-static void find_references_at(u32 position) {
-    char name[SEARCH_MAX_QUERY + 1];
-    wchar_t wide[SEARCH_MAX_QUERY + 1];
-    if (editor_identifier_at(position, name, sizeof(name))) {
-        utf8_to_wide(str_cstr(name), wide, (int)ARRAY_COUNT(wide));
-        show_finder_text(SEARCH_REFERENCES, wide);
-    } else {
-        show_finder(SEARCH_REFERENCES);
-    }
-}
-
-// Selects `node` in the tree, inserting its ancestors first when needed.
-// Returns 1 when done.
-static b32 reveal_step(void) {
-    u32 node = g_app.reveal_node;
-    if (node == INVALID_INDEX) return 1;
-    if (!g_app.loaded || node >= g_app.tree.count || !g_app.view_nodes) {
-        g_app.reveal_node = INVALID_INDEX;
-        return 1;
-    }
-    if (!g_app.view_nodes[node].item) {
-        // Find the closest ancestor that has a native item and expand it.
-        u32 missing = node;
-        u32 guard = 0;
-        while (missing != 0 && guard++ < g_app.tree.count) {
-            u32 parent = g_app.tree.nodes[missing].parent;
-            if (parent >= g_app.tree.count) break;
-            if (g_app.view_nodes[parent].item) {
-                // Expanding queues the children; populate_slice inserts them.
-                HTREEITEM item = g_app.view_nodes[parent].item;
-                if (!(TreeView_GetItemState(g_app.treeview, item, TVIS_EXPANDED) & TVIS_EXPANDED)) expand_item(item);
-                break;
-            }
-            missing = parent;
-        }
-        if (!g_app.view_nodes[node].item) {
-            // Give up instead of spinning if nothing can make progress.
-            if (platform_ticks_to_ms(platform_ticks() - g_app.reveal_start) > 10000.0) g_app.reveal_node = INVALID_INDEX;
-            return 0;
-        }
-    }
-    HTREEITEM item = g_app.view_nodes[node].item;
-    g_app.reveal_node = INVALID_INDEX;
-    for (u32 p = g_app.tree.nodes[node].parent; p < g_app.tree.count; p = g_app.tree.nodes[p].parent) {
-        if (g_app.view_nodes[p].item) expand_item(g_app.view_nodes[p].item);
-        if (p == 0) break;
-    }
-    TreeView_SelectItem(g_app.treeview, item);
-    TreeView_EnsureVisible(g_app.treeview, item);
-    if (g_app.reveal_line) {
-        // Show the declaration a few lines below the top of the preview.
-        s32 line = (s32)g_app.reveal_line - 1;
-        s32 lines = (s32)SendMessageW(g_app.details, EM_GETLINECOUNT, 0, 0);
-        if (line < lines) {
-            s32 start = (s32)SendMessageW(g_app.details, EM_LINEINDEX, (WPARAM)line, 0);
-            s32 length = (s32)SendMessageW(g_app.details, EM_LINELENGTH, (WPARAM)start, 0);
-            SetFocus(g_app.details);
-            s32 match_start = start;
-            s32 match_end = start + length;
-            if (g_app.reveal_match && g_app.finder_query[0] && g_app.reveal_column <= (u32)length) {
-                wchar_t query[SEARCH_MAX_QUERY + 1];
-                utf8_to_wide(str_cstr(g_app.finder_query), query, (int)ARRAY_COUNT(query));
-                s32 query_len = lstrlenW(query);
-                if (query_len > 0 && g_app.reveal_column + (u32)query_len <= (u32)length) {
-                    match_start = start + (s32)g_app.reveal_column;
-                    match_end = match_start + query_len;
-                }
-            }
-            SendMessageW(g_app.details, EM_SETSEL, (WPARAM)match_start, (LPARAM)match_end);
-            s32 first = (s32)SendMessageW(g_app.details, EM_GETFIRSTVISIBLELINE, 0, 0);
-            s32 target = line > 5 ? line - 5 : 0;
-            SendMessageW(g_app.details, EM_LINESCROLL, 0, (LPARAM)(target - first));
-        }
-    } else {
-        SetFocus(g_app.treeview);
-    }
-    g_app.reveal_match = 0;
-    return 1;
-}
-
-static void finder_open(s32 index) {
-    if (!g_app.loaded || index < 0 || (u32)index >= g_app.finder_count) return;
-    SearchIndex* x = &g_app.search;
-    if (finder_reference_mode()) {
-        u64 key = g_app.finder_refs[index];
-        u32 file = search_reference_file(key);
-        if (file >= x->file_count) return;
-        finder_hide();
-        SetForegroundWindow(g_app.window);
-        g_app.reveal_node = x->file_node[file];
-        g_app.reveal_line = search_reference_line(key);
-        g_app.reveal_column = search_reference_column(key);
-        // A saturated column is not exact: select the whole line instead.
-        g_app.reveal_match = g_app.reveal_column < REFERENCE_MAX_COLUMN;
-        g_app.reveal_start = platform_ticks();
-        reveal_step();
-        return;
-    }
-    u32 item = g_app.finder_results[index].item;
-    u32 file = item;
-    u32 line = 0;
-    if (g_app.finder_mode == SEARCH_SYMBOLS) {
-        if (item >= atomic_load_u32(&x->symbol_count)) return;
-        file = x->symbol_file[item];
-        line = x->symbol_line[item];
-    } else if (finder_text_mode()) {
-        line = g_app.finder_results[index].line;
-    }
-    if (file >= x->file_count) return;
-    finder_hide();
-    SetForegroundWindow(g_app.window);
-    g_app.reveal_node = x->file_node[file];
-    g_app.reveal_line = line;
-    g_app.reveal_column = g_app.finder_results[index].column;
-    g_app.reveal_match = finder_text_mode();
-    g_app.reveal_start = platform_ticks();
-    reveal_step();
-}
-
-// The kind of the symbol named finder_query that file `file` declares on
-// `line` ("A::B" declares "B"), or null when the reference is a use.
-static const char* reference_declaration_kind(SearchIndex* x, u32 file, u32 line) {
-    u64 range = atomic_load_u64(&x->file_symbols[file]);
-    u32 first = (u32)(range >> 32);
-    u32 count = (u32)range;
-    String want = str_cstr(g_app.finder_query);
-    for (u32 s = first; s < first + count; ++s) {
-        if (x->symbol_line[s] != line) continue;
-        String name = search_symbol_name(x, s);
-        if (name.len < want.len || memcmp(name.data + name.len - want.len, want.data, want.len) != 0) continue;
-        char before = name.len > want.len ? name.data[name.len - want.len - 1] : ':';
-        if (before == ':' || before == '.') return symbol_kind_name(x->symbol_kind[s]);
-    }
-    return 0;
-}
-
-static void finder_reference_text(u32 index, u32 column, wchar_t* out, int capacity) {
-    SearchIndex* x = &g_app.search;
-    u64 key = g_app.finder_refs[index];
-    u32 file = search_reference_file(key);
-    if (file >= x->file_count) return;
-    char text[1024];
-    if (column == 0) {
-        String name = search_file_name(x, file);
-        const char* kind = reference_declaration_kind(x, file, search_reference_line(key));
-        snprintf(text, sizeof(text), "%.*s%s%s", (int)name.len, name.data, kind ? "  -  " : "", kind ? kind : "");
-    } else if (column == 1) {
-        String path = search_file_path(x, file);
-        snprintf(text, sizeof(text), "%.*s:%u:%u", (int)path.len, path.data, search_reference_line(key),
-                 search_reference_column(key) + 1);
-    } else {
-        char preview[SEARCH_REFERENCE_PREVIEW];
-        search_reference_preview(x, g_app.finder_ref_info.generation, index, preview, sizeof(preview));
-        wchar_t wide[SEARCH_REFERENCE_PREVIEW];
-        utf8_to_wide(str_cstr(preview), wide, ARRAY_COUNT(wide));
-        s32 length = MIN(lstrlenW(wide), capacity - 1);
-        if (length && wide[length - 1] >= 0xD800 && wide[length - 1] <= 0xDBFF) --length;
-        memcpy(out, wide, (u32)length * sizeof(wchar_t));
-        out[length] = 0;
-        return;
-    }
-    utf8_to_wide(str_cstr(text), out, capacity);
-}
-
-static void finder_display_text(u32 index, u32 column, wchar_t* out, int capacity) {
-    if (capacity <= 0) return;
-    out[0] = 0;
-    if (!g_app.loaded || index >= g_app.finder_count) return;
-    if (finder_reference_mode()) {
-        finder_reference_text(index, column, out, capacity);
-        return;
-    }
-    SearchIndex* x = &g_app.search;
-    u32 item = g_app.finder_results[index].item;
-    char text[1024];
-    text[0] = 0;
-    if (g_app.finder_mode == SEARCH_FILES) {
-        if (item >= x->file_count) return;
-        String value = column == 0 ? search_file_name(x, item)
-                     : column == 1 ? search_file_project(x, item)
-                                   : path_directory(search_file_path(x, item));
-        utf8_to_wide(value, out, capacity);
-        return;
-    }
-    if (finder_text_mode()) {
-        if (item >= x->file_count) return;
-        String name = search_file_name(x, item);
-        if (column == 0) {
-            utf8_to_wide(name, out, capacity);
-        } else if (column == 1) {
-            if (g_app.finder_mode == SEARCH_FIND_ALL) {
-                String path = search_file_path(x, item);
-                snprintf(text, sizeof(text), "%.*s:%u:%u", (int)path.len, path.data,
-                         g_app.finder_results[index].line, g_app.finder_results[index].column + 1);
-                utf8_to_wide(str_cstr(text), out, capacity);
-            } else {
-                utf8_to_wide(search_file_project(x, item), out, capacity);
-            }
-        } else {
-            if (g_app.finder_mode == SEARCH_FIND_CURRENT) {
-                snprintf(text, sizeof(text), "line %u", g_app.finder_results[index].line);
-            } else {
-                wchar_t preview[SEARCH_MAX_PREVIEW];
-                utf8_to_wide(str_cstr(g_app.finder_results[index].preview), preview, ARRAY_COUNT(preview));
-                s32 length = MIN(lstrlenW(preview), capacity - 1);
-                if (length && preview[length - 1] >= 0xD800 && preview[length - 1] <= 0xDBFF) --length;
-                memcpy(out, preview, (u32)length * sizeof(wchar_t));
-                out[length] = 0;
-                return;
-            }
-            utf8_to_wide(str_cstr(text), out, capacity);
-        }
-        return;
-    }
-    if (item >= atomic_load_u32(&x->symbol_count)) return;
-    if (column == 0) {
-        String name = search_symbol_name(x, item);
-        u32 parent = x->symbol_parent[item];
-        String outer = parent < item ? search_symbol_name(x, parent) : str_make("", 0);
-        const char* sep = x->symbol_kind[item] == SYMBOL_NAMESPACE || !outer.len ? "" : "::";
-        if (x->symbol_kind[item] == SYMBOL_NAMESPACE) outer = str_make("", 0);
-        snprintf(text, sizeof(text), "%.*s%s%.*s", (int)outer.len, outer.data, sep, (int)name.len, name.data);
-    } else if (column == 1) {
-        u32 kind = x->symbol_kind[item];
-        u32 parent = x->symbol_parent[item];
-        u32 outer = parent < item ? (u32)x->symbol_kind[parent] : (u32)SYMBOL_KIND_COUNT;
-        b32 member = outer == SYMBOL_CLASS || outer == SYMBOL_STRUCT || outer == SYMBOL_UNION || outer == SYMBOL_INTERFACE;
-        if (member && kind == SYMBOL_VARIABLE) snprintf(text, sizeof(text), "member variable");
-        else if (member && kind == SYMBOL_FUNCTION) snprintf(text, sizeof(text), "member function");
-        else snprintf(text, sizeof(text), "%s", symbol_kind_name(kind));
-    } else {
-        String file = search_file_name(x, x->symbol_file[item]);
-        String project = search_file_project(x, x->symbol_file[item]);
-        snprintf(text, sizeof(text), "%.*s:%u%s%.*s", (int)file.len, file.data, x->symbol_line[item],
-                 project.len ? "  -  " : "", (int)project.len, project.data);
-    }
-    utf8_to_wide(str_cstr(text), out, capacity);
-}
-
-static LRESULT CALLBACK finder_edit_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam,
-                                         UINT_PTR subclass_id, DWORD_PTR reference) {
-    (void)reference;
-    if (message == WM_KEYDOWN) {
-        if (g_app.finder_mode == SEARCH_FIND_CURRENT) {
-            if (wparam == VK_RETURN) {
-                finder_navigate_current(1);
-                return 0;
-            }
-            if (wparam == VK_ESCAPE) {
-                finder_hide();
-                SetFocus(g_app.details);
-                return 0;
-            }
-        }
-        if (g_app.finder_mode != SEARCH_FIND_CURRENT) {
-            s32 selected = ListView_GetNextItem(g_app.finder_list, -1, LVNI_SELECTED);
-            s32 page = ListView_GetCountPerPage(g_app.finder_list);
-            if (page < 1) page = 1;
-            switch (wparam) {
-                case VK_DOWN:  finder_select(selected + 1); return 0;
-                case VK_UP:    finder_select(selected - 1); return 0;
-                case VK_NEXT:  finder_select(selected + page); return 0;
-                case VK_PRIOR: finder_select(selected - page); return 0;
-                case VK_RETURN: finder_open(selected); return 0;
-                case VK_ESCAPE: finder_hide(); SetFocus(g_app.treeview); return 0;
-            }
-        }
-    }
-    if (message == WM_CHAR && (wparam == '\r' || wparam == 27 || wparam == '\n')) return 0; // no beep
-    if (message == WM_NCDESTROY) RemoveWindowSubclass(window, finder_edit_proc, subclass_id);
-    return DefSubclassProc(window, message, wparam, lparam);
-}
-
-static LRESULT CALLBACK finder_list_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam,
-                                         UINT_PTR subclass_id, DWORD_PTR reference) {
-    (void)reference;
-    if (message == WM_NOTIFY) {
-        NMHDR* header = (NMHDR*)lparam;
-        if (header->hwndFrom == ListView_GetHeader(window) &&
-            header->code == NM_CUSTOMDRAW && g_app.surface_brush) {
-            NMCUSTOMDRAW* draw = (NMCUSTOMDRAW*)lparam;
-            if (draw->dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
-            if (draw->dwDrawStage == CDDS_ITEMPREPAINT) {
-                wchar_t text[64] = {};
-                HDITEMW item;
-                ZeroMemory(&item, sizeof(item));
-                item.mask = HDI_TEXT;
-                item.pszText = text;
-                item.cchTextMax = ARRAY_COUNT(text);
-                Header_GetItem(header->hwndFrom, (int)draw->dwItemSpec, &item);
-                FillRect(draw->hdc, &draw->rc, g_app.surface_brush);
-                SetTextColor(draw->hdc, g_app.text_color);
-                SetBkMode(draw->hdc, TRANSPARENT);
-                RECT rect = draw->rc;
-                rect.left += finder_pixels(8);
-                rect.right -= finder_pixels(8);
-                DrawTextW(draw->hdc, text, -1, &rect, DT_LEFT | DT_VCENTER | DT_SINGLELINE |
-                          DT_END_ELLIPSIS | DT_NOPREFIX);
-                return CDRF_SKIPDEFAULT;
-            }
-        }
-    }
-    if (message == WM_NCDESTROY) RemoveWindowSubclass(window, finder_list_proc, subclass_id);
-    return DefSubclassProc(window, message, wparam, lparam);
-}
-
-static LRESULT CALLBACK finder_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
-    switch (message) {
-        case WM_GETMINMAXINFO: {
-            RECT frame = g_app.finder_mode == SEARCH_FIND_CURRENT ? finder_frame(420, 110)
-                                                                  : finder_frame(720, 400);
-            RECT work = finder_work_area(window);
-            MINMAXINFO* info = (MINMAXINFO*)lparam;
-            info->ptMinTrackSize.x = MIN(frame.right - frame.left, work.right - work.left);
-            info->ptMinTrackSize.y = MIN(frame.bottom - frame.top, work.bottom - work.top);
-            return 0;
-        }
-        case WM_SIZE:
-            finder_layout();
-            return 0;
-        case WM_ACTIVATE:
-            if (LOWORD(wparam) == WA_INACTIVE) {
-                if (g_app.finder_mode != SEARCH_FIND_CURRENT) finder_hide();
-            }
-            else SetFocus(g_app.finder_edit);
-            return 0;
-        case WM_CLOSE:
-            finder_hide();
-            return 0;
-        case WM_COMMAND:
-            if (LOWORD(wparam) == ID_FINDER_EDIT && HIWORD(wparam) == EN_CHANGE) {
-                finder_post_query();
-                return 0;
-            }
-            if (LOWORD(wparam) == ID_FINDER_PREV && HIWORD(wparam) == BN_CLICKED) {
-                finder_navigate_current(0);
-                SetFocus(g_app.finder_edit);
-                return 0;
-            }
-            if (LOWORD(wparam) == ID_FINDER_NEXT && HIWORD(wparam) == BN_CLICKED) {
-                finder_navigate_current(1);
-                SetFocus(g_app.finder_edit);
-                return 0;
-            }
-            break;
-        case WM_NOTIFY: {
-            NMHDR* header = (NMHDR*)lparam;
-            if (header->idFrom != ID_FINDER_LIST) break;
-            if (header->code == LVN_GETDISPINFOW) {
-                NMLVDISPINFOW* info = (NMLVDISPINFOW*)lparam;
-                if (info->item.mask & LVIF_TEXT) {
-                    finder_display_text((u32)info->item.iItem, (u32)info->item.iSubItem, info->item.pszText,
-                                        info->item.cchTextMax);
-                }
-                return 0;
-            }
-            if (header->code == LVN_ITEMACTIVATE) {
-                finder_open(((NMITEMACTIVATE*)lparam)->iItem);
-                return 0;
-            }
-            break;
-        }
-        case WM_CTLCOLOREDIT:
-        case WM_CTLCOLORSTATIC:
-            if (g_app.background_brush) {
-                HDC dc = (HDC)wparam;
-                b32 status = (HWND)lparam == g_app.finder_status;
-                SetTextColor(dc, g_app.text_color);
-                SetBkColor(dc, status ? g_app.surface_color : g_app.background_color);
-                return (LRESULT)(status ? g_app.surface_brush : g_app.background_brush);
-            }
-            break;
-        case WM_ERASEBKGND:
-            if (g_app.surface_brush) {
-                RECT rect;
-                GetClientRect(window, &rect);
-                FillRect((HDC)wparam, &rect, g_app.surface_brush);
-                return 1;
-            }
-            break;
-    }
-    return DefWindowProcW(window, message, wparam, lparam);
-}
-
-static void create_finder(HWND owner) {
-    WNDCLASSEXW wc;
-    ZeroMemory(&wc, sizeof(wc));
-    wc.cbSize = sizeof(wc);
-    wc.lpfnWndProc = finder_proc;
-    wc.hInstance = g_app.instance;
-    wc.hCursor = LoadCursorW(0, IDC_ARROW);
-    wc.hbrBackground = GetSysColorBrush(COLOR_BTNFACE);
-    wc.lpszClassName = L"JooballinIDEFinder";
-    RegisterClassExW(&wc); // fails harmlessly when already registered
-    g_app.finder = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"", WS_POPUP | WS_CAPTION | WS_THICKFRAME,
-                                   0, 0, FINDER_WIDTH, FINDER_HEIGHT, owner, 0, g_app.instance, 0);
-    if (!g_app.finder) return;
-    g_app.finder_edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-                                        0, 0, 0, 0, g_app.finder, (HMENU)(INT_PTR)ID_FINDER_EDIT, g_app.instance, 0);
-    g_app.finder_list = CreateWindowExW(
-        WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
-        WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_OWNERDATA | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
-        0, 0, 0, 0, g_app.finder, (HMENU)(INT_PTR)ID_FINDER_LIST, g_app.instance, 0);
-    g_app.finder_status = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
-                                          0, 0, 0, 0, g_app.finder, (HMENU)(INT_PTR)ID_FINDER_STATUS, g_app.instance, 0);
-    g_app.finder_prev = CreateWindowExW(0, L"BUTTON", L"Prev", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
-                                        0, 0, 0, 0, g_app.finder, (HMENU)(INT_PTR)ID_FINDER_PREV, g_app.instance, 0);
-    g_app.finder_next = CreateWindowExW(0, L"BUTTON", L"Next", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
-                                        0, 0, 0, 0, g_app.finder, (HMENU)(INT_PTR)ID_FINDER_NEXT, g_app.instance, 0);
-    SendMessageW(g_app.finder_edit, EM_SETLIMITTEXT, SEARCH_MAX_QUERY, 0);
-    ListView_SetExtendedListViewStyle(g_app.finder_list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
-    for (int column = 0; column < 3; ++column) {
-        LVCOLUMNW info;
-        ZeroMemory(&info, sizeof(info));
-        info.mask = LVCF_WIDTH | LVCF_SUBITEM;
-        info.cx = 200;
-        info.iSubItem = column;
-        ListView_InsertColumn(g_app.finder_list, column, &info);
-    }
-    set_font(g_app.finder_edit);
-    set_font(g_app.finder_list);
-    set_font(g_app.finder_status);
-    set_font(g_app.finder_prev);
-    set_font(g_app.finder_next);
-    SetWindowSubclass(g_app.finder_edit, finder_edit_proc, 1, 0);
-    SetWindowSubclass(g_app.finder_list, finder_list_proc, 1, 0);
-    finder_layout();
-}
-
-static void apply_finder_theme(void) {
-    if (!g_app.finder_list) return;
-    SetWindowTheme(g_app.finder_list, g_app.light_mode ? L"Explorer" : L"DarkMode_Explorer", 0);
-    ListView_SetBkColor(g_app.finder_list, g_app.background_color);
-    ListView_SetTextBkColor(g_app.finder_list, g_app.background_color);
-    ListView_SetTextColor(g_app.finder_list, g_app.text_color);
-    BOOL dark = !g_app.light_mode;
-    if (FAILED(DwmSetWindowAttribute(g_app.finder, 20, &dark, sizeof(dark)))) {
-        DwmSetWindowAttribute(g_app.finder, 19, &dark, sizeof(dark));
-    }
-    RedrawWindow(g_app.finder, 0, 0, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
-}
-
-static HACCEL create_accelerators(void) {
-    ACCEL accels[10];
-    accels[0].fVirt = FVIRTKEY | FCONTROL; accels[0].key = 'O';    accels[0].cmd = CMD_OPEN;
-    accels[1].fVirt = FVIRTKEY;            accels[1].key = VK_F5;  accels[1].cmd = CMD_RELOAD;
-    accels[2].fVirt = FVIRTKEY | FCONTROL; accels[2].key = 'R';    accels[2].cmd = CMD_RELOAD;
-    accels[3].fVirt = FVIRTKEY | FALT | FSHIFT; accels[3].key = 'O'; accels[3].cmd = CMD_GOTO_FILE;
-    accels[4].fVirt = FVIRTKEY | FALT | FSHIFT; accels[4].key = 'S'; accels[4].cmd = CMD_GOTO_SYMBOL;
-    accels[5].fVirt = FVIRTKEY | FCONTROL; accels[5].key = 'F'; accels[5].cmd = CMD_FIND_CURRENT;
-    accels[6].fVirt = FVIRTKEY | FCONTROL | FSHIFT; accels[6].key = 'F'; accels[6].cmd = CMD_FIND_ALL;
-    accels[7].fVirt = FVIRTKEY | FCONTROL; accels[7].key = 'S'; accels[7].cmd = CMD_SAVE;
-    accels[8].fVirt = FVIRTKEY | FCONTROL; accels[8].key = 'W'; accels[8].cmd = CMD_CLOSE_TAB;
-    accels[9].fVirt = FVIRTKEY | FALT | FSHIFT; accels[9].key = 'F'; accels[9].cmd = CMD_FIND_REFERENCES;
-    return CreateAcceleratorTableW(accels, ARRAY_COUNT(accels));
-}
-
-static void create_children(HWND window) {
-    NONCLIENTMETRICSW metrics;
-    ZeroMemory(&metrics, sizeof(metrics));
-    metrics.cbSize = sizeof(metrics);
-    if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0)) {
-        g_app.font = CreateFontIndirectW(&metrics.lfMessageFont);
-    }
-
-    g_app.header = CreateWindowExW(0, L"STATIC", L"  Solution Explorer",
-                                   WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE,
-                                   0, 0, 0, 0, window, 0, g_app.instance, 0);
-    g_app.treeview = CreateWindowExW(
-        0, WC_TREEVIEWW, L"",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | TVS_HASBUTTONS | TVS_HASLINES | TVS_LINESATROOT |
-            TVS_SHOWSELALWAYS | TVS_DISABLEDRAGDROP,
-        0, 0, 0, 0, window, (HMENU)(INT_PTR)ID_TREE, g_app.instance, 0);
-    g_app.editor_tabs = CreateWindowExW(
-        0, WC_TABCONTROLW, L"",
-        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_TABSTOP,
-        0, 0, 0, 0, window, (HMENU)(INT_PTR)ID_EDITOR_TABS, g_app.instance, 0);
-    g_app.details = CreateWindowExW(
-        WS_EX_CLIENTEDGE, L"EDIT", L"",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE |
-            ES_AUTOVSCROLL | ES_AUTOHSCROLL,
-        0, 0, 0, 0, window, (HMENU)(INT_PTR)ID_DETAILS, g_app.instance, 0);
-    SendMessageW(g_app.details, EM_SETREADONLY, TRUE, 0);
-    SendMessageW(g_app.details, EM_SETLIMITTEXT, (WPARAM)TEXT_PREVIEW_MAX_BYTES, 0);
-    SetWindowSubclass(g_app.details, editor_proc, 1, 0);
-    g_app.status = CreateWindowExW(0, STATUSCLASSNAMEW, L"", WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP,
-                                   0, 0, 0, 0, window, (HMENU)(INT_PTR)ID_STATUS, g_app.instance, 0);
-
-    SetWindowTheme(g_app.treeview, L"Explorer", 0);
-    TreeView_SetExtendedStyle(g_app.treeview, TVS_EX_DOUBLEBUFFER, TVS_EX_DOUBLEBUFFER);
-    set_font(g_app.header);
-    set_font(g_app.treeview);
-    set_font(g_app.editor_tabs);
-    set_font(g_app.details);
-    set_font(g_app.status);
-    SetWindowSubclass(g_app.status, status_proc, 1, 0);
-    init_icons();
-
-    HMENU menu = CreateMenu();
-    HMENU file_menu = CreatePopupMenu();
-    AppendMenuW(file_menu, MF_STRING, CMD_OPEN, L"&Open Solution...\tCtrl+O");
-    g_app.recent_menu = CreatePopupMenu();
-    AppendMenuW(file_menu, MF_POPUP, (UINT_PTR)g_app.recent_menu, L"Open &Recent");
-    AppendMenuW(file_menu, MF_STRING, CMD_RELOAD, L"&Reload Solution\tF5");
-    AppendMenuW(file_menu, MF_STRING, CMD_REBUILD_INDEX, L"Re&build Symbol Index");
-    AppendMenuW(file_menu, MF_STRING, CMD_DEFENDER_EXCLUDE, L"Exclude Solution Folders from &Defender...");
-    AppendMenuW(file_menu, MF_STRING, CMD_CLOSE, L"&Close Solution");
-    AppendMenuW(file_menu, MF_STRING, CMD_SAVE, L"&Save File\tCtrl+S");
-    AppendMenuW(file_menu, MF_STRING, CMD_CLOSE_TAB, L"&Close Tab\tCtrl+W");
-    AppendMenuW(file_menu, MF_SEPARATOR, 0, 0);
-    AppendMenuW(file_menu, MF_STRING, CMD_GOTO_FILE, L"Open &Any File...\tAlt+Shift+O");
-    AppendMenuW(file_menu, MF_STRING, CMD_GOTO_SYMBOL, L"Go To &Symbol...\tAlt+Shift+S");
-    AppendMenuW(file_menu, MF_SEPARATOR, 0, 0);
-    AppendMenuW(file_menu, MF_STRING, CMD_EXIT, L"E&xit\tAlt+F4");
-    AppendMenuW(menu, MF_POPUP, (UINT_PTR)file_menu, L"&File");
-    HMENU edit_menu = CreatePopupMenu();
-    AppendMenuW(edit_menu, MF_STRING, CMD_FIND_CURRENT, L"&Find...\tCtrl+F");
-    AppendMenuW(edit_menu, MF_STRING, CMD_FIND_ALL, L"Find in &Files...\tCtrl+Shift+F");
-    AppendMenuW(edit_menu, MF_STRING, CMD_FIND_REFERENCES, L"Find All &References\tAlt+Shift+F");
-    AppendMenuW(menu, MF_POPUP, (UINT_PTR)edit_menu, L"&Edit");
-    HMENU view_menu = CreatePopupMenu();
-    AppendMenuW(view_menu, MF_STRING, CMD_EXPAND_ALL, L"&Expand All");
-    AppendMenuW(view_menu, MF_STRING, CMD_COLLAPSE_ALL, L"&Collapse All");
-    AppendMenuW(view_menu, MF_SEPARATOR, 0, 0);
-    AppendMenuW(view_menu, MF_STRING, CMD_DARK_MODE, L"&Dark Mode");
-    AppendMenuW(menu, MF_POPUP, (UINT_PTR)view_menu, L"&View");
-    HMENU help_menu = CreatePopupMenu();
-    AppendMenuW(help_menu, MF_STRING, CMD_ABOUT, L"&About");
-    AppendMenuW(menu, MF_POPUP, (UINT_PTR)help_menu, L"&Help");
-    SetMenu(window, menu);
-    update_recent_menu();
-    if (g_app.recent_storage_error) {
-        SetWindowTextW(g_app.status, L"Recent solutions could not be loaded or saved.");
-    }
-    g_app.editor_menu = CreatePopupMenu();
-    if (g_app.editor_menu) {
-        AppendMenuW(g_app.editor_menu, MF_STRING, CMD_FIND_REFERENCES, L"Find All &References\tAlt+Shift+F");
-        AppendMenuW(g_app.editor_menu, MF_SEPARATOR, 0, 0);
-        AppendMenuW(g_app.editor_menu, MF_STRING, CMD_EDIT_UNDO, L"&Undo\tCtrl+Z");
-        AppendMenuW(g_app.editor_menu, MF_SEPARATOR, 0, 0);
-        AppendMenuW(g_app.editor_menu, MF_STRING, CMD_EDIT_CUT, L"Cu&t\tCtrl+X");
-        AppendMenuW(g_app.editor_menu, MF_STRING, CMD_EDIT_COPY, L"&Copy\tCtrl+C");
-        AppendMenuW(g_app.editor_menu, MF_STRING, CMD_EDIT_PASTE, L"&Paste\tCtrl+V");
-        AppendMenuW(g_app.editor_menu, MF_STRING, CMD_EDIT_DELETE, L"&Delete\tDel");
-        AppendMenuW(g_app.editor_menu, MF_SEPARATOR, 0, 0);
-        AppendMenuW(g_app.editor_menu, MF_STRING, CMD_EDIT_SELECT_ALL, L"Select &All\tCtrl+A");
-    }
-    create_finder(window);
-    apply_theme(0);
-
-    DragAcceptFiles(window, TRUE);
-}
-
-static void select_search_file(u32 node) {
-    g_app.current_file = INVALID_INDEX;
-    if (!g_app.loaded || !g_app.search.initialized || node >= g_app.tree.count) return;
-    u8 kind = g_app.tree.nodes[node].kind;
-    if (kind != NODE_FILE && kind != NODE_SOLUTION_FILE) return;
-    String path = tree_node_path(&g_app.tree, &g_app.sol, node);
-    g_app.current_file = strmap_get(&g_app.search.file_map, path);
 }
 
 // ---------------------------------------------------------------------------
-// Window procedure.
+// Floating windows: each dock window but the main one is an OS window owned
+// by the main window, made and destroyed as the layout gains and loses them.
 
-static LRESULT on_notify(NMHDR* header) {
-    if (header->idFrom == ID_EDITOR_TABS) {
-        if (header->code == TCN_SELCHANGE) {
-            s32 selected = TabCtrl_GetCurSel(g_app.editor_tabs);
-            if (selected >= 0 && !editor_select_tab((u32)selected) &&
-                g_app.active_editor_tab < g_app.editor_tab_count) {
-                TabCtrl_SetCurSel(g_app.editor_tabs, (int)g_app.active_editor_tab);
-            } else if (selected >= 0) {
-                finder_update_current();
-            }
-        } else if (header->code == NM_CLICK) {
-            s32 selected = TabCtrl_GetCurSel(g_app.editor_tabs);
-            if (selected >= 0 && (u32)selected == g_app.active_editor_tab &&
-                g_app.editor_node == INVALID_INDEX) {
-                editor_select_tab((u32)selected);
-            }
-        }
-        return 0;
-    }
-    if (header->idFrom != ID_TREE) return 0;
-    switch (header->code) {
-        case TVN_GETDISPINFOW: {
-            NMTVDISPINFOW* info = (NMTVDISPINFOW*)header;
-            u32 node = (u32)info->item.lParam;
-            if (!g_app.loaded || node >= g_app.tree.count) return 0;
-            if (info->item.mask & TVIF_TEXT) {
-                utf8_to_wide(g_app.tree.nodes[node].label, info->item.pszText, info->item.cchTextMax);
-            }
-            if (info->item.mask & (TVIF_IMAGE | TVIF_SELECTEDIMAGE)) {
-                b32 expanded = (TreeView_GetItemState(g_app.treeview, info->item.hItem, TVIS_EXPANDED) & TVIS_EXPANDED) != 0;
-                s32 image = node_icon(node, expanded);
-                info->item.iImage = image;
-                info->item.iSelectedImage = image;
-            }
-            return 0;
-        }
-        case TVN_ITEMEXPANDINGW: {
-            NMTREEVIEWW* tv = (NMTREEVIEWW*)header;
-            if (!g_app.loaded) return 0;
-            u32 node = (u32)tv->itemNew.lParam;
-            if (node >= g_app.tree.count) return 0;
-            g_app.view_nodes[node].expand_requested = (tv->action & TVE_EXPAND) != 0;
-            if (tv->action & TVE_EXPAND) {
-                HTREEITEM previous = g_app.expanding_item;
-                g_app.expanding_item = tv->itemNew.hItem;
-                populate_children(tv->itemNew.hItem, node);
-                populate_slice();
-                g_app.expanding_item = previous;
-            }
-            return 0;
-        }
-        case TVN_SELCHANGEDW: {
-            NMTREEVIEWW* tv = (NMTREEVIEWW*)header;
-            u32 node = (u32)tv->itemNew.lParam;
-            select_search_file(node);
-            update_details(node);
-            finder_update_current();
-            return 0;
-        }
-    }
-    return 0;
+static void gpu_post_sync(void) {
+    if (g_gpu.sync_posted || !g_gpu.window.hwnd) return;
+    g_gpu.sync_posted = PostMessageW(g_gpu.window.hwnd, GPU_WM_SYNC_WINDOWS, 0, 0) != 0;
 }
 
-static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
-    switch (message) {
-        case WM_CREATE:
-            g_app.window = window;
-            create_children(window);
-            return 0;
-        case WM_SIZE:
-            layout();
-            return 0;
-        case WM_TIMER:
-            if (wparam == WORK_TIMER) work_slice();
-            return 0;
-        case WM_GETMINMAXINFO: {
-            MINMAXINFO* info = (MINMAXINFO*)lparam;
-            info->ptMinTrackSize.x = 400;
-            info->ptMinTrackSize.y = 300;
-            return 0;
-        }
-        case WM_SETCURSOR: {
-            POINT p;
-            GetCursorPos(&p);
-            ScreenToClient(window, &p);
-            if ((HWND)wparam == window && p.x >= g_app.splitter_x && p.x < g_app.splitter_x + SPLITTER_WIDTH) {
-                SetCursor(LoadCursorW(0, IDC_SIZEWE));
-                return TRUE;
-            }
+// Our window under a screen point (topmost first), or INVALID_INDEX.
+static u32 gpu_window_at(POINT pt, u32 exclude) {
+    for (HWND h = GetTopWindow(0); h; h = GetWindow(h, GW_HWNDNEXT)) {
+        for (u32 w = 0; w < DOCK_MAX_WINDOWS; ++w) {
+            Win32Window* window = gpu_window(w);
+            if (w == exclude || window->hwnd != h) continue;
+            if (!IsWindowVisible(h) || IsIconic(h)) break;
+            RECT client;
+            GetClientRect(h, &client);
+            MapWindowPoints(h, 0, (POINT*)&client, 2);
+            if (PtInRect(&client, pt)) return w;
             break;
         }
-        case WM_LBUTTONDOWN: {
-            s32 x = (s16)LOWORD(lparam);
-            if (x >= g_app.splitter_x && x < g_app.splitter_x + SPLITTER_WIDTH) {
-                g_app.dragging_splitter = 1;
-                SetCapture(window);
-            }
-            return 0;
+    }
+    return INVALID_INDEX;
+}
+
+// Tells the window that showed the guides and the one that shows them now
+// to draw again.
+static void gpu_set_drag_target(u32 target) {
+    if (target == g_gpu.drag_target) return;
+    if (g_gpu.drag_target != INVALID_INDEX) gpu_window(g_gpu.drag_target)->dirty = 1;
+    if (target != INVALID_INDEX) gpu_window(target)->dirty = 1;
+    g_gpu.drag_target = target;
+}
+
+// UiDock's locate function: dragged tabs can cross between windows.
+static b32 gpu_dock_locate(void* user, u32 source, f32 x, f32 y, u32* window, f32* window_x, f32* window_y) {
+    (void)user;
+    Win32Window* from = gpu_window(source);
+    POINT pt = { (LONG)floorf(x), (LONG)floorf(y) };
+    if (!from->hwnd) return 0;
+    ClientToScreen(from->hwnd, &pt);
+    u32 target = gpu_window_at(pt, INVALID_INDEX);
+    gpu_set_drag_target(target);
+    if (target == INVALID_INDEX) return 0;
+    ScreenToClient(gpu_window(target)->hwnd, &pt);
+    *window = target;
+    *window_x = (f32)pt.x + (x - floorf(x));
+    *window_y = (f32)pt.y + (y - floorf(y));
+    return 1;
+}
+
+// A panel dropped where nothing docks: it floats in its own window under the
+// mouse (point `x`, `y` of window `source`), as large as its group was.
+static void gpu_float_panel(u32 panel, u32 source, f32 x, f32 y) {
+    Dock* d = &g_gpu.dock;
+    Win32Window* from = gpu_window(source);
+    if (!dock_panel_used(d, panel) || !from->hwnd) return;
+    f32 scale = from->viewport.scale;
+    UiRect r = d->panel_node[panel] != INVALID_INDEX ? d->node_rect[d->panel_node[panel]] : ui_rect(0, 0, 0, 0);
+    s32 w = (s32)MAX(ui_width(r), 360.0f * scale);
+    s32 h = (s32)MAX(ui_height(r) + g_gpu.ui.m.title_height, 260.0f * scale);
+    POINT pt = { (LONG)x, (LONG)y };
+    ClientToScreen(from->hwnd, &pt);
+    s32 left = pt.x - (s32)(60.0f * scale);
+    s32 top = pt.y - (s32)(12.0f * scale);
+    if (dock_float(d, panel, left, top, w, h) != INVALID_INDEX) {
+        gpu_post_sync();
+        gpu_dirty();
+    }
+}
+
+// A saved position that is on no monitor anymore moves next to the main window.
+static void gpu_float_rect(u32 index, RECT* out) {
+    Dock* d = &g_gpu.dock;
+    RECT r = { d->window_x[index], d->window_y[index], d->window_x[index] + MAX(d->window_w[index], 200),
+               d->window_y[index] + MAX(d->window_h[index], 150) };
+    if (!MonitorFromRect(&r, MONITOR_DEFAULTTONULL) && g_gpu.window.hwnd) {
+        RECT main;
+        GetWindowRect(g_gpu.window.hwnd, &main);
+        OffsetRect(&r, main.left + 80 - r.left, main.top + 80 - r.top);
+    }
+    *out = r;
+}
+
+static void gpu_frame(Win32Window* window, void* user);
+static b32 gpu_hook(Win32Window* window, UINT message, WPARAM wparam, LPARAM lparam, LRESULT* result, void* user);
+
+// Makes the OS windows match the layout's floating windows.
+static void gpu_sync_windows(void) {
+    g_gpu.sync_posted = 0;
+    Dock* d = &g_gpu.dock;
+    for (u32 i = 1; i < DOCK_MAX_WINDOWS; ++i) {
+        Win32Window* window = &g_gpu.floats[i];
+        if (!d->window_used[i] && window->hwnd) {
+            if (g_gpu.drag_target == i) g_gpu.drag_target = INVALID_INDEX;
+            win32_window_destroy(window);
+            continue;
         }
-        case WM_MOUSEMOVE:
-            if (g_app.dragging_splitter) {
-                g_app.splitter_x = (s16)LOWORD(lparam);
-                layout();
+        if (!d->window_used[i]) continue;
+        RECT r;
+        gpu_float_rect(i, &r);
+        if (!window->hwnd) {
+            if (!g_gpu.window.hwnd ||
+                !win32_window_create(window, g_gpu.instance, g_gpu.renderer, g_gpu.window.hwnd, L"Jooballin IDE", r.left,
+                                     r.top, r.right - r.left, r.bottom - r.top, gpu_frame, gpu_hook,
+                                     (void*)(uintptr_t)i)) {
+                // No window for it: its panels go back to the main window.
+                for (u32 p = 0; p < d->panel_count; ++p) {
+                    if (dock_panel_window(d, p) == i) dock_place_document(d, p);
+                }
+                continue;
             }
-            return 0;
-        case WM_LBUTTONUP:
-        case WM_CAPTURECHANGED:
-            if (g_app.dragging_splitter) {
-                g_app.dragging_splitter = 0;
-                if (message == WM_LBUTTONUP) ReleaseCapture();
+            BOOL dark = TRUE;
+            DwmSetWindowAttribute(window->hwnd, 20, &dark, sizeof(dark));
+            ShowWindow(window->hwnd, SW_SHOWNOACTIVATE);
+        } else {
+            RECT now;
+            GetWindowRect(window->hwnd, &now);
+            if (now.left != r.left || now.top != r.top || now.right != r.right || now.bottom != r.bottom) {
+                SetWindowPos(window->hwnd, 0, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                             SWP_NOZORDER | SWP_NOACTIVATE);
             }
-            return 0;
-        case WM_NOTIFY:
-            return on_notify((NMHDR*)lparam);
-        case WM_ERASEBKGND: {
-            if (!g_app.surface_brush) break;
-            RECT rect;
-            GetClientRect(window, &rect);
-            FillRect((HDC)wparam, &rect, g_app.surface_brush);
+        }
+        window->dirty = 1;
+    }
+}
+
+// The caption of a floating window: the shown panel's name and a close
+// button; dragging it moves the window (and can dock it, gpu_float_move).
+static u32 gpu_float_caption(Ui* ui, UiRect r, u32 index) {
+    const UiColors* c = &ui->colors;
+    Dock* d = &g_gpu.dock;
+    ui_fill(ui, r, c->title_bar);
+    ui_register_hit(ui, ui_id(ui, STR("##caption")), r, UI_HIT_CAPTION);
+    UiRect close = ui_cut_right(&r, ui->m.caption_button_width);
+    UiResponse resp = ui_interact(ui, ui_id(ui, STR("##close")), close, UI_HIT_CLOSE);
+    if (resp.hovered) ui_fill(ui, close, c->close_hover);
+    ui_icon(ui, close, UI_ICON_CLOSE, resp.hovered ? DRAW_RGB(255, 255, 255) : c->title_text);
+    u32 root = d->window_root[index];
+    String title = STR("Jooballin IDE");
+    if (dock_is_group(d, root) && d->node_active[root] != INVALID_INDEX) {
+        UiDockPanel info;
+        memset(&info, 0, sizeof(info));
+        gpu_dock_panel_info(0, d->node_active[root], &info);
+        title = info.label;
+    }
+    ui_cut_left(&r, ui->m.padding);
+    ui_text(ui, UI_FONT_UI, r, title, ui->vp->active ? c->title_text : c->title_text_inactive, UI_ALIGN_LEFT);
+    return resp.clicked ? (u32)GPU_CMD_CLOSE_WINDOW_BASE + index : 0u;
+}
+
+static u32 gpu_build_float(Ui* ui, UiRect screen, u32 index) {
+    UiRect rest = screen;
+    u32 command = gpu_float_caption(ui, ui_cut_top(&rest, ui->m.title_height), index);
+    u32 dock_command = gpu_dock_area(ui, rest, index);
+    if (dock_command) command = dock_command;
+    u32 shortcut = gpu_shortcuts(ui);
+    if (shortcut) command = shortcut;
+    return command;
+}
+
+// Closing a floating window closes its panels (documents ask about unsaved
+// changes; the window stays while one is asked about).
+static void gpu_close_window(u32 index) {
+    Dock* d = &g_gpu.dock;
+    if (index == 0 || index >= DOCK_MAX_WINDOWS) return;
+    for (u32 p = 0; p < d->panel_count && !g_gpu.prompt_open; ++p) {
+        if (dock_panel_window(d, p) == index) gpu_request_close_panel(p);
+    }
+    gpu_post_sync();
+    gpu_dirty();
+}
+
+// Moving a floating window by its caption shows the drop guides of the
+// window under the mouse; releasing over a guide docks the window's panels
+// there (Visual Studio's way of docking a floating window).
+static void gpu_float_move(u32 index, POINT pt) {
+    Dock* d = &g_gpu.dock;
+    UiDock* ud = &g_gpu.ui_dock;
+    u32 root = d->window_root[index];
+    if (!dock_is_group(d, root) || d->node_active[root] == INVALID_INDEX) return;
+    g_gpu.moving_window = index;
+    g_gpu.moving_panel = d->node_active[root];
+    u32 target = gpu_window_at(pt, index);
+    gpu_set_drag_target(target);
+    ud->drag_panel = g_gpu.moving_panel;
+    ud->drag_window = target;
+    ud->drag_inside = target != INVALID_INDEX;
+    if (target != INVALID_INDEX) {
+        ScreenToClient(gpu_window(target)->hwnd, &pt);
+        ud->drag_x = (f32)pt.x;
+        ud->drag_y = (f32)pt.y;
+        // The modal move loop does not return to the message loop: draw now.
+        win32_window_render(gpu_window(target));
+    } else {
+        memset(&ud->drop, 0, sizeof(ud->drop));
+    }
+}
+
+static void gpu_float_move_end(u32 index) {
+    Dock* d = &g_gpu.dock;
+    UiDock* ud = &g_gpu.ui_dock;
+    if (g_gpu.moving_window != index) return;
+    u32 panel = g_gpu.moving_panel;
+    UiDockDrop drop = ud->drop;
+    u32 target = ud->drag_inside ? ud->drag_window : INVALID_INDEX;
+    g_gpu.moving_window = 0;
+    g_gpu.moving_panel = INVALID_INDEX;
+    ud->drag_panel = INVALID_INDEX;
+    ud->drag_window = INVALID_INDEX;
+    ud->drag_inside = 0;
+    memset(&ud->drop, 0, sizeof(ud->drop));
+    gpu_set_drag_target(INVALID_INDEX);
+    if (target != INVALID_INDEX && dock_panel_used(d, panel) && drop.kind != UI_DOCK_DROP_NONE) {
+        // Every tab of the window goes along, the shown one first.
+        u32 panels[DOCK_MAX_PANELS];
+        u32 count = dock_tabs(d, d->panel_node[panel], panels, DOCK_MAX_PANELS);
+        b32 placed = drop.kind == UI_DOCK_DROP_GROUP
+                         ? dock_place(d, panel, drop.node, drop.side, INVALID_INDEX, drop.share)
+                         : dock_place_edge(d, panel, target, drop.side, drop.share);
+        for (u32 i = 0; placed && i < count; ++i) {
+            if (panels[i] != panel) dock_place(d, panels[i], d->panel_node[panel], DOCK_CENTER, INVALID_INDEX, 0.0f);
+        }
+        if (placed) dock_activate(d, panel);
+    }
+    gpu_post_sync();
+    gpu_dirty();
+}
+
+// The main window's panels: the dock, each group's shown panel, the
+// auto-hidden panel that slid out and the drop guides while dragging.
+static u32 gpu_dock_area(Ui* ui, UiRect r, u32 window) {
+    Dock* d = &g_gpu.dock;
+    UiDock* ud = &g_gpu.ui_dock;
+    u32 command = 0;
+    UiDockResult out;
+    ui_dock_result_init(&out);
+    ui_dock(ui, ud, window, r, &out);
+    for (u32 n = 0; n < DOCK_MAX_NODES; ++n) {
+        if (d->node_kind[n] != DOCK_NODE_TABS || d->node_window[n] != window) continue;
+        UiRect content = ui_dock_content(ui, ud, n);
+        u32 panel = d->node_active[n];
+        if (panel == INVALID_INDEX) {
+            ui_fill(ui, content, ui->colors.background);
+            continue;
+        }
+        u32 chosen = gpu_panel_view(ui, panel, content);
+        if (chosen) command = chosen;
+    }
+    UiRect flyout;
+    u32 shown = ui_dock_flyout(ui, ud, window, &flyout, &out);
+    if (shown != INVALID_INDEX) {
+        u32 chosen = gpu_panel_view(ui, shown, flyout);
+        if (chosen) command = chosen;
+    }
+    ui_dock_overlay(ui, ud, window, &out);
+    if (out.float_panel != INVALID_INDEX) gpu_float_panel(out.float_panel, window, out.float_x, out.float_y);
+    // A drag that ended leaves no guides behind in the window it was over.
+    if (!ui_dock_dragging(ud) && g_gpu.drag_target != INVALID_INDEX) gpu_set_drag_target(INVALID_INDEX);
+    if (out.closed != INVALID_INDEX) gpu_request_close_panel(out.closed);
+    if (out.activated != INVALID_INDEX && dock_panel_used(d, out.activated)) {
+        gpu_activate_panel(out.activated);
+        gpu_focus_panel(out.activated);
+    }
+    if (out.changed) gpu_dirty();
+    // The tab menu.
+    UiId menu = ui_id(ui, STR("tab menu"));
+    if (out.context != INVALID_INDEX && dock_panel_used(d, out.context)) {
+        g_gpu.context_panel = out.context;
+        ui_open_context_menu(ui, menu, out.context_x, out.context_y, 0);
+    }
+    u32 panel = g_gpu.context_panel;
+    if (dock_panel_used(d, panel)) {
+        b32 document = dock_is_document(d, panel);
+        b32 hidden = d->panel_hidden[panel] != 0;
+        b32 alone = d->panel_node[panel] == INVALID_INDEX || dock_tab_count(d, d->panel_node[panel]) < 2;
+        u32 unless_split = document && !alone ? 0u : (u32)UI_MENU_DISABLED;
+        UiMenuItem items[] = {
+            { STR("&Close"), document ? STR("Ctrl+W") : STR(""), GPU_CMD_PANEL_CLOSE, 0, 0, 0 },
+            { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
+            { STR("New &Vertical Document Group"), STR(""), GPU_CMD_PANEL_GROUP_RIGHT, unless_split, 0, 0 },
+            { STR("New &Horizontal Document Group"), STR(""), GPU_CMD_PANEL_GROUP_BELOW, unless_split, 0, 0 },
+            { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
+            { hidden ? STR("&Dock") : STR("&Auto Hide"), STR(""),
+              hidden ? (u32)GPU_CMD_PANEL_DOCK : (u32)GPU_CMD_PANEL_AUTO_HIDE,
+              !hidden && dock_group_has_documents(d, d->panel_node[panel]) ? (u32)UI_MENU_DISABLED : 0u, 0, 0 },
+        };
+        u32 chosen = ui_context_menu(ui, menu, items, ARRAY_COUNT(items));
+        if (chosen) command = chosen;
+    }
+    return command;
+}
+
+static void gpu_status(Ui* ui, UiRect r) {
+    char left[GPU_STATUS_BYTES];
+    u32 left_length = workspace_status(&g_gpu.workspace, left, sizeof(left));
+    char right[160];
+    u32 used = 0;
+    if (workspace_ready(&g_gpu.workspace) && g_gpu.search_ready) {
+        SearchProgress progress;
+        search_progress(&g_gpu.search, &progress);
+        int n = progress.state == SEARCH_STATE_INDEXING
+                    ? snprintf(right, sizeof(right), "Indexing %u of %u files   ", progress.files_done,
+                               progress.source_files)
+                    : snprintf(right, sizeof(right), "%u symbols   ", progress.symbols);
+        used = n > 0 ? MIN((u32)n, (u32)sizeof(right) - 1) : 0;
+    }
+    GpuDocument* doc = gpu_active_document();
+    if (doc) {
+        // Line and character column of the primary caret.
+        EditorBuffer* e = &doc->editor;
+        u32 head = e->carets[e->primary].head;
+        u32 line = editor_line_of(e, head);
+        u32 column = 1;
+        for (u32 p = editor_line_start(e, line); p < head; p = editor_next_char(e, p)) ++column;
+        int n = e->caret_count > 1
+                    ? snprintf(right + used, sizeof(right) - used, "%u carets   Ln %u   Col %u", e->caret_count, line + 1, column)
+                    : snprintf(right + used, sizeof(right) - used, "Ln %u   Col %u", line + 1, column);
+        if (n > 0) used = MIN(used + (u32)n, (u32)sizeof(right) - 1);
+    }
+    ui_status_bar(ui, r, str_make(left, left_length), str_make(right, used));
+}
+
+static void gpu_menu_item(UiMenuItem* item, String label, u32 command, u32 flags) {
+    item->label = label;
+    item->shortcut = STR("");
+    item->command = command;
+    item->flags = flags;
+    item->children = 0;
+    item->child_count = 0;
+}
+
+// Builds the whole window; returns the command chosen in this frame.
+static u32 gpu_build_ui(Ui* ui, UiRect screen) {
+    const UiMetrics* m = &ui->m;
+    Workspace* ws = &g_gpu.workspace;
+    u32 command = 0;
+    u32 unless_loaded = workspace_ready(ws) ? 0u : (u32)UI_MENU_DISABLED;
+    u32 unless_solution = ws->path[0] ? 0u : (u32)UI_MENU_DISABLED;
+    u32 unless_tab = gpu_active_document() ? 0u : (u32)UI_MENU_DISABLED;
+    u32 unless_panel = dock_panel_used(&g_gpu.dock, g_gpu.dock.active_document) ? 0u : (u32)UI_MENU_DISABLED;
+    u32 unless_search = g_gpu.search_ready ? 0u : (u32)UI_MENU_DISABLED;
+
+    UiMenuItem recent_items[WORKSPACE_RECENT_CAPACITY];
+    u32 recent_count = 0;
+    for (u32 i = 0; i < g_gpu.recent.count; ++i) {
+        gpu_menu_item(&recent_items[recent_count++], recent_get(&g_gpu.recent, i), GPU_CMD_RECENT_BASE + i, 0);
+    }
+    if (recent_count == 0) gpu_menu_item(&recent_items[recent_count++], STR("No Recent Solutions"), 0, UI_MENU_DISABLED);
+    const UiMenuItem file_items[] = {
+        { STR("&Open Solution..."), STR("Ctrl+O"), GPU_CMD_OPEN_SOLUTION, 0, 0, 0 },
+        { STR("Open &File..."), STR(""), GPU_CMD_OPEN_FILE, 0, 0, 0 },
+        { STR("Open &Recent"), STR(""), 0, 0, recent_items, recent_count },
+        { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
+        { STR("&Reload Solution"), STR("F5"), GPU_CMD_RELOAD, unless_solution, 0, 0 },
+        { STR("Re&build Symbol Index"), STR(""), GPU_CMD_REBUILD_INDEX, unless_solution, 0, 0 },
+        { STR("&Close Solution"), STR(""), GPU_CMD_CLOSE_SOLUTION, unless_solution, 0, 0 },
+        { STR("&Save"), STR("Ctrl+S"), GPU_CMD_SAVE, unless_tab, 0, 0 },
+        { STR("Save A&ll"), STR("Ctrl+Shift+S"), GPU_CMD_SAVE_ALL, gpu_document_count() ? 0u : (u32)UI_MENU_DISABLED,
+          0, 0 },
+        { STR("Close &Tab"), STR("Ctrl+W"), GPU_CMD_CLOSE_TAB, unless_panel, 0, 0 },
+        { STR("Exclude Solution Folders from &Defender..."), STR(""), GPU_CMD_DEFENDER_EXCLUDE, unless_loaded, 0, 0 },
+        { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
+        { STR("Open &Any File..."), STR("Alt+Shift+O"), GPU_CMD_OPEN_ANY_FILE, unless_search, 0, 0 },
+        { STR("Go To &Symbol..."), STR("Alt+Shift+S"), GPU_CMD_GOTO_SYMBOL, unless_search, 0, 0 },
+        { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
+        { STR("E&xit"), STR("Alt+F4"), GPU_CMD_EXIT, 0, 0, 0 },
+    };
+    GpuDocument* edited = gpu_active_document();
+    u32 unless_undo = edited && edited->editor.undo_position > 0 ? 0u : (u32)UI_MENU_DISABLED;
+    u32 unless_redo = edited && edited->editor.undo_position < edited->editor.undo_count ? 0u : (u32)UI_MENU_DISABLED;
+    const UiMenuItem edit_items[] = {
+        { STR("&Undo"), STR("Ctrl+Z"), GPU_CMD_UNDO, unless_undo, 0, 0 },
+        { STR("&Redo"), STR("Ctrl+Y"), GPU_CMD_REDO, unless_redo, 0, 0 },
+        { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
+        { STR("Cu&t"), STR("Ctrl+X"), GPU_CMD_CUT, unless_tab, 0, 0 },
+        { STR("&Copy"), STR("Ctrl+C"), GPU_CMD_COPY, 0, 0, 0 },
+        { STR("&Paste"), STR("Ctrl+V"), GPU_CMD_PASTE, unless_tab, 0, 0 },
+        { STR("Select &All"), STR("Ctrl+A"), GPU_CMD_SELECT_ALL, 0, 0, 0 },
+        { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
+        { STR("&Find..."), STR("Ctrl+F"), GPU_CMD_FIND, unless_tab, 0, 0 },
+        { STR("Find &Next"), STR("F3"), GPU_CMD_FIND_NEXT, unless_tab, 0, 0 },
+        { STR("Find Pre&vious"), STR("Shift+F3"), GPU_CMD_FIND_PREVIOUS, unless_tab, 0, 0 },
+        { STR("Find in F&iles..."), STR("Ctrl+Shift+F"), GPU_CMD_FIND_IN_FILES, unless_search, 0, 0 },
+        { STR("Find All Re&ferences"), STR("Alt+Shift+F"), GPU_CMD_FIND_REFERENCES_AT, unless_search, 0, 0 },
+    };
+    b32 every_view = 1;
+    for (u32 v = 0; v < GPU_EXPLORER_VIEWS; ++v) {
+        if (dock_find(&g_gpu.dock, GPU_PANEL_EXPLORER, v) == INVALID_INDEX) every_view = 0;
+    }
+    b32 statistics = dock_find(&g_gpu.dock, GPU_PANEL_STATISTICS, 0) != INVALID_INDEX;
+    const UiMenuItem view_items[] = {
+        { STR("Solution E&xplorer"), STR("Ctrl+Alt+L"), GPU_CMD_SHOW_EXPLORER, 0, 0, 0 },
+        { STR("&New Solution Explorer View"), STR(""), GPU_CMD_NEW_EXPLORER, every_view ? (u32)UI_MENU_DISABLED : 0u,
+          0, 0 },
+        { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
+        { STR("&Expand All"), STR(""), GPU_CMD_EXPAND_ALL, unless_loaded, 0, 0 },
+        { STR("&Collapse All"), STR(""), GPU_CMD_COLLAPSE_ALL, unless_loaded, 0, 0 },
+        { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
+        { STR("Zoom &In"), STR("Ctrl++"), GPU_CMD_ZOOM_IN, 0, 0, 0 },
+        { STR("Zoom &Out"), STR("Ctrl+-"), GPU_CMD_ZOOM_OUT, 0, 0, 0 },
+        { STR("&Reset Zoom"), STR("Ctrl+0"), GPU_CMD_ZOOM_RESET, 0, 0, 0 },
+        { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
+        { STR("Renderer &Statistics"), STR(""), GPU_CMD_STATISTICS, statistics ? (u32)UI_MENU_CHECKED : 0u, 0, 0 },
+        { STR("&Dark Mode"), STR(""), GPU_CMD_DARK_MODE, ui->light ? 0u : (u32)UI_MENU_CHECKED, 0, 0 },
+        { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
+        { STR("Reset &Layout"), STR(""), GPU_CMD_RESET_LAYOUT, 0, 0, 0 },
+    };
+    static const UiMenuItem help_items[] = {
+        { STR("&About Jooballin IDE"), STR(""), GPU_CMD_ABOUT, 0, 0, 0 },
+    };
+    const UiMenu menus[] = {
+        { STR("&File"), file_items, ARRAY_COUNT(file_items) },
+        { STR("&Edit"), edit_items, ARRAY_COUNT(edit_items) },
+        { STR("&View"), view_items, ARRAY_COUNT(view_items) },
+        { STR("&Help"), help_items, ARRAY_COUNT(help_items) },
+    };
+
+    // The finder floats over everything (except menus) and takes the keys first.
+    gpu_finder(ui, screen);
+
+    UiRect rest = screen;
+    UiRect title_bar = ui_cut_top(&rest, m->title_height);
+    String name = ws->path[0] ? path_file_name(str_cstr(ws->path)) : STR("");
+    GpuDocument* active = gpu_active_document();
+    if (!name.len && active) name = path_file_name(str_cstr(active->path));
+    char title[512];
+    const char* changed = gpu_any_unsaved() ? " *" : "";
+    int title_length = name.len ? snprintf(title, sizeof(title), "%.*s%s - Jooballin IDE", (int)MIN(name.len, 400u),
+                                           name.data, changed)
+                                : snprintf(title, sizeof(title), "Jooballin IDE");
+    u32 menu_command = 0;
+    u32 action = ui_title_bar(ui, title_bar, str_make(title, (u32)MAX(title_length, 0)), menus, ARRAY_COUNT(menus),
+                              &menu_command);
+    if (menu_command) command = menu_command;
+    if (action == UI_CHROME_MINIMIZE) command = GPU_CMD_MINIMIZE;
+    else if (action == UI_CHROME_MAXIMIZE) command = GPU_CMD_MAXIMIZE;
+    else if (action == UI_CHROME_RESTORE) command = GPU_CMD_RESTORE;
+    else if (action == UI_CHROME_CLOSE) command = GPU_CMD_CLOSE;
+
+    gpu_status(ui, ui_cut_bottom(&rest, m->status_height));
+    u32 dock_command = gpu_dock_area(ui, rest, 0);
+    if (dock_command) command = dock_command;
+
+    static const String ok[] = { STR("OK") };
+    if (g_gpu.about_open) {
+        u32 chosen = ui_message_box(ui, ui_id(ui, STR("about")), STR("About Jooballin IDE"),
+                                    STR("Jooballin IDE\n\nEverything here is drawn by the IDE's "
+                                        "own renderer, font rasterizer and user interface."),
+                                    ok, 1, 0);
+        if (chosen) g_gpu.about_open = 0;
+    } else if (g_gpu.prompt_open) {
+        static const String answers[] = { STR("Save"), STR("Don't Save"), STR("Cancel") };
+        u32 chosen = ui_message_box(ui, ui_id(ui, STR("unsaved")), STR("Unsaved Changes"), str_cstr(g_gpu.prompt_text),
+                                    answers, 3, 2);
+        if (chosen) gpu_answer_unsaved(chosen);
+    } else if (g_gpu.defender_open) {
+        static const String yes_no[] = { STR("Yes"), STR("No") };
+        u32 chosen = ui_message_box(ui, ui_id(ui, STR("defender")), STR("Speed up indexing"),
+                                    str_cstr(g_gpu.defender_text), yes_no, 2, 0);
+        if (chosen) {
+            g_gpu.defender_open = 0;
+            // Elevation shows a system dialog: run it from the message loop.
+            if (chosen == 1) command = GPU_CMD_DEFENDER_RUN;
+            else if (g_gpu.defender_unprompted) gpu_defender_decline();
+        }
+    } else if (g_gpu.error_open) {
+        u32 chosen = ui_message_box(ui, ui_id(ui, STR("error")), STR("Jooballin IDE"), str_cstr(g_gpu.error_text), ok,
+                                    1, 0);
+        if (chosen) g_gpu.error_open = 0;
+    }
+
+    u32 shortcut = gpu_shortcuts(ui);
+    if (shortcut) command = shortcut;
+    return command;
+}
+
+// Shortcuts get the keys nothing else used (in every window).
+static u32 gpu_shortcuts(Ui* ui) {
+    u32 command = 0;
+    if (ui_key(ui, 'O', UI_MOD_CTRL)) command = GPU_CMD_OPEN_SOLUTION;
+    if (ui_key(ui, UI_KEY_F1 + 4, 0) || ui_key(ui, 'R', UI_MOD_CTRL)) command = GPU_CMD_RELOAD;
+    if (ui_key(ui, 'W', UI_MOD_CTRL)) command = GPU_CMD_CLOSE_TAB;
+    if (ui_key(ui, 'O', UI_MOD_ALT | UI_MOD_SHIFT)) command = GPU_CMD_OPEN_ANY_FILE;
+    if (ui_key(ui, 'S', UI_MOD_ALT | UI_MOD_SHIFT)) command = GPU_CMD_GOTO_SYMBOL;
+    if (ui_key(ui, 'F', UI_MOD_CTRL | UI_MOD_SHIFT)) command = GPU_CMD_FIND_IN_FILES;
+    if (ui_key(ui, 'F', UI_MOD_ALT | UI_MOD_SHIFT)) command = GPU_CMD_FIND_REFERENCES_AT;
+    if (ui_key(ui, 'S', UI_MOD_CTRL)) command = GPU_CMD_SAVE;
+    if (ui_key(ui, 'S', UI_MOD_CTRL | UI_MOD_SHIFT)) command = GPU_CMD_SAVE_ALL;
+    if (ui_key(ui, 'F', UI_MOD_CTRL)) command = GPU_CMD_FIND;
+    if (ui_key(ui, UI_KEY_F1 + 2, 0)) command = GPU_CMD_FIND_NEXT;
+    if (ui_key(ui, UI_KEY_F1 + 2, UI_MOD_SHIFT)) command = GPU_CMD_FIND_PREVIOUS;
+    if (ui_key(ui, UI_KEY_ESCAPE, 0) && g_gpu.find_open) gpu_close_find();
+    if (ui_key(ui, UI_KEY_PLUS, UI_MOD_CTRL) || ui_key(ui, UI_KEY_PLUS, UI_MOD_CTRL | UI_MOD_SHIFT)) {
+        command = GPU_CMD_ZOOM_IN;
+    }
+    if (ui_key(ui, UI_KEY_MINUS, UI_MOD_CTRL)) command = GPU_CMD_ZOOM_OUT;
+    if (ui_key(ui, '0', UI_MOD_CTRL)) command = GPU_CMD_ZOOM_RESET;
+    if (ui_key(ui, 'L', UI_MOD_CTRL | UI_MOD_ALT)) command = GPU_CMD_SHOW_EXPLORER;
+    return command;
+}
+
+static void gpu_frame(Win32Window* window, void* user) {
+    u32 index = (u32)(uintptr_t)user;
+    u64 start = platform_ticks();
+    Arena* frame = ui_memory_next_frame(&g_gpu.ui_memory);
+    glyph_atlas_begin_frame(&g_gpu.atlas);
+    Ui* ui = &g_gpu.ui;
+    if (!ui_begin_frame(ui, &window->viewport, &g_gpu.atlas, &g_gpu.ui_memory.scratch, frame, GPU_QUAD_CAPACITY)) {
+        return;
+    }
+    // The coloring table takes the solution's declared names a slice per frame.
+    b32 more_symbols = 0;
+    if (g_gpu.search_ready && workspace_ready(&g_gpu.workspace)) {
+        if (symbol_colors_update(&g_gpu.symbol_colors, &g_gpu.search, GPU_SYMBOL_SLICE)) ++g_gpu.symbols_epoch;
+        more_symbols = g_gpu.symbol_colors.cursor < atomic_load_u32(&g_gpu.search.symbol_count);
+    }
+    UiRect screen = ui_rect(0.0f, 0.0f, window->viewport.width, window->viewport.height);
+    u32 command = index == 0 ? gpu_build_ui(ui, screen) : gpu_build_float(ui, screen, index);
+    if (more_symbols) window->viewport.needs_frame = 1;
+    u32 quads = 0;
+    b32 overflowed = 0;
+    for (u32 i = 0; i < UI_LAYER_COUNT; ++i) {
+        quads += ui->layers[i].quad_count;
+        if (ui->layers[i].overflowed) overflowed = 1;
+    }
+    const DrawList* const* lists = ui_end_frame(ui);
+    u64 built = platform_ticks();
+    RenderResult result = renderer_draw_lists(g_gpu.renderer, window->surface, lists, UI_LAYER_COUNT, &g_gpu.atlas,
+                                              ui->colors.background, 1);
+    u64 done = platform_ticks();
+    if (index == 0) {
+        g_gpu.build_ms = platform_ticks_to_ms(built - start);
+        g_gpu.submit_ms = platform_ticks_to_ms(done - built);
+        g_gpu.quads = quads;
+        g_gpu.overflowed = overflowed;
+        g_gpu.frame_bytes = frame->used;
+    }
+    if (result == RENDER_OCCLUDED) {
+        window->occluded = 1;
+    } else if (result == RENDER_DEVICE_LOST) {
+        // The atlas is uploaded again in full by the recreated device.
+        if (renderer_recover(g_gpu.renderer)) window->dirty = 1;
+        else window->render_failed = 1;
+    } else if (result == RENDER_FAILED) {
+        window->render_failed = 1;
+    }
+    gpu_post_command(command);
+    // The layout gained or lost a floating window.
+    for (u32 i = 1; i < DOCK_MAX_WINDOWS; ++i) {
+        if ((g_gpu.dock.window_used[i] != 0) != (g_gpu.floats[i].hwnd != 0)) gpu_post_sync();
+    }
+}
+
+// Messages of floating windows.
+static b32 gpu_float_hook(Win32Window* window, u32 index, UINT message, LRESULT* result) {
+    switch (message) {
+    case WM_CLOSE:
+        gpu_close_window(index);
+        *result = 0;
+        return 1;
+    case WM_MOVING: {
+        POINT pt;
+        GetCursorPos(&pt);
+        gpu_float_move(index, pt);
+        return 0;
+    }
+    case WM_EXITSIZEMOVE:
+        gpu_float_move_end(index);
+        return 0;
+    case WM_WINDOWPOSCHANGED:
+        // The layout remembers where the window is.
+        if (window->hwnd && !IsIconic(window->hwnd) && !IsZoomed(window->hwnd) && g_gpu.dock.window_used[index]) {
+            RECT r;
+            GetWindowRect(window->hwnd, &r);
+            g_gpu.dock.window_x[index] = r.left;
+            g_gpu.dock.window_y[index] = r.top;
+            g_gpu.dock.window_w[index] = r.right - r.left;
+            g_gpu.dock.window_h[index] = r.bottom - r.top;
+        }
+        return 0;
+    default:
+        return 0;
+    }
+}
+
+static b32 gpu_hook(Win32Window* window, UINT message, WPARAM wparam, LPARAM lparam, LRESULT* result, void* user) {
+    (void)lparam;
+    u32 index = (u32)(uintptr_t)user;
+    if (index != 0) return gpu_float_hook(window, index, message, result);
+    switch (message) {
+    case GPU_WM_SYNC_WINDOWS:
+        gpu_sync_windows();
+        *result = 0;
+        return 1;
+    case GPU_WM_COMMAND:
+        gpu_execute((u32)wparam);
+        *result = 0;
+        return 1;
+    case GPU_WM_WORKSPACE:
+        gpu_poll_workspace();
+        *result = 0;
+        return 1;
+    case WM_TIMER:
+        if (wparam == GPU_TIMER_FINDER) {
+            // Results stream in from the search thread.
+            if (g_gpu.finder_open && workspace_ready(&g_gpu.workspace) &&
+                (finder_poll(&g_gpu.finder, &g_gpu.search) || g_gpu.finder.searching)) {
+                g_gpu.finder_list.selected = g_gpu.finder.selected;
+                gpu_dirty();
+            }
+            *result = 0;
             return 1;
         }
-        case WM_SYSCOLORCHANGE:
-        case WM_THEMECHANGED:
-            if (g_app.background_brush) apply_theme(g_app.light_mode);
-            break;
-        case WM_CTLCOLOREDIT:
-        case WM_CTLCOLORSTATIC:
-            if (g_app.background_brush &&
-                ((HWND)lparam == g_app.header || (HWND)lparam == g_app.details)) {
-                HDC dc = (HDC)wparam;
-                b32 header = (HWND)lparam == g_app.header;
-                SetTextColor(dc, g_app.text_color);
-                SetBkColor(dc, header ? g_app.surface_color : g_app.background_color);
-                return (LRESULT)(header ? g_app.surface_brush : g_app.background_brush);
+        if (wparam != GPU_TIMER_INDEX) return 0;
+        gpu_poll_workspace();
+        gpu_defender_poll();
+        if (g_gpu.search_ready && workspace_ready(&g_gpu.workspace)) {
+            gpu_defender_check_index();
+            SearchProgress progress;
+            search_progress(&g_gpu.search, &progress);
+            if (progress.state != SEARCH_STATE_INDEXING && !g_gpu.defender_process && !g_gpu.workspace.index_watch) {
+                KillTimer(window->hwnd, GPU_TIMER_INDEX);
+                g_gpu.index_timer = 0;
             }
-            break;
-        case WM_DROPFILES: {
-            HDROP drop = (HDROP)wparam;
-            if (DragQueryFileW(drop, 0, g_app.wide_buffer, PATH_CAPACITY)) {
-                DragFinish(drop);
-                load_solution_wide(g_app.wide_buffer);
-            } else {
-                DragFinish(drop);
-            }
-            return 0;
+        } else if (!g_gpu.defender_process && g_gpu.workspace.state != WORKSPACE_LOADING) {
+            KillTimer(window->hwnd, GPU_TIMER_INDEX);
+            g_gpu.index_timer = 0;
         }
-        case WM_COMMAND:
-            switch (LOWORD(wparam)) {
-                case CMD_OPEN:   open_dialog(); return 0;
-                case CMD_RELOAD:
-                    if (g_app.path_utf8[0]) load_solution(str_cstr(g_app.path_utf8));
-                    return 0;
-                case CMD_REBUILD_INDEX:
-                    if (g_app.path_utf8[0]) {
-                        b32 queued = g_app.rebuild_index;
-                        g_app.rebuild_index = 1;
-                        if (!load_solution(str_cstr(g_app.path_utf8))) g_app.rebuild_index = queued;
-                    }
-                    return 0;
-                case CMD_DEFENDER_EXCLUDE: defender_offer(0); return 0;
-                case CMD_CLOSE:  close_solution(); return 0;
-                case CMD_EXIT:
-                    if (editor_confirm_changes()) DestroyWindow(window);
-                    return 0;
-                case CMD_SAVE:
-                    if (g_app.active_editor_tab < g_app.editor_tab_count) editor_save();
-                    return 0;
-                case CMD_CLOSE_TAB:
-                    editor_close_active_tab();
-                    return 0;
-                case CMD_DARK_MODE: apply_theme(!g_app.light_mode); return 0;
-                case CMD_GOTO_FILE: show_finder(SEARCH_FILES); return 0;
-                case CMD_GOTO_SYMBOL: show_finder(SEARCH_SYMBOLS); return 0;
-                case CMD_FIND_CURRENT: show_finder(SEARCH_FIND_CURRENT); return 0;
-                case CMD_FIND_ALL: show_finder(SEARCH_FIND_ALL); return 0;
-                case CMD_FIND_REFERENCES: {
-                    DWORD start = 0, end = 0;
-                    SendMessageW(g_app.details, EM_GETSEL, (WPARAM)&start, (LPARAM)&end);
-                    find_references_at(start);
-                    return 0;
-                }
-                case CMD_EXPAND_ALL:
-                case CMD_COLLAPSE_ALL: {
-                    if (!g_app.loaded) return 0;
-                    g_app.expanding_all = LOWORD(wparam) == CMD_EXPAND_ALL;
-                    g_app.collapsing_all = !g_app.expanding_all;
-                    g_app.expansion_cursor = 0;
-                    return 0;
-                }
-                case CMD_ABOUT:
-                    MessageBoxW(window,
-                                L"Jooballin IDE\n\nA fast solution explorer and text editor for .sln and .slnx files.",
-                                L"About Jooballin IDE", MB_OK | MB_ICONINFORMATION);
-                    return 0;
-            }
-            if (LOWORD(wparam) >= CMD_RECENT_BASE &&
-                LOWORD(wparam) < CMD_RECENT_BASE + RECENT_CAPACITY) {
-                u32 index = (u32)(LOWORD(wparam) - CMD_RECENT_BASE);
-                if (index < g_app.recent_count) {
-                    load_solution(str_cstr(g_app.recent_paths + (u64)index * PATH_CAPACITY));
-                }
-                return 0;
-            }
-            if (LOWORD(wparam) == ID_DETAILS && HIWORD(wparam) == EN_CHANGE &&
-                !g_app.updating_details && g_app.editor_node != INVALID_INDEX) {
-                g_app.syntax_dirty = 1;
-                InvalidateRect(g_app.details, 0, FALSE);
-                g_app.editor_dirty = 1;
-                if (g_app.active_editor_tab < g_app.editor_tab_count) {
-                    g_app.editor_tab_list[g_app.active_editor_tab].dirty = 1;
-                    editor_update_tab_label(g_app.active_editor_tab);
-                }
-                finder_update_current();
-                update_title();
-                return 0;
-            }
-            break;
-        case WM_CLOSE:
-            if (editor_confirm_changes()) DestroyWindow(window);
-            return 0;
-        case WM_DESTROY:
-            if (g_app.editor_menu) DestroyMenu(g_app.editor_menu);
-            g_app.editor_menu = 0;
-            if (g_app.background_brush) DeleteObject(g_app.background_brush);
-            if (g_app.surface_brush) DeleteObject(g_app.surface_brush);
-            g_app.background_brush = g_app.surface_brush = 0;
-            PostQuitMessage(0);
-            return 0;
+        gpu_dirty();
+        *result = 0;
+        return 1;
+    case WM_DROPFILES: {
+        HDROP drop = (HDROP)wparam;
+        if (DragQueryFileW(drop, 0, g_gpu.wide, WORKSPACE_PATH_CAPACITY)) gpu_open_path(g_gpu.wide);
+        DragFinish(drop);
+        *result = 0;
+        return 1;
     }
-    return DefWindowProcW(window, message, wparam, lparam);
+    case WM_CLOSE:
+        // Unsaved changes are asked about first; the answer closes again.
+        if (g_gpu.exit_confirmed || gpu_check_unsaved(GPU_CMD_CLOSE, -1)) {
+            gpu_layout_save();
+            DestroyWindow(window->hwnd);
+        }
+        *result = 0;
+        return 1;
+    case WM_DESTROY:
+        if (g_gpu.index_timer) KillTimer(window->hwnd, GPU_TIMER_INDEX);
+        if (g_gpu.finder_timer) KillTimer(window->hwnd, GPU_TIMER_FINDER);
+        g_gpu.index_timer = 0;
+        g_gpu.finder_timer = 0;
+        if (!g_gpu.shutting_down) PostQuitMessage(0);
+        *result = 0;
+        return 1;
+    default:
+        return 0;
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Entry point.
+// Lifetime.
+
+static void gpu_error(const wchar_t* text) {
+    MessageBoxW(g_gpu.window.hwnd, text, L"Jooballin IDE", MB_OK | MB_ICONERROR);
+}
+
+static void gpu_shutdown(void) {
+    g_gpu.shutting_down = 1;
+    if (g_gpu.workspace.memory) workspace_shutdown(&g_gpu.workspace);
+    if (g_gpu.search_ready) search_shutdown(&g_gpu.search);
+    if (g_gpu.defender_process) CloseHandle(g_gpu.defender_process);
+    for (u32 i = 1; i < DOCK_MAX_WINDOWS; ++i) win32_window_destroy(&g_gpu.floats[i]);
+    win32_window_destroy(&g_gpu.window);
+    if (g_gpu.renderer) renderer_destroy(g_gpu.renderer);
+    g_gpu.renderer = 0;
+    if (g_gpu.memory.block) memory_shutdown(&g_gpu.memory);
+    if (g_gpu.com_initialized) CoUninitialize();
+    memset(&g_gpu, 0, sizeof(g_gpu));
+}
+
+static u64 gpu_document_memory(void) {
+    u64 editors = (u64)GPU_DOCUMENT_SLOTS *
+                  (editor_memory_required(GPU_EDITOR_TEXT, GPU_EDITOR_LINES, GPU_EDITOR_UNDO_RECORDS, GPU_EDITOR_UNDO_TEXT) +
+                   GPU_DOCUMENT_PATH + 64);
+    u64 welcome = editor_memory_required(sizeof(g_welcome_text), 64, 0, 0);
+    u64 kinds = (u64)GPU_EDITOR_TEXT * (GPU_KINDS_CACHE + 1 + sizeof(wchar_t)) + (GPU_KINDS_CACHE + 2) * 64 +
+                (u64)WORKSPACE_PATH_CAPACITY * sizeof(wchar_t) + GPU_LAYOUT_BYTES + 64;
+    return editors + welcome + kinds + (u64)SYMBOL_COLORS_CAPACITY * sizeof(u32) + 64;
+}
+
+static b32 gpu_init_documents(void) {
+    Arena* arena = &g_gpu.memory.permanent;
+    for (u32 i = 0; i < GPU_DOCUMENT_SLOTS; ++i) {
+        GpuDocument* doc = &g_gpu.documents[i];
+        doc->path = (char*)arena_push_zero(arena, GPU_DOCUMENT_PATH, 64);
+        if (!doc->path || !editor_init(&doc->editor, arena, GPU_EDITOR_TEXT, GPU_EDITOR_LINES, GPU_EDITOR_UNDO_RECORDS,
+                                       GPU_EDITOR_UNDO_TEXT)) {
+            return 0;
+        }
+    }
+    // The welcome page is a small read-only document without undo.
+    GpuDocument* welcome = &g_gpu.welcome;
+    welcome->path = (char*)"Welcome";
+    welcome->node = INVALID_INDEX;
+    welcome->language = SYNTAX_LANG_PLAIN;
+    String text = str_make(g_welcome_text, (u32)sizeof(g_welcome_text) - 1);
+    if (!editor_init(&welcome->editor, arena, text.len, 64, 0, 0) || !editor_set_text(&welcome->editor, text)) return 0;
+    ui_editor_view_init(&welcome->view);
+    b32 kinds_ok = 1;
+    for (u32 i = 0; i < GPU_KINDS_CACHE; ++i) {
+        g_gpu.kinds[i].kinds = (u8*)arena_push(arena, GPU_EDITOR_TEXT, 64);
+        kinds_ok = kinds_ok && g_gpu.kinds[i].kinds;
+    }
+    g_gpu.layout_text = (char*)arena_push(arena, GPU_LAYOUT_BYTES, 64);
+    g_gpu.kinds_wide = ARENA_PUSH_ARRAY_NOZERO(arena, wchar_t, GPU_EDITOR_TEXT);
+    g_gpu.kinds_scratch = (u8*)arena_push(arena, GPU_EDITOR_TEXT, 64);
+    g_gpu.details = (char*)arena_push(arena, GPU_DETAILS_BYTES, 64);
+    g_gpu.wide = ARENA_PUSH_ARRAY(arena, wchar_t, WORKSPACE_PATH_CAPACITY);
+    g_gpu.pending_path = ARENA_PUSH_ARRAY(arena, wchar_t, WORKSPACE_PATH_CAPACITY);
+    g_gpu.defender_text = (char*)arena_push_zero(arena, GPU_DEFENDER_BYTES, 64);
+    ui_text_field_init(&g_gpu.finder_field, g_gpu.finder_text, sizeof(g_gpu.finder_text));
+    ui_text_field_init(&g_gpu.find_field, g_gpu.find_text, sizeof(g_gpu.find_text));
+    ui_list_view_init(&g_gpu.finder_list);
+    return kinds_ok && g_gpu.layout_text && g_gpu.kinds_wide && g_gpu.kinds_scratch && g_gpu.details && g_gpu.wide && g_gpu.pending_path &&
+           g_gpu.defender_text && finder_init(&g_gpu.finder, arena) && symbol_colors_init(&g_gpu.symbol_colors, arena);
+}
+
+// Creates the window and everything it draws with. `path` may name a
+// solution or a file to open, or be null.
+static b32 gpu_init(HINSTANCE instance, b32 force_software, const wchar_t* path, int show) {
+    memset(&g_gpu, 0, sizeof(g_gpu));
+    g_gpu.instance = instance;
+    g_gpu.force_software = force_software;
+    g_gpu.code_points = 10.0f;
+    g_gpu.details_node = INVALID_INDEX;
+    g_gpu.welcome.panel = INVALID_INDEX;
+    g_gpu.context_panel = INVALID_INDEX;
+    for (u32 i = 0; i < GPU_DOCUMENT_SLOTS; ++i) g_gpu.documents[i].panel = INVALID_INDEX;
+    gpu_reset_views();
+    ui_dock_init(&g_gpu.ui_dock, &g_gpu.dock, gpu_dock_panel_info, 0);
+    g_gpu.ui_dock.locate = gpu_dock_locate;
+    g_gpu.drag_target = INVALID_INDEX;
+    g_gpu.moving_panel = INVALID_INDEX;
+    gpu_default_layout();
+    g_gpu.com_initialized = SUCCEEDED(CoInitializeEx(0, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE));
+
+    MemoryBudget budget = memory_default_budget();
+    UiBudget ui_budget = ui_default_budget();
+    budget.ui = ui_budget_total(ui_budget);
+    budget.permanent += gpu_document_memory() + win32_icons_memory_required() +
+                        (u64)WORKSPACE_RECENT_CAPACITY * WORKSPACE_PATH_CAPACITY + 4 * WORKSPACE_PATH_CAPACITY +
+                        (u64)SEARCH_MAX_RESULTS * sizeof(SearchResult) + (u64)SEARCH_MAX_REFERENCES * sizeof(u64) +
+                        GPU_DEFENDER_BYTES + MB(1);
+    if (!memory_init(&g_gpu.memory, budget) || !ui_memory_init(&g_gpu.ui_memory, &g_gpu.memory.ui, ui_budget) ||
+        !glyph_atlas_init(&g_gpu.atlas, &g_gpu.ui_memory.glyphs, GPU_ATLAS_SIZE, GPU_ATLAS_SIZE, GPU_GLYPH_SLOTS) ||
+        !glyph_atlas_init_images(&g_gpu.atlas, &g_gpu.ui_memory.glyphs, GPU_IMAGE_PAGE_SIZE, GPU_IMAGE_PAGE_SIZE) ||
+        !ui_init(&g_gpu.ui, &g_gpu.ui_memory.widgets, GPU_STATE_CAPACITY) || !gpu_init_documents() ||
+        !recent_init(&g_gpu.recent, &g_gpu.memory.permanent) ||
+        !win32_icons_init(&g_gpu.icons, &g_gpu.memory.permanent)) {
+        gpu_error(L"Unable to reserve the memory required to start.");
+        gpu_shutdown();
+        return 0;
+    }
+    SearchConfig search = search_default_config(platform_logical_processor_count());
+    g_gpu.search_ready = search_memory_required(search) <= arena_remaining(&g_gpu.memory.search) &&
+                         search_init(&g_gpu.search, &g_gpu.memory.search, search);
+    if (!workspace_init(&g_gpu.workspace, &g_gpu.memory, g_gpu.search_ready ? &g_gpu.search : 0,
+                        gpu_workspace_worker, gpu_workspace_notify, 0)) {
+        gpu_error(L"Unable to reserve the memory required to start.");
+        gpu_shutdown();
+        return 0;
+    }
+    gpu_recent_load();
+    gpu_layout_load();
+    gpu_show_welcome();
+
+    static const char* const ui_fonts[] = { "segoeui.ttf", "tahoma.ttf", "arial.ttf" };
+    static const char* const code_fonts[] = { "consola.ttf", "cour.ttf", "lucon.ttf" };
+    static const char* const icon_fonts[] = { "SegoeIcons.ttf", "segmdl2.ttf" };
+    if (!gpu_load_font(UI_FONT_UI, ui_fonts, ARRAY_COUNT(ui_fonts)) ||
+        !gpu_load_font(UI_FONT_CODE, code_fonts, ARRAY_COUNT(code_fonts))) {
+        gpu_error(L"No usable TrueType font was found in the Windows font directory.");
+        gpu_shutdown();
+        return 0;
+    }
+    // The symbol font is optional: the UI draws simple shapes without it.
+    gpu_load_font(UI_FONT_ICON, icon_fonts, ARRAY_COUNT(icon_fonts));
+    ui_set_fonts(&g_gpu.ui, &g_gpu.fonts[UI_FONT_UI], 9.0f, &g_gpu.fonts[UI_FONT_CODE], g_gpu.code_points,
+                 g_gpu.font_loaded[UI_FONT_ICON] ? &g_gpu.fonts[UI_FONT_ICON] : 0);
+    ui_set_theme(&g_gpu.ui, 0);
+
+    g_gpu.renderer = renderer_create(&g_gpu.ui_memory.render, force_software, GPU_QUAD_CAPACITY, GPU_ATLAS_SIZE,
+                                     GPU_ATLAS_SIZE, GPU_IMAGE_PAGE_SIZE, GPU_IMAGE_PAGE_SIZE);
+    if (!g_gpu.renderer) {
+        gpu_error(L"Direct3D 11 is not available on this computer.");
+        gpu_shutdown();
+        return 0;
+    }
+    // Every window's hit lists are carved now: floating windows come and go
+    // without allocating.
+    b32 reserved = win32_window_reserve(&g_gpu.window, &g_gpu.ui_memory.widgets, GPU_MAIN_HITS);
+    for (u32 i = 1; reserved && i < DOCK_MAX_WINDOWS; ++i) {
+        reserved = win32_window_reserve(&g_gpu.floats[i], &g_gpu.ui_memory.widgets, GPU_FLOAT_HITS);
+    }
+    if (!reserved ||
+        !win32_window_create(&g_gpu.window, instance, g_gpu.renderer, 0, L"Jooballin IDE",
+                             CW_USEDEFAULT, CW_USEDEFAULT, 1280, 800, gpu_frame, gpu_hook, 0)) {
+        gpu_error(L"Unable to create the window.");
+        gpu_shutdown();
+        return 0;
+    }
+    DragAcceptFiles(g_gpu.window.hwnd, TRUE);
+    g_gpu.ui.clipboard_get = win32_clipboard_get;
+    g_gpu.ui.clipboard_set = win32_clipboard_set;
+    g_gpu.ui.clipboard_user = &g_gpu.window;
+    BOOL dark = TRUE;
+    // Older Windows versions simply reject this optional attribute (it colors
+    // the resize borders).
+    if (FAILED(DwmSetWindowAttribute(g_gpu.window.hwnd, 20, &dark, sizeof(dark)))) {
+        DwmSetWindowAttribute(g_gpu.window.hwnd, 19, &dark, sizeof(dark));
+    }
+    if (path) gpu_open_path(path);
+    ShowWindow(g_gpu.window.hwnd, show);
+    gpu_sync_windows();
+    return 1;
+}
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR command_line, int show) {
     (void)prev;
     (void)command_line;
-    (void)show;
-    g_app.instance = instance;
-
-    if (!memory_init(&g_app.memory, memory_default_budget())) {
-        MessageBoxW(0, L"Unable to reserve the memory required to start.", L"Jooballin IDE", MB_OK | MB_ICONERROR);
-        return 1;
-    }
-    if (!editor_init_buffers()) {
-        memory_shutdown(&g_app.memory);
-        MessageBoxW(0, L"Unable to reserve the memory required to start.", L"Jooballin IDE", MB_OK | MB_ICONERROR);
-        return 1;
-    }
-    // Loading fans out over every core but one; the UI thread stays free.
-    u32 cores = platform_logical_processor_count();
-    jobs_init(&g_app.memory.permanent, cores > 1 ? cores - 1 : 0);
-    g_app.path_utf8 = (char*)arena_push_zero(&g_app.memory.permanent, PATH_CAPACITY, 1);
-    g_app.worker_path = (char*)arena_push_zero(&g_app.memory.permanent, PATH_CAPACITY, 1);
-    g_app.wide_buffer = (wchar_t*)arena_push_zero(&g_app.memory.permanent, PATH_CAPACITY * sizeof(wchar_t), sizeof(wchar_t));
-    g_app.icon_cache = (IconCacheEntry*)arena_push_zero(&g_app.memory.permanent,
-                                                        ICON_CACHE_SIZE * sizeof(IconCacheEntry), 8);
-    if (!g_app.path_utf8 || !g_app.worker_path || !g_app.wide_buffer || !g_app.icon_cache) return 1;
-    load_recent_solutions();
-    g_app.pending_head = g_app.pending_tail = INVALID_INDEX;
-    g_app.active_editor_tab = INVALID_INDEX;
-    g_app.editor_node = INVALID_INDEX;
-    g_app.reveal_node = INVALID_INDEX;
-    g_app.current_file = INVALID_INDEX;
-    // Without an index the finder still opens; it just never finds anything.
-    app_init_search();
-
-    CoInitializeEx(0, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    // Optional: buffered painting still works, just without cached buffers.
-    HRESULT buffered_paint = BufferedPaintInit();
-    INITCOMMONCONTROLSEX controls;
-    controls.dwSize = sizeof(controls);
-    controls.dwICC = ICC_TREEVIEW_CLASSES | ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES |
-                     ICC_STANDARD_CLASSES | ICC_TAB_CLASSES;
-    InitCommonControlsEx(&controls);
-
-    WNDCLASSEXW wc;
-    ZeroMemory(&wc, sizeof(wc));
-    wc.cbSize = sizeof(wc);
-    wc.lpfnWndProc = window_proc;
-    wc.hInstance = instance;
-    wc.hCursor = LoadCursorW(0, IDC_ARROW);
-    wc.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(1));
-    if (!wc.hIcon) wc.hIcon = LoadIconW(0, IDI_APPLICATION);
-    wc.hbrBackground = GetSysColorBrush(COLOR_BTNFACE);
-    wc.lpszClassName = L"JooballinIDEMainWindow";
-    if (!RegisterClassExW(&wc)) return 1;
-
-    g_app.splitter_x = 380;
-    HWND window = CreateWindowExW(0, wc.lpszClassName, L"Jooballin IDE", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-                                  CW_USEDEFAULT, CW_USEDEFAULT, 1200, 800, 0, 0, instance, 0);
-    if (!window) return 1;
-    if (!SetTimer(window, WORK_TIMER, WORK_INTERVAL_MS, 0)) {
-        DestroyWindow(window);
-        jobs_shutdown();
-        memory_shutdown(&g_app.memory);
-        return 1;
-    }
-
-    g_app.accelerators = create_accelerators();
-
-    ShowWindow(window, SW_SHOWMAXIMIZED);
-    update_status();
-    UpdateWindow(window);
-
-    // Open a solution passed on the command line (also enables file association).
+    b32 force_software = 0;
+    const wchar_t* path = 0;
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    if (argv) {
-        if (argc > 1) load_solution_wide(argv[1]);
-        LocalFree(argv);
+    for (int i = 1; argv && i < argc; ++i) {
+        if (lstrcmpiW(argv[i], L"--warp") == 0) force_software = 1;
+        else path = argv[i];
     }
-
-    MSG msg;
-    while (GetMessageW(&msg, 0, 0, 0) > 0) {
-        if (!TranslateAcceleratorW(window, g_app.accelerators, &msg)) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
+    int result = 1;
+    if (gpu_init(instance, force_software, path, show == SW_SHOWDEFAULT ? SW_SHOWMAXIMIZED : show)) {
+        Win32Window* windows[DOCK_MAX_WINDOWS];
+        for (u32 i = 0; i < DOCK_MAX_WINDOWS; ++i) windows[i] = gpu_window(i);
+        result = win32_run(windows, DOCK_MAX_WINDOWS);
+        gpu_shutdown();
     }
-
-    // No windows remain, so waiting here cannot freeze the UI. Never release
-    // the arenas while the worker may still be reading or writing them.
-    if (g_app.loader) {
-        WaitForSingleObject(g_app.loader, INFINITE);
-        CloseHandle(g_app.loader);
-    }
-    // Indexing threads stop at the next file and save what they learned.
-    app_shutdown_search();
-    if (g_app.accelerators) DestroyAcceleratorTable(g_app.accelerators);
-    if (g_app.font) DeleteObject(g_app.font);
-    if (SUCCEEDED(buffered_paint)) BufferedPaintUnInit();
-    CoUninitialize();
-    jobs_shutdown();
-    memory_shutdown(&g_app.memory);
-    return (int)msg.wParam;
+    if (argv) LocalFree(argv);
+    return result;
 }

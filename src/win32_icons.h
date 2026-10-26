@@ -1,7 +1,7 @@
 // win32_icons.h - shell file icons as images of the UI atlas (Windows only).
 //
 // Icons come from the system image lists, looked up by file extension only
-// (no disk access) like Explorer and the native Solution Explorer do. Every
+// (no disk access) like Explorer and Visual Studio's Solution Explorer do. Every
 // distinct icon is extracted once, with its alpha, at the small, large and
 // extra large shell sizes into fixed slots; when the UI draws it at some
 // pixel size the closest source is resampled into the atlas's image page.

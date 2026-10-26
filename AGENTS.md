@@ -21,7 +21,7 @@ MSVC.
 For code, build-system or workflow changes:
 
 1. Build **all targets** with native Windows/MSVC in **Debug and Release**,
-   including the GUI, dump tool, core tests and Windows UI tests. Run CTest in
+   including the GUI, dump tool, core tests and Windows application tests. Run CTest in
    both configurations. Use a fresh build directory when changing toolchains.
 2. On Windows with Visual Studio 2026 (the only supported Visual Studio
    version), run:
