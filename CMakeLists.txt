@@ -96,9 +96,6 @@ endif()
 
 # The IDE itself (Windows only).
 if(WIN32)
-    add_executable(JooballinIDE WIN32 src/win32_main.cpp src/app.manifest)
-    target_link_libraries(JooballinIDE PRIVATE jooballin_core comctl32 comdlg32 shell32 ole32 uxtheme dwmapi user32 gdi32)
-
     # HLSL shaders are compiled to bytecode headers at build time with the
     # Windows SDK's fxc; nothing is compiled at run time.
     set(JOOBALLIN_FXC_HINTS)
@@ -156,9 +153,9 @@ if(WIN32)
     add_library(jooballin_win32_ui STATIC src/win32_window.cpp src/win32_icons.cpp)
     target_link_libraries(jooballin_win32_ui PUBLIC jooballin_d3d11 user32 gdi32 comctl32 shell32 ole32)
 
-    # The GPU-rendered shell (preview of the new UI; see README).
-    add_executable(JooballinIDE_gpu WIN32 src/gpu_main.cpp src/gpu.manifest)
-    target_link_libraries(JooballinIDE_gpu PRIVATE jooballin_win32_ui comdlg32 shell32 ole32 dwmapi)
+    # The application: every window is drawn by the IDE's own renderer and UI.
+    add_executable(JooballinIDE WIN32 src/win32_main.cpp src/app.manifest)
+    target_link_libraries(JooballinIDE PRIVATE jooballin_win32_ui comdlg32 shell32 ole32 dwmapi)
 endif()
 
 # Console tool that prints the explorer tree (all platforms).
@@ -187,18 +184,12 @@ if(BUILD_TESTING)
     target_compile_definitions(jooballin_ui_core_tests PRIVATE JOOBALLIN_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/golden")
     add_test(NAME jooballin_ui_core_tests COMMAND jooballin_ui_core_tests)
     if(WIN32)
-        add_executable(jooballin_ui_tests tests/win32_ui_tests.cpp)
-        target_link_libraries(jooballin_ui_tests PRIVATE jooballin_core comctl32 comdlg32 shell32 ole32 uxtheme dwmapi user32 gdi32)
-        target_compile_definitions(jooballin_ui_tests PRIVATE JOOBALLIN_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
-        target_sources(jooballin_ui_tests PRIVATE src/app.manifest)
-        add_test(NAME jooballin_ui_tests COMMAND jooballin_ui_tests)
-        set_tests_properties(jooballin_ui_tests PROPERTIES TIMEOUT 90)
-
-        add_executable(jooballin_gpu_tests tests/gpu_tests.cpp src/gpu.manifest)
-        target_link_libraries(jooballin_gpu_tests PRIVATE jooballin_win32_ui comdlg32 shell32 ole32 dwmapi)
-        target_include_directories(jooballin_gpu_tests PRIVATE tests)
-        target_compile_definitions(jooballin_gpu_tests PRIVATE JOOBALLIN_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/golden")
-        add_test(NAME jooballin_gpu_tests COMMAND jooballin_gpu_tests)
-        set_tests_properties(jooballin_gpu_tests PROPERTIES TIMEOUT 120)
+        # The Direct3D renderer on WARP and the application's windows.
+        add_executable(jooballin_app_tests tests/app_tests.cpp src/app.manifest)
+        target_link_libraries(jooballin_app_tests PRIVATE jooballin_win32_ui comdlg32 shell32 ole32 dwmapi)
+        target_include_directories(jooballin_app_tests PRIVATE tests)
+        target_compile_definitions(jooballin_app_tests PRIVATE JOOBALLIN_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/golden")
+        add_test(NAME jooballin_app_tests COMMAND jooballin_app_tests)
+        set_tests_properties(jooballin_app_tests PROPERTIES TIMEOUT 120)
     endif()
 endif()

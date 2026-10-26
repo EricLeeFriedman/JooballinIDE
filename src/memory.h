@@ -6,7 +6,7 @@
 //   strings   - strings constructed during loading (absolute paths, labels)
 //   model     - the parsed solution model (flat arrays of projects/items/...)
 //   tree      - the flattened solution explorer tree
-//   scratch   - load temporaries, then native tree bookkeeping until close
+//   scratch   - load temporaries, then the Solution Explorer rows until close
 //   ui        - per-frame / per-message UI temporaries
 //   search    - the file/symbol search index (search.h); its fixed-capacity
 //               arrays are carved once and reused by every solution

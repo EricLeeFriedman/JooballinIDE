@@ -1,11 +1,17 @@
-// gpu_tests.cpp - Direct3D 11 renderer and GPU shell tests (Windows).
+// app_tests.cpp - Direct3D 11 renderer and application tests (Windows).
 //
 // Rendering runs on WARP, the Windows software rasterizer, so results do not
 // depend on the GPU or driver of the machine running the tests. Pixels must
 // match the golden images produced by the software reference renderer
-// (render_cpu.h), which defines the rendering rules for every backend.
+// (render_cpu.h), which defines the rendering rules for every backend. The
+// application's windows are driven with window messages.
+//
+// `jooballin_app_tests --benchmark path\to\Solution.slnx [runs]` measures
+// opening a solution from the recent list instead (see README).
 #include <windows.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 static int g_dialogs;
 
@@ -16,7 +22,7 @@ static int test_message_box(HWND, LPCWSTR text, LPCWSTR, UINT) {
 }
 
 #define MessageBoxW test_message_box
-#include "../src/gpu_main.cpp"
+#include "../src/win32_main.cpp"
 #undef MessageBoxW
 
 #include "render_cpu.h"
@@ -246,7 +252,7 @@ static void test_window_surfaces(void) {
 }
 
 // ---------------------------------------------------------------------------
-// GPU shell
+// The application
 
 // Draws every window that needs it (the main one always).
 static void render_shell(void) {
@@ -313,7 +319,7 @@ static void shell_popup_item(u32 level, const u32* heights, u32 index, s32* x, s
 }
 
 // ---------------------------------------------------------------------------
-// GPU shell with a solution
+// The application with a solution
 
 static b32 shell_write_file(const wchar_t* dir, const wchar_t* name, const char* text) {
     wchar_t path[MAX_PATH];
@@ -717,7 +723,7 @@ static void test_shell_solution(void) {
 
 static void test_shell_window(void) {
     // A visible window: hidden windows may never retire presented frames.
-    require(gpu_init(GetModuleHandleW(0), 1, 0, SW_SHOWNOACTIVATE), "GPU shell");
+    require(gpu_init(GetModuleHandleW(0), 1, 0, SW_SHOWNOACTIVATE), "application");
     printf("shell: created\n");
     Win32Window* w = &g_gpu.window;
     HWND hwnd = w->hwnd;
@@ -729,10 +735,10 @@ static void test_shell_window(void) {
     // Keep the user's recent solutions out of the tests.
     wchar_t temp_dir[MAX_PATH];
     GetTempPathW(MAX_PATH, temp_dir);
-    swprintf(g_gpu.recent_file, MAX_PATH + 64, L"%lsjooballin_gpu_tests_recent.ini", temp_dir);
+    swprintf(g_gpu.recent_file, MAX_PATH + 64, L"%lsjooballin_app_tests_recent.ini", temp_dir);
     DeleteFileW(g_gpu.recent_file);
     // And their layout: the tests start from the default one.
-    swprintf(g_gpu.layout_file, MAX_PATH + 64, L"%lsjooballin_gpu_tests_layout.txt", temp_dir);
+    swprintf(g_gpu.layout_file, MAX_PATH + 64, L"%lsjooballin_app_tests_layout.txt", temp_dir);
     DeleteFileW(g_gpu.layout_file);
     gpu_execute(GPU_CMD_RESET_LAYOUT);
     CHECK(shell_active_kind() == GPU_PANEL_WELCOME && dock_find(&g_gpu.dock, GPU_PANEL_EXPLORER, 0) != INVALID_INDEX);
@@ -1168,13 +1174,53 @@ static void test_shell_window(void) {
     pump_messages();
 }
 
-int main(void) {
+// Opens a solution from the recent list `runs` times in a visible window
+// (hardware renderer) and reports how long each open took until the
+// solution was shown; each must take less than 500 ms. The user's recent list
+// and layout are left alone.
+static void benchmark_solution(const char* path, u32 runs) {
+    require(gpu_init(GetModuleHandleW(0), 0, 0, SW_SHOWNOACTIVATE), "application");
+    wchar_t temp_dir[MAX_PATH];
+    GetTempPathW(MAX_PATH, temp_dir);
+    swprintf(g_gpu.recent_file, MAX_PATH + 64, L"%lsjooballin_benchmark_recent.ini", temp_dir);
+    swprintf(g_gpu.layout_file, MAX_PATH + 64, L"%lsjooballin_benchmark_layout.txt", temp_dir);
+    Workspace* ws = &g_gpu.workspace;
+    f64 sum = 0.0, minimum = 0.0, maximum = 0.0;
+    for (u32 i = 0; i < runs; ++i) {
+        if (i && g_gpu.search_ready) search_index_wait(&g_gpu.search);
+        recent_add(&g_gpu.recent, str_cstr(path));
+        gpu_execute(GPU_CMD_RECENT_BASE);
+        require(shell_wait_workspace() && workspace_ready(ws), "solution load");
+        CHECK(!ws->sol.truncated && !ws->tree.truncated);
+        f64 ready = ws->ready_ms;
+        if (!i || ready < minimum) minimum = ready;
+        if (!i || ready > maximum) maximum = ready;
+        sum += ready;
+        printf("open %u: ready %.2f ms (load %.2f, tree %.2f, index setup %.2f)\n", i + 1, ready, ws->sol.load_ms,
+               ws->tree_ms, ws->index_setup_ms);
+        CHECK(ready < 500.0);
+    }
+    printf("%u recent-list opens: ready min %.2f avg %.2f max %.2f ms (budget <500 ms)\n", runs, minimum,
+           sum / (f64)MAX(runs, 1u), maximum);
+    DeleteFileW(g_gpu.recent_file);
+    DeleteFileW(g_gpu.layout_file);
+    gpu_shutdown();
+}
+
+int main(int argc, char** argv) {
     // Unbuffered, so a test that hangs still shows how far it got.
     setvbuf(stdout, 0, _IONBF, 0);
     const u64 size = MB(96);
     void* block = platform_alloc_block(size);
     require(block != 0, "test memory");
-    arena_init(&g_arena, block, size, "gpu tests");
+    arena_init(&g_arena, block, size, "app tests");
+    if (argc > 2 && strcmp(argv[1], "--benchmark") == 0) {
+        u32 runs = argc > 3 ? (u32)MAX(atoi(argv[3]), 1) : 10u;
+        benchmark_solution(argv[2], runs);
+        platform_free_block(block, size);
+        printf("%d checks, %d failures\n", g_checks, g_failures);
+        return g_failures == 0 ? 0 : 1;
+    }
     u32 font_size = test_font_build(g_font_data, sizeof(g_font_data));
     require(font_size > 0 && font_init(&g_font, g_font_data, font_size, 0), "test font");
 

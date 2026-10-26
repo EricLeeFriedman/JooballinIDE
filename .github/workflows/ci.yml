@@ -45,7 +45,6 @@ jobs:
           if-no-files-found: error
           path: |
             build/Release/JooballinIDE.exe
-            build/Release/JooballinIDE_gpu.exe
             build/Release/jooballin_dump.exe
 
   linux:
