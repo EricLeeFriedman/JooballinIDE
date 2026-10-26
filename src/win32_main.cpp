@@ -733,8 +733,13 @@ static COLORREF editor_syntax_color(u8 kind) {
 static void editor_paint(HWND window) {
     editor_classify();
     PAINTSTRUCT paint;
-    HDC dc = BeginPaint(window, &paint);
+    HDC target = BeginPaint(window, &paint);
     HideCaret(window);
+    // Compose the frame off screen so clicks and typing never show the
+    // cleared background before the text is drawn over it.
+    HDC dc = 0;
+    HPAINTBUFFER buffer = BeginBufferedPaint(target, &paint.rcPaint, BPBF_COMPATIBLEBITMAP, 0, &dc);
+    if (!buffer) dc = target;
     FillRect(dc, &paint.rcPaint, g_app.background_brush);
     HFONT font = (HFONT)SendMessageW(window, WM_GETFONT, 0, 0);
     HGDIOBJ previous = SelectObject(dc, font ? font : GetStockObject(SYSTEM_FONT));
@@ -816,6 +821,7 @@ static void editor_paint(HWND window) {
         }
     }
     SelectObject(dc, previous);
+    if (buffer) EndBufferedPaint(buffer, TRUE);
     ShowCaret(window);
     EndPaint(window, &paint);
 }
@@ -828,6 +834,8 @@ static LRESULT CALLBACK editor_proc(HWND window, UINT message, WPARAM wparam, LP
         editor_paint(window);
         return 0;
     }
+    // editor_paint fills its own background; erasing first only flickers.
+    if (message == WM_ERASEBKGND && g_app.editor_node != INVALID_INDEX && g_app.syntax_text) return 1;
     if (message == WM_SETTEXT || message == EM_REPLACESEL ||
         message == WM_CUT || message == WM_PASTE || message == WM_CLEAR ||
         message == WM_UNDO || message == EM_UNDO) g_app.syntax_dirty = 1;
@@ -839,10 +847,12 @@ static LRESULT CALLBACK editor_proc(HWND window, UINT message, WPARAM wparam, LP
         case WM_VSCROLL: case WM_HSCROLL: case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL:
         case EM_SETSEL: case EM_LINESCROLL: case EM_SCROLL: case EM_SCROLLCARET:
         case WM_SETFOCUS: case WM_KILLFOCUS: case WM_SIZE: case WM_TIMER:
-            InvalidateRect(window, 0, FALSE);
+            // The native EDIT draws plain text directly during these messages;
+            // repaint now so that uncolored frame is replaced before it shows.
+            RedrawWindow(window, 0, 0, RDW_INVALIDATE | RDW_UPDATENOW);
             break;
         case WM_MOUSEMOVE:
-            if (wparam & MK_LBUTTON) InvalidateRect(window, 0, FALSE);
+            if (wparam & MK_LBUTTON) RedrawWindow(window, 0, 0, RDW_INVALIDATE | RDW_UPDATENOW);
             break;
     }
     return result;
@@ -2763,6 +2773,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR command_line, int 
     app_init_search();
 
     CoInitializeEx(0, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    // Optional: buffered painting still works, just without cached buffers.
+    HRESULT buffered_paint = BufferedPaintInit();
     INITCOMMONCONTROLSEX controls;
     controls.dwSize = sizeof(controls);
     controls.dwICC = ICC_TREEVIEW_CLASSES | ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES |
@@ -2782,7 +2794,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR command_line, int 
     if (!RegisterClassExW(&wc)) return 1;
 
     g_app.splitter_x = 380;
-    HWND window = CreateWindowExW(0, wc.lpszClassName, L"Jooballin IDE", WS_OVERLAPPEDWINDOW,
+    HWND window = CreateWindowExW(0, wc.lpszClassName, L"Jooballin IDE", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                                   CW_USEDEFAULT, CW_USEDEFAULT, 1200, 800, 0, 0, instance, 0);
     if (!window) return 1;
     if (!SetTimer(window, WORK_TIMER, WORK_INTERVAL_MS, 0)) {
@@ -2824,6 +2836,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR command_line, int 
     app_shutdown_search();
     if (g_app.accelerators) DestroyAcceleratorTable(g_app.accelerators);
     if (g_app.font) DeleteObject(g_app.font);
+    if (SUCCEEDED(buffered_paint)) BufferedPaintUnInit();
     CoUninitialize();
     jobs_shutdown();
     memory_shutdown(&g_app.memory);

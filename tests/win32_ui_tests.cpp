@@ -2104,7 +2104,7 @@ int main(int argc, char** argv) {
     wc.lpszClassName = L"JooballinUIRegressionTests";
     require(RegisterClassExW(&wc) != 0);
     g_app.splitter_x = 380;
-    HWND window = CreateWindowExW(0, wc.lpszClassName, L"UI tests", WS_OVERLAPPEDWINDOW,
+    HWND window = CreateWindowExW(0, wc.lpszClassName, L"UI tests", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                                   0, 0, 900, 600, 0, 0, g_app.instance, 0);
     require(window != 0 && g_app.treeview && g_app.editor_tabs && g_app.details && g_app.status);
     CHECK(!IsWindowVisible(window));
