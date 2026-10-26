@@ -20,7 +20,10 @@ f32 render_text_gamma(u32 color) {
 
 void render_cpu(const DrawList* list, const GlyphAtlas* atlas, u32* pixels, u32 width, u32 height,
                 u32 clear_color) {
-    for (u64 i = 0; i < (u64)width * height; ++i) pixels[i] = clear_color;
+    render_cpu_lists(&list, 1, atlas, pixels, width, height, clear_color);
+}
+
+static void render_cpu_list(const DrawList* list, const GlyphAtlas* atlas, u32* pixels, u32 width, u32 height) {
     for (u32 b = 0; b < list->batch_count; ++b) {
         const DrawBatch* batch = &list->batches[b];
         s32 clip_x0 = MAX(batch->clip.x0, 0);
@@ -63,4 +66,10 @@ void render_cpu(const DrawList* list, const GlyphAtlas* atlas, u32* pixels, u32 
             }
         }
     }
+}
+
+void render_cpu_lists(const DrawList* const* lists, u32 list_count, const GlyphAtlas* atlas, u32* pixels,
+                      u32 width, u32 height, u32 clear_color) {
+    for (u64 i = 0; i < (u64)width * height; ++i) pixels[i] = clear_color;
+    for (u32 i = 0; i < list_count; ++i) render_cpu_list(lists[i], atlas, pixels, width, height);
 }

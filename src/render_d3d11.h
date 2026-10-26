@@ -16,6 +16,7 @@
 #include "draw.h"
 
 #define RENDER_MAX_SURFACES 32
+#define RENDER_MAX_LISTS 8
 
 enum RenderResult {
     RENDER_OK = 0,
@@ -58,6 +59,11 @@ u32   renderer_surface_height(const RenderSurface* surface);
 // blank when `vsync` is set).
 RenderResult renderer_draw(Renderer* renderer, RenderSurface* surface, const DrawList* list,
                            GlyphAtlas* atlas, u32 clear_color, b32 vsync);
+// Draws several lists in order (for example the UI's base, popup and overlay
+// layers), as if they were one list. At most RENDER_MAX_LISTS lists and
+// max_quads quads in total are drawn.
+RenderResult renderer_draw_lists(Renderer* renderer, RenderSurface* surface, const DrawList* const* lists,
+                                 u32 list_count, GlyphAtlas* atlas, u32 clear_color, b32 vsync);
 // Copies an offscreen surface into `pixels` (width * height RGBA8 values).
 b32 renderer_read_pixels(Renderer* renderer, RenderSurface* surface, u32* pixels);
 // Recreates the device and every surface after RENDER_DEVICE_LOST. The whole

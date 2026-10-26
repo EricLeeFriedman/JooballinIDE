@@ -66,6 +66,9 @@ set(JOOBALLIN_CORE_SOURCES
     src/draw.cpp
     src/render_cpu.cpp
     src/ui_memory.cpp
+    src/ui.cpp
+    src/ui_menu.cpp
+    src/ui_chrome.cpp
 )
 if(WIN32)
     list(APPEND JOOBALLIN_CORE_SOURCES src/platform_win32.cpp)
@@ -140,9 +143,13 @@ if(WIN32)
     target_include_directories(jooballin_d3d11 PRIVATE "${JOOBALLIN_SHADER_DIR}")
     target_link_libraries(jooballin_d3d11 PUBLIC jooballin_core d3d11 dxgi)
 
+    # Windows drawn by the GPU UI (input, custom frame, DPI).
+    add_library(jooballin_win32_ui STATIC src/win32_window.cpp)
+    target_link_libraries(jooballin_win32_ui PUBLIC jooballin_d3d11 user32 gdi32)
+
     # The GPU-rendered shell (preview of the new UI; see README).
     add_executable(JooballinIDE_gpu WIN32 src/gpu_main.cpp src/gpu.manifest)
-    target_link_libraries(JooballinIDE_gpu PRIVATE jooballin_d3d11 shell32 dwmapi user32 gdi32)
+    target_link_libraries(JooballinIDE_gpu PRIVATE jooballin_win32_ui comdlg32 shell32 dwmapi)
 endif()
 
 # Console tool that prints the explorer tree (all platforms).
@@ -163,6 +170,13 @@ if(BUILD_TESTING)
     target_include_directories(jooballin_render_tests PRIVATE tests)
     target_compile_definitions(jooballin_render_tests PRIVATE JOOBALLIN_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/golden")
     add_test(NAME jooballin_render_tests COMMAND jooballin_render_tests)
+
+    # The immediate-mode UI core (every platform).
+    add_executable(jooballin_ui_core_tests tests/ui_tests.cpp)
+    target_link_libraries(jooballin_ui_core_tests PRIVATE jooballin_core)
+    target_include_directories(jooballin_ui_core_tests PRIVATE tests)
+    target_compile_definitions(jooballin_ui_core_tests PRIVATE JOOBALLIN_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/golden")
+    add_test(NAME jooballin_ui_core_tests COMMAND jooballin_ui_core_tests)
     if(WIN32)
         add_executable(jooballin_ui_tests tests/win32_ui_tests.cpp)
         target_link_libraries(jooballin_ui_tests PRIVATE jooballin_core comctl32 comdlg32 shell32 ole32 uxtheme dwmapi user32 gdi32)
@@ -172,7 +186,7 @@ if(BUILD_TESTING)
         set_tests_properties(jooballin_ui_tests PROPERTIES TIMEOUT 90)
 
         add_executable(jooballin_gpu_tests tests/gpu_tests.cpp src/gpu.manifest)
-        target_link_libraries(jooballin_gpu_tests PRIVATE jooballin_d3d11 shell32 dwmapi user32 gdi32)
+        target_link_libraries(jooballin_gpu_tests PRIVATE jooballin_win32_ui comdlg32 shell32 dwmapi)
         target_include_directories(jooballin_gpu_tests PRIVATE tests)
         target_compile_definitions(jooballin_gpu_tests PRIVATE JOOBALLIN_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/golden")
         add_test(NAME jooballin_gpu_tests COMMAND jooballin_gpu_tests)

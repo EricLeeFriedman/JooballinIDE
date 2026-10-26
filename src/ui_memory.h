@@ -8,8 +8,10 @@
 //   glyphs   - the glyph atlas: CPU pixels, cache tables and shelf records
 //   scratch  - short lived temporaries (glyph rasterization, conversions)
 //   render   - renderer bookkeeping (backend state, surfaces)
-// Later parts of the UI (widget state, dock layout, editor buffers) get their
-// own sub-arenas here as they are added.
+//   widgets  - retained UI state: the widget state table and the viewports'
+//              hit lists
+// Later parts of the UI (dock layout, editor buffers) get their own
+// sub-arenas here as they are added.
 #pragma once
 
 #include "arena.h"
@@ -20,6 +22,7 @@ struct UiBudget {
     u64 glyphs;
     u64 scratch;
     u64 render;
+    u64 widgets;
 };
 
 struct UiMemory {
@@ -28,6 +31,7 @@ struct UiMemory {
     Arena glyphs;
     Arena scratch;
     Arena render;
+    Arena widgets;
     u32   frame_index;   // frame[frame_index] is the current frame
 };
 

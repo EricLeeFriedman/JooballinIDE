@@ -119,14 +119,20 @@ CPU used by the tool and by Microsoft Defender meanwhile.
 
 `JooballinIDE_gpu.exe [--warp] [file]` is the start of the move to a custom,
 hardware-rendered UI. Everything in its window is drawn by the IDE's own
-Direct3D 11 renderer, TrueType rasterizer and glyph atlas; it does not use GDI,
-DirectWrite or common controls. It shows a file (or a built-in sample) next to
-live renderer statistics: frame build and submit times, quads and batches,
-frame memory and glyph cache use. Scroll with the mouse wheel, arrows,
-`Page Up`/`Page Down` and `Home`/`End`; change the code font size with
-`Ctrl` + wheel or `Ctrl` + `+`/`-`/`0`. `--warp` forces the Windows software
-rasterizer. `JooballinIDE.exe` stays the application until the GPU shell
-reaches parity with it; widgets, the editor and dockable panels follow.
+Direct3D 11 renderer, TrueType rasterizer, glyph atlas and immediate-mode UI,
+including the title bar, menus, context menus, dialogs and status bar; it does
+not use GDI, DirectWrite or common controls (only the native Open dialog). It
+shows a file (**File > Open File**, `Ctrl+O`, or the command line) next to live
+renderer statistics: frame build and submit times, quads, frame memory and
+glyph cache use. Scroll with the mouse wheel, arrows, `Page Up`/`Page Down`
+and `Ctrl+Home`/`Ctrl+End`; change the code font size with `Ctrl` + wheel or
+`Ctrl` + `+`/`-`/`0`. Menus work with the mouse and the keyboard (`Alt`,
+`Alt` + letter, `F10`, arrows, mnemonics); the document has a context menu
+(right click or the Menu key); **View > Dark Mode** switches themes. The
+window keeps Windows snap layouts, resizing and moving although it draws its
+own caption. `--warp` forces the Windows software rasterizer.
+`JooballinIDE.exe` stays the application until the GPU shell reaches parity
+with it; widgets, the editor and dockable panels follow.
 
 ## Design
 
@@ -185,6 +191,18 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
   uploaded. Every read of font data is bounds checked; damaged fonts produce
   missing glyphs, never crashes. Coverage is shaped by a luminance-dependent
   gamma so light-on-dark and dark-on-light text have similar weight.
+* **Immediate-mode UI** (`src/ui.h`). Widgets are function calls made every
+  frame that cut rectangles for layout, record quads and report interaction;
+  only state that must survive between frames is kept, in a fixed table keyed
+  by widget id. Hit testing uses the previous frame's geometry (what is on
+  screen when the user clicks): widgets register rectangles in a fixed hit
+  list per window, and popups and dialogs draw into higher layers that are hit
+  first. Menus, context menus and dialogs take keys before everything else
+  and handle keys typed ahead in order. Each OS window is a viewport with its
+  own input, hit lists, popups and DPI scale. `src/win32_window.h` turns window
+  messages into UI input and answers non-client hit tests from the UI (the
+  title bar background moves the window, the caption buttons report
+  `HTMAXBUTTON` and friends so Windows offers snap layouts).
 * **Reference renderer** (`src/render_cpu.h`). A software implementation of
   the draw list rules (pixel centers, clipping, texel lookup, text gamma,
   straight alpha blending) defines what every backend must produce. Golden
@@ -250,6 +268,8 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
 | `src/draw.*`, `src/render_cpu.*` | draw lists, text layout, software reference renderer |
 | `src/ui_memory.*` | frame, font, glyph, scratch and renderer arenas of the GPU UI |
 | `src/render_d3d11.*`, `src/shaders/ui.hlsl` | Direct3D 11 backend and its shaders |
+| `src/ui.*`, `src/ui_menu.cpp`, `src/ui_chrome.cpp` | immediate-mode UI: layout, input, hit testing, menus, dialogs, title bar |
+| `src/win32_window.*` | GPU-drawn Win32 windows: input, custom caption, DPI, message loop |
 | `src/win32_main.cpp` | the Windows application |
 | `src/gpu_main.cpp` | the GPU-rendered shell (preview) |
 | `tools/sln_dump.cpp` | console tree dumper |
