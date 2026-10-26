@@ -12,27 +12,26 @@ permissions:
 
 jobs:
   windows:
-    name: Windows (MSVC ${{ matrix.toolchain.version }}, ${{ matrix.configuration }})
-    runs-on: ${{ matrix.toolchain.runner }}
+    name: Windows (MSVC 2026, ${{ matrix.configuration }})
+    runs-on: windows-2025-vs2026
     strategy:
       fail-fast: false
       matrix:
         configuration: [Debug, Release]
-        toolchain:
-          - version: '2022'
-            runner: windows-2022
-            generator: Visual Studio 17 2022
-          - version: '2026'
-            runner: windows-2025-vs2026
-            generator: Visual Studio 18 2026
     steps:
       - uses: actions/checkout@v4
       - name: Configure
-        run: cmake -S . -B build -G "${{ matrix.toolchain.generator }}" -A x64 -DBUILD_TESTING=ON
+        run: cmake -S . -B build -G "Visual Studio 18 2026" -A x64 -DBUILD_TESTING=ON
       - name: Build
         run: cmake --build build --config ${{ matrix.configuration }} --parallel
       - name: Test
         run: ctest --test-dir build -C ${{ matrix.configuration }} --output-on-failure --no-tests=error
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: golden-mismatches-windows-${{ matrix.configuration }}
+          if-no-files-found: ignore
+          path: build/*.actual.png
       - name: Dump sample solutions
         run: |
           & ".\build\${{ matrix.configuration }}\jooballin_dump.exe" tests\data\Sample\Sample.sln
@@ -42,10 +41,11 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: matrix.configuration == 'Release'
         with:
-          name: JooballinIDE-windows-x64-vs${{ matrix.toolchain.version }}
+          name: JooballinIDE-windows-x64-vs2026
           if-no-files-found: error
           path: |
             build/Release/JooballinIDE.exe
+            build/Release/JooballinIDE_gpu.exe
             build/Release/jooballin_dump.exe
 
   linux:
@@ -59,6 +59,12 @@ jobs:
         run: cmake --build build --parallel
       - name: Test
         run: ctest --test-dir build --output-on-failure --no-tests=error
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: golden-mismatches-linux
+          if-no-files-found: ignore
+          path: build/*.actual.png
       - name: Dump sample solutions
         run: |
           ./build/jooballin_dump tests/data/Sample/Sample.sln > sln.txt
@@ -66,34 +72,16 @@ jobs:
           cat sln.txt
           diff sln.txt slnx.txt
 
-  mingw:
-    name: Windows GUI cross-build (MinGW)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install MinGW
-        run: sudo apt-get update && sudo apt-get install -y g++-mingw-w64-x86-64
-      - name: Configure
-        run: >
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-          -DCMAKE_SYSTEM_NAME=Windows
-          -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-g++
-          -DCMAKE_RC_COMPILER=x86_64-w64-mingw32-windres
-      - name: Build
-        run: cmake --build build --parallel
-
   verification:
     name: Build verification
     if: always()
-    needs: [windows, linux, mingw]
+    needs: [windows, linux]
     runs-on: ubuntu-latest
     steps:
       - name: Require every platform to pass
         env:
           WINDOWS_RESULT: ${{ needs.windows.result }}
           LINUX_RESULT: ${{ needs.linux.result }}
-          MINGW_RESULT: ${{ needs.mingw.result }}
         run: |
           test "$WINDOWS_RESULT" = success
           test "$LINUX_RESULT" = success
-          test "$MINGW_RESULT" = success
