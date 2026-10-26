@@ -684,6 +684,24 @@ static void test_reference_renderer_rules(void) {
     }
     CHECK(lit == 4 && pixels[1 * 6 + 2] == white && pixels[2 * 6 + 3] == white);
 
+    // Rotated quads turn their texels a quarter turn clockwise: u runs down,
+    // v runs from the right edge to the left.
+    const u32 red = DRAW_RGB(255, 0, 0);
+    const u32 blue = DRAW_RGB(0, 0, 255);
+    const u32 texels[4] = { red, blue, white, black };   // 2 x 2: red blue / white black
+    DrawImage image;
+    CHECK(glyph_atlas_init_images(&atlas, &g_arena, 16, 16));
+    CHECK(glyph_atlas_add_image(&atlas, texels, 2, 2, 2, &image));
+    draw_begin(&list, &atlas, &g_arena, 6, 4);
+    u32 quad = list.quad_count;
+    draw_image(&list, 0.0f, 0.0f, 2.0f, 2.0f, image, white);
+    CHECK(list.quad_count == quad + 1);
+    if (list.quad_count == quad + 1) list.quads[quad].texture |= DRAW_QUAD_ROTATED;
+    render_cpu(&list, &atlas, pixels, 6, 4, DRAW_RGB(9, 9, 9));
+    // Texel (u, v) lands at (1 - v, u): red top right, blue bottom right,
+    // white top left, black bottom left.
+    CHECK(pixels[1] == red && pixels[6 + 1] == blue && pixels[0] == white && pixels[6] == black);
+
     CHECK(fabsf(render_text_gamma(white) - DRAW_TEXT_GAMMA_LIGHT) < 1e-5f);
     CHECK(fabsf(render_text_gamma(black) - DRAW_TEXT_GAMMA_DARK) < 1e-5f);
     arena_restore(mark);

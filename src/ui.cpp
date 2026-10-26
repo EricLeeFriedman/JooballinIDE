@@ -611,6 +611,14 @@ f32 ui_text(Ui* ui, u32 font, UiRect r, String text, u32 color, u32 align) {
     return draw_text(ui_list(ui), f, x, ui_baseline(f, r), text, color);
 }
 
+f32 ui_text_vertical(Ui* ui, u32 font, UiRect r, String text, u32 color) {
+    const DrawFont* f = ui_font(ui, font);
+    if (!f->font) return r.y0;
+    // Glyphs reach `ascent` right of the baseline and `descent` left of it.
+    f32 baseline = ui_round(r.x0 + (ui_width(r) - f->ascent - f->descent) * 0.5f + f->descent);
+    return draw_text_vertical(ui_list(ui), f, baseline, r.y0, text, color);
+}
+
 // Copies a label without its '&' markers ("&&" stays a literal '&') and
 // reports the position of the mnemonic character.
 static String ui_strip_label(String label, char* buffer, u32 capacity, u32* mnemonic) {
@@ -733,6 +741,22 @@ void ui_icon(Ui* ui, UiRect r, u32 icon, u32 color) {
         f32 half = ui_round(size * 0.4f);
         ui_dots(ui, x + size * 0.5f - half, y + size * 0.3f, 1.0f, 1.0f, (u32)half + 1, t, color);
         ui_dots(ui, x + size * 0.5f + half, y + size * 0.3f, -1.0f, 1.0f, (u32)half + 1, t, color);
+        break;
+    }
+    case UI_ICON_PIN: {
+        // A pin standing up: head, bar and needle.
+        f32 mid = ui_round(x + size * 0.5f);
+        ui_outline(ui, ui_rect(mid - size * 0.25f, y, mid + size * 0.25f, y + size * 0.5f), t, color);
+        ui_fill(ui, ui_rect(x + size * 0.1f, y + size * 0.5f, x + size * 0.9f, y + size * 0.5f + t), color);
+        ui_fill(ui, ui_rect(mid - t * 0.5f, y + size * 0.5f, mid + t * 0.5f, y + size), color);
+        break;
+    }
+    case UI_ICON_UNPIN: {
+        // The pin lying down, needle to the left.
+        f32 mid = ui_round(y + size * 0.5f);
+        ui_outline(ui, ui_rect(x + size * 0.5f, mid - size * 0.25f, x + size, mid + size * 0.25f), t, color);
+        ui_fill(ui, ui_rect(x + size * 0.5f - t, y + size * 0.1f, x + size * 0.5f, y + size * 0.9f), color);
+        ui_fill(ui, ui_rect(x, mid - t * 0.5f, x + size * 0.5f, mid + t * 0.5f), color);
         break;
     }
     case UI_ICON_CHECK: {

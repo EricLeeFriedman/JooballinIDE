@@ -74,6 +74,8 @@ set(JOOBALLIN_CORE_SOURCES
     src/workspace.cpp
     src/finder.cpp
     src/editor.cpp
+    src/dock.cpp
+    src/ui_dock.cpp
     src/ui_editor.cpp
     src/symbol_colors.cpp
 )

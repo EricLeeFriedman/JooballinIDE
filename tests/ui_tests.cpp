@@ -15,6 +15,7 @@
 #include "platform.h"
 #include "render_cpu.h"
 #include "ui.h"
+#include "ui_dock.h"
 #include "ui_editor.h"
 
 #include "test_font.h"
@@ -1043,6 +1044,7 @@ static void test_splitter_and_tabs(void) {
     for (u32 i = 0; i < 3; ++i) {
         memset(&tabs[i].icon, 0, sizeof(tabs[i].icon));
         tabs[i].flags = i == 1 ? (u32)UI_TAB_DIRTY : 0u;
+        tabs[i].key = i;
     }
     s32 active = 0;
     UiTabResult tab_result;
@@ -1087,7 +1089,10 @@ static void test_splitter_and_tabs(void) {
     CHECK(tab_result.closed == 0 && tab_result.clicked == -1);
     // Too many tabs shrink to fit (down to a minimum width).
     UiTab many[8];
-    for (u32 i = 0; i < 8; ++i) many[i] = tabs[i % 3];
+    for (u32 i = 0; i < 8; ++i) {
+        many[i] = tabs[i % 3];
+        many[i].key = i;
+    }
     build_split_tabs(&rig, &position, many, 8, 7, &tab_result);
     const UiHitList* hits = &rig.vp.hits[rig.vp.hit_current];
     f32 right = 0.0f;
@@ -1485,6 +1490,8 @@ static void build_widgets_scene(Rig* rig, TestTree* t, UiTreeView* view) {
     tabs[0].label = STR("main.cpp");
     tabs[0].icon = t->icon;
     tabs[0].flags = UI_TAB_DIRTY;
+    tabs[0].key = 0;
+    tabs[1].key = 1;
     tabs[1].label = STR("notes.txt");
     tabs[1].icon = t->icon;
     tabs[1].flags = 0;
@@ -1628,6 +1635,284 @@ static void test_goldens(void) {
     arena_restore(mark);
 }
 
+// ---------------------------------------------------------------------------
+// Docking
+
+enum DockTestKind {
+    DOCK_TEST_DOCUMENT = 0,
+    DOCK_TEST_EXPLORER,
+    DOCK_TEST_OUTPUT,
+    DOCK_TEST_STATS,
+};
+
+static Dock g_test_dock;
+
+static void dock_test_panel(void* user, u32 panel, UiDockPanel* out) {
+    const Dock* d = (const Dock*)user;
+    static const char* const documents[] = { "main.cpp", "notes.txt", "third.h" };
+    switch (d->panel_kind[panel]) {
+    case DOCK_TEST_DOCUMENT: out->label = str_cstr(documents[d->panel_instance[panel] % 3]); break;
+    case DOCK_TEST_EXPLORER: out->label = STR("Solution Explorer"); break;
+    case DOCK_TEST_OUTPUT: out->label = STR("Output"); break;
+    default: out->label = STR("Statistics"); break;
+    }
+}
+
+struct DockPanels {
+    u32 explorer, output, stats, doc_a, doc_b, documents;
+};
+
+// Explorer | (documents above output), statistics on the right.
+static void dock_test_layout(Dock* d, DockPanels* p) {
+    dock_init(d);
+    p->explorer = dock_panel_add(d, DOCK_TEST_EXPLORER, 0, 0);
+    dock_place_edge(d, p->explorer, 0, DOCK_LEFT, 0.25f);
+    p->documents = dock_document_group(d);
+    p->doc_a = dock_panel_add(d, DOCK_TEST_DOCUMENT, 0, DOCK_PANEL_DOCUMENT);
+    p->doc_b = dock_panel_add(d, DOCK_TEST_DOCUMENT, 1, DOCK_PANEL_DOCUMENT);
+    dock_place_document(d, p->doc_a);
+    dock_place_document(d, p->doc_b);
+    p->output = dock_panel_add(d, DOCK_TEST_OUTPUT, 0, 0);
+    dock_place(d, p->output, p->documents, DOCK_BOTTOM, 0, 0.3f);
+    p->stats = dock_panel_add(d, DOCK_TEST_STATS, 0, 0);
+    dock_place_edge(d, p->stats, 0, DOCK_RIGHT, 0.2f);
+    dock_activate(d, p->doc_a);
+}
+
+static UiDockResult build_dock(Rig* rig, UiDock* ud) {
+    Ui* ui = rig_begin(rig);
+    UiDockResult out;
+    ui_dock_result_init(&out);
+    UiRect area = ui_rect(0.0f, 0.0f, rig->vp.width, rig->vp.height);
+    ui_dock(ui, ud, 0, area, &out);
+    Dock* d = ud->dock;
+    for (u32 n = 0; n < DOCK_MAX_NODES; ++n) {
+        if (d->node_kind[n] != DOCK_NODE_TABS || d->node_window[n] != 0) continue;
+        UiRect r = ui_dock_content(ui, ud, n);
+        ui_fill(ui, r, dock_group_has_documents(d, n) ? ui->colors.background : ui->colors.panel);
+        if (d->node_active[n] != INVALID_INDEX) {
+            UiDockPanel info;
+            dock_test_panel(d, d->node_active[n], &info);
+            ui_text(ui, UI_FONT_UI, ui_rect(r.x0 + 6.0f, r.y0 + 4.0f, r.x1, r.y0 + 20.0f), info.label, ui->colors.text,
+                    UI_ALIGN_LEFT);
+        }
+    }
+    UiRect content;
+    if (ui_dock_flyout(ui, ud, 0, &content, &out) != INVALID_INDEX) ui_fill(ui, content, ui->colors.popup);
+    ui_dock_overlay(ui, ud, 0, &out);
+    rig_end(rig);
+    return out;
+}
+
+// The x of the middle of tab `index` of group `node` (labels only, no icons).
+static f32 dock_tab_x(Rig* rig, const Dock* d, u32 node, u32 index) {
+    const UiMetrics* m = &rig->ui.m;
+    f32 close_w = m->tab_height - MAX(floorf(2.0f * m->scale + 0.5f), 1.0f);
+    f32 x = d->node_rect[node].x0;
+    u32 panels[8];
+    u32 count = dock_tabs(d, node, panels, 8);
+    for (u32 i = 0; i < count; ++i) {
+        UiDockPanel info;
+        dock_test_panel((void*)d, panels[i], &info);
+        f32 w = floorf(MAX(m->padding + ui_text_width(&rig->ui, UI_FONT_UI, info.label) + close_w, 64.0f) + 0.5f);
+        if (i == index) return x + floorf(w * 0.25f);
+        x += w;
+    }
+    return x;
+}
+
+static f32 dock_bar_y(Rig* rig, const Dock* d, u32 node) {
+    return d->node_rect[node].y0 + rig->ui.m.tab_height * 0.5f;
+}
+
+// Presses a tab and drags it to (x, y) (more than a tab height away first,
+// so the panel starts moving).
+static void dock_drag_tab(Rig* rig, UiDock* ud, u32 node, u32 index, f32 x, f32 y) {
+    rig_move(rig, dock_tab_x(rig, ud->dock, node, index), dock_bar_y(rig, ud->dock, node));
+    build_dock(rig, ud);
+    rig_press(rig, UI_BUTTON_LEFT);
+    build_dock(rig, ud);
+    rig_move(rig, x, y);
+    build_dock(rig, ud);
+    build_dock(rig, ud);
+}
+
+static UiRect dock_guide(Rig* rig, const Dock* d, u32 node, u32 side) {
+    f32 g = floorf(32.0f * rig->ui.m.scale + 0.5f);
+    f32 gap = floorf(4.0f * rig->ui.m.scale + 0.5f);
+    UiRect r = node == INVALID_INDEX ? d->window_area[0] : d->node_rect[node];
+    f32 cx = floorf((r.x0 + r.x1) * 0.5f + 0.5f);
+    f32 cy = floorf((r.y0 + r.y1) * 0.5f + 0.5f);
+    if (node == INVALID_INDEX) {
+        f32 gx = side == DOCK_LEFT ? r.x0 + gap : side == DOCK_RIGHT ? r.x1 - gap - g : cx - g * 0.5f;
+        f32 gy = side == DOCK_TOP ? r.y0 + gap : side == DOCK_BOTTOM ? r.y1 - gap - g : cy - g * 0.5f;
+        return ui_rect(gx, gy, gx + g, gy + g);
+    }
+    f32 ox = side == DOCK_LEFT ? -(g + gap) : side == DOCK_RIGHT ? g + gap : 0.0f;
+    f32 oy = side == DOCK_TOP ? -(g + gap) : side == DOCK_BOTTOM ? g + gap : 0.0f;
+    return ui_rect(cx + ox - g * 0.5f, cy + oy - g * 0.5f, cx + ox + g * 0.5f, cy + oy + g * 0.5f);
+}
+
+static void test_dock_view(void) {
+    ArenaMark mark = arena_mark(&g_arena);
+    Rig rig;
+    rig_init(&rig, 640.0f, 400.0f);
+    Dock* d = &g_test_dock;
+    DockPanels p;
+    dock_test_layout(d, &p);
+    UiDock ud;
+    ui_dock_init(&ud, d, dock_test_panel, d);
+    rig_move(&rig, 600.0f, 390.0f);
+    build_dock(&rig, &ud);
+    build_dock(&rig, &ud);
+    CHECK(dock_validate(d));
+    UiRect docs = d->node_rect[p.documents];
+    CHECK(docs.x0 > 100.0f && docs.x1 < 520.0f && docs.y1 < 300.0f);
+
+    // Pressing a tab activates its panel.
+    click(&rig, dock_tab_x(&rig, d, p.documents, 1), dock_bar_y(&rig, d, p.documents));
+    UiDockResult out = build_dock(&rig, &ud);
+    CHECK(out.activated == p.doc_b && d->node_active[p.documents] == p.doc_b && d->active_document == p.doc_b);
+
+    // Dragging a tab along its bar reorders the tabs.
+    rig_move(&rig, dock_tab_x(&rig, d, p.documents, 0), dock_bar_y(&rig, d, p.documents));
+    build_dock(&rig, &ud);
+    rig_press(&rig, UI_BUTTON_LEFT);
+    build_dock(&rig, &ud);
+    rig_move(&rig, dock_tab_x(&rig, d, p.documents, 1) + 40.0f, dock_bar_y(&rig, d, p.documents));
+    out = build_dock(&rig, &ud);
+    CHECK(out.changed && dock_tab_index(d, p.doc_a) == 1 && dock_tab_index(d, p.doc_b) == 0);
+    CHECK(!ui_dock_dragging(&ud));
+    rig_release(&rig, UI_BUTTON_LEFT);
+    build_dock(&rig, &ud);
+    CHECK(dock_tab_index(d, p.doc_a) == 1 && !ui_dock_dragging(&ud) && dock_validate(d));
+
+    // Dragging a tab away moves the panel: guides appear over the group under
+    // the mouse; the right guide puts it beside that group.
+    u32 output_group = d->panel_node[p.output];
+    UiRect right = dock_guide(&rig, d, p.documents, DOCK_RIGHT);
+    dock_drag_tab(&rig, &ud, output_group, 0, (right.x0 + right.x1) * 0.5f, (right.y0 + right.y1) * 0.5f);
+    CHECK(ui_dock_dragging(&ud) && ud.drag_panel == p.output);
+    CHECK(ud.drop.kind == UI_DOCK_DROP_GROUP && ud.drop.node == p.documents && ud.drop.side == DOCK_RIGHT);
+    CHECK(ud.drop.preview.x0 > docs.x0 && ud.drop.preview.x1 == docs.x1);
+    rig_release(&rig, UI_BUTTON_LEFT);
+    out = build_dock(&rig, &ud);
+    CHECK(out.changed && !ui_dock_dragging(&ud) && dock_validate(d));
+    u32 parent = d->node_parent[d->panel_node[p.output]];
+    CHECK(d->node_child[parent][0] == p.documents && !d->node_vertical[parent]);
+    build_dock(&rig, &ud);
+
+    // A window edge guide docks along the whole window.
+    UiRect bottom = dock_guide(&rig, d, INVALID_INDEX, DOCK_BOTTOM);
+    dock_drag_tab(&rig, &ud, d->panel_node[p.explorer], 0, (bottom.x0 + bottom.x1) * 0.5f, (bottom.y0 + bottom.y1) * 0.5f);
+    CHECK(ud.drop.kind == UI_DOCK_DROP_EDGE && ud.drop.side == DOCK_BOTTOM);
+    rig_release(&rig, UI_BUTTON_LEFT);
+    out = build_dock(&rig, &ud);
+    CHECK(out.changed && dock_validate(d));
+    CHECK(d->node_child[d->window_root[0]][1] == d->panel_node[p.explorer] && d->node_vertical[d->window_root[0]]);
+    build_dock(&rig, &ud);
+
+    // Dropping on a tab bar adds the panel to that group.
+    u32 explorer_group = d->panel_node[p.explorer];
+    dock_drag_tab(&rig, &ud, explorer_group, 0, d->node_rect[p.documents].x1 - 30.0f, dock_bar_y(&rig, d, p.documents));
+    CHECK(ud.drop.kind == UI_DOCK_DROP_GROUP && ud.drop.side == DOCK_CENTER && ud.drop.node == p.documents);
+    rig_release(&rig, UI_BUTTON_LEFT);
+    build_dock(&rig, &ud);
+    CHECK(d->panel_node[p.explorer] == p.documents && dock_tab_index(d, p.explorer) == 2 && dock_validate(d));
+    build_dock(&rig, &ud);
+
+    // Released where nothing docks, the panel is offered for floating.
+    UiRect content = ui_dock_content(&rig.ui, &ud, p.documents);
+    u32 node_count = d->node_count;
+    dock_drag_tab(&rig, &ud, p.documents, 2, content.x0 + 10.0f, content.y1 - 10.0f);
+    CHECK(ud.drop.kind == UI_DOCK_DROP_NONE);
+    rig_release(&rig, UI_BUTTON_LEFT);
+    out = build_dock(&rig, &ud);
+    CHECK(out.float_panel == p.explorer && out.float_x == content.x0 + 10.0f);
+    CHECK(d->panel_node[p.explorer] == p.documents && d->node_count == node_count);
+    CHECK(!ui_dock_dragging(&ud));
+    build_dock(&rig, &ud);
+    // Escape cancels a drag.
+    dock_drag_tab(&rig, &ud, p.documents, 2, (right.x0 + right.x1) * 0.5f, (right.y0 + right.y1) * 0.5f);
+    CHECK(ui_dock_dragging(&ud));
+    rig_key(&rig, UI_KEY_ESCAPE, 0);
+    build_dock(&rig, &ud);
+    CHECK(!ui_dock_dragging(&ud) && d->panel_node[p.explorer] == p.documents);
+    rig_release(&rig, UI_BUTTON_LEFT);
+    out = build_dock(&rig, &ud);
+    CHECK(out.float_panel == INVALID_INDEX && d->panel_node[p.explorer] == p.documents && d->node_count == node_count);
+
+    // Auto Hide: the pin of a tool group hides it on the nearest side.
+    u32 stats_group = d->panel_node[p.stats];
+    UiRect sr = d->node_rect[stats_group];
+    click(&rig, sr.x1 - rig.ui.m.tab_height * 0.5f, sr.y0 + rig.ui.m.tab_height * 0.5f);
+    out = build_dock(&rig, &ud);
+    CHECK(out.changed && d->panel_hidden[p.stats] == DOCK_RIGHT + 1 && dock_validate(d));
+    build_dock(&rig, &ud);
+    // Its label on the right strip slides it out over the docked panels...
+    f32 strip_x = rig.vp.width - rig.ui.m.tab_height * 0.5f;
+    click(&rig, strip_x, 30.0f);
+    out = build_dock(&rig, &ud);
+    CHECK(out.activated == p.stats && d->flyout == p.stats);
+    UiRect area = d->window_area[0];
+    CHECK(area.x1 == rig.vp.width - rig.ui.m.tab_height);
+    // ... and a press elsewhere slides it back.
+    click(&rig, area.x0 + 20.0f, area.y1 - 20.0f);
+    build_dock(&rig, &ud);
+    CHECK(d->flyout == INVALID_INDEX && d->panel_hidden[p.stats]);
+    click(&rig, strip_x, 30.0f);
+    build_dock(&rig, &ud);
+    build_dock(&rig, &ud);
+    CHECK(d->flyout == p.stats);
+    // The flyout's pin docks it again.
+    f32 flyout_pin = area.x1 - rig.ui.m.tab_height * 1.5f;
+    click(&rig, flyout_pin, area.y0 + rig.ui.m.tab_height * 0.5f);
+    out = build_dock(&rig, &ud);
+    CHECK(out.changed && !d->panel_hidden[p.stats] && d->panel_node[p.stats] != INVALID_INDEX && dock_validate(d));
+    CHECK(d->flyout == INVALID_INDEX);
+    build_dock(&rig, &ud);
+
+    // Splitters change their split's ratio.
+    u32 root = d->window_root[0];
+    UiRect gap = dock_split_gap(d, root);
+    f32 ratio = d->node_ratio[root];
+    rig_move(&rig, (gap.x0 + gap.x1) * 0.5f, (gap.y0 + gap.y1) * 0.5f);
+    build_dock(&rig, &ud);
+    rig_press(&rig, UI_BUTTON_LEFT);
+    build_dock(&rig, &ud);
+    rig_move(&rig, (gap.x0 + gap.x1) * 0.5f + (d->node_vertical[root] ? 0.0f : -40.0f),
+             (gap.y0 + gap.y1) * 0.5f + (d->node_vertical[root] ? -40.0f : 0.0f));
+    out = build_dock(&rig, &ud);
+    rig_release(&rig, UI_BUTTON_LEFT);
+    build_dock(&rig, &ud);
+    CHECK(out.changed && d->node_ratio[root] < ratio - 0.05f);
+    arena_restore(mark);
+}
+
+// The dock with an auto-hidden panel, the right strip and the drop guides of
+// a drag over the documents group.
+static void test_dock_golden(void) {
+    ArenaMark mark = arena_mark(&g_arena);
+    Rig rig;
+    rig_init(&rig, 480.0f, 280.0f);
+    Dock* d = &g_test_dock;
+    DockPanels p;
+    dock_test_layout(d, &p);
+    UiDock ud;
+    ui_dock_init(&ud, d, dock_test_panel, d);
+    rig_move(&rig, 470.0f, 270.0f);
+    build_dock(&rig, &ud);
+    CHECK(dock_auto_hide(d, d->panel_node[p.stats]));
+    build_dock(&rig, &ud);
+    UiRect top = dock_guide(&rig, d, p.documents, DOCK_TOP);
+    dock_drag_tab(&rig, &ud, d->panel_node[p.output], 0, (top.x0 + top.x1) * 0.5f, (top.y0 + top.y1) * 0.5f);
+    CHECK(ud.drop.kind == UI_DOCK_DROP_GROUP && ud.drop.side == DOCK_TOP);
+    render_golden(&rig, "ui_dock");
+    rig_release(&rig, UI_BUTTON_LEFT);
+    build_dock(&rig, &ud);
+    arena_restore(mark);
+}
+
 int main(void) {
     const u64 size = MB(64);
     void* block = platform_alloc_block(size);
@@ -1657,6 +1942,8 @@ int main(void) {
     test_list_view();
     test_editor_view();
     test_goldens();
+    test_dock_view();
+    test_dock_golden();
 
     platform_free_block(block, size);
     printf("%d checks, %d failures\n", g_checks, g_failures);

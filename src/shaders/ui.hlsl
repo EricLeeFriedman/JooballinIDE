@@ -16,7 +16,7 @@ struct Instance {
     float4 rect   : RECT;
     float4 uv     : UV;
     float4 color  : COLOR;
-    uint   page   : PAGE;          // 0: glyph coverage, 1: RGBA images (DrawTexture)
+    uint   page   : PAGE;          // 0: glyph coverage, 1: RGBA images (DrawTexture); 0x100: rotated
     uint   corner : SV_VertexID;   // 0..3: the corners of the quad as a strip
 };
 
@@ -32,9 +32,11 @@ Fragment vs_main(Instance input) {
     float2 p = lerp(input.rect.xy, input.rect.zw, corner);
     Fragment output;
     output.position = float4(p.x * viewport.x - 1.0, 1.0 - p.y * viewport.y, 0.0, 1.0);
-    output.uv = lerp(input.uv.xy, input.uv.zw, corner);
+    // A rotated quad's u runs down it and its v from its right edge to its left.
+    float2 t = (input.page & 0x100) != 0 ? float2(corner.y, 1.0 - corner.x) : corner;
+    output.uv = lerp(input.uv.xy, input.uv.zw, t);
     output.color = input.color;
-    output.page = input.page;
+    output.page = input.page & 0xFF;
     return output;
 }
 

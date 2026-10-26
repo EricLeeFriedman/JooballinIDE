@@ -31,11 +31,17 @@ enum DrawTexture {
     DRAW_TEXTURE_IMAGES = 1,   // RGBA: texel * color
 };
 
+// Added to a quad's texture: the texels are turned a quarter turn clockwise
+// (u runs down the quad, v runs from its right edge to its left), for text
+// written top to bottom.
+#define DRAW_QUAD_ROTATED 0x100u
+#define DRAW_QUAD_PAGE_MASK 0xFFu
+
 struct DrawQuad {
     f32 x0, y0, x1, y1;   // pixels, y down
     f32 u0, v0, u1, v1;   // atlas texels
     u32 color;
-    u32 texture;          // DrawTexture
+    u32 texture;          // DrawTexture, optionally | DRAW_QUAD_ROTATED
 };
 
 struct DrawRect {
@@ -100,6 +106,10 @@ f32  draw_text(DrawList* list, const DrawFont* font, f32 x, f32 baseline, String
 // Like draw_text, starting at pen position `x` of a line that starts at
 // `origin` (tab stops count from the origin): for drawing a line in pieces.
 f32  draw_text_at(DrawList* list, const DrawFont* font, f32 origin, f32 x, f32 baseline, String text, u32 color);
+// Draws text written top to bottom (each glyph turned a quarter turn
+// clockwise): the baseline is the vertical line at `baseline_x` and the text
+// starts at `y`. Returns the pen position (y) after the last character.
+f32  draw_text_vertical(DrawList* list, const DrawFont* font, f32 baseline_x, f32 y, String text, u32 color);
 // Width of the text as draw_text would advance it from x = 0.
 f32  draw_text_width(const DrawFont* font, String text);
 // Byte offset of the character boundary nearest to `x` (pixels from the

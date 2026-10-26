@@ -242,6 +242,56 @@ f32 draw_text_at(DrawList* list, const DrawFont* font, f32 origin, f32 x, f32 ba
     return draw_text_run(list, font, origin, x, baseline, text, color);
 }
 
+f32 draw_text_vertical(DrawList* list, const DrawFont* font, f32 baseline_x, f32 y, String text, u32 color) {
+    const Font* source = font->font;
+    if (!source || !list || !list->atlas) return y;
+    // Glyph point (gx, gy) relative to the pen lands at (base - gy, pen + gx).
+    f32 base = floorf(baseline_x + 0.5f);
+    DrawRect clip = list->clip;
+    if (!(clip.x1 > clip.x0 && base - font->descent - 1.0f < (f32)clip.x1 && base + font->ascent + 1.0f > (f32)clip.x0)) {
+        return y + draw_text_width(font, text);
+    }
+    f32 slack = font->pixels_per_em;
+    f32 pen = y;
+    u32 previous = INVALID_INDEX;
+    u32 i = 0;
+    while (i < text.len) {
+        u32 codepoint = (u8)text.data[i];
+        if (codepoint < 0x80) ++i;
+        else codepoint = utf8_next(text, &i);
+        if (codepoint == '\t' || codepoint == '\n' || codepoint == '\r') {
+            previous = INVALID_INDEX;
+            continue;
+        }
+        u32 glyph;
+        f32 advance;
+        draw_glyph_info(font, codepoint, &glyph, &advance);
+        if (previous != INVALID_INDEX && source->kern_pair_count) {
+            pen += (f32)font_kerning(source, previous, glyph) * font->scale;
+        }
+        if (pen - slack >= (f32)clip.y1) break;
+        if (pen + advance + slack > (f32)clip.y0) {
+            f32 origin = floorf(pen);
+            u32 subpixel = (u32)((pen - origin) * (f32)GLYPH_SUBPIXEL_STEPS);
+            if (subpixel >= GLYPH_SUBPIXEL_STEPS) subpixel = GLYPH_SUBPIXEL_STEPS - 1;
+            const GlyphEntry* entry = glyph_atlas_get(list->atlas, source, font->id, glyph, font->pixels_per_em,
+                                                      subpixel, list->scratch);
+            if (entry && entry->width) {
+                f32 x1 = base - (f32)entry->top;
+                f32 x0 = x1 - (f32)entry->height;
+                f32 y0 = origin + (f32)entry->left;
+                f32 u0 = (f32)entry->x;
+                f32 v0 = (f32)entry->y;
+                draw_push_quad(list, x0, y0, x1, y0 + (f32)entry->width, u0, v0, u0 + (f32)entry->width,
+                               v0 + (f32)entry->height, color, DRAW_TEXTURE_GLYPHS | DRAW_QUAD_ROTATED);
+            }
+        }
+        pen += advance;
+        previous = glyph;
+    }
+    return pen;
+}
+
 f32 draw_text_width(const DrawFont* font, String text) {
     return draw_text_run(0, font, 0.0f, 0.0f, 0.0f, text, 0);
 }
