@@ -433,6 +433,59 @@ static void editor_replace_raw(EditorBuffer* e, u32 from, u32 to, String text) {
     ++e->version;
 }
 
+u32 editor_append(EditorBuffer* e, String text) {
+    // A text too large for half the buffer keeps its newest whole lines (or
+    // the end of a line longer than that).
+    u32 half = e->capacity / 2;
+    if (text.len > half) {
+        String tail = str_skip(text, text.len - half);
+        u32 first_break = str_find_char(tail, '\n', 0);
+        b32 whole = first_break != INVALID_INDEX && first_break + 1 < tail.len;
+        text = whole ? str_skip(tail, first_break + 1) : tail;
+    }
+    u32 added = 0;
+    for (u32 i = 0; i < text.len; ++i) {
+        if (text.data[i] == '\n') ++added;
+    }
+    // Likewise for more lines than half the line index holds.
+    u32 max_lines = MAX(e->line_capacity / 2, 1u);
+    if (added > max_lines) {
+        u32 at = text.len, seen = 0;
+        while (at > 0) {
+            if (text.data[at - 1] == '\n' && ++seen > max_lines) break;
+            --at;
+        }
+        text = str_skip(text, at);
+        added = max_lines;
+    }
+    u32 length = editor_length(e);
+    u32 dropped = 0;
+    if (length + text.len > e->capacity || e->line_count + added > e->line_capacity) {
+        // Drop whole lines from the start, a quarter more than needed so
+        // appends do not drop on every call.
+        u32 bytes = length + text.len > e->capacity ? length + text.len - e->capacity + e->capacity / 4 : 0;
+        u32 lines = e->line_count + added > e->line_capacity ? e->line_count + added - e->line_capacity + e->line_capacity / 4 : 0;
+        u32 line = lines;
+        while (line < e->line_count && e->line_starts[line] < bytes) ++line;
+        dropped = line < e->line_count ? e->line_starts[line] : length;
+        editor_replace_raw(e, 0, dropped, str_make("", 0));
+        for (u32 i = 0; i < e->caret_count; ++i) {
+            EditorCaret* c = &e->carets[i];
+            c->head = c->head > dropped ? c->head - dropped : 0;
+            c->anchor = c->anchor > dropped ? c->anchor - dropped : 0;
+        }
+        editor_normalize(e);
+        length = editor_length(e);
+    }
+    if (text.len) editor_replace_raw(e, length, length, text);
+    // Positions in the undo log no longer mean anything.
+    e->undo_count = e->undo_position = 0;
+    e->undo_text_used = 0;
+    e->group_open = 0;
+    e->saved_position = 0;
+    return dropped;
+}
+
 static u32 editor_count_breaks(const EditorBuffer* e, u32 from, u32 to) {
     u32 n = 0;
     for (u32 i = from; i < to; ++i) {

@@ -6,14 +6,17 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <semaphore.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -332,6 +335,160 @@ b32 platform_cpu_usage(Arena* scratch, PlatformCpuUsage* out) {
     if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts) != 0) return 0;
     out->process_ms = (u64)ts.tv_sec * 1000 + (u64)ts.tv_nsec / 1000000;
     return 1;
+}
+
+b32 platform_environment(Arena* arena, Arena* scratch, const char* name, String* out) {
+    (void)scratch;
+    const char* value = getenv(name);
+    if (!value) return 0;
+    *out = str_copy(arena, str_cstr(value));
+    return out->len == (u32)strlen(value);
+}
+
+// Single quotes keep everything literal; a quote inside becomes '\''.
+b32 platform_append_argument(char* line, u32* length, u32 capacity, String argument) {
+    u32 len = *length;
+    u32 needed = len + (len ? 1 : 0) + 2 + 1;
+    for (u32 i = 0; i < argument.len; ++i) needed += argument.data[i] == '\'' ? 4 : 1;
+    if (needed > capacity) return 0;
+    if (len) line[len++] = ' ';
+    line[len++] = '\'';
+    for (u32 i = 0; i < argument.len; ++i) {
+        if (argument.data[i] == '\'') {
+            memcpy(line + len, "'\\''", 4);
+            len += 4;
+        } else {
+            line[len++] = argument.data[i];
+        }
+    }
+    line[len++] = '\'';
+    line[len] = 0;
+    *length = len;
+    return 1;
+}
+
+static void posix_reap(PlatformProcess* p, b32 block) {
+    if (p->exited || !p->process) return;
+    int status = 0;
+    pid_t pid = (pid_t)p->process;
+    pid_t got = waitpid(pid, &status, block ? 0 : WNOHANG);
+    if (got == pid) {
+        p->exited = 1;
+        p->exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+    } else if (got < 0 && errno != EINTR) {
+        p->exited = 1;
+        p->exit_code = -1;
+    }
+}
+
+b32 platform_process_start(PlatformProcess* p, Arena* scratch, String command_line, String working_dir, u32 flags) {
+    memset(p, 0, sizeof(*p));
+    ArenaMark mark = arena_mark(scratch);
+    String command = str_copy(scratch, command_line);
+    char* dir = working_dir.len ? posix_path(scratch, working_dir) : 0;
+    if (command.len != command_line.len || (working_dir.len && !dir)) {
+        arena_restore(mark);
+        return 0;
+    }
+    int pipe_fds[2] = { -1, -1 };
+    b32 capture = (flags & PLATFORM_PROCESS_CAPTURE) != 0;
+    if (capture && pipe(pipe_fds) != 0) {
+        arena_restore(mark);
+        return 0;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        // Only async-signal-safe calls until exec.
+        setpgid(0, 0);
+        int null_fd = open("/dev/null", O_RDWR);
+        if (null_fd >= 0) dup2(null_fd, 0);
+        if (capture) {
+            dup2(pipe_fds[1], 1);
+            dup2(pipe_fds[1], 2);
+            close(pipe_fds[0]);
+            close(pipe_fds[1]);
+        }
+        if (dir && chdir(dir) != 0) _exit(127);
+        execl("/bin/sh", "sh", "-c", command.data, (char*)0);
+        _exit(127);
+    }
+    arena_restore(mark);
+    if (capture) close(pipe_fds[1]);
+    if (pid < 0) {
+        if (capture) close(pipe_fds[0]);
+        return 0;
+    }
+    setpgid(pid, pid);
+    p->process = (u64)pid;
+    p->group = (u64)pid;
+    p->output = capture ? (u64)(pipe_fds[0] + 1) : 0;   // 0 means none
+    p->flags = flags;
+    return 1;
+}
+
+u32 platform_process_read(PlatformProcess* p, void* buffer, u32 capacity, u32 timeout_ms, b32* finished) {
+    *finished = 0;
+    if (!p->output) {
+        posix_reap(p, 0);
+        *finished = p->exited;
+        if (!p->exited) platform_sleep_ms(timeout_ms);
+        return 0;
+    }
+    int fd = (int)p->output - 1;
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    int ready = poll(&pfd, 1, (int)timeout_ms);
+    if (ready > 0) {
+        ssize_t got = read(fd, buffer, capacity);
+        if (got > 0) return (u32)got;
+        if (got == 0) {
+            // Every writer is gone.
+            posix_reap(p, 1);
+            *finished = 1;
+            return 0;
+        }
+        if (errno == EINTR || errno == EAGAIN) return 0;
+        posix_reap(p, 1);
+        *finished = 1;
+        return 0;
+    }
+    // No output: done once the process itself has exited, even when
+    // processes it started still hold the pipe.
+    posix_reap(p, 0);
+    if (p->exited) {
+        pfd.revents = 0;
+        if (poll(&pfd, 1, 0) > 0) {
+            ssize_t got = read(fd, buffer, capacity);
+            if (got > 0) return (u32)got;
+        }
+        *finished = 1;
+    }
+    return 0;
+}
+
+b32 platform_process_wait(PlatformProcess* p, u32 timeout_ms, s32* exit_code) {
+    u64 start = platform_ticks();
+    for (;;) {
+        posix_reap(p, 0);
+        if (p->exited) break;
+        if (platform_ticks_to_ms(platform_ticks() - start) >= (f64)timeout_ms) return 0;
+        platform_sleep_ms(1);
+    }
+    if (exit_code) *exit_code = p->exit_code;
+    return 1;
+}
+
+void platform_process_kill(PlatformProcess* p) {
+    if (p->group) kill(-(pid_t)p->group, SIGKILL);
+}
+
+void platform_process_close(PlatformProcess* p) {
+    if (p->flags & PLATFORM_PROCESS_CAPTURE) platform_process_kill(p);
+    if (p->output) close((int)p->output - 1);
+    if (p->process && !p->exited && (p->flags & PLATFORM_PROCESS_CAPTURE)) posix_reap(p, 1);
+    memset(p, 0, sizeof(*p));
 }
 
 #endif // !_WIN32

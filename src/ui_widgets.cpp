@@ -840,3 +840,195 @@ void ui_list_view(Ui* ui, UiId id, UiRect r, UiListView* view, u32 row_count, co
     ui_reset_clip(ui);
     if (out->selected != INVALID_INDEX || out->activated != INVALID_INDEX) ui->vp->needs_frame = 1;
 }
+
+// ---------------------------------------------------------------------------
+// Drop-down lists.
+
+#define UI_COMBO_VISIBLE_ROWS 16u
+#define UI_COMBO_MEASURED 4096u   // items measured for the list's width
+
+b32 ui_combo_open(Ui* ui, UiId id) {
+    return ui_context_menu_open(ui, id);
+}
+
+static u32 ui_combo_letter_match(String label, u32 letter) {
+    return label.len && (u32)(u8)char_lower(label.data[0]) == letter;
+}
+
+s32 ui_combo(Ui* ui, UiId id, UiRect r, u32 count, s32 selected, UiComboItemFn item_fn, void* user, b32 enabled) {
+    const UiColors* c = &ui->colors;
+    const UiMetrics* m = &ui->m;
+    UiViewport* vp = ui->vp;
+    UiInput* input = &vp->input;
+    b32 open = ui_combo_open(ui, id);
+    if (open && (!enabled || count == 0)) {
+        ui_close_popups(ui);
+        open = 0;
+    }
+    UiState* state = ui_state(ui, ui_part_id(id, 1), 0);
+    f32 row_h = m->popup_item_height;
+    UiResponse resp;
+    memset(&resp, 0, sizeof(resp));
+    if (enabled) resp = ui_interact(ui, id, r, 0);
+    if (resp.pressed && count) {
+        // A press on the open box closed it in ui_begin_frame (and never
+        // reaches here), so a press always opens.
+        ui_open_context_menu(ui, id, r.x0, r.y1, 0);
+        open = 1;
+        UiPopup* popup = &vp->popups[0];
+        popup->highlight = selected >= 0 && (u32)selected < count ? selected : 0;
+        state->f[0] = -1.0f;   // centered on the selection once the list's size is known
+        state->f[1] = input->mouse_x;
+        state->f[2] = input->mouse_y;
+        state->i[0] = 1;   // the opening press is held
+        state->i[1] = 0;   // ... and has not moved over the list
+    }
+
+    // The box.
+    u32 background = !enabled ? c->panel : open ? c->pressed : resp.hovered ? c->hover : c->button;
+    ui_fill(ui, r, c->button_border);
+    ui_fill(ui, ui_shrink(r, m->border), background);
+    UiRect inner = ui_shrink(r, m->border);
+    UiRect chevron = ui_cut_right(&inner, ui_height(r));
+    u32 text_color = enabled ? c->text : c->text_disabled;
+    ui_icon(ui, chevron, UI_ICON_CHEVRON_DOWN, text_color);
+    inner.x0 += m->padding * 0.75f;
+    if (selected >= 0 && (u32)selected < count) {
+        ui_set_clip(ui, inner);
+        ui_text(ui, UI_FONT_UI, inner, item_fn(user, (u32)selected), text_color, UI_ALIGN_LEFT);
+        ui_reset_clip(ui);
+    }
+    if (!open) return -1;
+
+    // The list.
+    UiPopup* popup = &vp->popups[0];
+    if (popup->highlight < 0 || (u32)popup->highlight >= count) popup->highlight = 0;
+    // Under the box, else above it, else wherever more rows fit.
+    f32 pad = m->popup_padding;
+    u32 visible = MIN(count, UI_COMBO_VISIBLE_ROWS);
+    f32 below_rows = floorf((vp->height - r.y1 - 2.0f * pad) / row_h);
+    f32 above_rows = floorf((r.y0 - 2.0f * pad) / row_h);
+    b32 above = (f32)visible > below_rows && ((f32)visible <= above_rows || above_rows > below_rows);
+    f32 fit = above ? above_rows : below_rows;
+    if ((f32)visible > fit) visible = (u32)MAX(fit, 1.0f);
+    b32 scrolls = count > visible;
+    f32 label_w = 0.0f;
+    for (u32 i = 0; i < MIN(count, UI_COMBO_MEASURED); ++i) label_w = MAX(label_w, ui_text_width(ui, UI_FONT_UI, item_fn(user, i)));
+    f32 w = label_w + 2.0f * m->padding + 2.0f * pad + (scrolls ? m->scrollbar_width : 0.0f);
+    w = ui_widget_round(MIN(MAX(w, ui_width(r)), vp->width));
+    f32 h = (f32)visible * row_h + 2.0f * pad;
+    f32 x = r.x0, y = above ? MAX(r.y0 - h, 0.0f) : r.y1;
+    if (x + w > vp->width) x = MAX(0.0f, vp->width - w);
+    UiRect rect = ui_rect(x, y, x + w, y + h);
+    popup->rect = rect;
+    popup->item_count = count;
+
+    u32 previous_layer = ui_set_layer(ui, UI_LAYER_POPUP);
+    ui_reset_clip(ui);
+    UiId list_id = ui_part_id(id, 2);
+    ui_register_hit(ui, list_id, rect, 0);
+    ui_fill(ui, rect, c->popup_border);
+    ui_fill(ui, ui_shrink(rect, m->border), c->popup);
+    UiRect area = ui_shrink(rect, pad);
+    UiRect bar = scrolls ? ui_cut_right(&area, m->scrollbar_width) : ui_rect(0.0f, 0.0f, 0.0f, 0.0f);
+    f32 content = (f32)count * row_h;
+    f32 view_h = ui_height(area);
+    f32* scroll = &state->f[0];
+    if (*scroll < 0.0f) {
+        f32 top = (f32)popup->highlight * row_h;
+        *scroll = ui_clamp(top - (view_h - row_h) * 0.5f, 0.0f, MAX(content - view_h, 0.0f));
+    }
+
+    s32 chosen = -1;
+    b32 reveal = 0;
+    // Keys: one per frame, so each acts on what the previous one showed.
+    ui->in_menu = 1;
+    UiKeyEvent* e = ui_next_key(ui);
+    if (e) {
+        e->consumed = 1;
+        s32 h_row = popup->highlight;
+        s32 page = (s32)visible - 1;
+        switch (e->key) {
+        case UI_KEY_DOWN: h_row += 1; break;
+        case UI_KEY_UP: h_row -= 1; break;
+        case UI_KEY_PAGE_DOWN: h_row += MAX(page, 1); break;
+        case UI_KEY_PAGE_UP: h_row -= MAX(page, 1); break;
+        case UI_KEY_HOME: h_row = 0; break;
+        case UI_KEY_END: h_row = (s32)count - 1; break;
+        case UI_KEY_ENTER:
+        case UI_KEY_SPACE: chosen = h_row; break;
+        case UI_KEY_ESCAPE:
+        case UI_KEY_TAB:
+        case UI_KEY_ALT: ui_close_popups(ui); break;
+        default: {
+            u32 letter = e->key >= 'A' && e->key <= 'Z' ? (u32)(e->key - 'A' + 'a')
+                       : e->key >= '0' && e->key <= '9' ? (u32)e->key : 0u;
+            for (u32 step = 1; letter && step <= count; ++step) {
+                u32 i = ((u32)h_row + step) % count;
+                if (ui_combo_letter_match(item_fn(user, i), letter)) {
+                    h_row = (s32)i;
+                    break;
+                }
+            }
+            break;
+        }
+        }
+        if (h_row < 0) h_row = 0;
+        if (h_row >= (s32)count) h_row = (s32)count - 1;
+        if (h_row != popup->highlight) reveal = 1;
+        popup->highlight = h_row;
+        vp->needs_frame = 1;
+        ui_defer_keys(ui);
+    }
+    ui->in_menu = 0;
+
+    // The mouse highlights rows it moves over and chooses on release.
+    b32 over = ui_mouse_over(ui, area);
+    u32 hover_row = INVALID_INDEX;
+    if (over) {
+        u32 row = (u32)((input->mouse_y - area.y0 + *scroll) / row_h);
+        if (row < count) hover_row = row;
+    }
+    b32 moved = input->mouse_x != state->f[1] || input->mouse_y != state->f[2];
+    state->f[1] = input->mouse_x;
+    state->f[2] = input->mouse_y;
+    if (hover_row != INVALID_INDEX && moved) {
+        state->i[1] = 1;
+        if (popup->highlight != (s32)hover_row) {
+            popup->highlight = (s32)hover_row;
+            vp->needs_frame = 1;
+        }
+    }
+    if (input->buttons_released & (1 << UI_BUTTON_LEFT)) {
+        // Releasing the press that opened the list chooses only after
+        // dragging onto it.
+        b32 opening = state->i[0] && !state->i[1];
+        if (hover_row != INVALID_INDEX && !opening) chosen = (s32)hover_row;
+        state->i[0] = 0;
+    }
+
+    if (reveal) {
+        f32 top = (f32)popup->highlight * row_h;
+        if (top < *scroll) *scroll = top;
+        else if (top + row_h > *scroll + view_h) *scroll = top + row_h - view_h;
+    }
+    ui_wheel_scroll(ui, rect, 3.0f * row_h, content - view_h, scroll);
+    if (scrolls) ui_scrollbar(ui, ui_part_id(id, 3), bar, 0, content, view_h, scroll);
+    *scroll = ui_clamp(*scroll, 0.0f, MAX(content - view_h, 0.0f));
+    f32 offset = floorf(*scroll);
+
+    ui_set_clip(ui, area);
+    for (u32 row = (u32)(offset / row_h); row < count; ++row) {
+        f32 top = area.y0 + (f32)row * row_h - offset;
+        if (top >= area.y1) break;
+        UiRect line = ui_rect(area.x0, top, area.x1, top + row_h);
+        if ((s32)row == popup->highlight) ui_fill(ui, line, c->popup_hover);
+        UiRect label = line;
+        label.x0 += m->padding;
+        ui_text(ui, UI_FONT_UI, label, item_fn(user, row), (s32)row == selected ? c->accent : c->text, UI_ALIGN_LEFT);
+    }
+    ui_reset_clip(ui);
+    ui_set_layer(ui, previous_layer);
+    if (chosen >= 0) ui_close_popups(ui);
+    return chosen;
+}

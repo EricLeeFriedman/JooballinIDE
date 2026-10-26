@@ -31,6 +31,7 @@
 #include "editor.h"
 #include "symbol_colors.h"
 #include "dock.h"
+#include "build.h"
 
 static int g_checks = 0;
 static int g_failures = 0;
@@ -81,6 +82,7 @@ static SolutionCapacity test_capacity(void) {
     c.project_configs = 1024;
     c.properties = 1024;
     c.diagnostics = 256;
+    c.config_rules = 1024;
     return c;
 }
 
@@ -884,6 +886,7 @@ static void test_large_solution_keeps_all_files_filters_configs_and_implicit_ite
     capacity.items = projects * (files + 1) + implicit_files;
     capacity.configs = configs;
     capacity.project_configs = projects * configs + 2;
+    capacity.config_rules = projects * configs;
     String solution_path = platform_absolute_path(&memory.permanent, &memory.scratch, str_cstr(path));
     Solution sol;
     CHECK(solution_load(&memory, solution_path, capacity, &sol));
@@ -891,6 +894,7 @@ static void test_large_solution_keeps_all_files_filters_configs_and_implicit_ite
     CHECK(!memory.files.overflowed && !memory.strings.overflowed && !memory.scratch.overflowed);
     CHECK(sol.project_count == projects + 1);
     CHECK(sol.config_count == configs);
+    CHECK(sol.config_rule_count == projects * configs);   // ActiveCfg and Build.0 share a rule
     CHECK(sol.item_count == capacity.items);
     for (u32 p = 0; p < projects; ++p) {
         Project* project = &sol.projects[p];
@@ -3692,6 +3696,52 @@ static void test_editor_lines_cut_indent(void) {
     free(block);
 }
 
+// The Output panel's log: appends never fail; the oldest lines make room.
+static void test_editor_append_log(void) {
+    static u8 block[KB(512)];
+    Arena arena;
+    arena_init(&arena, block, sizeof(block), "editor");
+    CHECK(editor_memory_required(64, 8, 0, 0) <= sizeof(block));
+    EditorBuffer e;
+    if (!editor_init(&e, &arena, 64, 8, 0, 0)) {
+        CHECK(!"editor init");
+        return;
+    }
+    CHECK(editor_append(&e, STR("one\ntwo\n")) == 0);
+    CHECK(editor_text(&e) == STR("one\ntwo\n") && e.line_count == 3 && !editor_dirty(&e));
+    u32 version = e.version;
+    editor_set_caret(&e, 4, 4);
+    // Line capacity (8): the oldest lines go, a quarter more than needed.
+    CHECK(editor_append(&e, STR("3\n4\n5\n")) == 0);
+    CHECK(editor_append(&e, STR("6\n7\n8\n")) == 10);
+    String text = editor_text(&e);
+    CHECK(e.version != version && text == STR("4\n5\n6\n7\n8\n") && e.line_count == 6);
+    // A text with more lines than half the index keeps its newest ones.
+    CHECK(editor_set_text(&e, STR("")));
+    editor_append(&e, STR("1\n2\n3\n4\n5\n6\n"));
+    CHECK(editor_text(&e) == STR("3\n4\n5\n6\n"));
+    CHECK(editor_set_text(&e, STR("one\ntwo\n3\n4\n5\n")));
+    editor_set_caret(&e, 4, 4);
+    editor_append(&e, STR("6\n7\n8\n"));
+    // The caret moved with its text ("two" was dropped too: it is at the start).
+    CHECK(e.caret_count == 1 && e.carets[0].head == 0);
+    // Byte capacity (64): long lines push older ones out, whole lines only.
+    for (u32 i = 0; i < 4; ++i) editor_append(&e, STR("abcdefghijklmnopqrs\n"));
+    text = editor_text(&e);
+    CHECK(text.len <= 64 && str_ends_with_nocase(text, STR("abcdefghijklmnopqrs\nabcdefghijklmnopqrs\n")));
+    CHECK(text.data[0] == 'a');
+    // More than half the buffer at once: its newest whole lines are kept...
+    CHECK(editor_set_text(&e, STR("")));
+    editor_append(&e, STR("aaaaaaaaaa\nbbbbbbbbbb\ncccccccccc\ndddddddddd\n"));
+    CHECK(editor_text(&e) == STR("cccccccccc\ndddddddddd\n"));
+    // ... or the end of a line longer than that.
+    CHECK(editor_set_text(&e, STR("")));
+    editor_append(&e, STR("0123456789012345678901234567890123456789\n"));
+    CHECK(editor_text(&e) == STR("901234567890123456789012345678\n") || editor_text(&e).len == 32);
+    CHECK(str_ends_with_nocase(editor_text(&e), STR("6789\n")));
+    CHECK(!e.overflowed && !editor_dirty(&e));
+}
+
 static void test_editor_undo_limits(void) {
     u8* block = (u8*)malloc(MB(1));
     Arena arena;
@@ -4032,7 +4082,676 @@ static void test_dock_save_load(void) {
     CHECK(dock_load(l, str_cstr(dup), g_test_panel_names, TEST_PANEL_KINDS) && l->panel_count == 1 && dock_validate(l));
 }
 
-int main(void) {
+// ---------------------------------------------------------------------------
+// Building and running
+
+// Gives `project` the configurations a loaded project file would declare.
+static void build_test_declare(Solution* sol, u32 project, const char* const* configs, u32 count) {
+    Project* p = &sol->projects[project];
+    p->flags |= PROJECT_FLAG_LOADED;
+    p->first_config = sol->project_config_count;
+    p->config_count = count;
+    for (u32 i = 0; i < count; ++i) {
+        String text = str_cstr(configs[i]);
+        u32 bar = str_find_char(text, '|', 0);
+        ProjectConfig* c = &sol->project_configs[sol->project_config_count++];
+        c->configuration = str_prefix(text, bar);
+        c->platform = str_skip(text, bar + 1);
+    }
+}
+
+static void check_project_config(Solution* sol, u32 project, const char* config, const char* expected, b32 build) {
+    String text = str_cstr(config);
+    u32 bar = str_find_char(text, '|', 0);
+    u32 index = build_find_config(sol, str_prefix(text, bar), str_skip(text, bar + 1));
+    CHECK(index != INVALID_INDEX);
+    BuildProjectConfig pc;
+    build_project_config(sol, project, index, &pc);
+    char actual[256];
+    snprintf(actual, sizeof(actual), "%.*s|%.*s", (int)pc.configuration.len, pc.configuration.data, (int)pc.platform.len,
+             pc.platform.data);
+    if (strcmp(actual, expected) != 0 || pc.build != build) {
+        ++g_failures;
+        printf("%s: project config is %s (build %d), expected %s (build %d)\n", config, actual, pc.build, expected, build);
+    }
+    ++g_checks;
+}
+
+// An Unreal Engine game solution as UnrealBuildTool writes it: solution
+// configurations with spaces map to project configurations with
+// underscores and to x64; the engine project is never built on its own.
+static void test_build_configurations_sln_unreal(void) {
+    Fixture f;
+    CHECK(fixture_begin(&f, test_capacity()));
+    String text = STR(
+        "Microsoft Visual Studio Solution File, Format Version 12.00\r\n"
+        "Project(\"{2150E333-8FDC-42A3-9474-1A3956D46DE8}\") = \"Engine\", \"Engine\", \"{E0}\"\r\n"
+        "EndProject\r\n"
+        "Project(\"{2150E333-8FDC-42A3-9474-1A3956D46DE8}\") = \"Games\", \"Games\", \"{G0}\"\r\n"
+        "EndProject\r\n"
+        "Project(\"{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}\") = \"UE5\", \"Intermediate\\ProjectFiles\\UE5.vcxproj\", \"{A1}\"\r\n"
+        "EndProject\r\n"
+        "Project(\"{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}\") = \"Test\", \"Intermediate\\ProjectFiles\\Test.vcxproj\", \"{B2}\"\r\n"
+        "EndProject\r\n"
+        "Project(\"{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}\") = \"Tool\", \"Programs\\Tool\\Tool.csproj\", \"{C3}\"\r\n"
+        "EndProject\r\n"
+        "Global\r\n"
+        "\tGlobalSection(SolutionConfigurationPlatforms) = preSolution\r\n"
+        "\t\tDebugGame Editor|Win64 = DebugGame Editor|Win64\r\n"
+        "\t\tDevelopment Editor|Win64 = Development Editor|Win64\r\n"
+        "\t\tDevelopment|Win64 = Development|Win64\r\n"
+        "\t\tDebug.Static|x64 = Debug.Static|x64\r\n"
+        "\tEndGlobalSection\r\n"
+        "\tGlobalSection(ProjectConfigurationPlatforms) = postSolution\r\n"
+        "\t\t{A1}.DebugGame Editor|Win64.ActiveCfg = BuiltWithUnrealBuildTool|Win64\r\n"
+        "\t\t{A1}.Development Editor|Win64.ActiveCfg = BuiltWithUnrealBuildTool|Win64\r\n"
+        "\t\t{A1}.Development|Win64.ActiveCfg = BuiltWithUnrealBuildTool|Win64\r\n"
+        "\t\t{b2}.DebugGame Editor|Win64.ActiveCfg = DebugGame_Editor|x64\r\n"   // GUIDs are case-insensitive
+        "\t\t{B2}.DebugGame Editor|Win64.Build.0 = DebugGame_Editor|x64\r\n"
+        "\t\t{B2}.Development Editor|Win64.ActiveCfg = Development_Editor|x64\r\n"
+        "\t\t{B2}.Development Editor|Win64.Build.0 = Development_Editor|x64\r\n"
+        "\t\t{B2}.Development|Win64.ActiveCfg = Development|x64\r\n"
+        "\t\t{B2}.Development|Win64.Build.0 = Development|x64\r\n"
+        "\t\t{B2}.Debug.Static|x64.ActiveCfg = Debug Static|x64\r\n"           // dots and spaces in names
+        "\t\t{B2}.Debug.Static|x64.Build.0 = Debug Static|x64\r\n"
+        "\t\t{C3}.Development Editor|Win64.ActiveCfg = Development|Any CPU\r\n"
+        "\t\t{C3}.Development Editor|Win64.Build.0 = Development|Any CPU\r\n"
+        "\t\t{UNKNOWN}.Development|Win64.ActiveCfg = Development|x64\r\n"
+        "\tEndGlobalSection\r\n"
+        "\tGlobalSection(NestedProjects) = preSolution\r\n"
+        "\t\t{A1} = {E0}\r\n"
+        "\t\t{B2} = {G0}\r\n"
+        "\tEndGlobalSection\r\n"
+        "EndGlobal\r\n");
+    solution_parse_sln(&f.sol, &f.memory, text);
+    Solution* sol = &f.sol;
+    CHECK(sol->format == SOLUTION_FORMAT_SLN && sol->config_count == 4 && !sol->truncated);
+    // ActiveCfg and Build.0 of one configuration make one rule.
+    CHECK(sol->config_rule_count == 8);
+    u32 engine = find_project(sol, "UE5");
+    u32 game = find_project(sol, "Test");
+    u32 tool = find_project(sol, "Tool");
+    CHECK(engine != INVALID_INDEX && game != INVALID_INDEX && tool != INVALID_INDEX);
+    if (engine == INVALID_INDEX || game == INVALID_INDEX || tool == INVALID_INDEX) {
+        memory_shutdown(&f.memory);
+        return;
+    }
+    check_project_config(sol, game, "Development Editor|Win64", "Development_Editor|x64", 1);
+    check_project_config(sol, game, "DebugGame Editor|Win64", "DebugGame_Editor|x64", 1);
+    check_project_config(sol, game, "Debug.Static|x64", "Debug Static|x64", 1);
+    check_project_config(sol, engine, "Development Editor|Win64", "BuiltWithUnrealBuildTool|Win64", 0);
+    // MSBuild calls the solution platform "Any CPU" AnyCPU in projects.
+    check_project_config(sol, tool, "Development Editor|Win64", "Development|AnyCPU", 1);
+    // No mapping at all: not built, names as in the solution.
+    check_project_config(sol, tool, "Development|Win64", "Development|Win64", 0);
+
+    // The toolbar: names and platforms once each, in solution order.
+    u32 names[8], platforms[8];
+    CHECK(build_configuration_names(sol, names, 8) == 4 && build_platform_names(sol, platforms, 8) == 2);
+    CHECK_STR(sol->configs[names[0]].configuration, "DebugGame Editor");
+    CHECK_STR(sol->configs[platforms[1]].platform, "x64");
+    // Choosing a name keeps the platform when the pair exists; otherwise the
+    // first pair with the name is chosen.
+    u32 development = build_find_config(sol, STR("Development"), STR("Win64"));
+    CHECK(build_pick_configuration(sol, development, STR("development editor")) ==
+          build_find_config(sol, STR("Development Editor"), STR("Win64")));
+    CHECK(build_pick_configuration(sol, development, STR("Debug.Static")) == build_find_config(sol, STR("Debug.Static"), STR("x64")));
+    CHECK(build_pick_platform(sol, development, STR("x64")) == build_find_config(sol, STR("Debug.Static"), STR("x64")));
+    CHECK(build_pick_configuration(sol, development, STR("Missing")) == development);
+
+    // Defaults: nothing is loaded, so nothing can be built.
+    BuildSelection selection;
+    build_selection_default(sol, &selection);
+    CHECK(selection.project == INVALID_INDEX);
+    CHECK(selection.config == build_find_config(sol, STR("Development Editor"), STR("Win64")));
+    sol->projects[engine].flags |= PROJECT_FLAG_LOADED;
+    sol->projects[game].flags |= PROJECT_FLAG_LOADED;
+    sol->projects[tool].flags |= PROJECT_FLAG_LOADED;
+    // The project named like the solution ("Test.sln") is the startup project.
+    build_selection_default(sol, &selection);
+    CHECK(selection.project == game);
+    u32 sorted[8];
+    CHECK(build_projects(sol, sorted, 8) == 3 && sorted[0] == game && sorted[1] == tool && sorted[2] == engine);
+    memory_shutdown(&f.memory);
+}
+
+// A .slnx names only what differs from "same names, every project builds";
+// the rest is matched against the configurations projects declare.
+static void test_build_configurations_slnx(void) {
+    Fixture f;
+    CHECK(fixture_begin(&f, test_capacity()));
+    f.sol.path = STR("/base/Other.slnx");
+    f.sol.name = STR("Other");
+    String text = STR(
+        "<Solution>\n"
+        "  <Configurations>\n"
+        "    <BuildType Name=\"Debug\" />\n"
+        "    <BuildType Name=\"Development Editor\" />\n"
+        "    <Platform Name=\"Win64\" />\n"
+        "    <Platform Name=\"Any CPU\" />\n"
+        "  </Configurations>\n"
+        "  <Folder Name=\"/Engine/\">\n"
+        "    <Project Path=\"Engine/UE5.vcxproj\">\n"
+        "      <BuildType Project=\"BuiltWithUnrealBuildTool\" />\n"
+        "      <Build Project=\"false\" />\n"
+        "    </Project>\n"
+        "  </Folder>\n"
+        "  <Project Path=\"Game/Game.vcxproj\">\n"
+        "    <BuildType Solution=\"Development Editor|*\" Project=\"Development_Editor\" />\n"
+        "    <Platform Solution=\"*|Win64\" Project=\"x64\" />\n"
+        "    <Build Solution=\"Debug|Any CPU\" Project=\"false\" />\n"
+        "  </Project>\n"
+        "  <Project Path=\"Plain/Plain.vcxproj\" />\n"
+        "  <Project Path=\"App/App.csproj\" />\n"
+        "</Solution>\n");
+    solution_parse_slnx(&f.sol, &f.memory, text);
+    Solution* sol = &f.sol;
+    CHECK(sol->format == SOLUTION_FORMAT_SLNX && sol->project_count == 4 && sol->config_count == 4);
+    CHECK(sol->config_rule_count == 5 && sol->diagnostic_count == 0);
+    u32 engine = find_project(sol, "UE5"), game = find_project(sol, "Game");
+    u32 plain = find_project(sol, "Plain"), app = find_project(sol, "App");
+    CHECK(engine != INVALID_INDEX && game != INVALID_INDEX && plain != INVALID_INDEX && app != INVALID_INDEX);
+    if (engine == INVALID_INDEX || game == INVALID_INDEX || plain == INVALID_INDEX || app == INVALID_INDEX) {
+        memory_shutdown(&f.memory);
+        return;
+    }
+    static const char* const native[] = { "Debug|x64", "Development_Editor|x64", "Debug|Win32" };
+    static const char* const managed[] = { "Debug|AnyCPU", "Development|AnyCPU" };
+    build_test_declare(sol, game, native, 2);
+    build_test_declare(sol, plain, native, 3);
+    build_test_declare(sol, app, managed, 2);
+    check_project_config(sol, engine, "Debug|Win64", "BuiltWithUnrealBuildTool|Win64", 0);
+    check_project_config(sol, game, "Development Editor|Win64", "Development_Editor|x64", 1);
+    check_project_config(sol, game, "Debug|Win64", "Debug|x64", 1);
+    // The C++ project has no Any CPU: its platform with the configuration is used.
+    check_project_config(sol, game, "Debug|Any CPU", "Debug|x64", 0);
+    // Defaults: Win64 is x64, a space is an underscore, Any CPU is AnyCPU.
+    check_project_config(sol, plain, "Debug|Win64", "Debug|x64", 1);
+    check_project_config(sol, plain, "Development Editor|Win64", "Development_Editor|x64", 1);
+    check_project_config(sol, app, "Debug|Any CPU", "Debug|AnyCPU", 1);
+    // A configuration the project only has on another platform.
+    check_project_config(sol, app, "Debug|Win64", "Debug|AnyCPU", 1);
+    BuildProjectConfig pc;
+    build_project_config(sol, app, build_find_config(sol, STR("Development Editor"), STR("Win64")), &pc);
+    CHECK(!pc.known);
+    // No project is named like the solution: the first buildable one starts.
+    BuildSelection selection;
+    build_selection_default(sol, &selection);
+    CHECK(selection.project == game && selection.config == build_find_config(sol, STR("Development Editor"), STR("Win64")));
+    memory_shutdown(&f.memory);
+}
+
+static void test_build_selection_persists(void) {
+    char dir[160], path[256];
+    snprintf(dir, sizeof(dir), "jooballin build test %llu", (unsigned long long)platform_ticks());
+    CHECK(test_make_directory(dir));
+    snprintf(path, sizeof(path), "%s/Two.sln", dir);
+    FILE* file = fopen(path, "wb");
+    CHECK(file != 0);
+    if (!file) return;
+    fputs("Microsoft Visual Studio Solution File, Format Version 12.00\n"
+          "Project(\"{T}\") = \"Alpha\", \"Alpha.vcxproj\", \"{A}\"\nEndProject\n"
+          "Project(\"{T}\") = \"Beta\", \"Beta.vcxproj\", \"{B}\"\nEndProject\n"
+          "Global\nGlobalSection(SolutionConfigurationPlatforms) = preSolution\n"
+          "Debug|x64 = Debug|x64\nRelease|x64 = Release|x64\nEndGlobalSection\nEndGlobal\n", file);
+    CHECK(fclose(file) == 0);
+    for (u32 i = 0; i < 2; ++i) {
+        snprintf(path, sizeof(path), "%s/%s.vcxproj", dir, i ? "Beta" : "Alpha");
+        file = fopen(path, "wb");
+        CHECK(file != 0);
+        if (!file) return;
+        fputs("<Project><ItemGroup><ProjectConfiguration Include=\"Debug|x64\" />"
+              "<ProjectConfiguration Include=\"Release|x64\" /></ItemGroup></Project>", file);
+        CHECK(fclose(file) == 0);
+    }
+    snprintf(path, sizeof(path), "%s/Two.sln", dir);
+    Memory memory;
+    CHECK(memory_init(&memory, test_budget()));
+    String solution_path = platform_absolute_path(&memory.permanent, &memory.scratch, str_cstr(path));
+    Solution sol;
+    CHECK(solution_load(&memory, solution_path, test_capacity(), &sol));
+    BuildSelection selection;
+    build_selection_load(&sol, &memory.scratch, &selection);
+    CHECK(selection.project == 0 && selection.config == 0);   // Alpha, Debug|x64
+    selection.project = 1;
+    selection.config = 1;
+    CHECK(build_selection_save(&sol, &memory.scratch, &selection));
+    BuildSelection loaded;
+    build_selection_load(&sol, &memory.scratch, &loaded);
+    CHECK(loaded.project == 1 && loaded.config == 1);
+    // Choices that no longer exist fall back to the defaults.
+    String settings = build_settings_path(&memory.permanent, &sol);
+    CHECK(str_ends_with_nocase(settings, STR(".jooballin" PATH_SEP_STR "Two.sln.build")));
+    PlatformFile out;
+    CHECK(platform_file_create(&memory.scratch, settings, &out));
+    String stale = STR("project=Gone.vcxproj\nconfiguration=Release\nplatform=ARM64\n");
+    CHECK(platform_file_write(&out, stale.data, stale.len));
+    platform_file_close(&out);
+    build_selection_load(&sol, &memory.scratch, &loaded);
+    CHECK(loaded.project == 0 && loaded.config == 0);
+    CHECK(platform_delete_file(&memory.scratch, settings));
+    memory_shutdown(&memory);
+    const char* generated[] = { "Two.sln", "Alpha.vcxproj", "Beta.vcxproj" };
+    for (u32 i = 0; i < ARRAY_COUNT(generated); ++i) {
+        snprintf(path, sizeof(path), "%s/%s", dir, generated[i]);
+        CHECK(remove(path) == 0);
+    }
+    snprintf(path, sizeof(path), "%s/.jooballin", dir);
+    test_remove_directory(path);
+    test_remove_directory(dir);
+}
+
+static void test_build_command_lines(void) {
+    // Quoting as the platform's programs split their command lines.
+    char line[256];
+    u32 length = 0;
+    CHECK(platform_append_argument(line, &length, sizeof(line), STR("plain")));
+    CHECK(platform_append_argument(line, &length, sizeof(line), STR("two words")));
+#if defined(_WIN32)
+    CHECK(platform_append_argument(line, &length, sizeof(line), STR("C:\\a b\\")));
+    CHECK(platform_append_argument(line, &length, sizeof(line), STR("say \"hi\"")));
+    CHECK(platform_append_argument(line, &length, sizeof(line), STR("")));
+    CHECK(strcmp(line, "plain \"two words\" \"C:\\a b\\\\\" \"say \\\"hi\\\"\" \"\"") == 0);
+#else
+    CHECK(platform_append_argument(line, &length, sizeof(line), STR("it's")));
+    CHECK(strcmp(line, "'plain' 'two words' 'it'\\''s'") == 0);
+#endif
+    u32 before = length;
+    char small[8];
+    u32 small_length = 0;
+    CHECK(!platform_append_argument(small, &small_length, sizeof(small), STR("much too long")) && small_length == 0);
+    CHECK(length == before);
+
+    Fixture f;
+    CHECK(fixture_begin(&f, test_capacity()));
+#if defined(_WIN32)
+    f.sol.path = STR("C:\\My Games\\Test.sln");
+    f.sol.dir = STR("C:\\My Games");
+#endif
+    solution_parse_sln(&f.sol, &f.memory, STR(
+        "Microsoft Visual Studio Solution File, Format Version 12.00\n"
+        "Project(\"{T}\") = \"Test\", \"Game\\Test.vcxproj\", \"{A}\"\nEndProject\n"
+        "Project(\"{T}\") = \"Items\", \"Shared\\Items.vcxitems\", \"{B}\"\nEndProject\n"
+        "Global\nGlobalSection(SolutionConfigurationPlatforms) = preSolution\n"
+        "Development Editor|Win64 = Development Editor|Win64\nEndGlobalSection\n"
+        "GlobalSection(ProjectConfigurationPlatforms) = postSolution\n"
+        "{A}.Development Editor|Win64.ActiveCfg = Development_Editor;100%|x64\n"
+        "EndGlobalSection\nEndGlobal\n"));
+    f.sol.projects[0].flags |= PROJECT_FLAG_LOADED;
+    f.sol.projects[1].flags |= PROJECT_FLAG_LOADED;
+    BuildRequest request;
+    CHECK(!build_request_init(&request, &f.sol, 1, 0, BUILD_ACTION_BUILD));   // shared items do not build
+    CHECK(build_request_init(&request, &f.sol, 0, 0, BUILD_ACTION_REBUILD));
+    CHECK(strcmp(request.configuration, "Development_Editor;100%") == 0 && strcmp(request.platform, "x64") == 0);
+    CHECK(strcmp(request.solution_configuration, "Development Editor") == 0);
+    static char command[8192];
+    length = 0;
+    CHECK(build_msbuild_arguments(&request, 0, command, &length, sizeof(command)));
+    String args = str_make(command, length);
+#if defined(_WIN32)
+    CHECK(str_starts_with(args, STR("\"C:\\My Games\\Game\\Test.vcxproj\" -nologo -nodeReuse:false")));
+    CHECK(str_find(args, STR(" -t:Rebuild "), 0) != INVALID_INDEX);
+    // Separators and expansions are escaped; the directory ends with a separator.
+    CHECK(str_find(args, STR(" -p:Configuration=Development_Editor%3B100%25 "), 0) != INVALID_INDEX);
+    CHECK(str_find(args, STR(" \"-p:SolutionDir=C:\\My Games\\\\\" "), 0) != INVALID_INDEX);
+    CHECK(str_find(args, STR(" -p:SolutionExt=.sln"), 0) != INVALID_INDEX);
+#else
+    CHECK(str_starts_with(args, STR("'/base/Game/Test.vcxproj' '-nologo' '-nodeReuse:false'")));
+    CHECK(str_find(args, STR(" '-t:Rebuild' "), 0) != INVALID_INDEX);
+    CHECK(str_find(args, STR(" '-p:Configuration=Development_Editor%3B100%25' "), 0) != INVALID_INDEX);
+    CHECK(str_find(args, STR(" '-p:SolutionDir=/base/' "), 0) != INVALID_INDEX);
+    CHECK(str_find(args, STR(" '-p:SolutionName=Test' "), 0) != INVALID_INDEX);
+#endif
+    CHECK(str_find(args, STR("getProperty"), 0) == INVALID_INDEX);
+    length = 0;
+    CHECK(build_msbuild_arguments(&request, 1, command, &length, sizeof(command)));
+    args = str_make(command, length);
+    CHECK(str_find(args, STR("-getProperty:LocalDebuggerCommand"), 0) != INVALID_INDEX);
+    CHECK(str_find(args, STR("-t:"), 0) == INVALID_INDEX);
+    // Too small a buffer leaves the line as it was.
+    length = 0;
+    CHECK(!build_msbuild_arguments(&request, 0, command, &length, 64) && length == 0);
+    memory_shutdown(&f.memory);
+
+    u32 errors = 0, warnings = 0;
+    build_count_line(STR("C:\\src\\a.cpp(12,5): error C2065: 'x': undeclared identifier [C:\\a.vcxproj]"), &errors, &warnings);
+    build_count_line(STR("LINK : fatal error LNK1104: cannot open file 'a.exe'"), &errors, &warnings);
+    build_count_line(STR("a.cpp(3): warning C4100: 'y': unreferenced parameter"), &errors, &warnings);
+    build_count_line(STR("MSBUILD : error MSB1009: Project file does not exist."), &errors, &warnings);
+    build_count_line(STR("  errors.cpp"), &errors, &warnings);
+    CHECK(errors == 3 && warnings == 1);
+}
+
+static void test_build_choose_launch(void) {
+    Arena arena;
+    static u8 buffer[KB(64)];
+    arena_init(&arena, buffer, sizeof(buffer), "launch");
+    BuildRequest request;
+    memset(&request, 0, sizeof(request));
+    request.kind = PROJECT_KIND_CPP;
+    strcpy(request.project_name, "Game");
+#if defined(_WIN32)
+    strcpy(request.project_path, "C:\\Work\\Game\\Intermediate\\Game.vcxproj");
+    const char* json =
+        "{\n  \"Properties\": {\n"
+        "    \"LocalDebuggerCommand\": \"$(TargetPath)\",\n"
+        "    \"LocalDebuggerCommandArguments\": \"\\\"C:\\\\Work\\\\Game\\\\Game.uproject\\\" -skipcompile\",\n"
+        "    \"NMakeOutput\": \"..\\\\Binaries\\\\Win64\\\\GameEditor.exe\",\n"
+        "    \"TargetPath\": \"C:\\\\Work\\\\Game\\\\Intermediate\\\\Game.exe\",\n"
+        "    \"ConfigurationType\": \"Makefile\",\n"
+        "    \"ProjectDir\": \"C:\\\\Work\\\\Game\\\\Intermediate\\\\\",\n"
+        "    \"Unrelated\": \"\\u00e9\\ud83d\\ude00\",\n"
+        "    \"Count\": 3\n"
+        "  }\n}\n";
+    const char* program = "C:\\Work\\Game\\Binaries\\Win64\\GameEditor.exe";
+    const char* dir = "C:\\Work\\Game\\Intermediate";
+#else
+    strcpy(request.project_path, "/work/Game/Intermediate/Game.vcxproj");
+    const char* json =
+        "MSBUILD : warning MSB4011: noise before the JSON\n"
+        "{\n  \"Properties\": {\n"
+        "    \"LocalDebuggerCommand\": \"$(TargetPath)\",\n"
+        "    \"LocalDebuggerCommandArguments\": \"\\\"/work/Game/Game.uproject\\\" -skipcompile\",\n"
+        "    \"NMakeOutput\": \"../Binaries/Win64/GameEditor.exe\",\n"
+        "    \"TargetPath\": \"/work/Game/Intermediate/Game.exe\",\n"
+        "    \"ConfigurationType\": \"Makefile\",\n"
+        "    \"ProjectDir\": \"/work/Game/Intermediate/\",\n"
+        "    \"Unrelated\": \"\\u00e9\\ud83d\\ude00\",\n"
+        "    \"Count\": 3\n"
+        "  }\n}\n";
+    const char* program = "/work/Game/Binaries/Win64/GameEditor.exe";
+    const char* dir = "/work/Game/Intermediate";
+#endif
+    BuildRunProperties p;
+    CHECK(build_parse_properties(&arena, str_cstr(json), &p));
+    CHECK(p.values[BUILD_PROP_CONFIGURATION_TYPE] == STR("Makefile"));
+    CHECK(p.values[BUILD_PROP_RUN_COMMAND].len == 0);
+    BuildLaunch launch;
+    String error;
+    // An unexpanded command falls back to the NMake output (relative to the
+    // project directory); the working directory defaults to the project's.
+    CHECK(build_choose_launch(&arena, &request, &p, &launch, &error));
+    CHECK(launch.program == str_cstr(program));
+    CHECK(str_ends_with_nocase(launch.arguments, STR("Game.uproject\" -skipcompile")));
+    CHECK(launch.working_dir == str_cstr(dir));
+    // An explicit command and directory win.
+#if defined(_WIN32)
+    p.values[BUILD_PROP_LOCAL_DEBUGGER_COMMAND] = STR("C:\\Engine\\UnrealEditor.exe");
+    p.values[BUILD_PROP_LOCAL_DEBUGGER_DIRECTORY] = STR("C:\\Engine\\");
+    CHECK(build_choose_launch(&arena, &request, &p, &launch, &error));
+    CHECK(launch.program == STR("C:\\Engine\\UnrealEditor.exe") && launch.working_dir == STR("C:\\Engine"));
+#else
+    p.values[BUILD_PROP_LOCAL_DEBUGGER_COMMAND] = STR("/engine/UnrealEditor.exe");
+    p.values[BUILD_PROP_LOCAL_DEBUGGER_DIRECTORY] = STR("/engine/");
+    CHECK(build_choose_launch(&arena, &request, &p, &launch, &error));
+    CHECK(launch.program == STR("/engine/UnrealEditor.exe") && launch.working_dir == STR("/engine"));
+#endif
+    // Libraries are not programs.
+    p.values[BUILD_PROP_LOCAL_DEBUGGER_COMMAND] = STR("");
+    p.values[BUILD_PROP_NMAKE_OUTPUT] = STR("");
+    p.values[BUILD_PROP_CONFIGURATION_TYPE] = STR("StaticLibrary");
+    CHECK(!build_choose_launch(&arena, &request, &p, &launch, &error) && str_find(error, STR("static library"), 0) != INVALID_INDEX);
+    p.values[BUILD_PROP_CONFIGURATION_TYPE] = STR("Application");
+    p.values[BUILD_PROP_TARGET_PATH] = STR("out/Game.lib");
+    CHECK(!build_choose_launch(&arena, &request, &p, &launch, &error) && str_find(error, STR("Game.lib"), 0) != INVALID_INDEX);
+
+    // .NET: StartProgram (StartAction Program), then RunCommand, then the target.
+    request.kind = PROJECT_KIND_CSHARP;
+    memset(&p, 0, sizeof(p));
+    p.values[BUILD_PROP_RUN_COMMAND] = STR("dotnet");
+    p.values[BUILD_PROP_RUN_ARGUMENTS] = STR("exec \"bin/App.dll\"");
+    CHECK(build_choose_launch(&arena, &request, &p, &launch, &error));
+    CHECK(launch.program == STR("dotnet") && launch.arguments == STR("exec \"bin/App.dll\""));
+    p.values[BUILD_PROP_START_ACTION] = STR("Program");
+    p.values[BUILD_PROP_START_PROGRAM] = STR("tools/host.exe");
+    CHECK(build_choose_launch(&arena, &request, &p, &launch, &error) && str_ends_with_nocase(launch.program, STR("host.exe")));
+    CHECK(path_is_absolute(launch.program) && path_is_absolute(launch.working_dir));
+    memset(&p, 0, sizeof(p));
+    p.values[BUILD_PROP_OUTPUT_TYPE] = STR("Library");
+    CHECK(!build_choose_launch(&arena, &request, &p, &launch, &error) && str_find(error, STR("class library"), 0) != INVALID_INDEX);
+    memset(&p, 0, sizeof(p));
+    CHECK(!build_choose_launch(&arena, &request, &p, &launch, &error) && error.len);
+    // Not the JSON MSBuild prints for -getProperty.
+    CHECK(!build_parse_properties(&arena, STR("MSBUILD : error MSB1001: Unknown switch."), &p));
+    CHECK(!build_parse_properties(&arena, STR("{\"Properties\": {\"TargetPath\": \"unterminated"), &p));
+
+    // Console programs are told apart by the PE header's subsystem.
+    static u8 pe[512];
+    memset(pe, 0, sizeof(pe));
+    pe[0] = 'M';
+    pe[1] = 'Z';
+    pe[0x3C] = 0x80;
+    memcpy(pe + 0x80, "PE\0\0", 4);
+    pe[0x80 + 4 + 20 + 68] = 3;
+    CHECK(build_is_console_program(str_make((const char*)pe, sizeof(pe))));
+    pe[0x80 + 4 + 20 + 68] = 2;   // Windows GUI
+    CHECK(!build_is_console_program(str_make((const char*)pe, sizeof(pe))));
+    CHECK(!build_is_console_program(str_make((const char*)pe, 0x90)));
+    CHECK(!build_is_console_program(STR("#!/bin/sh\n")));
+}
+
+// The test executable stands in for MSBuild (and for the program it builds),
+// so the runner's processes, output and results are tested for real.
+static String g_self;
+
+static void fake_json_string(FILE* out, const char* text) {
+    fputc('"', out);
+    for (const char* c = text; *c; ++c) {
+        if (*c == '"' || *c == '\\') fputc('\\', out);
+        fputc(*c, out);
+    }
+    fputc('"', out);
+}
+
+static int fake_msbuild(int argc, char** argv) {
+    const char* configuration = "";
+    b32 query = 0;
+    for (int i = 2; i < argc; ++i) {
+        if (strncmp(argv[i], "-p:Configuration=", 17) == 0) configuration = argv[i] + 17;
+        if (strncmp(argv[i], "-getProperty:", 13) == 0) query = 1;
+    }
+    if (query) {
+        // What to start: this executable again, writing the marker file.
+        char arguments[1024];
+        snprintf(arguments, sizeof(arguments), "--fake-program \"%s.ran\"", argv[2]);
+        printf("{\n  \"Properties\": {\n    \"LocalDebuggerCommand\": ");
+        fake_json_string(stdout, argv[0]);
+        printf(",\n    \"LocalDebuggerCommandArguments\": ");
+        fake_json_string(stdout, arguments);
+        printf(",\n    \"TargetPath\": \"\"\n  }\n}\n");
+        return 0;
+    }
+    for (int i = 2; i < argc; ++i) printf("arg: %s\n", argv[i]);
+    fflush(stdout);
+    if (strcmp(configuration, "Slow") == 0) {
+        for (u32 i = 0; i < 600; ++i) platform_sleep_ms(100);
+        return 0;
+    }
+    if (strcmp(configuration, "Broken") == 0) {
+        printf("C:\\src\\a.cpp(3): error C2065: 'y': undeclared identifier\r\n");
+        fprintf(stderr, "a.cpp(9): warning C4100: unreferenced parameter\n");
+        return 1;
+    }
+    printf("  Test.vcxproj -> built\r\n");
+    return 0;
+}
+
+static int fake_program(int argc, char** argv) {
+    if (argc < 3) return 2;
+    FILE* file = fopen(argv[2], "wb");
+    if (!file) return 3;
+    fputs("ran", file);
+    fclose(file);
+    return 0;
+}
+
+struct RunnerOutput {
+    char text[KB(64)];
+    u32  length;
+};
+
+// Waits (draining the output) until the runner finishes.
+static b32 runner_wait(BuildRunner* r, RunnerOutput* out) {
+    for (u32 i = 0; i < 3000; ++i) {
+        b32 busy = build_runner_busy(r);
+        u32 room = (u32)sizeof(out->text) - 1 - out->length;
+        out->length += build_runner_read(r, out->text + out->length, room);
+        out->text[out->length] = 0;
+        if (!busy) {
+            out->length += build_runner_read(r, out->text + out->length, (u32)sizeof(out->text) - 1 - out->length);
+            out->text[out->length] = 0;
+            return 1;
+        }
+        platform_sleep_ms(10);
+    }
+    return 0;
+}
+
+static volatile u32 g_runner_notifications;
+
+static void runner_notified(void* user) {
+    (void)user;
+    atomic_add_u32(&g_runner_notifications, 1);
+}
+
+static void test_build_runner(void) {
+    if (g_self.len == 0) return;
+    char dir[160], path[256];
+    snprintf(dir, sizeof(dir), "jooballin runner test %llu", (unsigned long long)platform_ticks());
+    CHECK(test_make_directory(dir));
+    Memory memory;
+    CHECK(memory_init(&memory, test_budget()));
+    snprintf(path, sizeof(path), "%s/Test.vcxproj", dir);
+    String project_path = platform_absolute_path(&memory.permanent, &memory.scratch, str_cstr(path));
+    snprintf(path, sizeof(path), "%s/Test.sln", dir);
+    String solution_path = platform_absolute_path(&memory.permanent, &memory.scratch, str_cstr(path));
+
+    static BuildRunner runner;
+    static u8 block[MB(3)];
+    Arena arena;
+    arena_init(&arena, block, sizeof(block), "runner");
+    CHECK(build_runner_memory_required() <= sizeof(block));
+    char override_command[1024];
+    u32 length = 0;
+    CHECK(platform_append_argument(override_command, &length, sizeof(override_command), g_self));
+    CHECK(platform_append_argument(override_command, &length, sizeof(override_command), STR("--fake-msbuild")));
+    if (!build_runner_init(&runner, &arena, str_make(override_command, length), runner_notified, 0)) {
+        CHECK(!"runner init");
+        memory_shutdown(&memory);
+        return;
+    }
+    static BuildRequest request;
+    memset(&request, 0, sizeof(request));
+    request.action = BUILD_ACTION_BUILD;
+    request.kind = PROJECT_KIND_CPP;
+    strcpy(request.project_name, "Test");
+    memcpy(request.project_path, project_path.data, project_path.len);
+    memcpy(request.solution_path, solution_path.data, solution_path.len);
+    strcpy(request.configuration, "Debug Editor");
+    strcpy(request.platform, "x64");
+
+    static RunnerOutput out;
+    // A build: MSBuild gets the arguments intact (spaces and all).
+    out.length = 0;
+    u32 notified = atomic_load_u32(&g_runner_notifications);
+    CHECK(build_runner_start(&runner, &request));
+    CHECK(!build_runner_start(&runner, &request));   // one at a time
+    CHECK(runner_wait(&runner, &out));
+    CHECK(runner.result == BUILD_RESULT_SUCCEEDED && runner.errors == 0);
+    CHECK(atomic_load_u32(&g_runner_notifications) > notified);
+    String text = str_make(out.text, out.length);
+    CHECK(str_starts_with(text, STR("------ Build started: Project: Test, Configuration: Debug Editor x64 ------")));
+    CHECK(str_find(text, STR("arg: -p:Configuration=Debug Editor"), 0) != INVALID_INDEX);
+    CHECK(str_find(text, project_path, 0) != INVALID_INDEX);
+    CHECK(str_find(text, STR("Test.vcxproj -> built"), 0) != INVALID_INDEX);
+    CHECK(str_find(text, STR("========== Build succeeded"), 0) != INVALID_INDEX);
+    CHECK(str_starts_with(str_cstr(runner.message), STR("Build succeeded")));
+
+    // A failed build counts errors and warnings from both streams.
+    strcpy(request.configuration, "Broken");
+    out.length = 0;
+    CHECK(build_runner_start(&runner, &request));
+    CHECK(runner_wait(&runner, &out));
+    CHECK(runner.result == BUILD_RESULT_FAILED && runner.errors == 1 && runner.warnings == 1);
+    CHECK(str_find(str_make(out.text, out.length), STR("error C2065"), 0) != INVALID_INDEX);
+    CHECK(str_starts_with(str_cstr(runner.message), STR("Build failed: 1 error, 1 warning")));
+
+    // Cancelling ends MSBuild (and what it started) at once.
+    strcpy(request.configuration, "Slow");
+    out.length = 0;
+    CHECK(build_runner_start(&runner, &request));
+    for (u32 i = 0; i < 500 && str_find(str_make(out.text, out.length), STR("arg: -p:Configuration=Slow"), 0) == INVALID_INDEX; ++i) {
+        out.length += build_runner_read(&runner, out.text + out.length, (u32)sizeof(out.text) - 1 - out.length);
+        platform_sleep_ms(10);
+    }
+    CHECK(build_runner_busy(&runner));
+    u64 cancel_start = platform_ticks();
+    build_runner_cancel(&runner);
+    CHECK(runner_wait(&runner, &out));
+    CHECK(runner.result == BUILD_RESULT_CANCELLED);
+    CHECK(platform_ticks_to_ms(platform_ticks() - cancel_start) < 5000.0);
+
+    // Start: build, ask MSBuild what to run and run it.
+    request.action = BUILD_ACTION_RUN;
+    strcpy(request.configuration, "Debug");
+    char marker[BUILD_PATH_CAPACITY + 8];
+    snprintf(marker, sizeof(marker), "%s.ran", request.project_path);
+    platform_delete_file(&memory.scratch, str_cstr(marker));
+    out.length = 0;
+    CHECK(build_runner_start(&runner, &request));
+    CHECK(runner_wait(&runner, &out));
+    CHECK(runner.result == BUILD_RESULT_SUCCEEDED);
+    if (runner.result != BUILD_RESULT_SUCCEEDED) printf("%s\n", out.text);
+    CHECK(str_find(str_make(out.text, out.length), STR("Starting "), 0) != INVALID_INDEX);
+    CHECK(str_starts_with(str_cstr(runner.message), STR("Started ")));
+    b32 ran = 0;
+    for (u32 i = 0; i < 1000 && !ran; ++i) {
+        ran = platform_file_exists(&memory.scratch, str_cstr(marker));
+        if (!ran) platform_sleep_ms(10);
+    }
+    CHECK(ran);
+    // The program (a console program waits for a key on Windows) stops on request.
+    build_runner_stop_program(&runner);
+    for (u32 i = 0; i < 500 && build_runner_program_running(&runner); ++i) platform_sleep_ms(10);
+    CHECK(!build_runner_program_running(&runner));
+    platform_delete_file(&memory.scratch, str_cstr(marker));
+
+    build_runner_shutdown(&runner);
+    memory_shutdown(&memory);
+    test_remove_directory(dir);
+}
+
+// A missing MSBuild is an error the user can act on, not a hang.
+static void test_build_runner_without_msbuild(void) {
+    static BuildRunner runner;
+    static u8 block[MB(3)];
+    Arena arena;
+    arena_init(&arena, block, sizeof(block), "runner");
+    if (!build_runner_init(&runner, &arena, STR(""), 0, 0)) {
+        CHECK(!"runner init");
+        return;
+    }
+    static BuildRequest request;
+    memset(&request, 0, sizeof(request));
+    strcpy(request.project_name, "Test");
+    strcpy(request.project_path, "Test.vcxproj");
+    strcpy(request.solution_path, "Test.sln");
+    static RunnerOutput out;
+    out.length = 0;
+    CHECK(build_runner_start(&runner, &request));
+    CHECK(runner_wait(&runner, &out));
+#if !defined(_WIN32)
+    CHECK(runner.result == BUILD_RESULT_ERROR && str_find(str_cstr(runner.message), STR("MSBuild was not found"), 0) == 0);
+#else
+    // A Windows test machine normally has Visual Studio, so only the outcome is checked.
+    CHECK(runner.result != BUILD_RESULT_NONE);
+#endif
+    build_runner_shutdown(&runner);
+}
+
+int main(int argc, char** argv) {
+    if (argc > 1 && strcmp(argv[1], "--fake-msbuild") == 0) return fake_msbuild(argc, argv);
+    if (argc > 1 && strcmp(argv[1], "--fake-program") == 0) return fake_program(argc, argv);
     test_syntax_large_identifier_buffer();
     test_syntax_editable_file_languages();
     test_syntax_json();
@@ -4094,11 +4813,28 @@ int main(void) {
     test_editor_multi_caret();
     test_editor_lines_cut_indent();
     test_editor_undo_limits();
+    test_editor_append_log();
     test_syntax_utf8();
     test_symbol_colors();
     test_dock_layout_and_moves();
     test_dock_hide_and_float();
     test_dock_save_load();
+    test_build_configurations_sln_unreal();
+    test_build_configurations_slnx();
+    test_build_selection_persists();
+    test_build_command_lines();
+    test_build_choose_launch();
+    {
+        static u8 self[4096];
+        Arena arena;
+        arena_init(&arena, self, sizeof(self), "self");
+        static u8 scratch_block[KB(64)];
+        Arena scratch;
+        arena_init(&scratch, scratch_block, sizeof(scratch_block), "scratch");
+        g_self = argc > 0 ? platform_absolute_path(&arena, &scratch, str_cstr(argv[0])) : str_make("", 0);
+    }
+    test_build_runner();
+    test_build_runner_without_msbuild();
 
     // Loading with worker threads must produce exactly the same solutions.
     Memory jobs_memory;

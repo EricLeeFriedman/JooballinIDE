@@ -43,7 +43,46 @@ static u32 slnx_folder(Solution* sol, Memory* memory, StrMap* folders, String ra
     return parent;
 }
 
+// "Debug|*" -> Debug and "" (every platform); a missing or "*" side is "".
+static void slnx_solution_pattern(String pattern, String* configuration, String* platform) {
+    u32 bar = str_find_char(pattern, '|', 0);
+    *configuration = str_trim(bar == INVALID_INDEX ? pattern : str_prefix(pattern, bar));
+    *platform = bar == INVALID_INDEX ? str_make("", 0) : str_trim(str_skip(pattern, bar + 1));
+    if (*configuration == STR("*")) *configuration = str_make("", 0);
+    if (*platform == STR("*")) *platform = str_make("", 0);
+}
+
+// Reads the configuration rules among the children of the <Project> element
+// whose OPEN token was just returned, up to and including its CLOSE token:
+//   <BuildType Solution="Development Editor|*" Project="Development_Editor" />
+//   <Platform Solution="*|Win64" Project="x64" />
+//   <Build Solution="Debug|*" Project="false" />
+static void slnx_project_rules(Solution* sol, Memory* memory, XmlParser* parser, const XmlToken* open, u32 project) {
+    if (open->self_closing) return;
+    XmlToken token;
+    while (xml_next(parser, &token)) {
+        if (token.kind == XML_TOKEN_CLOSE && token.depth == open->depth) return;
+        if (token.kind != XML_TOKEN_OPEN || token.depth != open->depth + 1) continue;
+        String name = xml_local_name(token.name);
+        u32 kind = name == STR("BuildType") ? 0 : name == STR("Platform") ? 1 : name == STR("Build") ? 2 : 3;
+        String value;
+        if (kind < 3 && project != INVALID_INDEX && xml_attr(token.attrs, STR("Project"), &value)) {
+            value = str_trim(xml_decode(&memory->strings, value));
+            String pattern = str_make("", 0);
+            if (xml_attr(token.attrs, STR("Solution"), &pattern)) pattern = xml_decode(&memory->strings, pattern);
+            String configuration, platform;
+            slnx_solution_pattern(pattern, &configuration, &platform);
+            SolutionConfigRule* rule = solution_add_config_rule(sol, project, configuration, platform);
+            if (rule && kind == 0) rule->configuration = value;
+            else if (rule && kind == 1) rule->platform = value;
+            else if (rule) rule->build = str_eq_nocase(value, STR("false")) ? 0 : 1;
+        }
+        if (!token.self_closing) xml_skip_element(parser, &token);
+    }
+}
+
 void solution_parse_slnx(Solution* sol, Memory* memory, String text) {
+    sol->format = SOLUTION_FORMAT_SLNX;
     StrMap folders;
     // A folder element is at least ~20 bytes of XML, which bounds the count.
     u32 max_folders = MIN(sol->capacity.folders, text.len / 8 + 16);
@@ -117,9 +156,8 @@ void solution_parse_slnx(Solution* sol, Memory* memory, String text) {
             if (xml_attr(token.attrs, STR("DisplayName"), &value)) display = xml_decode(&memory->strings, value);
             if (xml_attr(token.attrs, STR("Type"), &value)) type = xml_decode(&memory->strings, value);
             if (xml_attr(token.attrs, STR("Id"), &value)) id = xml_decode(&memory->strings, value);
-            solution_add_project(sol, memory, display.len ? display : path_stem(path), path, type, id, parent);
-            // Per-project build/platform mappings are not shown; skip children.
-            if (!token.self_closing) xml_skip_element(&parser, &token);
+            u32 project = solution_add_project(sol, memory, display.len ? display : path_stem(path), path, type, id, parent);
+            slnx_project_rules(sol, memory, &parser, &token, project);
         } else if (name == STR("File")) {
             if (parent != INVALID_INDEX && xml_attr(token.attrs, STR("Path"), &value)) {
                 solution_add_file(sol, memory, xml_decode(&memory->strings, value), parent);

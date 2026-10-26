@@ -115,6 +115,39 @@ software rasterizer.
   Windows administrator prompt (it runs `Add-MpPreference -ExclusionPath`).
   Choosing **No** stops the offer for that solution; the File menu command
   offers it again. Excluded folders are no longer scanned for malware.
+* **The toolbar** under the title bar works like Visual Studio's: choose the
+  solution configuration (Debug, Release, Development Editor, ...), the
+  platform and the startup project, then press **Start** (the green triangle,
+  `Ctrl+F5`) to build the startup project and run it, or **Build**
+  (`Ctrl+Shift+B`). The red square (`Shift+F5`) cancels a build or stops the
+  program that was started. The **Build** menu also has Rebuild and Clean.
+  * The solution configuration maps to each project's own configuration as
+    Visual Studio maps it: a `.sln` file's `ProjectConfigurationPlatforms`
+    (Unreal Engine's "Development Editor|Win64" builds its game project as
+    "Development_Editor|x64"), a `.slnx` file's `<BuildType>`, `<Platform>`
+    and `<Build>` rules, and otherwise the project's own configurations with
+    the same name (`Win64` is `x64`, `Any CPU` is `AnyCPU`, a space is an
+    underscore).
+  * Building runs MSBuild (found with `vswhere`; Visual Studio 2026 or its
+    Build Tools) on the startup project with that configuration and the
+    `SolutionDir`, `SolutionPath`, `SolutionName`, ... properties Visual Studio
+    passes, saving changed documents first. Its output streams into the
+    **Output** panel (**View > Output**, `Ctrl+Alt+O`) with the errors and
+    warnings counted. Set `JOOBALLIN_MSBUILD` to use another MSBuild command.
+  * Starting asks MSBuild what Visual Studio's Start Without Debugging would
+    run: the C++ debugger command (`LocalDebuggerCommand`, by default the
+    NMake output or the target, with its arguments and working directory,
+    also from the `.vcxproj.user` file) or, for .NET, `StartProgram` /
+    `RunCommand` / the target. Console programs get a window that stays open
+    until a key is pressed.
+  * The first time, the startup project is the one named like the solution
+    (Unreal Engine names the game's project that way), else the first one;
+    the configuration is "Development Editor" or "Debug" on x64 when there is
+    one. Choices are kept in `.jooballin\<solution file name>.build` next to
+    the solution.
+  * `jooballin_dump --targets [--config "NAME|PLATFORM"] file.sln` prints
+    what the toolbar offers: configurations, platforms, every startup project
+    with the configuration it builds in, and the MSBuild command line.
 * **Docking.** Every panel (documents, the Solution Explorers, Details,
   Renderer Statistics, the welcome page) lives in a docking layout like
   Visual Studio's: drag a tab along its bar to reorder it, or away from it to
@@ -139,7 +172,8 @@ software rasterizer.
 
 `jooballin_dump [--kinds] [--quiet] [--profile] [--repeat N] [--threads N]
 [--search-threads N] [--index] [--reindex] [--find-file TEXT]
-[--find-symbol TEXT] [--find-text TEXT] [--find-refs NAME] file.sln` prints the same
+[--find-symbol TEXT] [--find-text TEXT] [--find-refs NAME] [--targets]
+[--config "NAME|PLATFORM"] file.sln` prints the same
 tree to the console (Windows and Linux); it is used for testing and
 benchmarking. `--reindex` does what **Rebuild Symbol Index** does (delete the
 cache, index once from scratch, write the cache) and reports the time and the
@@ -267,6 +301,16 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
   so the per-group hits concatenate into results that are already in
   solution file and source order: no sorting, no pointer chasing and no
   allocation. Previews are then filled per file by the same workers.
+* **Building** (`src/build.h`). One build thread is started with the
+  program and takes one request at a time; the request is copied out of the
+  solution, so reloading meanwhile is safe. MSBuild runs as a child process
+  (`platform_process_*`) whose standard output and error share one pipe, in
+  a Windows job object: cancelling ends MSBuild and everything it started
+  at once, and the build ends when MSBuild exits even if a process it
+  started (`mspdbsrv.exe`, build servers) keeps the pipe open. Output goes
+  through a fixed 1 MiB single-producer ring that the UI drains on a timer
+  into the Output panel's read-only document, which drops its oldest lines
+  beyond 4 MiB.
 
 | Path | Purpose |
 | --- | --- |
@@ -293,6 +337,7 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
 | `src/dock.*` | docking layout: split tree of tab groups per window, auto-hidden panels, saved layouts |
 | `src/ui_dock.*` | docking UI: tab groups, splitters, auto-hide strips and flyouts, drag and drop guides |
 | `src/finder.*` | search queries, streaming results and result text for the finder |
+| `src/build.*` | configuration mapping, startup project, MSBuild command lines, what Start runs, the build runner thread |
 | `src/explorer.*`, `src/workspace.*` | Solution Explorer rows, background solution loading, details, text files, recent list |
 | `src/win32_window.*` | GPU-drawn Win32 windows (main and floating): input, custom caption, DPI, message loop |
 | `src/win32_icons.*` | shell file icons for the UI |
