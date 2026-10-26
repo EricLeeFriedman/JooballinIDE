@@ -26,6 +26,12 @@ jobs:
         run: cmake --build build --config ${{ matrix.configuration }} --parallel
       - name: Test
         run: ctest --test-dir build -C ${{ matrix.configuration }} --output-on-failure --no-tests=error
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: golden-mismatches-windows-${{ matrix.configuration }}
+          if-no-files-found: ignore
+          path: build/*.actual.png
       - name: Dump sample solutions
         run: |
           & ".\build\${{ matrix.configuration }}\jooballin_dump.exe" tests\data\Sample\Sample.sln
@@ -39,6 +45,7 @@ jobs:
           if-no-files-found: error
           path: |
             build/Release/JooballinIDE.exe
+            build/Release/JooballinIDE_gpu.exe
             build/Release/jooballin_dump.exe
 
   linux:
@@ -52,6 +59,12 @@ jobs:
         run: cmake --build build --parallel
       - name: Test
         run: ctest --test-dir build --output-on-failure --no-tests=error
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: golden-mismatches-linux
+          if-no-files-found: ignore
+          path: build/*.actual.png
       - name: Dump sample solutions
         run: |
           ./build/jooballin_dump tests/data/Sample/Sample.sln > sln.txt

@@ -8,6 +8,9 @@
 - Write tests from intended product behavior, not merely current implementation.
 - Keep compiler warnings enabled and treated as errors for every target. Fix
   diagnostics rather than disabling warnings or removing `/WX` or `-Werror`.
+- The software reference renderer (`src/render_cpu.*`) defines the draw list
+  rules; keep it and `src/shaders/ui.hlsl` in sync. Regenerate golden images
+  only for intended rendering changes (see README) and review the diff.
 
 ## Required build verification
 

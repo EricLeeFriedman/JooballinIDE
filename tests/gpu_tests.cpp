@@ -1,0 +1,344 @@
+// gpu_tests.cpp - Direct3D 11 renderer and GPU shell tests (Windows).
+//
+// Rendering runs on WARP, the Windows software rasterizer, so results do not
+// depend on the GPU or driver of the machine running the tests. Pixels must
+// match the golden images produced by the software reference renderer
+// (render_cpu.h), which defines the rendering rules for every backend.
+#include <windows.h>
+#include <stdio.h>
+
+static int g_dialogs;
+
+static int test_message_box(HWND, LPCWSTR text, LPCWSTR, UINT) {
+    ++g_dialogs;
+    printf("Unexpected GUI dialog: %ls\n", text);
+    return IDOK;
+}
+
+#define MessageBoxW test_message_box
+#include "../src/gpu_main.cpp"
+#undef MessageBoxW
+
+#include "render_cpu.h"
+#include "test_font.h"
+#include "test_png.h"
+#include "test_scene.h"
+
+static int g_checks;
+static int g_failures;
+
+#define CHECK(condition)                                                              \
+    do {                                                                              \
+        ++g_checks;                                                                   \
+        if (!(condition)) {                                                           \
+            ++g_failures;                                                             \
+            printf("%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #condition);        \
+        }                                                                             \
+    } while (0)
+
+static void require(b32 condition, const char* what) {
+    if (!condition) {
+        printf("FATAL: %s\n", what);
+        fflush(stdout);
+        ExitProcess(1);
+    }
+}
+
+static Arena g_arena;
+static u8 g_font_data[16384];
+static Font g_font;
+
+static void pump_messages(void) {
+    MSG msg;
+    while (PeekMessageW(&msg, 0, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+}
+
+static u32 count_differences(const u32* a, const u32* b, u32 count, u32 tolerance, u32* max_difference) {
+    ImageDiff diff = image_compare_rgb(a, b, count, tolerance);
+    *max_difference = diff.max_difference;
+    return diff.differing_pixels;
+}
+
+// ---------------------------------------------------------------------------
+// Renderer
+
+static void test_warp_matches_reference_renderer(void) {
+    ArenaMark mark = arena_mark(&g_arena);
+    Renderer* renderer = renderer_create(&g_arena, 1, 8192, 256, 256);
+    require(renderer != 0, "WARP device");
+    CHECK(renderer_info(renderer)->software);
+    CHECK(renderer_info(renderer)->feature_level >= 0xa000);
+    printf("adapter: %s\n", renderer_info(renderer)->adapter);
+    RenderSurface* surface = renderer_create_offscreen_surface(renderer, TEST_SCENE_WIDTH, TEST_SCENE_HEIGHT);
+    require(surface != 0, "offscreen surface");
+    CHECK(renderer_surface_width(surface) == TEST_SCENE_WIDTH && renderer_surface_height(surface) == TEST_SCENE_HEIGHT);
+    CHECK(renderer_surface_waitable(surface) == 0);
+
+    GlyphAtlas atlas;
+    CHECK(glyph_atlas_init(&atlas, &g_arena, 256, 256, 256));
+    DrawList list;
+    CHECK(draw_list_init(&list, &g_arena, 8192, 64));
+    Arena scratch;
+    arena_init(&scratch, arena_push(&g_arena, MB(2), 64), MB(2), "scratch");
+    u32 pixel_count = TEST_SCENE_WIDTH * TEST_SCENE_HEIGHT;
+    u32* gpu = ARENA_PUSH_ARRAY(&g_arena, u32, pixel_count);
+    u32* cpu = ARENA_PUSH_ARRAY(&g_arena, u32, pixel_count);
+    require(gpu && cpu, "pixel memory");
+
+    // Frame 1: the whole atlas is uploaded.
+    glyph_atlas_begin_frame(&atlas);
+    test_scene_basic(&list, &atlas, &scratch, &g_font);
+    CHECK(renderer_draw(renderer, surface, &list, &atlas, TEST_SCENE_CLEAR, 0) == RENDER_OK);
+    CHECK(atlas.dirty_x0 >= atlas.dirty_x1);
+    CHECK(renderer_read_pixels(renderer, surface, gpu));
+    render_cpu(&list, &atlas, cpu, TEST_SCENE_WIDTH, TEST_SCENE_HEIGHT, TEST_SCENE_CLEAR);
+    u32 max_difference = 0;
+    u32 differing = count_differences(gpu, cpu, pixel_count, 2, &max_difference);
+    printf("WARP vs reference: max channel difference %u, %u pixels over 2\n", max_difference, differing);
+    CHECK(differing == 0);
+    CHECK(golden_check(JOOBALLIN_GOLDEN_DIR, "basic_scene", gpu, TEST_SCENE_WIDTH, TEST_SCENE_HEIGHT, 2, 0, &g_arena));
+
+    // Frame 2: new glyphs arrive through a partial (dirty rectangle) upload.
+    glyph_atlas_begin_frame(&atlas);
+    draw_begin(&list, &atlas, &scratch, TEST_SCENE_WIDTH, TEST_SCENE_HEIGHT);
+    DrawFont font;
+    draw_font_init(&font, &g_font, 0, 31.0f);
+    draw_text(&list, &font, 3.5f, 40.0f, STR("ABCDE"), DRAW_RGB(255, 255, 0));
+    draw_font_init(&font, &g_font, 0, 17.0f);
+    draw_text(&list, &font, 2.75f, 80.0f, STR("edcba"), DRAW_RGB(255, 255, 255));
+    CHECK(atlas.dirty_x0 < atlas.dirty_x1);
+    CHECK(renderer_draw(renderer, surface, &list, &atlas, DRAW_RGB(0, 0, 0), 0) == RENDER_OK);
+    CHECK(renderer_read_pixels(renderer, surface, gpu));
+    render_cpu(&list, &atlas, cpu, TEST_SCENE_WIDTH, TEST_SCENE_HEIGHT, DRAW_RGB(0, 0, 0));
+    CHECK(count_differences(gpu, cpu, pixel_count, 2, &max_difference) == 0);
+
+    // Resizing an offscreen surface keeps it usable.
+    CHECK(renderer_resize_surface(renderer, surface, 64, 32) == RENDER_OK);
+    CHECK(renderer_surface_width(surface) == 64);
+    draw_begin(&list, &atlas, &scratch, 64, 32);
+    draw_rect(&list, 0.0f, 0.0f, 32.0f, 32.0f, DRAW_RGB(255, 0, 0));
+    CHECK(renderer_draw(renderer, surface, &list, &atlas, DRAW_RGB(0, 0, 255), 0) == RENDER_OK);
+    CHECK(renderer_read_pixels(renderer, surface, gpu));
+    CHECK(gpu[0] == DRAW_RGB(255, 0, 0) && gpu[63] == DRAW_RGB(0, 0, 255) && gpu[31 * 64 + 31] == DRAW_RGB(255, 0, 0));
+
+    // A draw list larger than the renderer's quad capacity draws what fits.
+    DrawList big;
+    CHECK(draw_list_init(&big, &g_arena, 10000, 4));
+    draw_begin(&big, &atlas, &scratch, 64, 32);
+    for (u32 i = 0; i < 10000; ++i) draw_rect(&big, 0.0f, 0.0f, 64.0f, 32.0f, DRAW_RGB(0, i < 8192 ? 255 : 0, 0));
+    CHECK(renderer_draw(renderer, surface, &big, &atlas, 0, 0) == RENDER_OK);
+    CHECK(renderer_read_pixels(renderer, surface, gpu));
+    CHECK(gpu[0] == DRAW_RGB(0, 255, 0));
+
+    // Recovering re-creates the device and surfaces; the atlas is uploaded again.
+    CHECK(renderer_recover(renderer));
+    glyph_atlas_begin_frame(&atlas);
+    test_scene_basic(&list, &atlas, &scratch, &g_font);
+    CHECK(renderer_resize_surface(renderer, surface, TEST_SCENE_WIDTH, TEST_SCENE_HEIGHT) == RENDER_OK);
+    CHECK(renderer_draw(renderer, surface, &list, &atlas, TEST_SCENE_CLEAR, 0) == RENDER_OK);
+    CHECK(renderer_read_pixels(renderer, surface, gpu));
+    render_cpu(&list, &atlas, cpu, TEST_SCENE_WIDTH, TEST_SCENE_HEIGHT, TEST_SCENE_CLEAR);
+    CHECK(count_differences(gpu, cpu, pixel_count, 2, &max_difference) == 0);
+
+    // Mismatched atlas sizes are rejected rather than drawn wrongly.
+    GlyphAtlas other;
+    CHECK(glyph_atlas_init(&other, &g_arena, 128, 128, 16));
+    CHECK(renderer_draw(renderer, surface, &list, &other, 0, 0) == RENDER_FAILED);
+    renderer_destroy(renderer);
+    arena_restore(mark);
+}
+
+static LRESULT CALLBACK test_plain_window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    return DefWindowProcW(window, message, wparam, lparam);
+}
+
+static void test_window_surfaces(void) {
+    ArenaMark mark = arena_mark(&g_arena);
+    WNDCLASSEXW wc;
+    ZeroMemory(&wc, sizeof(wc));
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = test_plain_window_proc;
+    wc.hInstance = GetModuleHandleW(0);
+    wc.lpszClassName = L"JooballinGpuTestWindow";
+    RegisterClassExW(&wc);
+    HWND windows[4];
+    for (u32 i = 0; i < 4; ++i) {
+        windows[i] = CreateWindowExW(0, wc.lpszClassName, L"", WS_OVERLAPPEDWINDOW, 0, 0, 300, 200, 0, 0,
+                                     wc.hInstance, 0);
+        require(windows[i] != 0, "test window");
+    }
+    Renderer* renderer = renderer_create(&g_arena, 1, 1024, 64, 64);
+    require(renderer != 0, "WARP device");
+    GlyphAtlas atlas;
+    CHECK(glyph_atlas_init(&atlas, &g_arena, 64, 64, 16));
+    DrawList list;
+    CHECK(draw_list_init(&list, &g_arena, 16, 4));
+
+    // Several windows (the main window and floating panels) share one device.
+    RenderSurface* surfaces[4];
+    for (u32 i = 0; i < 4; ++i) {
+        surfaces[i] = renderer_create_window_surface(renderer, windows[i], 300, 200);
+        CHECK(surfaces[i] != 0);
+    }
+    CHECK(renderer_surface_waitable(surfaces[0]) != 0);
+    for (u32 frame = 0; frame < 3; ++frame) {
+        for (u32 i = 0; i < 4; ++i) {
+            if (!surfaces[i]) continue;
+            glyph_atlas_begin_frame(&atlas);
+            draw_begin(&list, &atlas, &g_arena, 300, 200);
+            draw_rect(&list, 10.0f, 10.0f, 100.0f, 50.0f, DRAW_RGB(200, 100, 0));
+            HANDLE waitable = (HANDLE)renderer_surface_waitable(surfaces[i]);
+            if (waitable) WaitForSingleObject(waitable, 100);
+            RenderResult result = renderer_draw(renderer, surfaces[i], &list, &atlas, DRAW_RGB(0, 0, 0), 0);
+            CHECK(result == RENDER_OK || result == RENDER_OCCLUDED);
+        }
+    }
+    CHECK(renderer_resize_surface(renderer, surfaces[1], 640, 480) == RENDER_OK);
+    CHECK(renderer_surface_width(surfaces[1]) == 640 && renderer_surface_height(surfaces[1]) == 480);
+    CHECK(renderer_resize_surface(renderer, surfaces[1], 0, 0) == RENDER_OK); // minimized: kept at 1 x 1
+    CHECK(renderer_surface_width(surfaces[1]) == 1);
+
+    // Destroyed surfaces free their slot; the table has a fixed size.
+    renderer_destroy_surface(renderer, surfaces[2]);
+    RenderSurface* again = renderer_create_window_surface(renderer, windows[2], 300, 200);
+    CHECK(again == surfaces[2]);
+    u32 offscreen = 0;
+    while (renderer_create_offscreen_surface(renderer, 8, 8)) ++offscreen;
+    CHECK(offscreen == RENDER_MAX_SURFACES - 4);
+    CHECK(!renderer_create_window_surface(renderer, 0, 10, 10));
+    CHECK(!renderer_create_offscreen_surface(renderer, 0, 10));
+
+    // Window surfaces survive device recovery.
+    CHECK(renderer_recover(renderer));
+    draw_begin(&list, &atlas, &g_arena, 300, 200);
+    RenderResult result = renderer_draw(renderer, surfaces[0], &list, &atlas, 0, 0);
+    CHECK(result == RENDER_OK || result == RENDER_OCCLUDED);
+
+    renderer_destroy(renderer);
+    for (u32 i = 0; i < 4; ++i) DestroyWindow(windows[i]);
+    pump_messages();
+    arena_restore(mark);
+}
+
+// ---------------------------------------------------------------------------
+// GPU shell
+
+static void test_shell_window(void) {
+    require(gpu_init(GetModuleHandleW(0), 1, 0, SW_HIDE), "GPU shell");
+    CHECK(g_gpu.window && g_gpu.renderer && g_gpu.surface);
+    CHECK(renderer_info(g_gpu.renderer)->software);
+    CHECK(g_gpu.font_files[GPU_FONT_UI][0] && g_gpu.font_files[GPU_FONT_CODE][0]);
+    CHECK(g_gpu.line_count > 10 && g_gpu.dirty);
+
+    // Resizing draws immediately.
+    u32 frames = g_gpu.frames;
+    SetWindowPos(g_gpu.window, 0, 0, 0, 900, 600, SWP_NOZORDER | SWP_NOACTIVATE);
+    pump_messages();
+    CHECK(g_gpu.frames > frames);
+    CHECK(!g_gpu.render_failed && g_gpu.width > 0 && g_gpu.height > 0);
+    CHECK(renderer_surface_width(g_gpu.surface) == g_gpu.width);
+    CHECK(!g_gpu.overflowed && g_gpu.quads > 100);
+
+    // A large document: only visible lines are drawn.
+    static char document[400000];
+    u32 length = 0;
+    for (u32 line = 0; line < 20000 && length + 32 < sizeof(document); ++line) {
+        length += (u32)snprintf(document + length, sizeof(document) - length, "line %u\tvalue = %u;\n", line, line * 7);
+    }
+    CHECK(gpu_set_document(document, length, "big.txt"));
+    CHECK(g_gpu.line_count == 20001);
+    gpu_render();
+    u32 quads_at_top = g_gpu.quads;
+    CHECK(quads_at_top > 100 && quads_at_top < 20000);
+
+    // Scrolling and zooming.
+    SendMessageW(g_gpu.window, WM_MOUSEWHEEL, MAKEWPARAM(0, (WORD)(s16)-WHEEL_DELTA), 0);
+    CHECK(g_gpu.scroll == 3.0f && g_gpu.dirty);
+    SendMessageW(g_gpu.window, WM_KEYDOWN, VK_NEXT, 0);
+    CHECK(g_gpu.scroll > 3.0f);
+    SendMessageW(g_gpu.window, WM_KEYDOWN, VK_END, 0);
+    gpu_render();
+    CHECK(g_gpu.scroll > 19900.0f && g_gpu.scroll <= 20001.0f);
+    SendMessageW(g_gpu.window, WM_KEYDOWN, VK_HOME, 0);
+    CHECK(g_gpu.scroll == 0.0f);
+    f32 points = g_gpu.code_points;
+    SendMessageW(g_gpu.window, WM_MOUSEWHEEL, MAKEWPARAM(MK_CONTROL, WHEEL_DELTA), 0);
+    CHECK(g_gpu.code_points == points + 1.0f);
+    for (u32 i = 0; i < 100; ++i) SendMessageW(g_gpu.window, WM_MOUSEWHEEL, MAKEWPARAM(MK_CONTROL, WHEEL_DELTA), 0);
+    CHECK(g_gpu.code_points == GPU_MAX_CODE_POINTS);
+    gpu_render();
+    CHECK(!g_gpu.render_failed);
+    gpu_zoom(10.0f);
+
+    // Moving to a 150% monitor rescales the layout and resizes the window.
+    RECT suggested = { 0, 0, 1350, 900 };
+    SendMessageW(g_gpu.window, WM_DPICHANGED, MAKEWPARAM(144, 144), (LPARAM)&suggested);
+    pump_messages();
+    CHECK(g_gpu.dpi == 144 && g_gpu.scale == 1.5f);
+    gpu_render();
+    CHECK(!g_gpu.render_failed);
+
+    // Steady state: frames rasterize nothing new and never touch the heap.
+    gpu_render();
+    u32 rasterized = g_gpu.atlas.stats.rasterized;
+    PlatformMemoryCounters before, after;
+    platform_memory_counters(&before);
+    f64 best_build = 1e9;
+    u64 frame_bytes = 0;
+    for (u32 i = 0; i < 20; ++i) {
+        u64 start = platform_ticks();
+        Arena* frame = ui_memory_next_frame(&g_gpu.ui);
+        DrawList list;
+        CHECK(draw_list_init(&list, frame, GPU_QUAD_CAPACITY, GPU_BATCH_CAPACITY));
+        glyph_atlas_begin_frame(&g_gpu.atlas);
+        draw_begin(&list, &g_gpu.atlas, &g_gpu.ui.scratch, g_gpu.width, g_gpu.height);
+        gpu_build_frame(&list);
+        f64 ms = platform_ticks_to_ms(platform_ticks() - start);
+        if (ms < best_build) best_build = ms;
+        if (i == 0) frame_bytes = frame->used;
+        CHECK(frame->used == frame_bytes);
+    }
+    platform_memory_counters(&after);
+    CHECK(g_gpu.atlas.stats.rasterized == rasterized);
+    CHECK(after.heap_bytes == before.heap_bytes);
+    printf("shell frame build: best %.3f ms (%u quads)\n", best_build, g_gpu.quads);
+#if defined(NDEBUG)
+    CHECK(best_build < 2.0);
+#endif
+
+    // Minimizing stops drawing until the window is shown again.
+    ShowWindow(g_gpu.window, SW_MINIMIZE);
+    pump_messages();
+    frames = g_gpu.frames;
+    g_gpu.dirty = 1;
+    pump_messages();
+    CHECK(g_gpu.frames == frames);
+    ShowWindow(g_gpu.window, SW_RESTORE);
+    pump_messages();
+    CHECK(!g_gpu.occluded || g_gpu.frames > frames);
+
+    gpu_shutdown();
+    CHECK(!g_gpu.window && !g_gpu.renderer);
+    pump_messages();
+}
+
+int main(void) {
+    const u64 size = MB(96);
+    void* block = platform_alloc_block(size);
+    require(block != 0, "test memory");
+    arena_init(&g_arena, block, size, "gpu tests");
+    u32 font_size = test_font_build(g_font_data, sizeof(g_font_data));
+    require(font_size > 0 && font_init(&g_font, g_font_data, font_size, 0), "test font");
+
+    test_warp_matches_reference_renderer();
+    test_window_surfaces();
+    test_shell_window();
+
+    platform_free_block(block, size);
+    CHECK(g_dialogs == 0);
+    printf("%d checks, %d failures\n", g_checks, g_failures);
+    return g_failures == 0 ? 0 : 1;
+}

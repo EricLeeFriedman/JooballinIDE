@@ -93,6 +93,19 @@ be edited in the right pane and saved with **File > Save File** (`Ctrl+S`).
 tree to the console (Windows and Linux); it is used for testing and
 benchmarking.
 
+### GPU renderer preview
+
+`JooballinIDE_gpu.exe [--warp] [file]` is the start of the move to a custom,
+hardware-rendered UI. Everything in its window is drawn by the IDE's own
+Direct3D 11 renderer, TrueType rasterizer and glyph atlas; it does not use GDI,
+DirectWrite or common controls. It shows a file (or a built-in sample) next to
+live renderer statistics: frame build and submit times, quads and batches,
+frame memory and glyph cache use. Scroll with the mouse wheel, arrows,
+`Page Up`/`Page Down` and `Home`/`End`; change the code font size with
+`Ctrl` + wheel or `Ctrl` + `+`/`-`/`0`. `--warp` forces the Windows software
+rasterizer. `JooballinIDE.exe` stays the application until the GPU shell
+reaches parity with it; widgets, the editor and dockable panels follow.
+
 ## Design
 
 The code is C++ written in C style: plain structs and free functions, no
@@ -124,6 +137,37 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
   avoid repeated end-of-list scans. Large insertions and removals yield to the
   message loop between short batches. A single loader owns the solution arenas
   until its thread finishes; UI temporaries use a separate arena.
+* **GPU rendering** (`src/draw.h`, `src/render_d3d11.h`, the GPU preview).
+  Every frame is recorded into a flat draw list of textured quads (rectangle,
+  atlas texels, color), split into batches by clip rectangle, in one of two
+  alternating frame arenas carved from the UI arena (`src/ui_memory.h`). The
+  Direct3D 11 backend copies the list into one dynamic instance buffer and
+  issues one instanced draw per batch; solid rectangles sample an opaque
+  corner of the glyph atlas, so a single shader pair draws everything. Text
+  outside the clip rectangle is culled while recording and long lines stop at
+  the clip edge, so only visible glyphs cost anything. Frames are drawn only
+  when something changed, after waiting on the swap chain's frame latency
+  object together with input, so idle windows use no CPU or GPU and input
+  reaches the next frame. One device serves every window surface; WARP is
+  used when no hardware device exists. Shaders are compiled at build time.
+* **Fonts** (`src/font.h`, `src/glyph_atlas.h`). TrueType files (and
+  collections) are read in place from the font arena: `cmap` formats 4 and 12,
+  `hmtx`, `kern` and simple and composite `glyf` outlines. Quadratic outlines
+  are flattened to line segments and rasterized with exact signed-area
+  coverage accumulation (grayscale, no hinting, a quarter pixel horizontal
+  positioning). Glyphs live in one fixed 2048 x 2048 8-bit atlas packed into
+  shelves; a fixed-capacity hash table maps font, glyph, size and subpixel
+  offset to atlas rectangles. When the atlas or its slots run out, the least
+  recently used shelves are evicted (never ones used by the frame being
+  drawn) and adjacent free shelves merge. Only the changed rectangle is
+  uploaded. Every read of font data is bounds checked; damaged fonts produce
+  missing glyphs, never crashes. Coverage is shaped by a luminance-dependent
+  gamma so light-on-dark and dark-on-light text have similar weight.
+* **Reference renderer** (`src/render_cpu.h`). A software implementation of
+  the draw list rules (pixel centers, clipping, texel lookup, text gamma,
+  straight alpha blending) defines what every backend must produce. Golden
+  images in `tests/golden` are written by it and checked on every platform;
+  the Windows tests require the Direct3D backend (on WARP) to match them.
 * **Parallel loading** (`src/jobs.h`). A job pool started with the program
   (one worker per logical processor, minus one) loads every project as a
   coarse job. Directory scans for globs and implicit SDK items fan out as one
@@ -180,9 +224,14 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
 | `src/syntax.*` | allocation-free syntax classification for editor text |
 | `src/search.*` | background file/symbol index, on-disk cache and search thread |
 | `src/platform_win32.cpp`, `src/platform_posix.cpp` | thin OS layer (POSIX is only for CI/tests) |
+| `src/font.*`, `src/glyph_atlas.*` | TrueType parser and rasterizer, glyph cache and atlas |
+| `src/draw.*`, `src/render_cpu.*` | draw lists, text layout, software reference renderer |
+| `src/ui_memory.*` | frame, font, glyph, scratch and renderer arenas of the GPU UI |
+| `src/render_d3d11.*`, `src/shaders/ui.hlsl` | Direct3D 11 backend and its shaders |
 | `src/win32_main.cpp` | the Windows application |
+| `src/gpu_main.cpp` | the GPU-rendered shell (preview) |
 | `tools/sln_dump.cpp` | console tree dumper |
-| `tests/` | unit and integration tests with a sample solution |
+| `tests/` | unit and integration tests with a sample solution; golden images in `tests/golden` |
 
 ## Building
 
@@ -196,6 +245,9 @@ identical COMDAT folding. No machine-specific instruction set or relaxed
 floating-point semantics is required.
 For Visual Studio, build with `--config Release`; for single-configuration
 generators, configure with `-DCMAKE_BUILD_TYPE=Release`.
+
+Windows builds compile the HLSL shaders with `fxc.exe` from the Windows SDK
+(installed with the Visual Studio C++ workload); CMake finds it automatically.
 
 Windows (Visual Studio 2026):
 
@@ -221,6 +273,13 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
 cmake --build build
 ctest --test-dir build --output-on-failure
 ```
+
+Golden images (`tests/golden/*.png`) are produced by the software reference
+renderer. After an intended rendering change, regenerate them on any
+platform with `JOOBALLIN_UPDATE_GOLDENS=1 ctest --test-dir build -R jooballin_render_tests`
+and review the image diff. The Direct3D tests never rewrite goldens; on a
+mismatch every test writes `<name>.actual.png` to the build directory, and CI
+uploads those files as an artifact.
 
 ## Performance measurements
 

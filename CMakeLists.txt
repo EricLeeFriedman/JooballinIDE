@@ -60,6 +60,11 @@ set(JOOBALLIN_CORE_SOURCES
     src/symbols.cpp
     src/syntax.cpp
     src/search.cpp
+    src/font.cpp
+    src/glyph_atlas.cpp
+    src/draw.cpp
+    src/render_cpu.cpp
+    src/ui_memory.cpp
 )
 if(WIN32)
     list(APPEND JOOBALLIN_CORE_SOURCES src/platform_win32.cpp)
@@ -80,6 +85,63 @@ endif()
 if(WIN32)
     add_executable(JooballinIDE WIN32 src/win32_main.cpp src/app.manifest)
     target_link_libraries(JooballinIDE PRIVATE jooballin_core comctl32 comdlg32 shell32 ole32 uxtheme dwmapi user32 gdi32)
+
+    # HLSL shaders are compiled to bytecode headers at build time with the
+    # Windows SDK's fxc; nothing is compiled at run time.
+    set(JOOBALLIN_FXC_HINTS)
+    if(CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION)
+        get_filename_component(JOOBALLIN_KITS_ROOT
+            "[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows Kits\\Installed Roots;KitsRoot10]" ABSOLUTE)
+        list(APPEND JOOBALLIN_FXC_HINTS "${JOOBALLIN_KITS_ROOT}/bin/${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}/x64")
+    endif()
+    if(DEFINED ENV{WindowsSdkVerBinPath})
+        list(APPEND JOOBALLIN_FXC_HINTS "$ENV{WindowsSdkVerBinPath}/x64")
+    endif()
+    foreach(JOOBALLIN_SDK_TOOL IN ITEMS "${CMAKE_MT}" "${CMAKE_RC_COMPILER}")
+        if(JOOBALLIN_SDK_TOOL)
+            get_filename_component(JOOBALLIN_SDK_TOOL_DIR "${JOOBALLIN_SDK_TOOL}" DIRECTORY)
+            list(APPEND JOOBALLIN_FXC_HINTS "${JOOBALLIN_SDK_TOOL_DIR}")
+        endif()
+    endforeach()
+    set(JOOBALLIN_PROGRAM_FILES_X86 "ProgramFiles(x86)")
+    file(GLOB JOOBALLIN_FXC_INSTALLED "$ENV{${JOOBALLIN_PROGRAM_FILES_X86}}/Windows Kits/10/bin/*/x64/fxc.exe")
+    list(SORT JOOBALLIN_FXC_INSTALLED)
+    list(REVERSE JOOBALLIN_FXC_INSTALLED)
+    foreach(JOOBALLIN_FXC_CANDIDATE IN LISTS JOOBALLIN_FXC_INSTALLED)
+        get_filename_component(JOOBALLIN_FXC_CANDIDATE_DIR "${JOOBALLIN_FXC_CANDIDATE}" DIRECTORY)
+        list(APPEND JOOBALLIN_FXC_HINTS "${JOOBALLIN_FXC_CANDIDATE_DIR}")
+    endforeach()
+    find_program(JOOBALLIN_FXC fxc HINTS ${JOOBALLIN_FXC_HINTS})
+    if(NOT JOOBALLIN_FXC)
+        message(FATAL_ERROR "fxc.exe (Windows SDK shader compiler) was not found.")
+    endif()
+
+    set(JOOBALLIN_SHADER_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders")
+    set(JOOBALLIN_SHADER_HEADERS)
+    function(jooballin_shader name profile entry)
+        set(header "${JOOBALLIN_SHADER_DIR}/${name}.h")
+        add_custom_command(
+            OUTPUT "${header}"
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${JOOBALLIN_SHADER_DIR}"
+            COMMAND "${JOOBALLIN_FXC}" /nologo /WX /O3 /Qstrip_reflect /Qstrip_debug
+                    /T ${profile} /E ${entry} /Vn g_${name} /Fh "${header}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/ui.hlsl"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/ui.hlsl"
+            COMMENT "Compiling shader ${name} (${profile})"
+            VERBATIM)
+        set(JOOBALLIN_SHADER_HEADERS ${JOOBALLIN_SHADER_HEADERS} "${header}" PARENT_SCOPE)
+    endfunction()
+    jooballin_shader(ui_vs vs_4_0 vs_main)
+    jooballin_shader(ui_ps ps_4_0 ps_main)
+
+    # The Direct3D 11 draw list renderer.
+    add_library(jooballin_d3d11 STATIC src/render_d3d11.cpp ${JOOBALLIN_SHADER_HEADERS})
+    target_include_directories(jooballin_d3d11 PRIVATE "${JOOBALLIN_SHADER_DIR}")
+    target_link_libraries(jooballin_d3d11 PUBLIC jooballin_core d3d11 dxgi)
+
+    # The GPU-rendered shell (preview of the new UI; see README).
+    add_executable(JooballinIDE_gpu WIN32 src/gpu_main.cpp src/gpu.manifest)
+    target_link_libraries(JooballinIDE_gpu PRIVATE jooballin_d3d11 shell32 dwmapi user32 gdi32)
 endif()
 
 # Console tool that prints the explorer tree (all platforms).
@@ -93,6 +155,13 @@ if(BUILD_TESTING)
     target_link_libraries(jooballin_tests PRIVATE jooballin_core)
     target_compile_definitions(jooballin_tests PRIVATE JOOBALLIN_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
     add_test(NAME jooballin_tests COMMAND jooballin_tests)
+
+    # Fonts, glyph atlas, draw lists and the reference renderer (every platform).
+    add_executable(jooballin_render_tests tests/render_tests.cpp)
+    target_link_libraries(jooballin_render_tests PRIVATE jooballin_core)
+    target_include_directories(jooballin_render_tests PRIVATE tests)
+    target_compile_definitions(jooballin_render_tests PRIVATE JOOBALLIN_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/golden")
+    add_test(NAME jooballin_render_tests COMMAND jooballin_render_tests)
     if(WIN32)
         add_executable(jooballin_ui_tests tests/win32_ui_tests.cpp)
         target_link_libraries(jooballin_ui_tests PRIVATE jooballin_core comctl32 comdlg32 shell32 ole32 uxtheme dwmapi user32 gdi32)
@@ -100,5 +169,12 @@ if(BUILD_TESTING)
         target_sources(jooballin_ui_tests PRIVATE src/app.manifest)
         add_test(NAME jooballin_ui_tests COMMAND jooballin_ui_tests)
         set_tests_properties(jooballin_ui_tests PROPERTIES TIMEOUT 90)
+
+        add_executable(jooballin_gpu_tests tests/gpu_tests.cpp src/gpu.manifest)
+        target_link_libraries(jooballin_gpu_tests PRIVATE jooballin_d3d11 shell32 dwmapi user32 gdi32)
+        target_include_directories(jooballin_gpu_tests PRIVATE tests)
+        target_compile_definitions(jooballin_gpu_tests PRIVATE JOOBALLIN_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/golden")
+        add_test(NAME jooballin_gpu_tests COMMAND jooballin_gpu_tests)
+        set_tests_properties(jooballin_gpu_tests PROPERTIES TIMEOUT 120)
     endif()
 endif()
