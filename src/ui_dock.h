@@ -17,8 +17,10 @@
 // Dragging a tab along its bar reorders it. Dragging it away starts moving
 // the panel: guides appear over the group under the mouse (into it, or
 // beside it on any side) and at the window's edges; dropping on a tab bar
-// adds the panel to that group. Dropping anywhere else asks the caller to
-// float the panel (UiDockResult::float_panel); Escape cancels.
+// adds the panel to that group. With a locate function the drag can cross
+// into the dock's other windows: the window under the mouse draws the guides
+// when it draws its frame. Dropping anywhere else asks the caller to float
+// the panel (UiDockResult::float_panel); Escape cancels.
 #pragma once
 
 #include "dock.h"
@@ -31,6 +33,9 @@ struct UiDockPanel {
 
 // Describes a panel for its tab.
 typedef void (*UiDockPanelFn)(void* user, u32 panel, UiDockPanel* out);
+// Finds the dock window under point (x, y) of window `source` while a panel
+// is dragged, and the point in that window; 0 when the point is over none.
+typedef b32 (*UiDockLocateFn)(void* user, u32 source, f32 x, f32 y, u32* window, f32* window_x, f32* window_y);
 
 enum UiDockDropKind {
     UI_DOCK_DROP_NONE = 0,
@@ -50,6 +55,7 @@ struct UiDockDrop {
 struct UiDock {
     Dock*         dock;
     UiDockPanelFn panel_fn;
+    UiDockLocateFn locate;       // null: drags stay in the window they start in
     void*         user;
     u32           drag_panel;    // the panel being moved, or INVALID_INDEX
     u32           drag_window;   // the window the mouse is over while moving

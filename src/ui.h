@@ -364,6 +364,9 @@ void ui_set_theme(Ui* ui, b32 light);
 void ui_set_fonts(Ui* ui, const Font* text, f32 text_points, const Font* code, f32 code_points, const Font* icon);
 b32  ui_viewport_init(UiViewport* vp, Arena* arena, u32 hit_capacity);
 u64  ui_viewport_memory_required(u32 hit_capacity);
+// Forgets everything about the viewport (input, popups, hits) but keeps its
+// hit list storage, for a window made again.
+void ui_viewport_reset(UiViewport* vp);
 
 // Starts building a frame of `vp` (whose width, height and scale are set by
 // the caller). Draw lists for every layer are carved from `frame_arena`,

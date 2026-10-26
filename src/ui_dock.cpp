@@ -448,15 +448,22 @@ void ui_dock_overlay(Ui* ui, UiDock* ud, u32 window, UiDockResult* out) {
     b32 source = ui->active_viewport == vp;
     if (source) {
         // The window holding the mouse tracks it.
-        b32 inside = input->mouse_x >= 0.0f && input->mouse_y >= 0.0f && input->mouse_x < vp->width &&
-                     input->mouse_y < vp->height;
-        if (inside != ud->drag_inside || ud->drag_x != input->mouse_x || ud->drag_y != input->mouse_y) {
+        u32 target = window;
+        f32 x = input->mouse_x;
+        f32 y = input->mouse_y;
+        b32 inside;
+        if (ud->locate) {
+            inside = ud->locate(ud->user, window, input->mouse_x, input->mouse_y, &target, &x, &y);
+        } else {
+            inside = x >= 0.0f && y >= 0.0f && x < vp->width && y < vp->height;
+        }
+        if (inside != ud->drag_inside || ud->drag_x != x || ud->drag_y != y || ud->drag_window != target) {
             vp->needs_frame = 1;
         }
-        ud->drag_window = inside ? window : INVALID_INDEX;
+        ud->drag_window = inside ? target : INVALID_INDEX;
         ud->drag_inside = inside;
-        ud->drag_x = input->mouse_x;
-        ud->drag_y = input->mouse_y;
+        ud->drag_x = x;
+        ud->drag_y = y;
     }
     if (ud->drag_window == window && ud->drag_inside) {
         UiDockGuide guides[UI_DOCK_GUIDES];

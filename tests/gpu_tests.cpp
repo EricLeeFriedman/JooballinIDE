@@ -248,16 +248,28 @@ static void test_window_surfaces(void) {
 // ---------------------------------------------------------------------------
 // GPU shell
 
+// Draws every window that needs it (the main one always).
 static void render_shell(void) {
     win32_window_render(&g_gpu.window);
+    for (u32 i = 1; i < DOCK_MAX_WINDOWS; ++i) {
+        if (g_gpu.floats[i].hwnd && g_gpu.floats[i].dirty) win32_window_render(&g_gpu.floats[i]);
+    }
     pump_messages();
+}
+
+static b32 shell_any_dirty(void) {
+    for (u32 i = 0; i < DOCK_MAX_WINDOWS; ++i) {
+        Win32Window* w = gpu_window(i);
+        if (w->hwnd && w->dirty && !w->occluded) return 1;
+    }
+    return 0;
 }
 
 // Renders until the UI settles and posted commands ran.
 static void settle_shell(void) {
     for (u32 i = 0; i < 16; ++i) {
         render_shell();
-        if (!g_gpu.window.dirty) break;
+        if (!shell_any_dirty()) break;
     }
 }
 
@@ -966,6 +978,105 @@ static void test_shell_window(void) {
     explorer = dock_find(d, GPU_PANEL_EXPLORER, 0);
     CHECK(explorer != INVALID_INDEX && shell_panel_rect(explorer).y0 > (f32)w->height / 2.0f);
     CHECK(gpu_active_document() == big && dock_validate(d));
+    gpu_execute(GPU_CMD_RESET_LAYOUT);
+    settle_shell();
+
+    printf("shell: floating windows\n");
+    // A tab dropped where nothing docks floats in a window of its own: just
+    // below the main window (moved to the screen's corner first).
+    SetWindowPos(hwnd, 0, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    settle_shell();
+    RECT main_rect;
+    GetWindowRect(hwnd, &main_rect);
+    POINT drop_point = { main_rect.left + 150, main_rect.bottom + 30 };
+    POINT drop_client = drop_point;
+    ScreenToClient(hwnd, &drop_client);
+    gpu_execute(GPU_CMD_STATISTICS);
+    settle_shell();
+    stats = dock_find(d, GPU_PANEL_STATISTICS, 0);
+    s32 sx = shell_tab_x(stats, 0);
+    s32 sy = shell_tab_y(stats);
+    SendMessageW(hwnd, WM_MOUSEMOVE, 0, client_lparam(sx, sy));
+    settle_shell();
+    SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, client_lparam(sx, sy));
+    settle_shell();
+    SendMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON, client_lparam(drop_client.x, drop_client.y));
+    settle_shell();
+    CHECK(ui_dock_dragging(ud) && !ud->drag_inside);
+    SendMessageW(hwnd, WM_LBUTTONUP, 0, client_lparam(drop_client.x, drop_client.y));
+    settle_shell();
+    u32 floating = dock_panel_window(d, stats);
+    CHECK(floating != INVALID_INDEX && floating != 0 && d->window_used[floating] && dock_validate(d));
+    Win32Window* fw = floating < DOCK_MAX_WINDOWS ? &g_gpu.floats[floating] : &g_gpu.window;
+    CHECK(fw->hwnd && GetWindow(fw->hwnd, GW_OWNER) == hwnd && fw->frames > 0 && !fw->render_failed);
+    RECT frect;
+    GetWindowRect(fw->hwnd, &frect);
+    CHECK(frect.left < drop_point.x && frect.top <= drop_point.y && frect.right > drop_point.x);
+    CHECK(d->window_x[floating] == frect.left && d->window_y[floating] == frect.top);
+    // Its tab dragged back over the main window docks it into the documents
+    // group there (the drag crosses windows; the window under the mouse
+    // shows the guides).
+    if (fw->hwnd) {
+        HWND fh = fw->hwnd;
+        s32 fx2 = shell_tab_x(stats, 0);
+        s32 fy2 = shell_tab_y(stats);
+        SendMessageW(fh, WM_MOUSEMOVE, 0, client_lparam(fx2, fy2));
+        settle_shell();
+        SendMessageW(fh, WM_LBUTTONDOWN, MK_LBUTTON, client_lparam(fx2, fy2));
+        settle_shell();
+        u32 group = big->panel != INVALID_INDEX ? d->panel_node[big->panel] : INVALID_INDEX;
+        require(group != INVALID_INDEX, "documents group");
+        UiRect gr = d->node_rect[group];
+        POINT target = { (LONG)gpu_round((gr.x0 + gr.x1) * 0.5f), (LONG)gpu_round((gr.y0 + gr.y1) * 0.5f) };
+        ClientToScreen(hwnd, &target);
+        ScreenToClient(fh, &target);
+        SendMessageW(fh, WM_MOUSEMOVE, MK_LBUTTON, client_lparam(target.x, target.y));
+        settle_shell();
+        CHECK(ui_dock_dragging(ud) && ud->drag_window == 0 && g_gpu.drag_target == 0);
+        CHECK(ud->drop.kind == UI_DOCK_DROP_GROUP && ud->drop.node == group && ud->drop.side == DOCK_CENTER);
+        SendMessageW(fh, WM_LBUTTONUP, 0, client_lparam(target.x, target.y));
+        settle_shell();
+        CHECK(!ui_dock_dragging(ud) && d->panel_node[stats] == group && !d->window_used[floating]);
+        CHECK(g_gpu.floats[floating].hwnd == 0 && g_gpu.drag_target == INVALID_INDEX && dock_validate(d));
+    }
+    // Moving a floating window by its caption over a guide docks it.
+    floating = dock_float(d, stats, drop_point.x, drop_point.y, 400, 300);
+    gpu_sync_windows();
+    settle_shell();
+    CHECK(floating != INVALID_INDEX && g_gpu.floats[floating].hwnd != 0);
+    if (floating != INVALID_INDEX && g_gpu.floats[floating].hwnd) {
+        POINT left_guide = { (LONG)(d->window_area[0].x0 + guide_gap + guide * 0.5f),
+                             (LONG)gpu_round((d->window_area[0].y0 + d->window_area[0].y1) * 0.5f) };
+        ClientToScreen(hwnd, &left_guide);
+        gpu_float_move(floating, left_guide);
+        CHECK(ud->drag_window == 0 && ud->drop.kind == UI_DOCK_DROP_EDGE && ud->drop.side == DOCK_LEFT);
+        gpu_float_move_end(floating);
+        settle_shell();
+        CHECK(dock_panel_window(d, stats) == 0 && shell_panel_rect(stats).x0 == 0.0f && !d->window_used[floating]);
+        CHECK(g_gpu.floats[floating].hwnd == 0 && !ui_dock_dragging(ud) && dock_validate(d));
+    }
+    // Floating windows are part of the saved layout.
+    floating = dock_float(d, stats, drop_point.x, drop_point.y, 420, 310);
+    gpu_sync_windows();
+    settle_shell();
+    CHECK(gpu_layout_save());
+    gpu_execute(GPU_CMD_RESET_LAYOUT);
+    settle_shell();
+    CHECK(floating != INVALID_INDEX && g_gpu.floats[floating].hwnd == 0);
+    gpu_layout_load();
+    gpu_place_document_panels();
+    gpu_sync_windows();
+    settle_shell();
+    stats = dock_find(d, GPU_PANEL_STATISTICS, 0);
+    floating = dock_panel_window(d, stats);
+    CHECK(floating != INVALID_INDEX && floating != 0 && g_gpu.floats[floating].hwnd != 0);
+    CHECK(floating != INVALID_INDEX && d->window_w[floating] == 420 && d->window_h[floating] == 310);
+    // Closing a floating window closes its tool panels.
+    if (floating != INVALID_INDEX && floating != 0) {
+        SendMessageW(g_gpu.floats[floating].hwnd, WM_CLOSE, 0, 0);
+        settle_shell();
+        CHECK(dock_find(d, GPU_PANEL_STATISTICS, 0) == INVALID_INDEX && g_gpu.floats[floating].hwnd == 0);
+    }
     gpu_execute(GPU_CMD_RESET_LAYOUT);
     settle_shell();
     DeleteFileW(g_gpu.layout_file);

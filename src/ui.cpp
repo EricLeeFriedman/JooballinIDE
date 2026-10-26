@@ -287,12 +287,22 @@ b32 ui_viewport_init(UiViewport* vp, Arena* arena, u32 hit_capacity) {
         }
         h->capacity = hit_capacity;
     }
+    ui_viewport_reset(vp);
+    return 1;
+}
+
+void ui_viewport_reset(UiViewport* vp) {
+    UiHitList hits[2] = { vp->hits[0], vp->hits[1] };
+    memset(vp, 0, sizeof(*vp));
+    for (u32 i = 0; i < 2; ++i) {
+        vp->hits[i] = hits[i];
+        vp->hits[i].count = 0;
+    }
     vp->scale = 1.0f;
     vp->menu_bar_focus = -1;
     vp->menu_bar_open = -1;
     vp->dismissed_menu = -1;
     vp->active = 1;
-    return 1;
 }
 
 // ---------------------------------------------------------------------------

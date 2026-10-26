@@ -1889,6 +1889,49 @@ static void test_dock_view(void) {
     arena_restore(mark);
 }
 
+// A locate function standing in for several windows: points right of x =
+// 600 are over none of the dock's windows; the others map into window 0
+// shifted 100 pixels left (as if the drag came from another window).
+static b32 dock_test_locate(void* user, u32 source, f32 x, f32 y, u32* window, f32* wx, f32* wy) {
+    (void)user;
+    (void)source;
+    if (x > 600.0f) return 0;
+    *window = 0;
+    *wx = x - 100.0f;
+    *wy = y;
+    return 1;
+}
+
+static void test_dock_locate(void) {
+    ArenaMark mark = arena_mark(&g_arena);
+    Rig rig;
+    rig_init(&rig, 640.0f, 400.0f);
+    Dock* d = &g_test_dock;
+    DockPanels p;
+    dock_test_layout(d, &p);
+    UiDock ud;
+    ui_dock_init(&ud, d, dock_test_panel, d);
+    ud.locate = dock_test_locate;
+    rig_move(&rig, 630.0f, 390.0f);
+    build_dock(&rig, &ud);
+    build_dock(&rig, &ud);
+    // Guides are found where the locate function says the mouse is.
+    UiRect right = dock_guide(&rig, d, p.documents, DOCK_RIGHT);
+    f32 gx = (right.x0 + right.x1) * 0.5f + 100.0f;
+    f32 gy = (right.y0 + right.y1) * 0.5f;
+    dock_drag_tab(&rig, &ud, d->panel_node[p.output], 0, gx, gy);
+    CHECK(ud.drag_inside && ud.drag_window == 0 && ud.drag_x == gx - 100.0f);
+    CHECK(ud.drop.kind == UI_DOCK_DROP_GROUP && ud.drop.node == p.documents && ud.drop.side == DOCK_RIGHT);
+    // Over none of the windows: a release floats the panel.
+    rig_move(&rig, 620.0f, gy);
+    build_dock(&rig, &ud);
+    CHECK(!ud.drag_inside && ud.drag_window == INVALID_INDEX);
+    rig_release(&rig, UI_BUTTON_LEFT);
+    UiDockResult out = build_dock(&rig, &ud);
+    CHECK(out.float_panel == p.output && out.float_x == 620.0f && !ui_dock_dragging(&ud));
+    arena_restore(mark);
+}
+
 // The dock with an auto-hidden panel, the right strip and the drop guides of
 // a drag over the documents group.
 static void test_dock_golden(void) {
@@ -1943,6 +1986,7 @@ int main(void) {
     test_editor_view();
     test_goldens();
     test_dock_view();
+    test_dock_locate();
     test_dock_golden();
 
     platform_free_block(block, size);

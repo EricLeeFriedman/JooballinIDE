@@ -167,12 +167,17 @@ goes. Splitters resize groups. A tab's context menu splits documents into new
 vertical or horizontal document groups (new files open next to the active
 one) and auto-hides tool panels: they become tabs on the window's side
 strips and slide out over the layout when chosen (the pin docks them again).
-**View > New Solution Explorer View** adds up to three more Solution
-Explorers that expand independently. The layout is saved in
+Dropping a tab where nothing docks floats the panel in a window of its own
+(drawn by the same renderer, sharing its Direct3D device, glyph atlas and
+memory); dragging a tab between windows docks it anywhere in another window,
+and moving a floating window by its caption over a guide docks the whole
+window there, as in Visual Studio. **View > New Solution Explorer View** adds
+up to three more Solution Explorers that expand independently. The layout,
+floating windows included, is saved in
 `%LOCALAPPDATA%\JooballinIDE\layout.txt` and **View > Reset Layout** restores
 the default. `--warp` forces the Windows software rasterizer.
 `JooballinIDE.exe` stays the application until the GPU shell reaches parity
-with it; floating panels in their own windows follow.
+with it.
 
 ## Design
 
@@ -329,7 +334,7 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
 | `src/ui_dock.*` | docking UI: tab groups, splitters, auto-hide strips and flyouts, drag and drop guides |
 | `src/finder.*` | search queries, streaming results and result text for the finder |
 | `src/explorer.*`, `src/workspace.*` | Solution Explorer rows, background solution loading, details, text files, recent list |
-| `src/win32_window.*` | GPU-drawn Win32 windows: input, custom caption, DPI, message loop |
+| `src/win32_window.*` | GPU-drawn Win32 windows (main and floating): input, custom caption, DPI, message loop |
 | `src/win32_icons.*` | shell file icons for the GPU UI |
 | `src/win32_main.cpp` | the Windows application |
 | `src/gpu_main.cpp` | the GPU-rendered shell (preview) |
