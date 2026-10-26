@@ -854,10 +854,17 @@ static LRESULT CALLBACK editor_proc(HWND window, UINT message, WPARAM wparam, LP
         LRESULT result = DefSubclassProc(window, message, wparam, lparam);
         SendMessageW(window, WM_SETREDRAW, TRUE, 0);
         SendMessageW(window, EM_GETSEL, (WPARAM)&start, (LPARAM)&end);
-        // The EDIT may skip caret placement and scrolling while redraw is
-        // off; EM_SCROLLCARET restores both and repaints through this proc.
-        if (start != old_start || end != old_end) SendMessageW(window, EM_SCROLLCARET, 0, 0);
-        else RedrawWindow(window, 0, 0, RDW_INVALIDATE | RDW_UPDATENOW);
+        if (start != old_start || end != old_end) {
+            // The EDIT leaves its caret line stale while redraw is off. Reapply
+            // the unchanged selection with the caret on the moving end, which
+            // the native EDIT draws nothing for, then scroll it into view and
+            // repaint through this proc.
+            b32 caret_at_start = start != end && start != old_start && (end == old_start || end == old_end);
+            DefSubclassProc(window, EM_SETSEL, caret_at_start ? end : start, caret_at_start ? start : end);
+            SendMessageW(window, EM_SCROLLCARET, 0, 0);
+        } else {
+            RedrawWindow(window, 0, 0, RDW_INVALIDATE | RDW_UPDATENOW);
+        }
         return result;
     }
     LRESULT result = DefSubclassProc(window, message, wparam, lparam);
