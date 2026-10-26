@@ -42,19 +42,25 @@ static void render_cpu_list(const DrawList* list, const GlyphAtlas* atlas, u32* 
             s32 x_end = MIN((s32)ceilf(quad->x1 - 0.5f), clip_x1);
             s32 y_begin = MAX((s32)ceilf(quad->y0 - 0.5f), clip_y0);
             s32 y_end = MIN((s32)ceilf(quad->y1 - 0.5f), clip_y1);
-            f32 du = (quad->u1 - quad->u0) / (quad->x1 - quad->x0);
-            f32 dv = (quad->v1 - quad->v0) / (quad->y1 - quad->y0);
-            b32 image = quad->texture == DRAW_TEXTURE_IMAGES;
+            // Texel steps per pixel along x and y. A rotated quad's u runs
+            // down and its v runs from the right edge to the left.
+            b32 rotated = (quad->texture & DRAW_QUAD_ROTATED) != 0;
+            f32 du = (quad->u1 - quad->u0) / (rotated ? quad->y1 - quad->y0 : quad->x1 - quad->x0);
+            f32 dv = (quad->v1 - quad->v0) / (rotated ? quad->x1 - quad->x0 : quad->y1 - quad->y0);
+            b32 image = (quad->texture & DRAW_QUAD_PAGE_MASK) == DRAW_TEXTURE_IMAGES;
             if (image && !atlas->images) continue;
             u32 tex_w = image ? atlas->image_width : atlas->width;
             u32 tex_h = image ? atlas->image_height : atlas->height;
             for (s32 y = y_begin; y < y_end; ++y) {
-                f32 v = quad->v0 + ((f32)y + 0.5f - quad->y0) * dv;
-                s32 ty = (s32)floorf(v);
-                ty = MAX(0, MIN(ty, (s32)tex_h - 1));
+                f32 fy = (f32)y + 0.5f;
+                f32 v = rotated ? 0.0f : quad->v0 + (fy - quad->y0) * dv;
                 u32* row = pixels + (u64)y * width;
                 for (s32 x = x_begin; x < x_end; ++x) {
-                    f32 u = quad->u0 + ((f32)x + 0.5f - quad->x0) * du;
+                    f32 fx = (f32)x + 0.5f;
+                    f32 u = rotated ? quad->u0 + (fy - quad->y0) * du : quad->u0 + (fx - quad->x0) * du;
+                    if (rotated) v = quad->v0 + (quad->x1 - fx) * dv;
+                    s32 ty = (s32)floorf(v);
+                    ty = MAX(0, MIN(ty, (s32)tex_h - 1));
                     s32 tx = (s32)floorf(u);
                     tx = MAX(0, MIN(tx, (s32)tex_w - 1));
                     f32 sr = r, sg = g, sb = bl, alpha = 0.0f;

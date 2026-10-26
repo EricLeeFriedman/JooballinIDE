@@ -152,6 +152,8 @@ enum UiFont {
 #define UI_ICON_CHEVRON_RIGHT 0xE76C
 #define UI_ICON_CHEVRON_DOWN 0xE70D
 #define UI_ICON_CHECK 0xE73E
+#define UI_ICON_PIN 0xE718      // docked: Auto Hide
+#define UI_ICON_UNPIN 0xE77A    // auto-hidden: dock again
 
 struct UiColors {
     u32 background;
@@ -375,6 +377,9 @@ const DrawList* const* ui_end_frame(Ui* ui);
 // Ids: hashes of a label or number combined with the enclosing ids.
 UiId ui_id(Ui* ui, String label);
 UiId ui_id_int(Ui* ui, u64 value);
+// A second id derived from `id` (independent of the id stack), for the
+// parts of a widget or for ids the application computes.
+UiId ui_part_id(UiId id, u64 part);
 void ui_push_id(Ui* ui, UiId id);
 void ui_pop_id(Ui* ui);
 
@@ -406,6 +411,9 @@ f32  ui_text_width(Ui* ui, u32 font, String text);
 u32  ui_text_hit(Ui* ui, u32 font, String text, f32 x);
 // Draws a line of text vertically centered in `r`; returns its right edge.
 f32  ui_text(Ui* ui, u32 font, UiRect r, String text, u32 color, u32 align);
+// Draws a line of text written top to bottom (glyphs turned a quarter turn
+// clockwise), horizontally centered in `r` from its top; returns its bottom.
+f32  ui_text_vertical(Ui* ui, u32 font, UiRect r, String text, u32 color);
 // Draws a label whose '&' marks the mnemonic character, which is underlined
 // when `underline` is set. Returns its width.
 f32  ui_label_width(Ui* ui, u32 font, String label);
@@ -482,16 +490,23 @@ struct UiTab {
     String    label;
     DrawImage icon;
     u32       flags;
+    u64       key;      // stays with the tab when tabs move (unique in the bar)
 };
 
 struct UiTabResult {
     s32 clicked;        // tab pressed this frame, or -1
     s32 closed;         // tab whose close button or middle click closed it, or -1
+    s32 moved;          // tab dragged along the bar past a neighbor, or -1 ...
+    s32 moved_to;       // ... and the index it should move to
+    s32 dragged;        // tab dragged out of the bar, or -1
+    s32 context;        // tab right clicked, or -1 (at the mouse)
 };
 
-// A row of document tabs. `active` is the selected tab (-1 for none);
-// `focused` draws it in the accent color. Tabs shrink to share the width
-// when they do not fit.
+// A row of tabs. `active` is the selected tab (-1 for none); `focused` draws
+// it in the accent color. Tabs shrink to share the width when they do not
+// fit. Dragging a tab along the bar reports where it should move (the
+// caller reorders the tabs; keys keep the drag going); dragging it away from
+// the bar reports `dragged` while the button is held.
 UiTabResult ui_tab_bar(Ui* ui, UiId id, UiRect r, const UiTab* tabs, u32 count, s32 active, b32 focused);
 
 enum UiTreeRowFlags {

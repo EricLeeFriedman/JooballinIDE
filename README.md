@@ -158,9 +158,21 @@ with the mouse and the keyboard (`Alt`, `Alt` + letter, `F10`, arrows,
 mnemonics); **View > Renderer Statistics** shows frame times, quads, memory
 and glyph cache use, and **View > Dark Mode** switches themes. The window keeps
 Windows snap layouts, resizing and moving although it draws its own caption.
-`--warp` forces the Windows software rasterizer. `JooballinIDE.exe` stays the
-application until the GPU shell reaches parity with it; dockable panels
-follow.
+Every panel (documents, the Solution Explorer, Details, Renderer Statistics,
+the welcome page) lives in a docking layout like Visual Studio's: drag a tab
+along its bar to reorder it, or away from it to move the panel; guides over
+the group under the mouse put it into that group or beside it, and guides at
+the window's edges dock it along the whole window, with a preview of where it
+goes. Splitters resize groups. A tab's context menu splits documents into new
+vertical or horizontal document groups (new files open next to the active
+one) and auto-hides tool panels: they become tabs on the window's side
+strips and slide out over the layout when chosen (the pin docks them again).
+**View > New Solution Explorer View** adds up to three more Solution
+Explorers that expand independently. The layout is saved in
+`%LOCALAPPDATA%\JooballinIDE\layout.txt` and **View > Reset Layout** restores
+the default. `--warp` forces the Windows software rasterizer.
+`JooballinIDE.exe` stays the application until the GPU shell reaches parity
+with it; floating panels in their own windows follow.
 
 ## Design
 
@@ -313,6 +325,8 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
 | `src/ui.*`, `src/ui_menu.cpp`, `src/ui_chrome.cpp` | immediate-mode UI: layout, input, hit testing, menus, dialogs, title bar |
 | `src/ui_widgets.cpp` | images, scroll bars, splitters, tab bars, text fields, virtualized tree and list views |
 | `src/ui_editor.*` | the code editor view: drawing, keys, mouse, carets and selections |
+| `src/dock.*` | docking layout: split tree of tab groups per window, auto-hidden panels, saved layouts |
+| `src/ui_dock.*` | docking UI: tab groups, splitters, auto-hide strips and flyouts, drag and drop guides |
 | `src/finder.*` | search queries, streaming results and result text for the finder |
 | `src/explorer.*`, `src/workspace.*` | Solution Explorer rows, background solution loading, details, text files, recent list |
 | `src/win32_window.*` | GPU-drawn Win32 windows: input, custom caption, DPI, message loop |

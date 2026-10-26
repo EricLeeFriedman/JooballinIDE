@@ -18,8 +18,7 @@ static f32 ui_clamp(f32 v, f32 lo, f32 hi) {
     return v;
 }
 
-// A second id derived from a widget's id, for its parts.
-static UiId ui_part_id(UiId id, u64 part) {
+UiId ui_part_id(UiId id, u64 part) {
     u64 h = (id ^ (part * 0x9E3779B97F4A7C15ull)) * 0xFF51AFD7ED558CCDull;
     h ^= h >> 32;
     return h ? h : 1;
@@ -135,9 +134,14 @@ UiTabResult ui_tab_bar(Ui* ui, UiId id, UiRect r, const UiTab* tabs, u32 count, 
     UiTabResult result;
     result.clicked = -1;
     result.closed = -1;
+    result.moved = -1;
+    result.moved_to = -1;
+    result.dragged = -1;
+    result.context = -1;
     ui_fill(ui, r, c->tab_bar);
     // The line under the tabs takes the active tab's color.
     f32 line = MAX(ui_widget_round(2.0f * m->scale), 1.0f);
+    UiRect bar = r;
     UiRect strip = ui_cut_bottom(&r, line);
     u32 active_color = focused ? c->tab_active : c->tab_active_inactive;
     if (active >= 0) ui_fill(ui, strip, active_color);
@@ -149,28 +153,29 @@ UiTabResult ui_tab_bar(Ui* ui, UiId id, UiRect r, const UiTab* tabs, u32 count, 
     f32 max_w = ui_widget_round(260.0f * m->scale);
     f32 min_w = ui_widget_round(64.0f * m->scale);
     // Natural widths, then shrink every tab alike when they do not fit.
+    ArenaMark mark = arena_mark(ui->scratch);
+    f32* edges = ARENA_PUSH_ARRAY(ui->scratch, f32, count + 1);
+    if (!edges) return result;
     f32 total = 0.0f;
     for (u32 i = 0; i < count; ++i) {
         f32 w = pad + ui_text_width(ui, UI_FONT_UI, tabs[i].label) + close_w;
         if (tabs[i].icon.width) w += icon_w;
         if (tabs[i].flags & UI_TAB_DIRTY) w += ui_text_width(ui, UI_FONT_UI, STR("*"));
-        total += MIN(w, max_w);
+        edges[i + 1] = MIN(w, max_w);
+        total += edges[i + 1];
     }
     f32 shrink = total > ui_width(r) ? ui_width(r) / total : 1.0f;
+    edges[0] = r.x0;
+    for (u32 i = 0; i < count; ++i) edges[i + 1] = edges[i] + ui_widget_round(MAX(edges[i + 1] * shrink, min_w));
 
     UiInput* input = &ui->vp->input;
+    f32 slack = ui_height(bar);
     ui_set_clip(ui, r);
-    f32 x = r.x0;
-    for (u32 i = 0; i < count && x < r.x1; ++i) {
+    for (u32 i = 0; i < count && edges[i] < r.x1; ++i) {
         const UiTab* tab = &tabs[i];
-        f32 w = pad + ui_text_width(ui, UI_FONT_UI, tab->label) + close_w;
-        if (tab->icon.width) w += icon_w;
-        if (tab->flags & UI_TAB_DIRTY) w += ui_text_width(ui, UI_FONT_UI, STR("*"));
-        w = ui_widget_round(MAX(MIN(w, max_w) * shrink, min_w));
-        UiRect t = ui_rect(x, r.y0, x + w, r.y1);
-        x += w;
-        UiId tab_id = ui_part_id(id, 2 + (u64)i * 2);
-        UiId close_id = ui_part_id(id, 3 + (u64)i * 2);
+        UiRect t = ui_rect(edges[i], r.y0, edges[i + 1], r.y1);
+        UiId tab_id = ui_part_id(id, 2 + tab->key * 2);
+        UiId close_id = ui_part_id(id, 3 + tab->key * 2);
         UiResponse resp = ui_interact(ui, tab_id, t, 0);
         UiRect close = ui_rect(t.x1 - close_w, t.y0, t.x1, t.y1);
         b32 show_close = (s32)i == active || resp.hovered || ui->vp->hot == close_id;
@@ -181,6 +186,23 @@ UiTabResult ui_tab_bar(Ui* ui, UiId id, UiRect r, const UiTab* tabs, u32 count, 
         else if (resp.pressed) result.clicked = (s32)i;
         if ((resp.hovered || close_resp.hovered) && (input->buttons_released & (1 << UI_BUTTON_MIDDLE))) {
             result.closed = (s32)i;
+        }
+        if (resp.right_clicked) result.context = (s32)i;
+        if (resp.held && !resp.pressed) {
+            f32 x = input->mouse_x;
+            f32 y = input->mouse_y;
+            if (y < bar.y0 - slack || y > bar.y1 + slack || x < bar.x0 - slack || x > bar.x1 + slack) {
+                result.dragged = (s32)i;
+            } else {
+                // Past the middle of a neighbor: swap places with it.
+                for (u32 j = 0; j < count; ++j) {
+                    f32 mid = (edges[j] + edges[j + 1]) * 0.5f;
+                    if ((j > i && x > mid && x < edges[j + 1]) || (j < i && x < mid && x >= edges[j])) {
+                        result.moved = (s32)i;
+                        result.moved_to = (s32)j;
+                    }
+                }
+            }
         }
 
         b32 is_active = (s32)i == active;
@@ -204,7 +226,8 @@ UiTabResult ui_tab_bar(Ui* ui, UiId id, UiRect r, const UiTab* tabs, u32 count, 
         }
     }
     ui_reset_clip(ui);
-    if (result.clicked >= 0 || result.closed >= 0) ui->vp->needs_frame = 1;
+    arena_restore(mark);
+    if (result.clicked >= 0 || result.closed >= 0 || result.moved >= 0 || result.dragged >= 0) ui->vp->needs_frame = 1;
     return result;
 }
 

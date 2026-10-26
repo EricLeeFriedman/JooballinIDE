@@ -42,6 +42,9 @@ static inline void test_scene_basic(DrawList* list, GlyphAtlas* atlas, Arena* sc
     draw_text(list, &font24, 10.0f, 88.0f, STR("ABCDEABCDE"), DRAW_RGB(120, 0, 120));
     draw_reset_clip(list);
     draw_rect(list, 96.0f, 88.0f, 192.0f, 90.0f, DRAW_RGB(0, 0, 0));
+
+    // Text written top to bottom (rotated glyphs), over the blue rectangle.
+    draw_text_vertical(list, &font12, 176.0f, 22.0f, STR("AbCd"), DRAW_RGB(20, 20, 20));
 }
 
 // Images (icons) of the atlas's image page: generated so the scene is the

@@ -335,18 +335,58 @@ static u32 shell_find_node(const char* label) {
     return INVALID_INDEX;
 }
 
+// The kind of the active document's panel (welcome, details or a file).
+static u32 shell_active_kind(void) {
+    u32 panel = g_gpu.dock.active_document;
+    return dock_panel_used(&g_gpu.dock, panel) ? g_gpu.dock.panel_kind[panel] : INVALID_INDEX;
+}
+
+// The content rectangle of the group showing `panel`.
+static UiRect shell_panel_rect(u32 panel) {
+    return ui_dock_content(&g_gpu.ui, &g_gpu.ui_dock, g_gpu.dock.panel_node[panel]);
+}
+
+// The x of the middle of the first quarter of tab `index` of `panel`'s group.
+static s32 shell_tab_x(u32 panel, u32 index) {
+    const Dock* d = &g_gpu.dock;
+    const UiMetrics* m = &g_gpu.ui.m;
+    u32 node = d->panel_node[panel];
+    f32 close_w = m->tab_height - MAX(gpu_round(2.0f * m->scale), 1.0f);
+    f32 x = d->node_rect[node].x0;
+    u32 panels[32];
+    u32 count = dock_tabs(d, node, panels, 32);
+    for (u32 i = 0; i < count; ++i) {
+        UiDockPanel info;
+        memset(&info, 0, sizeof(info));
+        gpu_dock_panel_info(0, panels[i], &info);
+        f32 w = m->padding + ui_text_width(&g_gpu.ui, UI_FONT_UI, info.label) + close_w;
+        if (info.icon.width) w += m->icon_size + gpu_round(4.0f * m->scale);
+        if (info.flags & UI_TAB_DIRTY) w += ui_text_width(&g_gpu.ui, UI_FONT_UI, STR("*"));
+        w = gpu_round(MAX(w, gpu_round(64.0f * m->scale)));
+        if (i == index) return (s32)(x + w * 0.25f);
+        x += w;
+    }
+    return (s32)x;
+}
+
+static s32 shell_tab_y(u32 panel) {
+    return (s32)(g_gpu.dock.node_rect[g_gpu.dock.panel_node[panel]].y0 + g_gpu.ui.m.tab_height * 0.5f);
+}
+
 // Scrolls a tree row into view and returns its center in the window.
 static void shell_tree_row(u32 row, s32* x, s32* y) {
-    g_gpu.tree.reveal = row;
+    GpuExplorerView* view = &g_gpu.explorers[0];
+    view->tree.reveal = row;
     g_gpu.window.dirty = 1;
     settle_shell();
     const UiMetrics* m = &g_gpu.ui.m;
-    f32 top = m->title_height + m->tab_height;
-    *x = (s32)(m->padding + 4.0f * m->indent);
-    *y = (s32)(top + ((f32)row + 0.5f) * m->row_height - floorf(g_gpu.tree.scroll));
+    UiRect r = shell_panel_rect(dock_find(&g_gpu.dock, GPU_PANEL_EXPLORER, 0));
+    *x = (s32)(r.x0 + m->padding + 4.0f * m->indent);
+    *y = (s32)(r.y0 + ((f32)row + 0.5f) * m->row_height - floorf(view->tree.scroll));
 }
 
 static char g_cell[1024];
+
 
 static b32 shell_read_file(const wchar_t* dir, const wchar_t* name, char* out, u32 capacity) {
     wchar_t path[MAX_PATH];
@@ -409,14 +449,17 @@ static void test_shell_solution(void) {
     require(shell_wait_workspace(), "solution load");
     Workspace* ws = &g_gpu.workspace;
     CHECK(workspace_ready(ws) && ws->tree.count > 300);
-    CHECK(ws->explorer.row_count >= 2 && g_gpu.tree.selected == 0 && g_gpu.selected_node == 0);
+    GpuExplorerView* view = &g_gpu.explorers[0];
+    CHECK(ws->explorer.row_count >= 2 && view->tree.selected == 0 && view->selected_node == 0);
     CHECK(g_gpu.recent.count >= 1 && str_find(recent_get(&g_gpu.recent, 0), STR("Game.slnx"), 0) != INVALID_INDEX);
     CHECK(GetFileAttributesW(g_gpu.recent_file) != INVALID_FILE_ATTRIBUTES);
     char status[512];
     workspace_status(ws, status, sizeof(status));
     CHECK(strncmp(status, "1 of 1 projects loaded", 22) == 0);
-    // The solution's details show until something else is selected.
-    CHECK(g_gpu.active_tab == -1 && g_gpu.details_node == 0);
+    // The solution's details show (in place of the welcome page) until
+    // something else is selected.
+    CHECK(shell_active_kind() == GPU_PANEL_DETAILS && g_gpu.details_node == 0);
+    CHECK(dock_find(&g_gpu.dock, GPU_PANEL_WELCOME, 0) == INVALID_INDEX);
     CHECK(str_find(str_make(g_gpu.details, g_gpu.details_length), STR("Kind: Solution"), 0) != INVALID_INDEX);
     CHECK(!g_gpu.overflowed);
 
@@ -424,10 +467,10 @@ static void test_shell_solution(void) {
     // The explorer has the focus: Down selects the configurations group,
     // End the project, Right expands it.
     shell_key(VK_DOWN);
-    CHECK(g_gpu.tree.selected == 1 && ws->tree.nodes[g_gpu.selected_node].kind == NODE_GROUP);
+    CHECK(view->tree.selected == 1 && ws->tree.nodes[g_gpu.selected_node].kind == NODE_GROUP);
     CHECK(str_find(str_make(g_gpu.details, g_gpu.details_length), STR("Kind: Group"), 0) != INVALID_INDEX);
     shell_key(VK_END);
-    CHECK(g_gpu.tree.selected == ws->explorer.row_count - 1 && ws->tree.nodes[g_gpu.selected_node].kind == NODE_PROJECT);
+    CHECK(view->tree.selected == ws->explorer.row_count - 1 && ws->tree.nodes[g_gpu.selected_node].kind == NODE_PROJECT);
     CHECK(str_find(str_make(g_gpu.details, g_gpu.details_length), STR("Kind: Project"), 0) != INVALID_INDEX);
     u32 rows = ws->explorer.row_count;
     if (!explorer_is_expanded(&ws->explorer, g_gpu.selected_node)) {
@@ -444,37 +487,42 @@ static void test_shell_solution(void) {
     s32 rx, ry;
     shell_tree_row(explorer_row(&ws->explorer, header), &rx, &ry);
     shell_click(rx, ry);
-    CHECK(g_gpu.selected_node == header && g_gpu.tab_count == 1 && g_gpu.active_tab == 0);
+    CHECK(g_gpu.selected_node == header && gpu_document_count() == 1 && shell_active_kind() == GPU_PANEL_DOCUMENT);
     GpuDocument* doc = gpu_active_document();
     CHECK(doc && doc->node == header && doc->editor.line_count == 5);
     CHECK(doc && editor_text(&doc->editor) == STR("#pragma once\nstruct Widget {\n    int width;\n};\n"));
     // Selecting it again keeps the one tab.
     shell_click(rx, ry);
-    CHECK(g_gpu.tab_count == 1);
+    CHECK(gpu_document_count() == 1);
     // A file that is not text shows its details instead.
     u32 logo = shell_find_node("logo.png");
     require(logo != INVALID_INDEX, "logo.png node");
     shell_tree_row(explorer_row(&ws->explorer, logo), &rx, &ry);
     shell_click(rx, ry);
-    CHECK(g_gpu.selected_node == logo && g_gpu.active_tab == -1 && g_gpu.tab_count == 1);
+    CHECK(g_gpu.selected_node == logo && shell_active_kind() == GPU_PANEL_DETAILS && gpu_document_count() == 1);
     CHECK(str_find(str_make(g_gpu.details, g_gpu.details_length), STR("Item Type: Image"), 0) != INVALID_INDEX);
     // A listed file that does not exist explains why it is not shown.
     u32 missing = shell_find_node("file_007.cpp");
     require(missing != INVALID_INDEX, "file_007.cpp node");
     shell_tree_row(explorer_row(&ws->explorer, missing), &rx, &ry);
     shell_click(rx, ry);
-    CHECK(g_gpu.active_tab == -1 && g_gpu.details_node == missing && g_gpu.details_error != 0);
-    // Clicking the tab shows the document again; Ctrl+W closes it.
+    CHECK(shell_active_kind() == GPU_PANEL_DETAILS && g_gpu.details_node == missing && g_gpu.details_error != 0);
+    // Clicking the tab shows the document again (Details is the first tab);
+    // Ctrl+W closes it.
     const UiMetrics* m = &g_gpu.ui.m;
-    s32 tab_x = (s32)(gpu_round(g_gpu.explorer_width * m->scale) + m->splitter + m->padding + m->icon_size);
-    s32 tab_y = (s32)(m->title_height + m->tab_height * 0.5f);
-    shell_click(tab_x, tab_y);
-    CHECK(g_gpu.active_tab == 0);
+    doc = &g_gpu.documents[0];
+    for (u32 i = 0; i < GPU_DOCUMENT_SLOTS; ++i) {
+        if (g_gpu.documents[i].used) doc = &g_gpu.documents[i];
+    }
+    CHECK(dock_tab_index(&g_gpu.dock, doc->panel) == 1);
+    shell_click(shell_tab_x(doc->panel, 1), shell_tab_y(doc->panel));
+    CHECK(shell_active_kind() == GPU_PANEL_DOCUMENT && gpu_active_document() == doc);
+    CHECK(ui_has_focus(&g_gpu.ui, gpu_document_id(doc)));
     set_key_down(VK_CONTROL, 1);
     SendMessageW(hwnd, WM_KEYDOWN, 'W', 0);
     set_key_down(VK_CONTROL, 0);
     settle_shell();
-    CHECK(g_gpu.tab_count == 0 && g_gpu.active_tab == -1);
+    CHECK(gpu_document_count() == 0 && shell_active_kind() == GPU_PANEL_DETAILS);
 
     printf("shell: finder\n");
     // Wait for the symbol index so every finder mode has its data.
@@ -498,8 +546,8 @@ static void test_shell_solution(void) {
     CHECK(shell_wait_finder(1));
     CHECK(finder_cell(&g_gpu.finder, &g_gpu.search, 0, 0, g_cell, sizeof(g_cell)) == STR("Widget.h"));
     shell_key(VK_RETURN);
-    CHECK(!g_gpu.finder_open && g_gpu.tab_count == 1 && g_gpu.selected_node == header);
-    CHECK(g_gpu.tree.selected == explorer_row(&ws->explorer, header));
+    CHECK(!g_gpu.finder_open && gpu_document_count() == 1 && g_gpu.selected_node == header);
+    CHECK(view->tree.selected == explorer_row(&ws->explorer, header));
     // Find in Files: the match is highlighted and scrolled into view.
     gpu_execute(GPU_CMD_FIND_IN_FILES);
     settle_shell();
@@ -511,12 +559,13 @@ static void test_shell_solution(void) {
     // The match is selected: "int width" on line 3.
     CHECK(doc && doc->node == header && doc->editor.carets[0].anchor == 33 && doc->editor.carets[0].head == 42);
     // Find All References from the document's context menu on "Widget".
-    s32 code_x = (s32)(gpu_round(g_gpu.explorer_width * m->scale) + m->splitter);
+    UiRect code_rect = shell_panel_rect(doc->panel);
+    s32 code_x = (s32)code_rect.x0;
     const DrawFont* code = &g_gpu.ui.font[UI_FONT_CODE];
     f32 line_h = ceilf(code->line_height);
     f32 gutter = gpu_round(3.0f * ui_text_width(&g_gpu.ui, UI_FONT_CODE, STR("0")) + 2.0f * m->padding);
     f32 word_x = (f32)code_x + gutter + m->padding * 0.5f + ui_text_width(&g_gpu.ui, UI_FONT_CODE, STR("struct Wid"));
-    f32 word_y = m->title_height + m->tab_height + m->padding * 0.5f + 1.5f * line_h;
+    f32 word_y = code_rect.y0 + m->padding * 0.5f + 1.5f * line_h;
     SendMessageW(hwnd, WM_RBUTTONDOWN, MK_RBUTTON, client_lparam((s32)word_x, (s32)word_y));
     SendMessageW(hwnd, WM_RBUTTONUP, 0, client_lparam((s32)word_x, (s32)word_y));
     settle_shell();
@@ -531,7 +580,7 @@ static void test_shell_solution(void) {
     CHECK(shell_wait_finder(1));
     // Escape closes it and gives the keyboard back to the document.
     shell_key(VK_ESCAPE);
-    CHECK(!g_gpu.finder_open && ui_has_focus(&g_gpu.ui, ui_id(&g_gpu.ui, STR("document"))));
+    CHECK(!g_gpu.finder_open && ui_has_focus(&g_gpu.ui, gpu_document_id(doc)));
     // A click outside closes it too.
     gpu_execute(GPU_CMD_GOTO_SYMBOL);
     settle_shell();
@@ -540,17 +589,32 @@ static void test_shell_solution(void) {
     CHECK(!g_gpu.finder_open);
     gpu_execute(GPU_CMD_CLOSE_TAB);
     settle_shell();
-    CHECK(g_gpu.tab_count == 0);
+    CHECK(gpu_document_count() == 0);
 
     printf("shell: expanded tree frame\n");
     // Every node visible: frames still cost only the visible rows.
     shell_tree_row(ws->explorer.row_count - 1, &rx, &ry);
-    CHECK(g_gpu.tree.scroll > 0.0f && !g_gpu.overflowed && g_gpu.quads < 20000);
+    CHECK(view->tree.scroll > 0.0f && !g_gpu.overflowed && g_gpu.quads < 20000);
     printf("expanded tree: %u rows, frame build %.3f ms (%u quads)\n", ws->explorer.row_count, g_gpu.build_ms,
            g_gpu.quads);
+
+    printf("shell: explorer views\n");
+    // Another Solution Explorer view starts like the first and then expands
+    // on its own.
+    gpu_execute(GPU_CMD_NEW_EXPLORER);
+    settle_shell();
+    u32 second = dock_find(&g_gpu.dock, GPU_PANEL_EXPLORER, 1);
+    CHECK(second != INVALID_INDEX && g_gpu.explorers[1].ready && g_gpu.explorer_view == 1);
+    CHECK(gpu_view_explorer(1) && gpu_view_explorer(1)->row_count == ws->explorer.row_count);
     gpu_execute(GPU_CMD_COLLAPSE_ALL);
     settle_shell();
-    CHECK(ws->explorer.row_count < 10 && g_gpu.tree.selected != INVALID_INDEX);
+    CHECK(gpu_view_explorer(1)->row_count < 10 && ws->explorer.row_count == ws->tree.count);
+    gpu_request_close_panel(second);
+    settle_shell();
+    CHECK(dock_find(&g_gpu.dock, GPU_PANEL_EXPLORER, 1) == INVALID_INDEX && g_gpu.explorer_view == 0);
+    gpu_execute(GPU_CMD_COLLAPSE_ALL);
+    settle_shell();
+    CHECK(ws->explorer.row_count < 10 && view->tree.selected != INVALID_INDEX);
 
     printf("shell: edit and save\n");
     // Editing marks the document; Ctrl+S writes it.
@@ -558,7 +622,7 @@ static void test_shell_solution(void) {
     settle_shell();
     doc = gpu_active_document();
     require(doc && doc->node == header, "Widget.h tab");
-    ui_set_focus(&g_gpu.ui, ui_id(&g_gpu.ui, STR("document")));
+    ui_set_focus(&g_gpu.ui, gpu_document_id(doc));
     editor_set_caret(&doc->editor, 0, 0);
     shell_type("// edited");
     shell_key(VK_RETURN);
@@ -577,33 +641,33 @@ static void test_shell_solution(void) {
     SendMessageW(hwnd, WM_KEYDOWN, 'W', 0);
     set_key_down(VK_CONTROL, 0);
     settle_shell();
-    CHECK(g_gpu.prompt_open && g_gpu.prompt_tab == 0 && w->viewport.modal != 0);
+    CHECK(g_gpu.prompt_open && g_gpu.prompt_document == (s32)(doc - g_gpu.documents) && w->viewport.modal != 0);
     shell_key(VK_ESCAPE);
-    CHECK(!g_gpu.prompt_open && g_gpu.tab_count == 1);
+    CHECK(!g_gpu.prompt_open && gpu_document_count() == 1);
     set_key_down(VK_CONTROL, 1);
     SendMessageW(hwnd, WM_KEYDOWN, 'W', 0);
     set_key_down(VK_CONTROL, 0);
     settle_shell();
     shell_key(VK_LEFT);   // from Cancel to Don't Save
     shell_key(VK_RETURN);
-    CHECK(!g_gpu.prompt_open && g_gpu.tab_count == 0);
+    CHECK(!g_gpu.prompt_open && gpu_document_count() == 0);
     CHECK(shell_read_file(dir, L"Widget.h", saved, sizeof(saved)) && saved[0] == '/' && !strchr(saved, 'x'));
     // Reloading with changes asks once for every tab: Save writes them first.
     gpu_select_node(header);
     settle_shell();
     doc = gpu_active_document();
     require(doc != 0, "Widget.h tab again");
-    ui_set_focus(&g_gpu.ui, ui_id(&g_gpu.ui, STR("document")));
+    ui_set_focus(&g_gpu.ui, gpu_document_id(doc));
     editor_set_caret(&doc->editor, 0, 0);
     shell_type("y");
     gpu_execute(GPU_CMD_RELOAD);
     settle_shell();
-    CHECK(g_gpu.prompt_open && g_gpu.prompt_tab == -1 && ws->state == WORKSPACE_READY);
+    CHECK(g_gpu.prompt_open && g_gpu.prompt_document == -1 && ws->state == WORKSPACE_READY);
     shell_key(VK_LEFT);
     shell_key(VK_LEFT);   // Save
     shell_key(VK_RETURN);
     require(shell_wait_workspace(), "reload after saving");
-    CHECK(!g_gpu.prompt_open && workspace_ready(ws) && g_gpu.tab_count == 0);
+    CHECK(!g_gpu.prompt_open && workspace_ready(ws) && gpu_document_count() == 0);
     CHECK(shell_read_file(dir, L"Widget.h", saved, sizeof(saved)) && saved[0] == 'y');
 
     printf("shell: failed load\n");
@@ -621,7 +685,7 @@ static void test_shell_solution(void) {
     CHECK(workspace_ready(ws) && ws->tree.count > 300);
     gpu_execute(GPU_CMD_CLOSE_SOLUTION);
     settle_shell();
-    CHECK(ws->state == WORKSPACE_EMPTY && gpu_shown_document() == &g_gpu.welcome);
+    CHECK(ws->state == WORKSPACE_EMPTY && gpu_edit_document() == &g_gpu.welcome);
 
     const wchar_t* files[] = { L"Game.vcxproj", L"Game.slnx", L"Widget.h", L"notes.txt", L"logo.png" };
     for (u32 i = 0; i < ARRAY_COUNT(files); ++i) {
@@ -655,6 +719,11 @@ static void test_shell_window(void) {
     GetTempPathW(MAX_PATH, temp_dir);
     swprintf(g_gpu.recent_file, MAX_PATH + 64, L"%lsjooballin_gpu_tests_recent.ini", temp_dir);
     DeleteFileW(g_gpu.recent_file);
+    // And their layout: the tests start from the default one.
+    swprintf(g_gpu.layout_file, MAX_PATH + 64, L"%lsjooballin_gpu_tests_layout.txt", temp_dir);
+    DeleteFileW(g_gpu.layout_file);
+    gpu_execute(GPU_CMD_RESET_LAYOUT);
+    CHECK(shell_active_kind() == GPU_PANEL_WELCOME && dock_find(&g_gpu.dock, GPU_PANEL_EXPLORER, 0) != INVALID_INDEX);
     printf("symbol font: %s\n", g_gpu.font_loaded[UI_FONT_ICON] ? g_gpu.font_files[UI_FONT_ICON] : "(none)");
 
     // Resizing draws immediately.
@@ -709,10 +778,10 @@ static void test_shell_window(void) {
     CHECK(w->viewport.menu_bar_open == 2 && w->viewport.popup_count == 1);
     s32 item = (s32)m->popup_item_height;
     s32 sep = (s32)m->separator_height;
-    const u32 view_heights[] = { (u32)item, (u32)item, (u32)sep, (u32)item, (u32)item,
-                                 (u32)item, (u32)sep, (u32)item, (u32)item };
+    const u32 view_heights[] = { (u32)item, (u32)item, (u32)sep, (u32)item, (u32)item, (u32)sep, (u32)item,
+                                 (u32)item, (u32)item, (u32)sep, (u32)item, (u32)item, (u32)sep, (u32)item };
     s32 ix, iy;
-    shell_popup_item(0, view_heights, 8, &ix, &iy);
+    shell_popup_item(0, view_heights, 11, &ix, &iy);
     CHECK(!g_gpu.ui.light);
     shell_click(ix, iy);
     CHECK(g_gpu.ui.light && g_gpu.last_command == GPU_CMD_DARK_MODE);
@@ -760,7 +829,7 @@ static void test_shell_window(void) {
     const char* error = 0;
     CHECK(gpu_open_text(STR("C:\\big.txt"), INVALID_INDEX, str_make(document, length), &error));
     GpuDocument* big = gpu_active_document();
-    CHECK(big && big->editor.line_count == 20001 && g_gpu.tab_count == 1 && !editor_dirty(&big->editor));
+    CHECK(big && big->editor.line_count == 20001 && gpu_document_count() == 1 && !editor_dirty(&big->editor));
     settle_shell();
     CHECK(g_gpu.quads > 100 && g_gpu.quads < 20000);
     f32 line_h = ceilf(g_gpu.ui.font[UI_FONT_CODE].line_height);
@@ -773,7 +842,7 @@ static void test_shell_window(void) {
     CHECK(big->view.scroll_y == 3.0f * line_h);
     // A click puts the caret there; Page Down and Ctrl+End move it and the view.
     shell_click(doc_x, doc_y);
-    CHECK(ui_has_focus(&g_gpu.ui, ui_id(&g_gpu.ui, STR("document"))));
+    CHECK(ui_has_focus(&g_gpu.ui, gpu_document_id(big)));
     u32 clicked_line = editor_line_of(&big->editor, big->editor.carets[0].head);
     CHECK(clicked_line > 3);
     shell_key(VK_NEXT);
@@ -833,7 +902,73 @@ static void test_shell_window(void) {
     u32 found_line = editor_line_of(&big->editor, big->editor.carets[0].head);
     CHECK(found_line == 10 && editor_caret_end(&big->editor.carets[0]) - editor_caret_start(&big->editor.carets[0]) == 11);
     shell_key(VK_ESCAPE);
-    CHECK(!g_gpu.find_open && ui_has_focus(&g_gpu.ui, ui_id(&g_gpu.ui, STR("document"))));
+    CHECK(!g_gpu.find_open && ui_has_focus(&g_gpu.ui, gpu_document_id(big)));
+
+    printf("shell: docking\n");
+    // Dragging the Solution Explorer's tab to the window's right edge guide
+    // moves it there.
+    Dock* d = &g_gpu.dock;
+    UiDock* ud = &g_gpu.ui_dock;
+    u32 explorer = dock_find(d, GPU_PANEL_EXPLORER, 0);
+    s32 ex = shell_tab_x(explorer, 0);
+    s32 ey = shell_tab_y(explorer);
+    SendMessageW(hwnd, WM_MOUSEMOVE, 0, client_lparam(ex, ey));
+    settle_shell();
+    SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, client_lparam(ex, ey));
+    settle_shell();
+    SendMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON, client_lparam(width / 2, (s32)w->height / 2));
+    settle_shell();
+    CHECK(ui_dock_dragging(ud) && ud->drag_panel == explorer);
+    UiRect area = d->window_area[0];
+    f32 guide = gpu_round(32.0f * m->scale);
+    f32 guide_gap = gpu_round(4.0f * m->scale);
+    s32 gx = (s32)(area.x1 - guide_gap - guide * 0.5f);
+    s32 gy = (s32)gpu_round((area.y0 + area.y1) * 0.5f);
+    SendMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON, client_lparam(gx, gy));
+    settle_shell();
+    CHECK(ud->drop.kind == UI_DOCK_DROP_EDGE && ud->drop.side == DOCK_RIGHT);
+    SendMessageW(hwnd, WM_LBUTTONUP, 0, client_lparam(gx, gy));
+    settle_shell();
+    CHECK(!ui_dock_dragging(ud) && d->node_child[d->window_root[0]][1] == d->panel_node[explorer]);
+    CHECK(shell_panel_rect(explorer).x0 > (f32)width / 2.0f && dock_validate(d));
+    // View > Reset Layout puts it back, keeping the open document.
+    gpu_execute(GPU_CMD_RESET_LAYOUT);
+    settle_shell();
+    explorer = dock_find(d, GPU_PANEL_EXPLORER, 0);
+    CHECK(explorer != INVALID_INDEX && shell_panel_rect(explorer).x0 == 0.0f);
+    CHECK(gpu_document_count() == 1 && gpu_active_document() == big && big->panel != INVALID_INDEX);
+    CHECK(dock_find(d, GPU_PANEL_WELCOME, 0) != INVALID_INDEX && dock_validate(d));
+    // Renderer Statistics is a panel on the right; Auto Hide from its tab
+    // menu moves it to the right strip, and the menu item closes it.
+    gpu_execute(GPU_CMD_STATISTICS);
+    settle_shell();
+    u32 stats = dock_find(d, GPU_PANEL_STATISTICS, 0);
+    CHECK(stats != INVALID_INDEX && shell_panel_rect(stats).x1 == (f32)width);
+    SendMessageW(hwnd, WM_MOUSEMOVE, 0, client_lparam(shell_tab_x(stats, 0), shell_tab_y(stats)));
+    SendMessageW(hwnd, WM_RBUTTONDOWN, MK_RBUTTON, client_lparam(shell_tab_x(stats, 0), shell_tab_y(stats)));
+    SendMessageW(hwnd, WM_RBUTTONUP, 0, client_lparam(shell_tab_x(stats, 0), shell_tab_y(stats)));
+    settle_shell();
+    CHECK(w->viewport.popup_count == 1 && g_gpu.context_panel == stats);
+    const u32 tab_menu[] = { (u32)item, (u32)sep, (u32)item, (u32)item, (u32)sep, (u32)item };
+    shell_popup_item(0, tab_menu, 5, &ix, &iy);
+    shell_click(ix, iy);
+    CHECK(d->panel_hidden[stats] == DOCK_RIGHT + 1 && d->window_area[0].x1 < (f32)width && dock_validate(d));
+    gpu_execute(GPU_CMD_STATISTICS);
+    settle_shell();
+    CHECK(dock_find(d, GPU_PANEL_STATISTICS, 0) == INVALID_INDEX && d->window_area[0].x1 == (f32)width);
+    // The layout is saved and loaded with the tool panels where they were.
+    CHECK(dock_place_edge(d, explorer, 0, DOCK_BOTTOM, 0.3f));
+    CHECK(gpu_layout_save());
+    gpu_execute(GPU_CMD_RESET_LAYOUT);
+    gpu_layout_load();
+    gpu_place_document_panels();
+    settle_shell();
+    explorer = dock_find(d, GPU_PANEL_EXPLORER, 0);
+    CHECK(explorer != INVALID_INDEX && shell_panel_rect(explorer).y0 > (f32)w->height / 2.0f);
+    CHECK(gpu_active_document() == big && dock_validate(d));
+    gpu_execute(GPU_CMD_RESET_LAYOUT);
+    settle_shell();
+    DeleteFileW(g_gpu.layout_file);
 
     test_shell_solution();
 
