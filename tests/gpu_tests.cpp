@@ -390,9 +390,13 @@ static void test_shell_solution(void) {
     CHECK(!g_gpu.overflowed);
 
     printf("shell: explorer keyboard\n");
-    // The explorer has the focus: Down selects the project, Right expands it.
+    // The explorer has the focus: Down selects the configurations group,
+    // End the project, Right expands it.
     shell_key(VK_DOWN);
-    CHECK(g_gpu.tree.selected == 1 && ws->tree.nodes[g_gpu.selected_node].kind == NODE_PROJECT);
+    CHECK(g_gpu.tree.selected == 1 && ws->tree.nodes[g_gpu.selected_node].kind == NODE_GROUP);
+    CHECK(str_find(str_make(g_gpu.details, g_gpu.details_length), STR("Kind: Group"), 0) != INVALID_INDEX);
+    shell_key(VK_END);
+    CHECK(g_gpu.tree.selected == ws->explorer.row_count - 1 && ws->tree.nodes[g_gpu.selected_node].kind == NODE_PROJECT);
     CHECK(str_find(str_make(g_gpu.details, g_gpu.details_length), STR("Kind: Project"), 0) != INVALID_INDEX);
     u32 rows = ws->explorer.row_count;
     if (!explorer_is_expanded(&ws->explorer, g_gpu.selected_node)) {
