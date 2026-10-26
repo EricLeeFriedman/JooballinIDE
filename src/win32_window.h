@@ -41,14 +41,19 @@ struct Win32Window {
     b32            alt_pending;      // Alt is down and nothing else was pressed
     b32            tracking_mouse;
     b32            nc_button_down;   // a caption button holds the mouse
+    b32            moving;           // the modal move loop is moving the window
     u32            frames;
 };
 
-// Registers the window class (once) and creates a hidden window with a UI
-// viewport (hit lists from `arena`) and a swap chain surface.
-b32  win32_window_create(Win32Window* window, HINSTANCE instance, Renderer* renderer, Arena* arena,
-                         const wchar_t* title, s32 width, s32 height, Win32FrameFn frame, Win32MessageFn hook,
-                         void* user);
+// Carves the window's UI viewport (hit lists) from `arena`: done once, so
+// windows can be created and destroyed again without allocating.
+b32  win32_window_reserve(Win32Window* window, Arena* arena, u32 hit_capacity);
+// Registers the window class (once) and creates a hidden window with a swap
+// chain surface, for a reserved Win32Window. An `owner` makes it a tool
+// window that stays above its owner; `x` may be CW_USEDEFAULT.
+b32  win32_window_create(Win32Window* window, HINSTANCE instance, Renderer* renderer, HWND owner,
+                         const wchar_t* title, s32 x, s32 y, s32 width, s32 height, Win32FrameFn frame,
+                         Win32MessageFn hook, void* user);
 void win32_window_destroy(Win32Window* window);
 // Builds and presents a frame now (also used while Windows runs a modal
 // size/move loop).

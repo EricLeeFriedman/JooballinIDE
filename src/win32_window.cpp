@@ -100,11 +100,19 @@ static void win32_window_set_scale(Win32Window* window, u32 dpi) {
     window->dirty = 1;
 }
 
-b32 win32_window_create(Win32Window* window, HINSTANCE instance, Renderer* renderer, Arena* arena,
-                        const wchar_t* title, s32 width, s32 height, Win32FrameFn frame, Win32MessageFn hook,
-                        void* user) {
+b32 win32_window_reserve(Win32Window* window, Arena* arena, u32 hit_capacity) {
     memset(window, 0, sizeof(*window));
-    if (!ui_viewport_init(&window->viewport, arena, 8192)) return 0;
+    return ui_viewport_init(&window->viewport, arena, hit_capacity);
+}
+
+b32 win32_window_create(Win32Window* window, HINSTANCE instance, Renderer* renderer, HWND owner,
+                        const wchar_t* title, s32 x, s32 y, s32 width, s32 height, Win32FrameFn frame,
+                        Win32MessageFn hook, void* user) {
+    if (!window->viewport.hits[0].capacity) return 0;
+    UiViewport viewport = window->viewport;
+    memset(window, 0, sizeof(*window));
+    window->viewport = viewport;
+    ui_viewport_reset(&window->viewport);
     window->renderer = renderer;
     window->frame = frame;
     window->hook = hook;
@@ -122,8 +130,8 @@ b32 win32_window_create(Win32Window* window, HINSTANCE instance, Renderer* rende
     wc.lpszClassName = WIN32_WINDOW_CLASS;
     if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return 0;
 
-    HWND hwnd = CreateWindowExW(0, WIN32_WINDOW_CLASS, title, WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
-                                width, height, 0, 0, instance, window);
+    HWND hwnd = CreateWindowExW(owner ? WS_EX_TOOLWINDOW : 0, WIN32_WINDOW_CLASS, title, WS_OVERLAPPEDWINDOW, x, y,
+                                width, height, owner, 0, instance, window);
     if (!hwnd) return 0;
     window->hwnd = hwnd;
     win32_window_set_scale(window, win32_window_dpi(hwnd));
@@ -450,15 +458,21 @@ LRESULT win32_window_message(Win32Window* window, UINT message, WPARAM wparam, L
     case WM_GETMINMAXINFO: {
         MINMAXINFO* info = (MINMAXINFO*)lparam;
         f32 s = (f32)(window->dpi ? window->dpi : 96) / 96.0f;
-        info->ptMinTrackSize.x = (LONG)(480.0f * s);
-        info->ptMinTrackSize.y = (LONG)(320.0f * s);
+        // Tool windows (owned) can be smaller than the main window.
+        b32 tool = hwnd && GetWindow(hwnd, GW_OWNER) != 0;
+        info->ptMinTrackSize.x = (LONG)((tool ? 200.0f : 480.0f) * s);
+        info->ptMinTrackSize.y = (LONG)((tool ? 120.0f : 320.0f) * s);
         return 0;
     }
     case WM_ENTERSIZEMOVE:
         window->in_size_move = 1;
         return 0;
+    case WM_MOVING:
+        window->moving = 1;
+        break;
     case WM_EXITSIZEMOVE:
         window->in_size_move = 0;
+        window->moving = 0;
         return 0;
     case WM_PAINT: {
         PAINTSTRUCT paint;
