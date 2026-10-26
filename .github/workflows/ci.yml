@@ -12,23 +12,16 @@ permissions:
 
 jobs:
   windows:
-    name: Windows (MSVC ${{ matrix.toolchain.version }}, ${{ matrix.configuration }})
-    runs-on: ${{ matrix.toolchain.runner }}
+    name: Windows (MSVC 2026, ${{ matrix.configuration }})
+    runs-on: windows-2025-vs2026
     strategy:
       fail-fast: false
       matrix:
         configuration: [Debug, Release]
-        toolchain:
-          - version: '2022'
-            runner: windows-2022
-            generator: Visual Studio 17 2022
-          - version: '2026'
-            runner: windows-2025-vs2026
-            generator: Visual Studio 18 2026
     steps:
       - uses: actions/checkout@v4
       - name: Configure
-        run: cmake -S . -B build -G "${{ matrix.toolchain.generator }}" -A x64 -DBUILD_TESTING=ON
+        run: cmake -S . -B build -G "Visual Studio 18 2026" -A x64 -DBUILD_TESTING=ON
       - name: Build
         run: cmake --build build --config ${{ matrix.configuration }} --parallel
       - name: Test
@@ -42,7 +35,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: matrix.configuration == 'Release'
         with:
-          name: JooballinIDE-windows-x64-vs${{ matrix.toolchain.version }}
+          name: JooballinIDE-windows-x64-vs2026
           if-no-files-found: error
           path: |
             build/Release/JooballinIDE.exe

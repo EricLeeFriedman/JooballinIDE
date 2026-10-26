@@ -197,20 +197,19 @@ floating-point semantics is required.
 For Visual Studio, build with `--config Release`; for single-configuration
 generators, configure with `-DCMAKE_BUILD_TYPE=Release`.
 
-Windows (Visual Studio 2022):
+Windows (Visual Studio 2026):
 
 ```
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+cmake -S . -B build -G "Visual Studio 18 2026" -A x64
 cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 build\Release\JooballinIDE.exe
 ```
 
-For Visual Studio 2026, use `-G "Visual Studio 18 2026"` in a separate build
-directory. Compiler warnings are errors on every target; MSVC linker warnings
-are errors too. Changes must pass native MSVC builds and tests in **both Debug
-and Release**, not just Linux or MinGW. CI covers Visual Studio 2022 and 2026
-on explicitly matched Windows runners. See [AGENTS.md](AGENTS.md) for the
+Visual Studio 2026 is the only supported Visual Studio version. Compiler
+warnings are errors on every target; MSVC linker warnings are errors too. Changes must pass native MSVC builds and tests in **both Debug
+and Release**, not just Linux or MinGW. CI builds with Visual Studio 2026
+on an explicitly matched Windows runner. See [AGENTS.md](AGENTS.md) for the
 verification commands and agent requirements. CI's `Build verification` check
 only passes after all platform jobs succeed; make it a required status check
 where branch protection is available.
