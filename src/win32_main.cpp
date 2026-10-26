@@ -12,6 +12,11 @@
 // reusable finder popup. It appears instantly: queries go to the search
 // thread (search.h) and the work timer polls for new results, which keep
 // improving while the index is still being built in the background.
+//
+// Alt+Shift+F ("Find All References", also on the editor's context menu)
+// takes the identifier under the caret (or under the right-click) and lists
+// every occurrence in the solution's source files from the reference index:
+// the scan itself takes about a millisecond and previews follow.
 #include <windows.h>
 #include <commctrl.h>
 #include <commdlg.h>
@@ -54,6 +59,13 @@ enum {
     CMD_FIND_ALL,
     CMD_SAVE,
     CMD_CLOSE_TAB,
+    CMD_FIND_REFERENCES,
+    CMD_EDIT_UNDO,
+    CMD_EDIT_CUT,
+    CMD_EDIT_COPY,
+    CMD_EDIT_PASTE,
+    CMD_EDIT_DELETE,
+    CMD_EDIT_SELECT_ALL,
     CMD_RECENT_BASE = 300,
 };
 
@@ -143,6 +155,7 @@ struct App {
     HWND      status;
     HFONT     font;
     HACCEL    accelerators;
+    HMENU     editor_menu;     // context menu, created once
     s32       splitter_x;
     b32       dragging_splitter;
     b32       light_mode;
@@ -191,6 +204,8 @@ struct App {
     b32       finder_fresh;     // select the first result when results arrive
     char      finder_status_text[256];
     char      finder_query[SEARCH_MAX_QUERY + 1];
+    u64*      finder_refs;      // SEARCH_MAX_REFERENCES reference keys (ui arena)
+    SearchReferenceInfo finder_ref_info;
     u32       current_file;
     u32       reveal_node;      // tree node to select once its item exists
     u32       reveal_line;      // 1-based line to show in the preview, or 0
@@ -204,6 +219,7 @@ static App g_app;
 static void finder_update_current(void);
 static void finder_navigate_current(b32 forward);
 static void finder_update_status(void);
+static void find_references_at(u32 position);
 
 static const char* const kind_display_names[NODE_KIND_COUNT] = {
     "Solution", "Solution Folder", "Solution Item", "Project", "Unavailable Project", "Folder",
@@ -621,7 +637,8 @@ static b32 editor_init_buffers(void) {
     g_app.syntax_text = (wchar_t*)arena_push(&g_app.memory.ui, buffer_chars * sizeof(wchar_t), sizeof(wchar_t));
     g_app.syntax_kinds = (u8*)arena_push(&g_app.memory.ui, buffer_chars, 1);
     g_app.syntax_symbols = (u32*)arena_push(&g_app.memory.ui, EDITOR_SYMBOL_CAPACITY * sizeof(u32), sizeof(u32));
-    if (!g_app.syntax_text || !g_app.syntax_kinds || !g_app.syntax_symbols) return 0;
+    g_app.finder_refs = ARENA_PUSH_ARRAY_NOZERO(&g_app.memory.ui, u64, SEARCH_MAX_REFERENCES);
+    if (!g_app.syntax_text || !g_app.syntax_kinds || !g_app.syntax_symbols || !g_app.finder_refs) return 0;
     memset(g_app.syntax_symbols, 0xFF, EDITOR_SYMBOL_CAPACITY * sizeof(u32));
     g_app.syntax_dirty = 1;
     return 1;
@@ -826,10 +843,111 @@ static void editor_paint(HWND window) {
     EndPaint(window, &paint);
 }
 
+// EM_CHARFROMPOS packs the character and line into 16 bits each; recover the
+// full values from the first visible line and the line's start.
+static u32 editor_char_from_point(HWND window, POINT client) {
+    LRESULT result = SendMessageW(window, EM_CHARFROMPOS, 0, MAKELPARAM(client.x, client.y));
+    if (result == -1) return INVALID_INDEX;
+    u32 first_line = (u32)SendMessageW(window, EM_GETFIRSTVISIBLELINE, 0, 0);
+    u32 line = first_line + (u16)((u16)HIWORD(result) - (u16)first_line);
+    LRESULT start = SendMessageW(window, EM_LINEINDEX, (WPARAM)line, 0);
+    if (start < 0) return INVALID_INDEX;
+    u32 length = (u32)SendMessageW(window, EM_LINELENGTH, (WPARAM)start, 0);
+    u32 offset = (u16)((u16)LOWORD(result) - (u16)start);
+    return (u32)start + MIN(offset, length);
+}
+
+// Writes the UTF-8 identifier at (or just before) editor character
+// `position` and returns its length, or 0 when there is none. Reads only that
+// line into a stack buffer.
+static u32 editor_identifier_at(u32 position, char* out, u32 capacity) {
+    if (capacity) out[0] = 0;
+    if (g_app.editor_node == INVALID_INDEX || capacity < 2) return 0;
+    LRESULT line = SendMessageW(g_app.details, EM_LINEFROMCHAR, (WPARAM)position, 0);
+    LRESULT start = SendMessageW(g_app.details, EM_LINEINDEX, (WPARAM)line, 0);
+    if (line < 0 || start < 0 || (u32)start > position) return 0;
+    wchar_t text[2048];
+    u32 length = (u32)SendMessageW(g_app.details, EM_LINELENGTH, (WPARAM)start, 0);
+    if (length == 0 || length >= ARRAY_COUNT(text)) return 0;
+    text[0] = (wchar_t)ARRAY_COUNT(text); // EM_GETLINE reads the capacity from the buffer
+    length = (u32)SendMessageW(g_app.details, EM_GETLINE, (WPARAM)line, (LPARAM)text);
+    u32 at = position - (u32)start;
+    if (at > length) return 0;
+    if ((at == length || !syntax_identifier_continue(text[at])) && at > 0 && syntax_identifier_continue(text[at - 1]))
+        --at;
+    if (at >= length || !syntax_identifier_continue(text[at])) return 0;
+    u32 begin = at, end = at;
+    while (begin > 0 && syntax_identifier_continue(text[begin - 1])) --begin;
+    while (end < length && syntax_identifier_continue(text[end])) ++end;
+    while (begin < end && !syntax_identifier_start(text[begin])) ++begin; // "2x" is a number
+    if (begin == end) return 0;
+    int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text + begin, (int)(end - begin), out,
+                                    (int)capacity - 1, 0, 0);
+    if (bytes <= 0) {
+        out[0] = 0;
+        return 0;
+    }
+    out[bytes] = 0;
+    return (u32)bytes;
+}
+
+static void editor_context_menu(HWND window, LPARAM lparam) {
+    HMENU menu = g_app.editor_menu;
+    if (!menu) return;
+    DWORD selection_start = 0, selection_end = 0;
+    SendMessageW(window, EM_GETSEL, (WPARAM)&selection_start, (LPARAM)&selection_end);
+    POINT screen = { (s16)LOWORD(lparam), (s16)HIWORD(lparam) };
+    u32 position = selection_start;
+    if (screen.x == -1 && screen.y == -1) {
+        // Keyboard (Shift+F10 / menu key): open at the caret.
+        LRESULT caret = SendMessageW(window, EM_POSFROMCHAR, selection_start, 0);
+        screen.x = caret == -1 ? 0 : (s16)LOWORD(caret);
+        screen.y = caret == -1 ? 0 : (s16)HIWORD(caret);
+        ClientToScreen(window, &screen);
+    } else {
+        // A right-click outside the selection moves the caret there first.
+        POINT client = screen;
+        ScreenToClient(window, &client);
+        u32 hit = editor_char_from_point(window, client);
+        if (hit != INVALID_INDEX && (hit < selection_start || hit >= selection_end || selection_start == selection_end)) {
+            position = hit;
+            SendMessageW(window, EM_SETSEL, hit, hit);
+            selection_start = selection_end = hit;
+        }
+    }
+    char name[SEARCH_MAX_QUERY + 1];
+    b32 identifier = editor_identifier_at(position, name, sizeof(name)) != 0;
+    b32 writable = !(GetWindowLongW(window, GWL_STYLE) & ES_READONLY);
+    b32 selected = selection_end > selection_start;
+    EnableMenuItem(menu, CMD_FIND_REFERENCES, MF_BYCOMMAND | (identifier && g_app.loaded ? MF_ENABLED : MF_GRAYED));
+    EnableMenuItem(menu, CMD_EDIT_UNDO,
+                   MF_BYCOMMAND | (writable && SendMessageW(window, EM_CANUNDO, 0, 0) ? MF_ENABLED : MF_GRAYED));
+    EnableMenuItem(menu, CMD_EDIT_CUT, MF_BYCOMMAND | (writable && selected ? MF_ENABLED : MF_GRAYED));
+    EnableMenuItem(menu, CMD_EDIT_COPY, MF_BYCOMMAND | (selected ? MF_ENABLED : MF_GRAYED));
+    EnableMenuItem(menu, CMD_EDIT_PASTE,
+                   MF_BYCOMMAND | (writable && IsClipboardFormatAvailable(CF_UNICODETEXT) ? MF_ENABLED : MF_GRAYED));
+    EnableMenuItem(menu, CMD_EDIT_DELETE, MF_BYCOMMAND | (writable && selected ? MF_ENABLED : MF_GRAYED));
+    UINT command = (UINT)TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+                                        screen.x, screen.y, 0, window, 0);
+    switch (command) {
+        case CMD_FIND_REFERENCES: find_references_at(position); break;
+        case CMD_EDIT_UNDO:       SendMessageW(window, WM_UNDO, 0, 0); break;
+        case CMD_EDIT_CUT:        SendMessageW(window, WM_CUT, 0, 0); break;
+        case CMD_EDIT_COPY:       SendMessageW(window, WM_COPY, 0, 0); break;
+        case CMD_EDIT_PASTE:      SendMessageW(window, WM_PASTE, 0, 0); break;
+        case CMD_EDIT_DELETE:     SendMessageW(window, WM_CLEAR, 0, 0); break;
+        case CMD_EDIT_SELECT_ALL: SendMessageW(window, EM_SETSEL, 0, -1); break;
+    }
+}
+
 static LRESULT CALLBACK editor_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam,
                                     UINT_PTR subclass, DWORD_PTR data) {
     (void)subclass;
     (void)data;
+    if (message == WM_CONTEXTMENU && (HWND)wparam == window) {
+        editor_context_menu(window, lparam);
+        return 0;
+    }
     if (message == WM_PAINT && g_app.editor_node != INVALID_INDEX && g_app.syntax_text) {
         editor_paint(window);
         return 0;
@@ -1702,6 +1820,10 @@ static b32 finder_text_mode(void) {
     return g_app.finder_mode == SEARCH_FIND_CURRENT || g_app.finder_mode == SEARCH_FIND_ALL;
 }
 
+static b32 finder_reference_mode(void) {
+    return g_app.finder_mode == SEARCH_REFERENCES;
+}
+
 static void finder_layout(void);
 
 static void finder_reset_results(void) {
@@ -1819,6 +1941,30 @@ static void finder_update_status(void) {
     }
     SearchProgress progress;
     search_progress(&g_app.search, &progress);
+    if (finder_reference_mode()) {
+        const SearchReferenceInfo* info = &g_app.finder_ref_info;
+        char indexing[96];
+        indexing[0] = 0;
+        if (progress.state == SEARCH_STATE_INDEXING) {
+            snprintf(indexing, sizeof(indexing), " | indexing %u of %u source files", progress.files_done,
+                     progress.source_files);
+        }
+        if (!g_app.finder_query[0]) {
+            snprintf(text, sizeof(text), "Put the caret on an identifier and press Alt+Shift+F, or type one%s",
+                     indexing);
+        } else if (info->total > g_app.finder_count) {
+            snprintf(text, sizeof(text), "%u references in %u+ files%s (first %u shown) | scan %.2f ms%s%s",
+                     info->total, info->files, g_app.finder_searching ? " so far" : "", g_app.finder_count,
+                     info->scan_ms, indexing, progress.truncated ? " | TRUNCATED: index capacity exhausted" : "");
+        } else {
+            snprintf(text, sizeof(text), "%u reference%s in %u file%s%s | scan %.2f ms | %u identifiers indexed%s%s",
+                     g_app.finder_count, g_app.finder_count == 1 ? "" : "s", info->files, info->files == 1 ? "" : "s",
+                     g_app.finder_searching ? " so far" : "", info->scan_ms, progress.references, indexing,
+                     progress.truncated ? " | TRUNCATED: index capacity exhausted" : "");
+        }
+        finder_set_status(text);
+        return;
+    }
     char matches[64];
     if (g_app.finder_count == SEARCH_MAX_RESULTS && finder_text_mode()) {
         snprintf(matches, sizeof(matches), "at least %u matches", g_app.finder_count);
@@ -1857,7 +2003,17 @@ static void finder_post_query(void) {
     if (wide) {
         GetWindowTextW(g_app.finder_edit, wide, length + 1);
         String text = wide_to_utf8(ui, wide);
-        if (finder_text_mode()) {
+        if (finder_reference_mode()) {
+            if (!g_app.loaded) text = str_make("", 0);
+            String name = str_trim(text);
+            u32 copy = MIN(name.len, (u32)SEARCH_MAX_QUERY);
+            if (copy) memcpy(g_app.finder_query, name.data, copy);
+            g_app.finder_query[copy] = 0;
+            finder_reset_results();
+            memset(&g_app.finder_ref_info, 0, sizeof(g_app.finder_ref_info));
+            g_app.finder_searching = copy != 0;
+            search_references_query(&g_app.search, str_make(g_app.finder_query, copy));
+        } else if (finder_text_mode()) {
             if (!g_app.loaded) text = str_make("", 0);
             u32 copy = MIN(text.len, (u32)SEARCH_MAX_QUERY);
             while (copy && copy < text.len && ((u8)text.data[copy] & 0xC0) == 0x80) --copy;
@@ -1893,13 +2049,22 @@ static void finder_poll(void) {
         if (atomic_load_u32(&g_app.search.results_version) != g_app.finder_version || g_app.finder_searching) {
             s32 selected = ListView_GetNextItem(g_app.finder_list, -1, LVNI_SELECTED);
             u32 item = INVALID_INDEX, line = 0, column = 0;
+            u64 key = ~(u64)0;
+            b32 references = finder_reference_mode();
             if (selected >= 0 && (u32)selected < g_app.finder_count) {
-                SearchResult* result = &g_app.finder_results[selected];
-                item = result->item;
-                line = result->line;
-                column = result->column;
+                if (references) {
+                    key = g_app.finder_refs[selected];
+                } else {
+                    SearchResult* result = &g_app.finder_results[selected];
+                    item = result->item;
+                    line = result->line;
+                    column = result->column;
+                }
             }
-            u32 count = search_results(&g_app.search, g_app.finder_results, SEARCH_MAX_RESULTS, &version, &searching);
+            u32 count = references
+                ? search_reference_results(&g_app.search, g_app.finder_refs, SEARCH_MAX_REFERENCES, &version,
+                                           &searching, &g_app.finder_ref_info)
+                : search_results(&g_app.search, g_app.finder_results, SEARCH_MAX_RESULTS, &version, &searching);
             if (version != g_app.finder_version) {
                 g_app.finder_version = version;
                 g_app.finder_count = count;
@@ -1911,8 +2076,14 @@ static void finder_poll(void) {
                 } else {
                     s32 keep = -1;
                     for (u32 i = 0; i < count; ++i) {
-                        SearchResult* result = &g_app.finder_results[i];
-                        if (result->item == item && result->line == line && result->column == column) {
+                        b32 same;
+                        if (references) {
+                            same = g_app.finder_refs[i] == key;
+                        } else {
+                            SearchResult* result = &g_app.finder_results[i];
+                            same = result->item == item && result->line == line && result->column == column;
+                        }
+                        if (same) {
                             keep = (s32)i;
                             break;
                         }
@@ -1997,9 +2168,10 @@ static void finder_layout(void) {
     RECT list_client;
     GetClientRect(g_app.finder_list, &list_client);
     s32 list_width = MAX(0, list_client.right);
-    s32 first_percent = g_app.finder_mode == SEARCH_FILES ? 28 : finder_text_mode() ? 20 : 38;
+    s32 first_percent = g_app.finder_mode == SEARCH_FILES ? 28
+                        : finder_text_mode() || finder_reference_mode() ? 20 : 38;
     s32 second_percent = g_app.finder_mode == SEARCH_FILES ? 20
-                         : g_app.finder_mode == SEARCH_FIND_ALL ? 35 : 18;
+                         : g_app.finder_mode == SEARCH_FIND_ALL || finder_reference_mode() ? 35 : 18;
     s32 first = list_width * first_percent / 100;
     s32 second = list_width * second_percent / 100;
     ListView_SetColumnWidth(g_app.finder_list, 0, first);
@@ -2014,7 +2186,9 @@ static void finder_hide(void) {
     }
 }
 
-static void show_finder(SearchMode mode) {
+// Shows the finder in `mode`. `text` (may be null) replaces the query; a
+// mode switch without text clears it.
+static void show_finder_text(SearchMode mode, const wchar_t* text) {
     if (!g_app.finder) return;
     b32 switched = g_app.finder_mode != (u32)mode;
     b32 compact_changed = (g_app.finder_mode == SEARCH_FIND_CURRENT) != (mode == SEARCH_FIND_CURRENT);
@@ -2023,18 +2197,22 @@ static void show_finder(SearchMode mode) {
                  (LPARAM)(mode == SEARCH_FILES ? L"Open any file: type a name or part of a path"
                    : mode == SEARCH_SYMBOLS ? L"Go to symbol: type a name, or Type::member"
                    : mode == SEARCH_FIND_CURRENT ? L"Find in the active file"
-                                                 : L"Find in all solution files"));
-    if (switched) SetWindowTextW(g_app.finder_edit, L""); // EN_CHANGE posts the (empty) query
+                   : mode == SEARCH_REFERENCES ? L"Find all references: an exact identifier"
+                                               : L"Find in all solution files"));
+    if (text) SetWindowTextW(g_app.finder_edit, text); // EN_CHANGE posts the query
+    else if (switched) SetWindowTextW(g_app.finder_edit, L"");
     const wchar_t* title = mode == SEARCH_FILES ? L"Open Any File"
                            : mode == SEARCH_SYMBOLS ? L"Go To Symbol"
                            : mode == SEARCH_FIND_CURRENT ? L"Find"
-                                                         : L"Find in Files";
+                           : mode == SEARCH_REFERENCES ? L"Find All References"
+                                                       : L"Find in Files";
     SetWindowTextW(g_app.finder, title);
+    b32 located = mode == SEARCH_FIND_ALL || mode == SEARCH_REFERENCES;
     const wchar_t* labels[3] = {
-        mode == SEARCH_FILES || finder_text_mode() ? L"File" : L"Symbol",
-        mode == SEARCH_FIND_ALL ? L"Location" : mode == SEARCH_FILES ? L"Project"
-                                  : finder_text_mode() ? L"Location" : L"Kind",
-        mode == SEARCH_FIND_ALL ? L"Source" : mode == SEARCH_FILES ? L"Folder" : L"Location",
+        mode == SEARCH_FILES || finder_text_mode() || located ? L"File" : L"Symbol",
+        located ? L"Location" : mode == SEARCH_FILES ? L"Project"
+                              : finder_text_mode() ? L"Location" : L"Kind",
+        located ? L"Source" : mode == SEARCH_FILES ? L"Folder" : L"Location",
     };
     for (s32 column = 0; column < 3; ++column) {
         LVCOLUMNW info;
@@ -2073,6 +2251,23 @@ static void show_finder(SearchMode mode) {
     finder_post_query();
     finder_poll();
     InvalidateRect(g_app.details, 0, FALSE);
+}
+
+static void show_finder(SearchMode mode) {
+    show_finder_text(mode, 0);
+}
+
+// Find All References of the identifier at editor character `position`.
+// Without one the finder still opens, keeping the previous query.
+static void find_references_at(u32 position) {
+    char name[SEARCH_MAX_QUERY + 1];
+    wchar_t wide[SEARCH_MAX_QUERY + 1];
+    if (editor_identifier_at(position, name, sizeof(name))) {
+        utf8_to_wide(str_cstr(name), wide, (int)ARRAY_COUNT(wide));
+        show_finder_text(SEARCH_REFERENCES, wide);
+    } else {
+        show_finder(SEARCH_REFERENCES);
+    }
 }
 
 // Selects `node` in the tree, inserting its ancestors first when needed.
@@ -2147,6 +2342,21 @@ static b32 reveal_step(void) {
 static void finder_open(s32 index) {
     if (!g_app.loaded || index < 0 || (u32)index >= g_app.finder_count) return;
     SearchIndex* x = &g_app.search;
+    if (finder_reference_mode()) {
+        u64 key = g_app.finder_refs[index];
+        u32 file = search_reference_file(key);
+        if (file >= x->file_count) return;
+        finder_hide();
+        SetForegroundWindow(g_app.window);
+        g_app.reveal_node = x->file_node[file];
+        g_app.reveal_line = search_reference_line(key);
+        g_app.reveal_column = search_reference_column(key);
+        // A saturated column is not exact: select the whole line instead.
+        g_app.reveal_match = g_app.reveal_column < REFERENCE_MAX_COLUMN;
+        g_app.reveal_start = platform_ticks();
+        reveal_step();
+        return;
+    }
     u32 item = g_app.finder_results[index].item;
     u32 file = item;
     u32 line = 0;
@@ -2168,10 +2378,59 @@ static void finder_open(s32 index) {
     reveal_step();
 }
 
+// The kind of the symbol named finder_query that file `file` declares on
+// `line` ("A::B" declares "B"), or null when the reference is a use.
+static const char* reference_declaration_kind(SearchIndex* x, u32 file, u32 line) {
+    u64 range = atomic_load_u64(&x->file_symbols[file]);
+    u32 first = (u32)(range >> 32);
+    u32 count = (u32)range;
+    String want = str_cstr(g_app.finder_query);
+    for (u32 s = first; s < first + count; ++s) {
+        if (x->symbol_line[s] != line) continue;
+        String name = search_symbol_name(x, s);
+        if (name.len < want.len || memcmp(name.data + name.len - want.len, want.data, want.len) != 0) continue;
+        char before = name.len > want.len ? name.data[name.len - want.len - 1] : ':';
+        if (before == ':' || before == '.') return symbol_kind_name(x->symbol_kind[s]);
+    }
+    return 0;
+}
+
+static void finder_reference_text(u32 index, u32 column, wchar_t* out, int capacity) {
+    SearchIndex* x = &g_app.search;
+    u64 key = g_app.finder_refs[index];
+    u32 file = search_reference_file(key);
+    if (file >= x->file_count) return;
+    char text[1024];
+    if (column == 0) {
+        String name = search_file_name(x, file);
+        const char* kind = reference_declaration_kind(x, file, search_reference_line(key));
+        snprintf(text, sizeof(text), "%.*s%s%s", (int)name.len, name.data, kind ? "  -  " : "", kind ? kind : "");
+    } else if (column == 1) {
+        String path = search_file_path(x, file);
+        snprintf(text, sizeof(text), "%.*s:%u:%u", (int)path.len, path.data, search_reference_line(key),
+                 search_reference_column(key) + 1);
+    } else {
+        char preview[SEARCH_REFERENCE_PREVIEW];
+        search_reference_preview(x, g_app.finder_ref_info.generation, index, preview, sizeof(preview));
+        wchar_t wide[SEARCH_REFERENCE_PREVIEW];
+        utf8_to_wide(str_cstr(preview), wide, ARRAY_COUNT(wide));
+        s32 length = MIN(lstrlenW(wide), capacity - 1);
+        if (length && wide[length - 1] >= 0xD800 && wide[length - 1] <= 0xDBFF) --length;
+        memcpy(out, wide, (u32)length * sizeof(wchar_t));
+        out[length] = 0;
+        return;
+    }
+    utf8_to_wide(str_cstr(text), out, capacity);
+}
+
 static void finder_display_text(u32 index, u32 column, wchar_t* out, int capacity) {
     if (capacity <= 0) return;
     out[0] = 0;
     if (!g_app.loaded || index >= g_app.finder_count) return;
+    if (finder_reference_mode()) {
+        finder_reference_text(index, column, out, capacity);
+        return;
+    }
     SearchIndex* x = &g_app.search;
     u32 item = g_app.finder_results[index].item;
     char text[1024];
@@ -2443,7 +2702,7 @@ static void apply_finder_theme(void) {
 }
 
 static HACCEL create_accelerators(void) {
-    ACCEL accels[9];
+    ACCEL accels[10];
     accels[0].fVirt = FVIRTKEY | FCONTROL; accels[0].key = 'O';    accels[0].cmd = CMD_OPEN;
     accels[1].fVirt = FVIRTKEY;            accels[1].key = VK_F5;  accels[1].cmd = CMD_RELOAD;
     accels[2].fVirt = FVIRTKEY | FCONTROL; accels[2].key = 'R';    accels[2].cmd = CMD_RELOAD;
@@ -2453,6 +2712,7 @@ static HACCEL create_accelerators(void) {
     accels[6].fVirt = FVIRTKEY | FCONTROL | FSHIFT; accels[6].key = 'F'; accels[6].cmd = CMD_FIND_ALL;
     accels[7].fVirt = FVIRTKEY | FCONTROL; accels[7].key = 'S'; accels[7].cmd = CMD_SAVE;
     accels[8].fVirt = FVIRTKEY | FCONTROL; accels[8].key = 'W'; accels[8].cmd = CMD_CLOSE_TAB;
+    accels[9].fVirt = FVIRTKEY | FALT | FSHIFT; accels[9].key = 'F'; accels[9].cmd = CMD_FIND_REFERENCES;
     return CreateAcceleratorTableW(accels, ARRAY_COUNT(accels));
 }
 
@@ -2515,6 +2775,7 @@ static void create_children(HWND window) {
     HMENU edit_menu = CreatePopupMenu();
     AppendMenuW(edit_menu, MF_STRING, CMD_FIND_CURRENT, L"&Find...\tCtrl+F");
     AppendMenuW(edit_menu, MF_STRING, CMD_FIND_ALL, L"Find in &Files...\tCtrl+Shift+F");
+    AppendMenuW(edit_menu, MF_STRING, CMD_FIND_REFERENCES, L"Find All &References\tAlt+Shift+F");
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)edit_menu, L"&Edit");
     HMENU view_menu = CreatePopupMenu();
     AppendMenuW(view_menu, MF_STRING, CMD_EXPAND_ALL, L"&Expand All");
@@ -2529,6 +2790,19 @@ static void create_children(HWND window) {
     update_recent_menu();
     if (g_app.recent_storage_error) {
         SetWindowTextW(g_app.status, L"Recent solutions could not be loaded or saved.");
+    }
+    g_app.editor_menu = CreatePopupMenu();
+    if (g_app.editor_menu) {
+        AppendMenuW(g_app.editor_menu, MF_STRING, CMD_FIND_REFERENCES, L"Find All &References\tAlt+Shift+F");
+        AppendMenuW(g_app.editor_menu, MF_SEPARATOR, 0, 0);
+        AppendMenuW(g_app.editor_menu, MF_STRING, CMD_EDIT_UNDO, L"&Undo\tCtrl+Z");
+        AppendMenuW(g_app.editor_menu, MF_SEPARATOR, 0, 0);
+        AppendMenuW(g_app.editor_menu, MF_STRING, CMD_EDIT_CUT, L"Cu&t\tCtrl+X");
+        AppendMenuW(g_app.editor_menu, MF_STRING, CMD_EDIT_COPY, L"&Copy\tCtrl+C");
+        AppendMenuW(g_app.editor_menu, MF_STRING, CMD_EDIT_PASTE, L"&Paste\tCtrl+V");
+        AppendMenuW(g_app.editor_menu, MF_STRING, CMD_EDIT_DELETE, L"&Delete\tDel");
+        AppendMenuW(g_app.editor_menu, MF_SEPARATOR, 0, 0);
+        AppendMenuW(g_app.editor_menu, MF_STRING, CMD_EDIT_SELECT_ALL, L"Select &All\tCtrl+A");
     }
     create_finder(window);
     apply_theme(0);
@@ -2715,6 +2989,12 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LP
                 case CMD_GOTO_SYMBOL: show_finder(SEARCH_SYMBOLS); return 0;
                 case CMD_FIND_CURRENT: show_finder(SEARCH_FIND_CURRENT); return 0;
                 case CMD_FIND_ALL: show_finder(SEARCH_FIND_ALL); return 0;
+                case CMD_FIND_REFERENCES: {
+                    DWORD start = 0, end = 0;
+                    SendMessageW(g_app.details, EM_GETSEL, (WPARAM)&start, (LPARAM)&end);
+                    find_references_at(start);
+                    return 0;
+                }
                 case CMD_EXPAND_ALL:
                 case CMD_COLLAPSE_ALL: {
                     if (!g_app.loaded) return 0;
@@ -2755,6 +3035,8 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LP
             if (editor_confirm_changes()) DestroyWindow(window);
             return 0;
         case WM_DESTROY:
+            if (g_app.editor_menu) DestroyMenu(g_app.editor_menu);
+            g_app.editor_menu = 0;
             if (g_app.background_brush) DeleteObject(g_app.background_brush);
             if (g_app.surface_brush) DeleteObject(g_app.surface_brush);
             g_app.background_brush = g_app.surface_brush = 0;

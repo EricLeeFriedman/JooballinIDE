@@ -24,6 +24,15 @@
 // character-set prefilter and a fuzzy score, keeps the best results and
 // republishes them whenever the index grows. Content queries are coordinated
 // there but run on separate fixed-budget workers. The UI polls search_results.
+//
+// Find All References uses a second, wider index built in the same pass:
+// every identifier occurrence of every source file (symbols.h) is appended to
+// three parallel arrays (a 16-bit key, a 32-bit check, a packed line/column),
+// one contiguous live range per file, and cached with the symbols. A query
+// hashes the name once and streams over the key column of each file's range
+// (SIMD compares, no pointer chasing), split into contiguous file groups
+// across the content workers, so results come out already in solution order.
+// Source line previews are then filled in the background.
 #pragma once
 
 #include "tree.h"
@@ -36,12 +45,15 @@
 #define SEARCH_MAX_QUERY   256
 #define SEARCH_MAX_NAME    255
 #define SEARCH_MAX_PREVIEW 512
+#define SEARCH_MAX_REFERENCES 32768  // reference results kept per query
+#define SEARCH_REFERENCE_PREVIEW 160 // bytes per reference preview, NUL terminated
 
 enum SearchMode {
     SEARCH_FILES = 0,
     SEARCH_SYMBOLS,
     SEARCH_FIND_CURRENT,
     SEARCH_FIND_ALL,
+    SEARCH_REFERENCES,
 };
 
 enum SearchIndexState {
@@ -61,6 +73,7 @@ struct SearchConfig {
     u32 threads;        // index workers and (separately) content workers
     u32 max_files;
     u32 max_symbols;
+    u32 max_references; // identifier occurrences (Find All References)
     u64 file_chars;     // paths and project names
     u64 name_chars;     // symbol names
     u64 worker_memory;  // per index thread: file contents + scan output
@@ -84,6 +97,7 @@ struct SearchProgress {
     u32 files_skipped;  // unreadable or too large
     u64 bytes_parsed;   // bytes of source read and scanned this run
     u32 symbols;        // symbols published (including retired ones)
+    u32 references;     // identifier occurrences published (including retired ones)
     b32 cache_loaded;
     b32 truncated;      // a capacity was exceeded
 };
@@ -108,6 +122,17 @@ struct SearchFindWorker {
     u32 count;
     u32 files_scanned; // owned by this worker; read only after the query completes
     u64 last_flush_ticks;
+    u64* ref_hits;     // SEARCH_MAX_REFERENCES reference keys of this worker's file group
+    u32 ref_hit_count;
+    u32 ref_hit_total; // matches, including those past the capacity
+};
+
+// Summary of the newest reference results (search_reference_results).
+struct SearchReferenceInfo {
+    u32 total;          // occurrences found; more than the results when capped
+    u32 files;          // files with at least one kept result
+    u32 generation;     // identifies the result set for search_reference_preview
+    f64 scan_ms;        // time of the last full scan of the index
 };
 
 struct SearchIndex {
@@ -149,6 +174,14 @@ struct SearchIndex {
     u64   name_chars_used;
     volatile u32 symbol_count;   // published
     volatile u32 publish_lock;
+
+    // References (append only, like symbols). Kept as separate columns so a
+    // query only streams the keys.
+    u16*  ref_key;          // reference_key(hash): the only column a query streams
+    u32*  ref_check;        // reference_check(hash): read on key matches only
+    u32*  ref_pos;          // reference_pos(line, column)
+    volatile u64* file_refs;     // (first << 32) | count of the live references
+    volatile u32 ref_count;      // published
 
     // Indexing control and progress.
     char          cache_path[1024];
@@ -203,6 +236,24 @@ struct SearchIndex {
     volatile u32 find_merge_lock;
     u64          find_publish_ticks;
     b32          find_dirty;     // protected by find_merge_lock
+
+    // Reference queries. Results are (file << 32) | reference_pos keys, in
+    // file then source order; written by the coordinator, copied by readers
+    // under results_lock. Previews are written by content workers and guarded
+    // per result by ref_preview_ready (the generation that wrote it, 0 while
+    // being written).
+    u64*  ref_results;
+    u32   ref_result_count;      // published under results_lock
+    u32   ref_result_seq;        // query the reference results belong to
+    SearchReferenceInfo ref_info;  // published under results_lock
+    char* ref_previews;          // SEARCH_REFERENCE_PREVIEW bytes per result
+    volatile u32* ref_preview_ready;
+    volatile u32  ref_generation;
+    u32*  ref_runs;              // first result of each file, plus an end marker
+    u32   ref_run_count;
+    volatile u32 ref_next_run;
+    u32   ref_phase;             // 0 = scan, 1 = previews (set before workers wake)
+    u32   ref_group_begin[SEARCH_MAX_THREADS + 1];
 };
 
 // Defaults sized for memory_default_budget's search arena.
@@ -236,6 +287,23 @@ void search_query(SearchIndex* index, SearchMode mode, String text);
 // within each tier when complete. Partial results may be replaced by earlier
 // matches in the same tier as workers finish; lower tiers never crowd out code.
 void search_find_query(SearchIndex* index, SearchMode mode, u32 file, String text);
+// Finds every occurrence of the identifier `name` (exact and case sensitive;
+// "@name" equals "name") in the indexed source files. Answered on the search
+// thread; results improve while indexing runs. Read them with
+// search_reference_results.
+void search_references_query(SearchIndex* index, String name);
+// Copies the newest reference results of the current reference query: keys
+// (file << 32) | reference_pos, in solution file order then source order.
+// Returns their count; *version and *searching behave as in search_results.
+u32  search_reference_results(SearchIndex* index, u64* out, u32 capacity, u32* version, b32* searching,
+                              SearchReferenceInfo* info);
+// Copies the source line excerpt of reference result `result` of the result
+// set `generation`. Returns 0 while it is not loaded (or the set is gone).
+b32  search_reference_preview(SearchIndex* index, u32 generation, u32 result, char* out, u32 capacity);
+inline u32 search_reference_file(u64 key) { return (u32)(key >> 32); }
+inline u32 search_reference_line(u64 key) { return reference_line((u32)key); }
+inline u32 search_reference_column(u64 key) { return reference_column((u32)key); }
+
 // Copies the newest results. Returns their count; *version changes whenever
 // they change, *searching is set while they may still improve.
 u32  search_results(SearchIndex* index, SearchResult* out, u32 capacity, u32* version, b32* searching);

@@ -50,3 +50,40 @@ const char*    symbol_kind_name(u32 kind);
 // Scans `text` and writes up to `capacity` symbols in source order. Returns
 // the number written; sets *truncated when more were found.
 u32 symbols_scan(String text, SourceLanguage language, ScannedSymbol* out, u32 capacity, b32* truncated);
+
+// ---------------------------------------------------------------------------
+// Reference scanning (Find All References).
+//
+// Every identifier occurrence outside comments, string and character literals
+// and #include/#import/#pragma/#error/#warning/#line/#region lines is a
+// reference, except reserved keywords. Matching is lexical and exact (case
+// sensitive); a C# verbatim identifier "@name" is the identifier "name", and
+// the holes of C# interpolated strings ($"...{expr}...") are scanned as code.
+// Unlike symbols_scan, inactive #if branches and function bodies are scanned
+// too: a reference anywhere in the text is found.
+//
+// Each occurrence is written as three parallel values so the index can keep
+// them in flat arrays and scan only the narrow key column:
+//   key   - bits 0..15 of the 64-bit identifier hash (the scanned column)
+//   check - bits 32..63 of the hash (confirms a key match)
+//   pos   - reference_pos(line, column): 1-based line, 0-based UTF-16 column
+#define REFERENCE_COLUMN_BITS 12u
+#define REFERENCE_MAX_COLUMN  ((1u << REFERENCE_COLUMN_BITS) - 1u) // larger columns saturate
+#define REFERENCE_MAX_LINE    ((1u << (32u - REFERENCE_COLUMN_BITS)) - 1u)
+
+inline u32 reference_pos(u32 line, u32 column) {
+    return (line << REFERENCE_COLUMN_BITS) | (column < REFERENCE_MAX_COLUMN ? column : REFERENCE_MAX_COLUMN);
+}
+inline u32 reference_line(u32 pos) { return pos >> REFERENCE_COLUMN_BITS; }
+inline u32 reference_column(u32 pos) { return pos & REFERENCE_MAX_COLUMN; }
+inline u16 reference_key(u64 hash) { return (u16)hash; }
+inline u32 reference_check(u64 hash) { return (u32)(hash >> 32); }
+
+// Hash of an identifier as the reference scanner computes it ("@name" hashes
+// like "name").
+u64 symbols_identifier_hash(const char* text, u32 len);
+// Writes up to `capacity` references in source order and returns the number
+// written; sets *truncated when the text holds more (or lines past
+// REFERENCE_MAX_LINE). Never allocates.
+u32 symbols_scan_references(String text, SourceLanguage language, u16* key, u32* check, u32* pos, u32 capacity,
+                            b32* truncated);

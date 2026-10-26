@@ -1115,3 +1115,406 @@ const char* symbol_kind_name(u32 kind) {
     };
     return kind < SYMBOL_KIND_COUNT ? names[kind] : "symbol";
 }
+
+// ---------------------------------------------------------------------------
+// Reference scanner
+
+static constexpr u64 ident_hash(const char* text, u32 len) {
+    u64 h = 14695981039346656037ull; // FNV-1a, then a finalizer for well mixed high bits
+    for (u32 i = 0; i < len; ++i) h = (h ^ (u8)text[i]) * 1099511628211ull;
+    h ^= h >> 32;
+    h *= 0xD6E8FEB86659FD93ull;
+    h ^= h >> 32;
+    return h;
+}
+
+u64 symbols_identifier_hash(const char* text, u32 len) {
+    if (len > 1 && text[0] == '@') {
+        ++text;
+        --len;
+    }
+    return ident_hash(text, len);
+}
+
+#define KEYWORD_SLOTS 512u
+
+struct KeywordTable {
+    u64 slot[KEYWORD_SLOTS];
+};
+
+// Built at compile time: an open addressing set of keyword hashes.
+static constexpr KeywordTable keyword_table(const char* const* words, u32 count) {
+    KeywordTable table = {};
+    for (u32 i = 0; i < count; ++i) {
+        u32 len = 0;
+        while (words[i][len]) ++len;
+        u64 h = ident_hash(words[i], len);
+        u32 at = (u32)h & (KEYWORD_SLOTS - 1);
+        while (table.slot[at]) at = (at + 1) & (KEYWORD_SLOTS - 1);
+        table.slot[at] = h;
+    }
+    return table;
+}
+
+static constexpr const char* const k_cpp_keywords[] = {
+    "alignas", "alignof", "asm", "auto", "bool", "break", "case", "catch", "char", "char8_t", "char16_t",
+    "char32_t", "class", "const", "consteval", "constexpr", "constinit", "const_cast", "continue", "co_await",
+    "co_return", "co_yield", "decltype", "default", "delete", "do", "double", "dynamic_cast", "else", "enum",
+    "explicit", "export", "extern", "false", "float", "for", "friend", "goto", "if", "inline", "int", "long",
+    "mutable", "namespace", "new", "noexcept", "nullptr", "operator", "private", "protected", "public",
+    "register", "reinterpret_cast", "requires", "return", "short", "signed", "sizeof", "static",
+    "static_assert", "static_cast", "struct", "switch", "template", "this", "thread_local", "throw", "true",
+    "try", "typedef", "typeid", "typename", "union", "unsigned", "using", "virtual", "void", "volatile",
+    "wchar_t", "while", "define", "undef", "ifdef", "ifndef", "elif", "endif", "defined",
+};
+
+static constexpr const char* const k_csharp_keywords[] = {
+    "abstract", "as", "base", "bool", "break", "byte", "case", "catch", "char", "checked", "class", "const",
+    "continue", "decimal", "default", "delegate", "do", "double", "else", "enum", "event", "explicit",
+    "extern", "false", "finally", "fixed", "float", "for", "foreach", "goto", "if", "implicit", "in", "int",
+    "interface", "internal", "is", "lock", "long", "namespace", "new", "null", "object", "operator", "out",
+    "override", "params", "private", "protected", "public", "readonly", "ref", "return", "sbyte", "sealed",
+    "short", "sizeof", "stackalloc", "static", "string", "struct", "switch", "this", "throw", "true", "try",
+    "typeof", "uint", "ulong", "unchecked", "unsafe", "ushort", "using", "virtual", "void", "volatile",
+    "while", "define", "undef", "elif", "endif",
+};
+
+static constexpr KeywordTable k_cpp_keyword_table = keyword_table(k_cpp_keywords, ARRAY_COUNT(k_cpp_keywords));
+static constexpr KeywordTable k_csharp_keyword_table =
+    keyword_table(k_csharp_keywords, ARRAY_COUNT(k_csharp_keywords));
+
+static inline b32 keyword_hash(const KeywordTable* table, u64 h) {
+    u32 at = (u32)h & (KEYWORD_SLOTS - 1);
+    while (table->slot[at]) {
+        if (table->slot[at] == h) return 1;
+        at = (at + 1) & (KEYWORD_SLOTS - 1);
+    }
+    return 0;
+}
+
+struct RefScanner {
+    const char* text;
+    u32  len;
+    u32  pos;
+    u32  line;
+    u32  column_at;  // byte whose UTF-16 column is `column`, on the current line
+    u32  column;
+    b32  csharp;
+    const KeywordTable* keywords;
+    u16* key;
+    u32* check;
+    u32* out_pos;
+    u32  count;
+    u32  capacity;
+    b32  full;       // out of capacity (or lines): stop scanning
+};
+
+static inline void ref_newline(RefScanner* rs, u32 after) {
+    ++rs->line;
+    rs->column_at = after;
+    rs->column = 0;
+    if (rs->line > REFERENCE_MAX_LINE) rs->full = 1;
+}
+
+// `verbatim`: a C# @identifier, which is never a keyword.
+static void ref_emit(RefScanner* rs, u32 start, u32 end, b32 verbatim) {
+    u64 h = ident_hash(rs->text + start, end - start);
+    if (!verbatim && keyword_hash(rs->keywords, h)) return;
+    if (rs->count >= rs->capacity) {
+        rs->full = 1;
+        return;
+    }
+    const char* s = rs->text;
+    u32 column = rs->column;
+    for (u32 i = rs->column_at; i < start; ++i) {
+        u8 b = (u8)s[i];
+        if ((b & 0xC0) != 0x80) column += (b & 0xF8) == 0xF0 ? 2 : 1;
+    }
+    rs->column_at = start;
+    rs->column = column;
+    u32 at = rs->count++;
+    rs->key[at] = reference_key(h);
+    rs->check[at] = reference_check(h);
+    rs->out_pos[at] = reference_pos(rs->line, column);
+}
+
+// Skips a "..." or '...' literal with backslash escapes; an unterminated
+// literal ends at the newline (not consumed). pos is at the opening quote.
+static void ref_skip_quoted(RefScanner* rs, char quote) {
+    const char* s = rs->text;
+    u32 p = rs->pos + 1;
+    while (p < rs->len) {
+        char c = s[p];
+        if (c == '\\' && p + 1 < rs->len) {
+            if (s[p + 1] == '\n') ref_newline(rs, p + 2);
+            p += 2;
+            continue;
+        }
+        if (c == quote) {
+            ++p;
+            break;
+        }
+        if (c == '\n') break;
+        ++p;
+    }
+    rs->pos = MIN(p, rs->len);
+}
+
+// Skips to the end of `close` (counting lines), or to the end of the text.
+static void ref_skip_until(RefScanner* rs, u32 p, const char* close, u32 close_len) {
+    const char* s = rs->text;
+    while (p < rs->len) {
+        if (s[p] == close[0] && p + close_len <= rs->len && memcmp(s + p, close, close_len) == 0) {
+            rs->pos = p + close_len;
+            return;
+        }
+        if (s[p] == '\n') ref_newline(rs, p + 1);
+        ++p;
+    }
+    rs->pos = rs->len;
+}
+
+static void ref_code(RefScanner* rs, b32 hole);
+
+// C# strings with pos at the first character of the literal (after any '$'
+// and '@' prefixes have been counted). Holes of interpolated strings are code.
+static void ref_csharp_string(RefScanner* rs, u32 dollars, b32 verbatim) {
+    const char* s = rs->text;
+    u32 p = rs->pos;
+    u32 quotes = 0;
+    while (p + quotes < rs->len && s[p + quotes] == '"') ++quotes;
+    if (quotes >= 3) {
+        // """raw""": holes take `dollars` braces; nested braces are text.
+        p += quotes;
+        while (p < rs->len) {
+            if (s[p] == '"') {
+                u32 run = 0;
+                while (p + run < rs->len && s[p + run] == '"') ++run;
+                p += run;
+                if (run >= quotes) break;
+                continue;
+            }
+            if (dollars && s[p] == '{') {
+                u32 run = 0;
+                while (p + run < rs->len && s[p + run] == '{') ++run;
+                p += run;
+                if (run >= dollars) {
+                    rs->pos = p;
+                    ref_code(rs, 1);
+                    p = rs->pos;
+                }
+                continue;
+            }
+            if (s[p] == '\n') ref_newline(rs, p + 1);
+            ++p;
+        }
+        rs->pos = MIN(p, rs->len);
+        return;
+    }
+    ++p; // opening quote
+    while (p < rs->len) {
+        char c = s[p];
+        if (verbatim && c == '"') {
+            if (p + 1 < rs->len && s[p + 1] == '"') {
+                p += 2;
+                continue;
+            }
+            ++p;
+            break;
+        }
+        if (!verbatim) {
+            if (c == '\\' && p + 1 < rs->len) {
+                p += 2;
+                continue;
+            }
+            if (c == '"') {
+                ++p;
+                break;
+            }
+            if (c == '\n') break;
+        }
+        if (dollars && c == '{') {
+            if (p + 1 < rs->len && s[p + 1] == '{') {
+                p += 2;
+                continue;
+            }
+            rs->pos = p + 1;
+            ref_code(rs, 1);
+            p = rs->pos;
+            continue;
+        }
+        if (c == '\n') ref_newline(rs, p + 1);
+        ++p;
+    }
+    rs->pos = MIN(p, rs->len);
+}
+
+// Handles a preprocessor directive with pos at '#'. Lines that hold paths or
+// free text are skipped; the others are code (macro names are references).
+static void ref_directive(RefScanner* rs) {
+    static const char* const text_directives[] = {
+        "include", "include_next", "import", "pragma", "error", "warning", "line", "region", "endregion",
+        "nullable",
+    };
+    const char* s = rs->text;
+    u32 p = rs->pos + 1;
+    while (p < rs->len && hspace(s[p])) ++p;
+    u32 word = p;
+    while (p < rs->len && ident_char(s[p])) ++p;
+    rs->pos = p;
+    for (u32 i = 0; i < ARRAY_COUNT(text_directives); ++i) {
+        if (word_eq(s, word, p - word, text_directives[i])) {
+            while (rs->pos < rs->len && s[rs->pos] != '\n') ++rs->pos;
+            return;
+        }
+    }
+}
+
+// Scans code until the end of the text, or (for an interpolation hole) until
+// the '}' that closes it.
+static void ref_code(RefScanner* rs, b32 hole) {
+    const char* s = rs->text;
+    u32 n = rs->len;
+    u32 depth = 0;
+    b32 line_begin = !hole;
+    while (rs->pos < n && !rs->full) {
+        char c = s[rs->pos];
+        if (c == '\n') {
+            ++rs->pos;
+            ref_newline(rs, rs->pos);
+            line_begin = 1;
+            continue;
+        }
+        if (hspace(c)) {
+            ++rs->pos;
+            continue;
+        }
+        if (c == '/' && rs->pos + 1 < n && s[rs->pos + 1] == '/') {
+            while (rs->pos < n && s[rs->pos] != '\n') ++rs->pos;
+            continue;
+        }
+        if (c == '/' && rs->pos + 1 < n && s[rs->pos + 1] == '*') {
+            ref_skip_until(rs, rs->pos + 2, "*/", 2);
+            continue;
+        }
+        b32 directive = c == '#' && line_begin;
+        line_begin = 0;
+        if (directive) {
+            ref_directive(rs);
+            continue;
+        }
+        if (ident_start(c)) {
+            u32 start = rs->pos;
+            u32 p = start + 1;
+            while (p < n && ident_char(s[p])) ++p;
+            u32 len = p - start;
+            if (!rs->csharp && p < n && (s[p] == '"' || s[p] == '\'') && len <= 3) {
+                // Encoding prefixes and raw strings: L"", u8"", R"x(...)x", LR"(...)".
+                const char* w = s + start;
+                b32 raw = s[p] == '"' && w[len - 1] == 'R' &&
+                          (len == 1 || (len == 2 && (w[0] == 'L' || w[0] == 'u' || w[0] == 'U')) ||
+                           (len == 3 && w[0] == 'u' && w[1] == '8'));
+                b32 prefix = (len == 1 && (w[0] == 'L' || w[0] == 'u' || w[0] == 'U')) ||
+                             (len == 2 && w[0] == 'u' && w[1] == '8');
+                if (raw) {
+                    u32 d = p + 1;
+                    while (d < n && d - (p + 1) < 16 && s[d] != '(' && s[d] != '\n' && s[d] != '"') ++d;
+                    if (d < n && s[d] == '(') {
+                        char close[18];
+                        u32 delim = d - (p + 1);
+                        close[0] = ')';
+                        memcpy(close + 1, s + p + 1, delim);
+                        close[delim + 1] = '"';
+                        ref_skip_until(rs, d + 1, close, delim + 2);
+                        continue;
+                    }
+                }
+                if (raw || prefix) {
+                    rs->pos = p;
+                    ref_skip_quoted(rs, s[p]);
+                    continue;
+                }
+            }
+            rs->pos = p;
+            ref_emit(rs, start, p, 0);
+            continue;
+        }
+        if ((u8)(c - '0') < 10 || (c == '.' && rs->pos + 1 < n && (u8)(s[rs->pos + 1] - '0') < 10)) {
+            u32 p = rs->pos + 1;
+            while (p < n) {
+                char d = s[p];
+                if (ident_char(d) || d == '.') ++p;
+                else if (d == '\'' && !rs->csharp && p + 1 < n && ident_char(s[p + 1])) ++p; // 1'000
+                else if ((d == '+' || d == '-') && (s[p - 1] | 32) == 'e') ++p;
+                else if ((d == '+' || d == '-') && (s[p - 1] | 32) == 'p') ++p;
+                else break;
+            }
+            rs->pos = p;
+            continue;
+        }
+        if (c == '"' || c == '\'') {
+            if (rs->csharp && c == '"') ref_csharp_string(rs, 0, 0);
+            else ref_skip_quoted(rs, c);
+            continue;
+        }
+        if (rs->csharp && (c == '@' || c == '$')) {
+            u32 p = rs->pos;
+            u32 dollars = 0;
+            b32 verbatim = 0;
+            while (p < n && (s[p] == '$' || s[p] == '@')) {
+                if (s[p] == '$') ++dollars;
+                else verbatim = 1;
+                ++p;
+            }
+            if (p < n && s[p] == '"') {
+                rs->pos = p;
+                ref_csharp_string(rs, dollars, verbatim);
+                continue;
+            }
+            if (c == '@' && p == rs->pos + 1 && p < n && ident_start(s[p])) {
+                u32 start = p; // @class is the identifier "class"
+                ++p;
+                while (p < n && ident_char(s[p])) ++p;
+                rs->pos = p;
+                ref_emit(rs, start, p, 1);
+                continue;
+            }
+            rs->pos = p;
+            continue;
+        }
+        if (hole) {
+            if (c == '{' || c == '(' || c == '[') {
+                ++depth;
+            } else if (c == '}' || c == ')' || c == ']') {
+                if (depth == 0 && c == '}') {
+                    ++rs->pos;
+                    return;
+                }
+                if (depth) --depth;
+            } else if (c == ':' && depth == 0) {
+                // {value:N2}: the format is text up to the closing brace.
+                while (rs->pos < n && s[rs->pos] != '}' && s[rs->pos] != '\n') ++rs->pos;
+                continue;
+            }
+        }
+        ++rs->pos;
+    }
+}
+
+u32 symbols_scan_references(String text, SourceLanguage language, u16* key, u32* check, u32* pos, u32 capacity,
+                            b32* truncated) {
+    RefScanner rs;
+    memset(&rs, 0, sizeof(rs));
+    rs.text = text.data;
+    rs.len = text.len;
+    rs.line = 1;
+    rs.csharp = language == SOURCE_CSHARP;
+    rs.keywords = rs.csharp ? &k_csharp_keyword_table : &k_cpp_keyword_table;
+    rs.key = key;
+    rs.check = check;
+    rs.out_pos = pos;
+    rs.capacity = capacity;
+    if (language != SOURCE_NONE && text.data) ref_code(&rs, 0);
+    if (truncated) *truncated = rs.full;
+    return rs.count;
+}
