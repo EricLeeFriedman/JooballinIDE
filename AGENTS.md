@@ -11,8 +11,9 @@
 
 ## Required build verification
 
-Windows/MSVC is the product toolchain. Linux and MinGW checks are supplemental;
-neither proves that the Windows application builds with MSVC.
+Windows/MSVC is the product and only supported Windows toolchain. Linux checks
+are supplemental; they do not prove that the Windows application builds with
+MSVC.
 
 For code, build-system or workflow changes:
 
@@ -36,7 +37,7 @@ For code, build-system or workflow changes:
    local checks, push the changes to the PR, and wait for the `CI` workflow's
    Windows/MSVC Debug and Release jobs for **VS 2026** on the
    **latest commit**. Inspect failures, fix them and wait again. Do not use the
-   agent workflow's success or a Linux/MinGW pass as a substitute. Use
+   agent workflow's success or a Linux pass as a substitute. Use
    `gh pr checks <number> --watch` to wait and
    `gh run view <run-id> --log-failed` to investigate.
 4. Before declaring the PR ready, verify that `Build verification` passed on the

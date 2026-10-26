@@ -59,34 +59,16 @@ jobs:
           cat sln.txt
           diff sln.txt slnx.txt
 
-  mingw:
-    name: Windows GUI cross-build (MinGW)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install MinGW
-        run: sudo apt-get update && sudo apt-get install -y g++-mingw-w64-x86-64
-      - name: Configure
-        run: >
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-          -DCMAKE_SYSTEM_NAME=Windows
-          -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-g++
-          -DCMAKE_RC_COMPILER=x86_64-w64-mingw32-windres
-      - name: Build
-        run: cmake --build build --parallel
-
   verification:
     name: Build verification
     if: always()
-    needs: [windows, linux, mingw]
+    needs: [windows, linux]
     runs-on: ubuntu-latest
     steps:
       - name: Require every platform to pass
         env:
           WINDOWS_RESULT: ${{ needs.windows.result }}
           LINUX_RESULT: ${{ needs.linux.result }}
-          MINGW_RESULT: ${{ needs.mingw.result }}
         run: |
           test "$WINDOWS_RESULT" = success
           test "$LINUX_RESULT" = success
-          test "$MINGW_RESULT" = success

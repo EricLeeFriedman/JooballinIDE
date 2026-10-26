@@ -208,7 +208,7 @@ build\Release\JooballinIDE.exe
 
 Visual Studio 2026 is the only supported Visual Studio version. Compiler
 warnings are errors on every target; MSVC linker warnings are errors too. Changes must pass native MSVC builds and tests in **both Debug
-and Release**, not just Linux or MinGW. CI builds with Visual Studio 2026
+and Release**, not just Linux. CI builds with Visual Studio 2026
 on an explicitly matched Windows runner. See [AGENTS.md](AGENTS.md) for the
 verification commands and agent requirements. CI's `Build verification` check
 only passes after all platform jobs succeed; make it a required status check
@@ -220,14 +220,6 @@ Linux (core library, dump tool and tests only):
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
 cmake --build build
 ctest --test-dir build --output-on-failure
-```
-
-Cross-compiling the Windows app with MinGW-w64:
-
-```
-cmake -S . -B build-mingw -DCMAKE_SYSTEM_NAME=Windows \
-  -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-g++ -DCMAKE_RC_COMPILER=x86_64-w64-mingw32-windres
-cmake --build build-mingw
 ```
 
 ## Performance measurements
