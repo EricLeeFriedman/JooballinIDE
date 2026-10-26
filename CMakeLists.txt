@@ -72,6 +72,7 @@ set(JOOBALLIN_CORE_SOURCES
     src/ui_widgets.cpp
     src/explorer.cpp
     src/workspace.cpp
+    src/finder.cpp
 )
 if(WIN32)
     list(APPEND JOOBALLIN_CORE_SOURCES src/platform_win32.cpp)

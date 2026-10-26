@@ -408,3 +408,412 @@ void ui_tree_view(Ui* ui, UiId id, UiRect r, UiTreeView* view, u32 row_count, Ui
     ui_reset_clip(ui);
     if (out->selected != INVALID_INDEX || out->toggled != INVALID_INDEX) ui->vp->needs_frame = 1;
 }
+
+// ---------------------------------------------------------------------------
+// Text fields.
+
+void ui_text_field_init(UiTextField* field, char* buffer, u32 capacity) {
+    memset(field, 0, sizeof(*field));
+    field->text = buffer;
+    field->capacity = capacity;
+    if (buffer && capacity) buffer[0] = 0;
+}
+
+static u32 ui_utf8_before(const char* text, u32 i) {
+    if (i == 0) return 0;
+    --i;
+    while (i > 0 && ((u8)text[i] & 0xC0) == 0x80) --i;
+    return i;
+}
+
+static u32 ui_utf8_after(const char* text, u32 length, u32 i) {
+    if (i >= length) return length;
+    ++i;
+    while (i < length && ((u8)text[i] & 0xC0) == 0x80) ++i;
+    return i;
+}
+
+// 0: space, 1: word (letters, digits, '_', non-ASCII), 2: punctuation.
+static u32 ui_char_class(char c) {
+    if (c == ' ' || c == '\t') return 0;
+    u8 b = (u8)c;
+    if ((b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b >= 0x80) return 1;
+    return 2;
+}
+
+static u32 ui_word_left(const char* text, u32 i) {
+    while (i > 0 && ui_char_class(text[i - 1]) == 0) --i;
+    if (i > 0) {
+        u32 kind = ui_char_class(text[i - 1]);
+        while (i > 0 && ui_char_class(text[i - 1]) == kind) --i;
+    }
+    return i;
+}
+
+static u32 ui_word_right(const char* text, u32 length, u32 i) {
+    if (i < length) {
+        u32 kind = ui_char_class(text[i]);
+        while (i < length && ui_char_class(text[i]) == kind) ++i;
+    }
+    while (i < length && ui_char_class(text[i]) == 0) ++i;
+    return i;
+}
+
+static void ui_field_delete(UiTextField* f, u32 from, u32 to) {
+    if (to <= from) return;
+    memmove(f->text + from, f->text + to, f->length - to);
+    f->length -= to - from;
+    f->text[f->length] = 0;
+    f->cursor = f->anchor = from;
+}
+
+static b32 ui_field_delete_selection(UiTextField* f) {
+    if (f->cursor == f->anchor) return 0;
+    ui_field_delete(f, MIN(f->cursor, f->anchor), MAX(f->cursor, f->anchor));
+    return 1;
+}
+
+// Inserts at the caret what fits (whole characters); line breaks end it.
+static b32 ui_field_insert(UiTextField* f, String text) {
+    b32 changed = ui_field_delete_selection(f);
+    u32 n = 0;
+    while (n < text.len && text.data[n] != '\r' && text.data[n] != '\n') ++n;
+    u32 room = f->capacity > f->length + 1 ? f->capacity - 1 - f->length : 0;
+    if (n > room) {
+        n = room;
+        while (n > 0 && n < text.len && ((u8)text.data[n] & 0xC0) == 0x80) --n;
+    }
+    if (n == 0) return changed;
+    memmove(f->text + f->cursor + n, f->text + f->cursor, f->length - f->cursor);
+    memcpy(f->text + f->cursor, text.data, n);
+    f->length += n;
+    f->text[f->length] = 0;
+    f->cursor += n;
+    f->anchor = f->cursor;
+    return 1;
+}
+
+void ui_text_field_set(UiTextField* field, String text) {
+    field->length = 0;
+    field->cursor = field->anchor = 0;
+    if (field->capacity) field->text[0] = 0;
+    ui_field_insert(field, text);
+    field->anchor = 0;
+    field->cursor = field->length;
+    field->scroll = 0.0f;
+}
+
+static void ui_field_copy(Ui* ui, UiTextField* f) {
+    if (f->cursor == f->anchor || !ui->clipboard_set) return;
+    u32 a = MIN(f->cursor, f->anchor);
+    u32 b = MAX(f->cursor, f->anchor);
+    ui->clipboard_set(ui->clipboard_user, str_make(f->text + a, b - a));
+}
+
+// Applies one key; returns 0 when the field does not use it.
+static b32 ui_field_key(Ui* ui, UiTextField* f, const UiKeyEvent* e, u32* result) {
+    b32 shift = (e->modifiers & UI_MOD_SHIFT) != 0;
+    b32 ctrl = (e->modifiers & UI_MOD_CTRL) != 0;
+    if (e->modifiers & UI_MOD_ALT) return 0;
+    u32 lo = MIN(f->cursor, f->anchor);
+    u32 hi = MAX(f->cursor, f->anchor);
+    switch (e->key) {
+    case UI_KEY_LEFT:
+        if (!shift && lo != hi && !ctrl) f->cursor = lo;
+        else f->cursor = ctrl ? ui_word_left(f->text, f->cursor) : ui_utf8_before(f->text, f->cursor);
+        if (!shift) f->anchor = f->cursor;
+        return 1;
+    case UI_KEY_RIGHT:
+        if (!shift && lo != hi && !ctrl) f->cursor = hi;
+        else f->cursor = ctrl ? ui_word_right(f->text, f->length, f->cursor) : ui_utf8_after(f->text, f->length, f->cursor);
+        if (!shift) f->anchor = f->cursor;
+        return 1;
+    case UI_KEY_HOME:
+        f->cursor = 0;
+        if (!shift) f->anchor = f->cursor;
+        return 1;
+    case UI_KEY_END:
+        f->cursor = f->length;
+        if (!shift) f->anchor = f->cursor;
+        return 1;
+    case UI_KEY_BACKSPACE:
+        if (!ui_field_delete_selection(f)) {
+            u32 from = ctrl ? ui_word_left(f->text, f->cursor) : ui_utf8_before(f->text, f->cursor);
+            if (from == f->cursor) return 1;
+            ui_field_delete(f, from, f->cursor);
+        }
+        *result |= UI_TEXT_CHANGED;
+        return 1;
+    case UI_KEY_DELETE:
+        if (!ui_field_delete_selection(f)) {
+            u32 to = ctrl ? ui_word_right(f->text, f->length, f->cursor) : ui_utf8_after(f->text, f->length, f->cursor);
+            if (to == f->cursor) return 1;
+            ui_field_delete(f, f->cursor, to);
+        }
+        *result |= UI_TEXT_CHANGED;
+        return 1;
+    case UI_KEY_ENTER:
+        if (e->modifiers) return 0;
+        *result |= UI_TEXT_SUBMITTED;
+        return 1;
+    case UI_KEY_ESCAPE:
+        if (e->modifiers) return 0;
+        *result |= UI_TEXT_CANCELLED;
+        return 1;
+    default:
+        break;
+    }
+    if (e->modifiers != UI_MOD_CTRL) return 0;
+    switch (e->key) {
+    case 'A':
+        f->anchor = 0;
+        f->cursor = f->length;
+        return 1;
+    case 'C':
+        ui_field_copy(ui, f);
+        return 1;
+    case 'X':
+        ui_field_copy(ui, f);
+        if (ui_field_delete_selection(f)) *result |= UI_TEXT_CHANGED;
+        return 1;
+    case 'V':
+        if (ui->clipboard_get) {
+            ArenaMark mark = arena_mark(ui->scratch);
+            String text = ui->clipboard_get(ui->clipboard_user, ui->scratch);
+            if (ui_field_insert(f, text)) *result |= UI_TEXT_CHANGED;
+            arena_restore(mark);
+        }
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static void ui_field_type(UiTextField* f, u32 codepoint, u32* result) {
+    char utf8[4];
+    u32 n = 0;
+    if (codepoint < 0x80) {
+        utf8[n++] = (char)codepoint;
+    } else if (codepoint < 0x800) {
+        utf8[n++] = (char)(0xC0 | (codepoint >> 6));
+        utf8[n++] = (char)(0x80 | (codepoint & 0x3F));
+    } else if (codepoint < 0x10000) {
+        utf8[n++] = (char)(0xE0 | (codepoint >> 12));
+        utf8[n++] = (char)(0x80 | ((codepoint >> 6) & 0x3F));
+        utf8[n++] = (char)(0x80 | (codepoint & 0x3F));
+    } else {
+        utf8[n++] = (char)(0xF0 | (codepoint >> 18));
+        utf8[n++] = (char)(0x80 | ((codepoint >> 12) & 0x3F));
+        utf8[n++] = (char)(0x80 | ((codepoint >> 6) & 0x3F));
+        utf8[n++] = (char)(0x80 | (codepoint & 0x3F));
+    }
+    if (ui_field_insert(f, str_make(utf8, n))) *result |= UI_TEXT_CHANGED;
+}
+
+static u32 ui_field_hit(Ui* ui, const UiTextField* f, f32 x) {
+    return ui_text_hit(ui, UI_FONT_UI, ui_text_field_string(f), x);
+}
+
+u32 ui_text_field(Ui* ui, UiId id, UiRect r, UiTextField* field, String placeholder) {
+    const UiColors* c = &ui->colors;
+    const UiMetrics* m = &ui->m;
+    UiInput* input = &ui->vp->input;
+    u32 result = 0;
+    if (field->cursor > field->length) field->cursor = field->length;
+    if (field->anchor > field->length) field->anchor = field->length;
+    UiResponse resp = ui_interact(ui, id, r, 0);
+    if (resp.hovered || resp.held) ui->vp->cursor = UI_CURSOR_TEXT;
+    UiRect inner = ui_shrink(r, m->padding * 0.5f);
+    inner.x0 += ui_widget_round(2.0f * m->scale);
+    if (resp.pressed) {
+        ui_set_focus(ui, id);
+        u32 at = ui_field_hit(ui, field, input->mouse_x - inner.x0 + field->scroll);
+        if (resp.double_clicked) {
+            u32 start = at, end = at;
+            if (at < field->length && ui_char_class(field->text[at]) != 0) {
+                u32 kind = ui_char_class(field->text[at]);
+                while (start > 0 && ui_char_class(field->text[start - 1]) == kind) --start;
+                while (end < field->length && ui_char_class(field->text[end]) == kind) ++end;
+            }
+            field->anchor = start;
+            field->cursor = end;
+        } else {
+            field->cursor = at;
+            if (!(input->modifiers & UI_MOD_SHIFT)) field->anchor = at;
+        }
+    } else if (resp.held) {
+        field->cursor = ui_field_hit(ui, field, input->mouse_x - inner.x0 + field->scroll);
+    }
+
+    b32 focused = ui_has_focus(ui, id);
+    if (focused && ui_keys_available(ui)) {
+        // Keys and typed characters, in the order they were typed.
+        u32 next_text = 0;
+        for (u32 k = 0; k <= input->key_count; ++k) {
+            while (next_text < input->text_count && input->text_keys[next_text] <= k) {
+                u32 cp = input->text[next_text++];
+                // Ctrl+letter arrives as a control character; AltGr text is kept.
+                if (cp >= 32 && cp != 127) ui_field_type(field, cp, &result);
+            }
+            if (k == input->key_count) break;
+            UiKeyEvent* e = &input->keys[k];
+            if (e->consumed) continue;
+            if (ui_field_key(ui, field, e, &result)) e->consumed = 1;
+        }
+        input->text_count = 0;
+    }
+
+    // Keep the caret visible.
+    f32 caret_x = ui_text_width(ui, UI_FONT_UI, str_make(field->text, field->cursor));
+    f32 width = MAX(ui_width(inner), 1.0f);
+    if (caret_x - field->scroll > width) field->scroll = caret_x - width;
+    if (caret_x < field->scroll) field->scroll = caret_x;
+    if (field->scroll < 0.0f) field->scroll = 0.0f;
+
+    ui_fill(ui, r, focused ? c->focus : c->button_border);
+    ui_fill(ui, ui_shrink(r, m->border), c->background);
+    ui_set_clip(ui, inner);
+    f32 x = inner.x0 - floorf(field->scroll);
+    if (field->cursor != field->anchor && focused) {
+        u32 lo = MIN(field->cursor, field->anchor);
+        u32 hi = MAX(field->cursor, field->anchor);
+        f32 x0 = x + ui_text_width(ui, UI_FONT_UI, str_make(field->text, lo));
+        f32 x1 = x + ui_text_width(ui, UI_FONT_UI, str_make(field->text, hi));
+        ui_fill(ui, ui_snap(ui_rect(x0, inner.y0, x1, inner.y1)), c->selection);
+    }
+    UiRect text_rect = ui_rect(x, inner.y0, inner.x1 + field->scroll, inner.y1);
+    if (field->length) ui_text(ui, UI_FONT_UI, text_rect, ui_text_field_string(field), c->text, UI_ALIGN_LEFT);
+    else ui_text(ui, UI_FONT_UI, text_rect, placeholder, c->text_disabled, UI_ALIGN_LEFT);
+    if (focused) {
+        f32 cx = ui_widget_round(x + caret_x);
+        f32 h = ui->font[UI_FONT_UI].line_height;
+        f32 top = ui_widget_round(inner.y0 + (ui_height(inner) - h) * 0.5f);
+        ui_fill(ui, ui_rect(cx, top, cx + m->border, top + ui_widget_round(h)), c->text);
+    }
+    ui_reset_clip(ui);
+    if (result) ui->vp->needs_frame = 1;
+    return result;
+}
+
+// ---------------------------------------------------------------------------
+// List views.
+
+void ui_list_view_init(UiListView* view) {
+    view->scroll = 0.0f;
+    view->selected = INVALID_INDEX;
+    view->reveal = INVALID_INDEX;
+    view->page_rows = 1;
+}
+
+u32 ui_list_view_move(UiListView* view, s32 delta, u32 row_count) {
+    if (row_count == 0) {
+        view->selected = INVALID_INDEX;
+        return INVALID_INDEX;
+    }
+    s64 row = view->selected == INVALID_INDEX ? (delta > 0 ? -1 : 0) : (s64)view->selected;
+    row += delta;
+    if (row < 0) row = 0;
+    if (row >= (s64)row_count) row = (s64)row_count - 1;
+    view->selected = (u32)row;
+    view->reveal = view->selected;
+    return view->selected;
+}
+
+void ui_list_view(Ui* ui, UiId id, UiRect r, UiListView* view, u32 row_count, const UiListColumn* columns,
+                  u32 column_count, UiListCellFn cell_fn, void* user, b32 keyboard, UiListResult* out) {
+    const UiColors* c = &ui->colors;
+    const UiMetrics* m = &ui->m;
+    UiInput* input = &ui->vp->input;
+    out->selected = INVALID_INDEX;
+    out->activated = INVALID_INDEX;
+    if (view->selected != INVALID_INDEX && view->selected >= row_count) {
+        view->selected = row_count ? row_count - 1 : INVALID_INDEX;
+    }
+    f32 row_h = m->row_height;
+    UiRect header = ui_cut_top(&r, row_h);
+    f32 content = (f32)row_count * row_h;
+    UiRect area = r;
+    UiRect bar = ui_rect(0.0f, 0.0f, 0.0f, 0.0f);
+    if (content > ui_height(r)) bar = ui_cut_right(&area, m->scrollbar_width);
+    f32 view_h = ui_height(area);
+    view->page_rows = (u32)MAX(floorf(view_h / row_h), 1.0f);
+
+    UiResponse resp = ui_interact(ui, id, area, 0);
+    if (resp.pressed && keyboard) ui_set_focus(ui, id);
+    u32 hover_row = INVALID_INDEX;
+    if (resp.hovered) {
+        u32 row = (u32)((input->mouse_y - area.y0 + view->scroll) / row_h);
+        if (row < row_count) hover_row = row;
+    }
+    if (hover_row != INVALID_INDEX && resp.pressed) {
+        if (hover_row != view->selected) out->selected = hover_row;
+        view->selected = hover_row;
+        if (resp.double_clicked) out->activated = hover_row;
+    }
+    if (keyboard && ui_has_focus(ui, id) && row_count) {
+        s32 page = (s32)view->page_rows;
+        u32 before = view->selected;
+        if (ui_key(ui, UI_KEY_DOWN, 0)) ui_list_view_move(view, 1, row_count);
+        if (ui_key(ui, UI_KEY_UP, 0)) ui_list_view_move(view, -1, row_count);
+        if (ui_key(ui, UI_KEY_PAGE_DOWN, 0)) ui_list_view_move(view, page, row_count);
+        if (ui_key(ui, UI_KEY_PAGE_UP, 0)) ui_list_view_move(view, -page, row_count);
+        if (ui_key(ui, UI_KEY_HOME, 0)) ui_list_view_move(view, -(s32)row_count, row_count);
+        if (ui_key(ui, UI_KEY_END, 0)) ui_list_view_move(view, (s32)row_count, row_count);
+        if (view->selected != before) out->selected = view->selected;
+        if (view->selected != INVALID_INDEX && ui_key(ui, UI_KEY_ENTER, 0)) out->activated = view->selected;
+    }
+    if (view->reveal != INVALID_INDEX) {
+        f32 top = (f32)view->reveal * row_h;
+        if (view->reveal < row_count) {
+            if (top < view->scroll) view->scroll = top;
+            else if (top + row_h > view->scroll + view_h) view->scroll = top + row_h - view_h;
+        }
+        view->reveal = INVALID_INDEX;
+    }
+    ui_wheel_scroll(ui, r, 3.0f * row_h, content - view_h, &view->scroll);
+    if (bar.x1 > bar.x0) ui_scrollbar(ui, ui_part_id(id, 1), bar, 0, content, view_h, &view->scroll);
+    view->scroll = ui_clamp(view->scroll, 0.0f, MAX(content - view_h, 0.0f));
+    f32 scroll = floorf(view->scroll);
+
+    // Column edges from the weights.
+    f32 total_weight = 0.0f;
+    for (u32 i = 0; i < column_count; ++i) total_weight += columns[i].weight;
+    if (total_weight <= 0.0f) total_weight = 1.0f;
+    f32 edges[17];
+    u32 columns_used = MIN(column_count, 16u);
+    edges[0] = area.x0;
+    for (u32 i = 0; i < columns_used; ++i) {
+        edges[i + 1] = ui_widget_round(edges[i] + ui_width(area) * columns[i].weight / total_weight);
+    }
+    edges[columns_used] = area.x1;
+    f32 pad = m->padding;
+
+    ui_fill(ui, header, c->panel);
+    for (u32 i = 0; i < columns_used; ++i) {
+        UiRect cell = ui_rect(edges[i] + pad, header.y0, edges[i + 1] - pad, header.y1);
+        ui_set_clip(ui, ui_intersect(cell, header));
+        ui_text(ui, UI_FONT_UI, cell, columns[i].title, c->text_dim, UI_ALIGN_LEFT);
+        ui_reset_clip(ui);
+        if (i > 0) ui_fill(ui, ui_rect(edges[i], header.y0, edges[i] + m->border, header.y1), c->border);
+    }
+    ui_fill(ui, area, c->background);
+    b32 focused = !keyboard || ui_has_focus(ui, id);
+    char buffer[1024];
+    u32 first = (u32)(scroll / row_h);
+    for (u32 row = first; row < row_count; ++row) {
+        f32 top = area.y0 + (f32)row * row_h - scroll;
+        if (top >= area.y1) break;
+        UiRect line = ui_rect(area.x0, top, area.x1, top + row_h);
+        ui_set_clip(ui, area);
+        if (row == view->selected) ui_fill(ui, line, focused ? c->selection : c->selection_inactive);
+        else if (row == hover_row) ui_fill(ui, line, c->hover);
+        for (u32 i = 0; i < columns_used; ++i) {
+            UiRect cell = ui_rect(edges[i] + pad, line.y0, edges[i + 1] - pad, line.y1);
+            ui_set_clip(ui, ui_intersect(cell, area));
+            String text = cell_fn(user, row, i, buffer, sizeof(buffer));
+            ui_text(ui, UI_FONT_UI, cell, text, i == 0 ? c->text : c->text_dim, UI_ALIGN_LEFT);
+        }
+    }
+    ui_reset_clip(ui);
+    if (out->selected != INVALID_INDEX || out->activated != INVALID_INDEX) ui->vp->needs_frame = 1;
+}

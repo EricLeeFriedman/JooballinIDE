@@ -21,6 +21,8 @@
 #include <stdio.h>
 
 #include "draw.h"
+#include "exclusions.h"
+#include "finder.h"
 #include "memory.h"
 #include "platform.h"
 #include "render_d3d11.h"
@@ -47,6 +49,10 @@
 #define GPU_WM_WORKSPACE (WM_APP + 2)
 #define GPU_TIMER_INDEX 1
 #define GPU_INDEX_TIMER_MS 250
+#define GPU_TIMER_FINDER 2
+#define GPU_FINDER_TIMER_MS 30
+#define GPU_DEFENDER_BYTES 8192
+#define GPU_DEFENDER_SECTION L"DefenderPrompt"
 
 enum GpuCommand {
     GPU_CMD_NONE = 0,
@@ -72,6 +78,13 @@ enum GpuCommand {
     GPU_CMD_MAXIMIZE,
     GPU_CMD_RESTORE,
     GPU_CMD_CLOSE,
+    GPU_CMD_OPEN_ANY_FILE,
+    GPU_CMD_GOTO_SYMBOL,
+    GPU_CMD_FIND_IN_FILES,
+    GPU_CMD_FIND_REFERENCES,
+    GPU_CMD_FIND_REFERENCES_AT,   // the identifier under the document's context menu
+    GPU_CMD_DEFENDER_EXCLUDE,
+    GPU_CMD_DEFENDER_RUN,
     GPU_CMD_RECENT_BASE = 100,   // + index into the recent list
 };
 
@@ -88,6 +101,9 @@ struct GpuDocument {
     u32*  line_starts;   // line_count + 1 offsets (GPU_DOCUMENT_LINES + 1)
     u32   line_count;
     f32   scroll;        // first visible line
+    u32   mark_line;     // 1-based line with a highlighted match, or 0
+    u32   mark_start;    // byte offsets of the match on that line
+    u32   mark_end;
 };
 
 struct GpuApp {
@@ -136,6 +152,23 @@ struct GpuApp {
     char        error_text[1024];
     b32         index_timer;
     u32         last_command;    // the last command executed (for tests)
+
+    // Finder (Open Any File, Go To Symbol, Find in Files, Find All References).
+    Finder      finder;
+    b32         finder_open;
+    UiTextField finder_field;
+    char        finder_text[SEARCH_MAX_QUERY + 1];
+    UiListView  finder_list;
+    UiRect      finder_rect;     // where it was drawn last
+    UiId        finder_return;   // focus to give back when it closes
+    b32         finder_timer;
+    char        context_word[SEARCH_MAX_QUERY + 1];   // identifier under the last context menu
+
+    // Microsoft Defender exclusion offer.
+    char*       defender_text;   // GPU_DEFENDER_BYTES
+    b32         defender_open;
+    b32         defender_unprompted;   // offered by the IDE: No remembers the answer
+    HANDLE      defender_process;
 
     // Statistics of the last frame.
     f64         build_ms;
@@ -368,6 +401,7 @@ static b32 gpu_open_text(String path, u32 node, String text, const char** error)
     doc->path[path_len] = 0;
     doc->node = node;
     doc->scroll = 0.0f;
+    doc->mark_line = 0;
     doc->icon = gpu_file_icon(path);
     gpu_index_lines(doc);
     doc->used = 1;
@@ -508,7 +542,11 @@ static void gpu_poll_workspace(void) {
     if (workspace_poll(&g_gpu.workspace) && g_gpu.workspace.state != WORKSPACE_LOADING) gpu_workspace_loaded();
 }
 
+static void gpu_close_finder(void);
+
 static void gpu_open_solution(String path) {
+    gpu_close_finder();
+    finder_reset(&g_gpu.finder);
     gpu_close_all_tabs();
     g_gpu.selected_node = INVALID_INDEX;
     g_gpu.details_node = INVALID_INDEX;
@@ -543,6 +581,429 @@ static void gpu_workspace_notify(Workspace* ws, void* user) {
     (void)user;
     HWND hwnd = g_gpu.window.hwnd;
     if (hwnd) PostMessageW(hwnd, GPU_WM_WORKSPACE, 0, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Finder.
+
+static UiId gpu_finder_field_id(void) {
+    return ui_id(&g_gpu.ui, STR("finder field"));
+}
+
+static void gpu_finder_post(void) {
+    finder_query(&g_gpu.finder, &g_gpu.search, g_gpu.finder.mode, ui_text_field_string(&g_gpu.finder_field),
+                 workspace_ready(&g_gpu.workspace));
+    ui_list_view_init(&g_gpu.finder_list);
+    gpu_dirty();
+}
+
+// Shows the finder in `mode`. `text` (may be null) replaces the query; a
+// mode switch without text clears it; reopening keeps it, selected.
+static void gpu_show_finder(u32 mode, const char* text) {
+    if (!g_gpu.search_ready) return;
+    b32 switched = g_gpu.finder.mode != mode;
+    if (!g_gpu.finder_open) g_gpu.finder_return = g_gpu.ui.focus;
+    g_gpu.finder_open = 1;
+    g_gpu.finder.mode = mode;
+    if (text) ui_text_field_set(&g_gpu.finder_field, str_cstr(text));
+    else if (switched) ui_text_field_set(&g_gpu.finder_field, STR(""));
+    else ui_text_field_set(&g_gpu.finder_field, ui_text_field_string(&g_gpu.finder_field));
+    ui_set_focus(&g_gpu.ui, gpu_finder_field_id());
+    gpu_finder_post();
+    if (g_gpu.window.hwnd && !g_gpu.finder_timer) {
+        g_gpu.finder_timer = SetTimer(g_gpu.window.hwnd, GPU_TIMER_FINDER, GPU_FINDER_TIMER_MS, 0) != 0;
+    }
+}
+
+static void gpu_close_finder(void) {
+    if (!g_gpu.finder_open) return;
+    g_gpu.finder_open = 0;
+    if (ui_has_focus(&g_gpu.ui, gpu_finder_field_id())) ui_set_focus(&g_gpu.ui, g_gpu.finder_return);
+    if (g_gpu.finder_timer && g_gpu.window.hwnd) KillTimer(g_gpu.window.hwnd, GPU_TIMER_FINDER);
+    g_gpu.finder_timer = 0;
+    gpu_dirty();
+}
+
+// Byte offset on `line` (UTF-8) of a UTF-16 column.
+static u32 gpu_utf16_to_byte(String line, u32 column) {
+    u32 units = 0;
+    u32 i = 0;
+    while (i < line.len && units < column) {
+        u8 c = (u8)line.data[i];
+        u32 length = c < 0x80 ? 1u : c < 0xE0 ? 2u : c < 0xF0 ? 3u : 4u;
+        units += length == 4 ? 2u : 1u;
+        i = MIN(i + length, line.len);
+    }
+    return i;
+}
+
+// Selects a result's file in the tree, opens it and shows the match.
+static void gpu_open_target(const FinderTarget* target) {
+    Workspace* ws = &g_gpu.workspace;
+    if (!workspace_ready(ws) || target->node >= ws->tree.count) return;
+    u32 row = explorer_reveal(&ws->explorer, target->node);
+    g_gpu.tree.selected = row;
+    g_gpu.tree.reveal = row;
+    gpu_select_node(target->node);
+    GpuDocument* doc = gpu_active_document();
+    if (doc && doc->node == target->node && target->line) {
+        u32 line = MIN(target->line, doc->line_count);
+        // The match shows a few lines below the top.
+        doc->scroll = (f32)(line > 6 ? line - 6 : 0);
+        u32 start = doc->line_starts[line - 1];
+        u32 end = doc->line_starts[line] - 1;
+        String text = str_make(doc->text + start, end - start);
+        doc->mark_line = line;
+        doc->mark_start = gpu_utf16_to_byte(text, target->column);
+        String rest = str_make(text.data + doc->mark_start, text.len - doc->mark_start);
+        doc->mark_end = doc->mark_start + gpu_utf16_to_byte(rest, target->length);
+        g_gpu.finder_return = ui_id(&g_gpu.ui, STR("document"));
+    } else {
+        g_gpu.finder_return = ui_id(&g_gpu.ui, STR("explorer"));
+    }
+    gpu_dirty();
+}
+
+static String gpu_finder_cell(void* user, u32 row, u32 column, char* buffer, u32 capacity) {
+    (void)user;
+    return finder_cell(&g_gpu.finder, &g_gpu.search, row, column, buffer, capacity);
+}
+
+static void gpu_finder(Ui* ui, UiRect screen) {
+    if (!g_gpu.finder_open) return;
+    const UiColors* c = &ui->colors;
+    const UiMetrics* m = &ui->m;
+    UiInput* input = &ui->vp->input;
+    Finder* f = &g_gpu.finder;
+    b32 loaded = workspace_ready(&g_gpu.workspace);
+    // A press outside closes it; the press still reaches what is there.
+    if (input->buttons_pressed && ui_width(g_gpu.finder_rect) > 0.0f &&
+        !ui_contains(g_gpu.finder_rect, input->mouse_x, input->mouse_y)) {
+        gpu_close_finder();
+        return;
+    }
+    if (!loaded) finder_reset(f);
+    u32 previous_layer = ui_set_layer(ui, UI_LAYER_POPUP);
+    f32 pad = m->padding;
+    f32 w = MIN(floorf(1100.0f * m->scale), ui_width(screen) - 4.0f * pad);
+    f32 top = screen.y0 + m->title_height + floorf(24.0f * m->scale);
+    f32 h = MIN(floorf(640.0f * m->scale), screen.y1 - top - 2.0f * pad);
+    f32 x = floorf(screen.x0 + (ui_width(screen) - w) * 0.5f);
+    UiRect box = ui_rect(x, top, x + w, top + MAX(h, 0.0f));
+    g_gpu.finder_rect = box;
+    ui_register_hit(ui, ui_id(ui, STR("finder")), box, 0);
+    ui_fill(ui, box, c->popup_border);
+    UiRect inner = ui_shrink(box, m->border);
+    ui_fill(ui, inner, c->popup);
+
+    UiRect caption = ui_cut_top(&inner, m->tab_height);
+    UiRect close = ui_cut_right(&caption, m->tab_height);
+    UiResponse close_resp = ui_interact(ui, ui_id(ui, STR("finder close")), close, 0);
+    if (close_resp.hovered) ui_fill(ui, close, c->hover);
+    ui_icon(ui, close, UI_ICON_CLOSE, c->text);
+    ui_cut_left(&caption, pad);
+    ui_text(ui, UI_FONT_UI, caption, str_cstr(finder_title(f->mode)), c->text, UI_ALIGN_LEFT);
+    UiRect body = ui_shrink(inner, pad);
+    body.y0 = inner.y0;
+    UiRect field = ui_cut_top(&body, m->button_height);
+    ui_cut_top(&body, pad * 0.5f);
+    UiRect status = ui_cut_bottom(&body, m->row_height);
+
+    if (loaded && finder_poll(f, &g_gpu.search)) {
+        g_gpu.finder_list.selected = f->selected;
+        g_gpu.finder_list.reveal = f->selected;
+    }
+    u32 result = ui_text_field(ui, gpu_finder_field_id(), field, &g_gpu.finder_field,
+                               str_cstr(finder_placeholder(f->mode)));
+    if (result & UI_TEXT_CHANGED) gpu_finder_post();
+    // The field keeps the keyboard; arrows and pages move through the results.
+    if (ui_has_focus(ui, gpu_finder_field_id())) {
+        s32 page = (s32)g_gpu.finder_list.page_rows;
+        if (ui_key(ui, UI_KEY_DOWN, 0)) ui_list_view_move(&g_gpu.finder_list, 1, f->count);
+        if (ui_key(ui, UI_KEY_UP, 0)) ui_list_view_move(&g_gpu.finder_list, -1, f->count);
+        if (ui_key(ui, UI_KEY_PAGE_DOWN, 0)) ui_list_view_move(&g_gpu.finder_list, page, f->count);
+        if (ui_key(ui, UI_KEY_PAGE_UP, 0)) ui_list_view_move(&g_gpu.finder_list, -page, f->count);
+    }
+    UiListColumn columns[FINDER_COLUMNS];
+    b32 located = f->mode == SEARCH_FIND_ALL || f->mode == SEARCH_REFERENCES;
+    const f32 weights[3][FINDER_COLUMNS] = { { 28.0f, 20.0f, 52.0f }, { 38.0f, 18.0f, 44.0f }, { 20.0f, 35.0f, 45.0f } };
+    const f32* weight = located ? weights[2] : f->mode == SEARCH_FILES ? weights[0] : weights[1];
+    for (u32 i = 0; i < FINDER_COLUMNS; ++i) {
+        columns[i].title = finder_column_title(f->mode, i);
+        columns[i].weight = weight[i];
+    }
+    UiListResult list;
+    ui_list_view(ui, ui_id(ui, STR("finder list")), body, &g_gpu.finder_list, f->count, columns, FINDER_COLUMNS,
+                 gpu_finder_cell, 0, 0, &list);
+    f->selected = g_gpu.finder_list.selected;
+    char text[256];
+    u32 length = finder_status(f, &g_gpu.search, loaded, g_gpu.workspace.state == WORKSPACE_LOADING, text,
+                               sizeof(text));
+    ui_text(ui, UI_FONT_UI, status, str_make(text, length), c->text_dim, UI_ALIGN_LEFT);
+    ui_set_layer(ui, previous_layer);
+
+    u32 open = INVALID_INDEX;
+    if (list.activated != INVALID_INDEX) open = list.activated;
+    else if ((result & UI_TEXT_SUBMITTED) && f->selected != INVALID_INDEX) open = f->selected;
+    if (open != INVALID_INDEX) {
+        FinderTarget target;
+        if (finder_target(f, &g_gpu.search, open, &target)) {
+            // The target decides where the keyboard goes once the finder closes.
+            gpu_open_target(&target);
+            gpu_close_finder();
+        }
+    } else if ((result & UI_TEXT_CANCELLED) || close_resp.clicked) {
+        gpu_close_finder();
+    }
+}
+
+static b32 gpu_is_ident(char c) {
+    u8 b = (u8)c;
+    return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 0x80;
+}
+
+// The identifier at a point of a document line, copied into context_word.
+static void gpu_identifier_at(Ui* ui, GpuDocument* doc, u32 line, f32 x) {
+    g_gpu.context_word[0] = 0;
+    if (line >= doc->line_count) return;
+    u32 start = doc->line_starts[line];
+    u32 end = doc->line_starts[line + 1] - 1;
+    String text = str_make(doc->text + start, end - start);
+    u32 at = ui_text_hit(ui, UI_FONT_CODE, text, x);
+    // Clicking right after a word still means that word.
+    if ((at >= text.len || !gpu_is_ident(text.data[at])) && at > 0 && gpu_is_ident(text.data[at - 1])) --at;
+    if (at >= text.len || !gpu_is_ident(text.data[at])) return;
+    u32 a = at, b = at;
+    while (a > 0 && gpu_is_ident(text.data[a - 1])) --a;
+    while (b < text.len && gpu_is_ident(text.data[b])) ++b;
+    if ((text.data[a] >= '0' && text.data[a] <= '9') || b - a > SEARCH_MAX_QUERY) return;
+    memcpy(g_gpu.context_word, text.data + a, b - a);
+    g_gpu.context_word[b - a] = 0;
+}
+
+// ---------------------------------------------------------------------------
+// Antivirus exclusion. Microsoft Defender scans every file the indexer opens;
+// on a large solution that can cost more CPU than indexing itself. When a
+// finished index run shows that (exclusion_worth_offering), the IDE offers
+// once per solution to exclude the solution's source folders; File >
+// Exclude Solution Folders from Defender offers it on demand. PowerShell's
+// Add-MpPreference adds the exclusion, run elevated, so Windows asks for
+// administrator approval. Declined offers are remembered next to the recent
+// solutions, as the native IDE does.
+
+// INI keys cannot hold arbitrary paths; a hash of the folded path can.
+static void gpu_defender_key(wchar_t* key, u32 capacity) {
+    u64 hash = 1469598103934665603ull;
+    for (const char* c = g_gpu.workspace.path; *c; ++c) {
+        char folded = *c >= 'A' && *c <= 'Z' ? (char)(*c + ('a' - 'A')) : *c == '/' ? '\\' : *c;
+        hash = (hash ^ (u8)folded) * 1099511628211ull;
+    }
+    swprintf(key, capacity, L"%016llx", (unsigned long long)hash);
+}
+
+static b32 gpu_defender_declined(void) {
+    if (!g_gpu.recent_file || !g_gpu.recent_file[0]) return 0;
+    wchar_t key[32], value[16];
+    gpu_defender_key(key, ARRAY_COUNT(key));
+    return GetPrivateProfileStringW(GPU_DEFENDER_SECTION, key, L"", value, ARRAY_COUNT(value), g_gpu.recent_file) != 0;
+}
+
+static void gpu_defender_decline(void) {
+    if (!g_gpu.recent_file || !g_gpu.recent_file[0]) return;
+    wchar_t key[32];
+    gpu_defender_key(key, ARRAY_COUNT(key));
+    WritePrivateProfileStringW(GPU_DEFENDER_SECTION, key, L"declined", g_gpu.recent_file);
+}
+
+// Folders that must never be excluded, nor any folder containing them.
+static u32 gpu_defender_protected(Arena* arena, String* out, u32 capacity) {
+    static const wchar_t* const variables[] = {
+        L"USERPROFILE", L"SystemRoot", L"ProgramFiles", L"ProgramFiles(x86)", L"ProgramW6432",
+        L"ProgramData", L"PUBLIC", L"TEMP", L"OneDrive",
+    };
+    static const wchar_t* const profile_folders[] = { L"Desktop", L"Documents", L"Downloads", L"OneDrive" };
+    wchar_t path[1024];
+    u32 count = 0;
+    for (u32 i = 0; i < ARRAY_COUNT(variables) && count < capacity; ++i) {
+        DWORD len = GetEnvironmentVariableW(variables[i], path, ARRAY_COUNT(path));
+        if (len == 0 || len >= ARRAY_COUNT(path)) continue;
+        String dir = gpu_to_utf8(arena, path);
+        if (dir.len) out[count++] = dir;
+    }
+    DWORD len = GetEnvironmentVariableW(L"USERPROFILE", path, ARRAY_COUNT(path));
+    if (len == 0 || len + 16 >= ARRAY_COUNT(path)) return count;
+    for (u32 i = 0; i < ARRAY_COUNT(profile_folders) && count < capacity; ++i) {
+        swprintf(path + len, ARRAY_COUNT(path) - len, L"\\%ls", profile_folders[i]);
+        String dir = gpu_to_utf8(arena, path);
+        if (dir.len) out[count++] = dir;
+    }
+    return count;
+}
+
+// The folders holding the solution's source files (exclusions.h). The roots
+// point into the index, the solution path and `arena`.
+static void gpu_defender_roots(Arena* arena, ExclusionRoots* roots) {
+    String* protected_dirs = ARENA_PUSH_ARRAY_NOZERO(arena, String, 16);
+    u32 protected_count = protected_dirs ? gpu_defender_protected(arena, protected_dirs, 16) : 0;
+    exclusion_roots_begin(roots, path_directory(str_cstr(g_gpu.workspace.path)), protected_dirs, protected_count);
+    SearchIndex* x = &g_gpu.search;
+    for (u32 f = 0; f < x->file_count; ++f) {
+        if (x->file_lang[f] != SOURCE_NONE) exclusion_roots_add_file(roots, search_file_path(x, f));
+    }
+    exclusion_roots_finish(roots);
+}
+
+static void gpu_defender_append(u32* length, const char* text) {
+    int n = snprintf(g_gpu.defender_text + *length, GPU_DEFENDER_BYTES - *length, "%s", text);
+    if (n > 0) *length = MIN(*length + (u32)n, (u32)GPU_DEFENDER_BYTES - 1);
+}
+
+// Offers the exclusion: unprompted with the evidence of the index run that
+// warranted it, or on request (evidence = 0).
+static void gpu_defender_offer(const ExclusionEvidence* evidence) {
+    if (!workspace_ready(&g_gpu.workspace) || !g_gpu.search_ready) return;
+    if (g_gpu.defender_process) {
+        gpu_show_error("Microsoft Defender exclusions are already being added.", STR(""));
+        return;
+    }
+    Arena* temp = &g_gpu.ui_memory.temp;
+    ArenaMark mark = arena_mark(temp);
+    ExclusionRoots roots;
+    gpu_defender_roots(temp, &roots);
+    if (!roots.count) {
+        if (!evidence) {
+            gpu_show_error("The solution's files are only in folders that should not be excluded (such as your user "
+                           "profile, Downloads or Program Files), so no folders can be suggested.",
+                           STR(""));
+        }
+        arena_restore(mark);
+        return;
+    }
+    u32 length = 0;
+    g_gpu.defender_text[0] = 0;
+    if (evidence) {
+        char line[512];
+        snprintf(line, sizeof(line),
+                 "Microsoft Defender used %.1f s of CPU time scanning files while Jooballin IDE indexed %u source "
+                 "files (the IDE itself used %.1f s).\n\n",
+                 (f64)evidence->antimalware_ms / 1000.0, evidence->files_parsed, (f64)evidence->process_ms / 1000.0);
+        gpu_defender_append(&length, line);
+    }
+    gpu_defender_append(&length, "Excluding these folders from real-time scanning usually makes indexing (and "
+                                 "building) much faster:\n\n");
+    for (u32 i = 0; i < roots.count; ++i) {
+        char line[1100];
+        snprintf(line, sizeof(line), "    %.*s\n", (int)MIN(roots.roots[i].len, 1000u), roots.roots[i].data);
+        gpu_defender_append(&length, line);
+    }
+    gpu_defender_append(&length, "\nFiles in excluded folders are no longer scanned for malware, so only exclude "
+                                 "folders whose contents you trust. Windows will ask for administrator permission."
+                                 "\n\nExclude these folders now?");
+    if (evidence) {
+        gpu_defender_append(&length, "\n\n(No stops asking for this solution. File > Exclude Solution Folders from "
+                                     "Defender offers this again at any time.)");
+    }
+    arena_restore(mark);
+    g_gpu.defender_open = 1;
+    g_gpu.defender_unprompted = evidence != 0;
+    gpu_dirty();
+}
+
+// Appends a UTF-8 path as a PowerShell single-quoted string. Doubling is the
+// only escape such a string has; it applies to the typographic single quotes
+// PowerShell also accepts as delimiters.
+static b32 gpu_defender_quoted(wchar_t* out, u32 capacity, u32* len, String path) {
+    wchar_t wide[1024];
+    int n = path.len ? MultiByteToWideChar(CP_UTF8, 0, path.data, (int)path.len, wide, (int)ARRAY_COUNT(wide)) : 0;
+    if (n <= 0) return 0;
+    if (*len + 2 * (u32)n + 3 >= capacity) return 0;
+    out[(*len)++] = L'\'';
+    for (int i = 0; i < n; ++i) {
+        wchar_t c = wide[i];
+        if (c == L'\'' || c == 0x2018 || c == 0x2019 || c == 0x201A || c == 0x201B) out[(*len)++] = c;
+        out[(*len)++] = c;
+    }
+    out[(*len)++] = L'\'';
+    out[*len] = 0;
+    return 1;
+}
+
+static b32 gpu_defender_wide(wchar_t* out, u32 capacity, u32* len, const wchar_t* text) {
+    u32 n = (u32)wcslen(text);
+    if (*len + n >= capacity) return 0;
+    memcpy(out + *len, text, (n + 1) * sizeof(wchar_t));
+    *len += n;
+    return 1;
+}
+
+static void gpu_defender_exclude(void) {
+    Arena* temp = &g_gpu.ui_memory.temp;
+    ArenaMark mark = arena_mark(temp);
+    ExclusionRoots roots;
+    gpu_defender_roots(temp, &roots);
+    const u32 capacity = GPU_DEFENDER_BYTES;
+    wchar_t* params = ARENA_PUSH_ARRAY_NOZERO(temp, wchar_t, capacity);
+    u32 len = 0;
+    b32 ok = params != 0 && roots.count != 0 &&
+             gpu_defender_wide(params, capacity, &len,
+                               L"-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -Command \"try { "
+                               L"Add-MpPreference -ExclusionPath ");
+    for (u32 i = 0; ok && i < roots.count; ++i) {
+        ok = (i == 0 || gpu_defender_wide(params, capacity, &len, L",")) &&
+             gpu_defender_quoted(params, capacity, &len, roots.roots[i]);
+    }
+    ok = ok && gpu_defender_wide(params, capacity, &len, L" -ErrorAction Stop; exit 0 } catch { exit 1 }\"");
+    if (!ok) {
+        arena_restore(mark);
+        gpu_show_error("The folder paths are too long to pass to Microsoft Defender.", STR(""));
+        return;
+    }
+    SHELLEXECUTEINFOW info;
+    ZeroMemory(&info, sizeof(info));
+    info.cbSize = sizeof(info);
+    info.fMask = SEE_MASK_NOCLOSEPROCESS;
+    info.hwnd = g_gpu.window.hwnd;
+    info.lpVerb = L"runas";
+    info.lpFile = L"powershell.exe";
+    info.lpParameters = params;
+    info.nShow = SW_HIDE;
+    b32 started = ShellExecuteExW(&info) && info.hProcess;
+    DWORD error = started ? 0 : GetLastError();
+    arena_restore(mark);
+    if (started) {
+        g_gpu.defender_process = info.hProcess;
+        if (g_gpu.window.hwnd && !g_gpu.index_timer) {
+            g_gpu.index_timer = SetTimer(g_gpu.window.hwnd, GPU_TIMER_INDEX, GPU_INDEX_TIMER_MS, 0) != 0;
+        }
+    } else if (error != ERROR_CANCELLED) {   // declining the elevation prompt is an answer, not an error
+        gpu_show_error("Unable to start PowerShell to add the Microsoft Defender exclusions.", STR(""));
+    }
+}
+
+// Reports the outcome of the elevated PowerShell once it exits.
+static void gpu_defender_poll(void) {
+    if (!g_gpu.defender_process || WaitForSingleObject(g_gpu.defender_process, 0) != WAIT_OBJECT_0) return;
+    DWORD code = 1;
+    if (!GetExitCodeProcess(g_gpu.defender_process, &code)) code = 1;
+    CloseHandle(g_gpu.defender_process);
+    g_gpu.defender_process = 0;
+    if (code == 0) {
+        gpu_show_error("The folders were excluded from Microsoft Defender real-time scanning.\n\nUse File > Rebuild "
+                       "Symbol Index to index the solution again without scanning.",
+                       STR(""));
+    } else {
+        gpu_show_error("Microsoft Defender did not accept the exclusions. Defender settings may be managed by your "
+                       "organization; ask your administrator to exclude the solution folders.",
+                       STR(""));
+    }
+}
+
+// Judges a finished index run once and offers the exclusion when the
+// antivirus scanner cost a lot.
+static void gpu_defender_check_index(void) {
+    ExclusionEvidence evidence;
+    if (!workspace_take_index_evidence(&g_gpu.workspace, &g_gpu.ui_memory.temp, &evidence)) return;
+    if (exclusion_worth_offering(&evidence) && !gpu_defender_declined()) gpu_defender_offer(&evidence);
 }
 
 // ---------------------------------------------------------------------------
@@ -615,6 +1076,8 @@ static void gpu_execute(u32 command) {
     case GPU_CMD_RELOAD:
     case GPU_CMD_REBUILD_INDEX:
         if (ws->path[0]) {
+            gpu_close_finder();
+            finder_reset(&g_gpu.finder);
             gpu_close_all_tabs();
             g_gpu.selected_node = INVALID_INDEX;
             g_gpu.details_node = INVALID_INDEX;
@@ -622,6 +1085,8 @@ static void gpu_execute(u32 command) {
         }
         break;
     case GPU_CMD_CLOSE_SOLUTION:
+        gpu_close_finder();
+        finder_reset(&g_gpu.finder);
         gpu_close_all_tabs();
         workspace_close(ws);
         g_gpu.selected_node = INVALID_INDEX;
@@ -659,6 +1124,17 @@ static void gpu_execute(u32 command) {
     case GPU_CMD_DARK_MODE: ui_set_theme(&g_gpu.ui, !g_gpu.ui.light); break;
     case GPU_CMD_STATISTICS: g_gpu.show_statistics = !g_gpu.show_statistics; break;
     case GPU_CMD_ABOUT: g_gpu.about_open = 1; break;
+    case GPU_CMD_OPEN_ANY_FILE: gpu_show_finder(SEARCH_FILES, 0); break;
+    case GPU_CMD_GOTO_SYMBOL: gpu_show_finder(SEARCH_SYMBOLS, 0); break;
+    case GPU_CMD_FIND_IN_FILES: gpu_show_finder(SEARCH_FIND_ALL, 0); break;
+    case GPU_CMD_FIND_REFERENCES: gpu_show_finder(SEARCH_REFERENCES, 0); break;
+    case GPU_CMD_FIND_REFERENCES_AT:
+        gpu_show_finder(SEARCH_REFERENCES, g_gpu.context_word[0] ? g_gpu.context_word : 0);
+        break;
+    case GPU_CMD_DEFENDER_EXCLUDE: gpu_defender_offer(0); break;
+    case GPU_CMD_DEFENDER_RUN:
+        if (workspace_ready(ws)) gpu_defender_exclude();
+        break;
     case GPU_CMD_MINIMIZE: ShowWindow(hwnd, SW_MINIMIZE); break;
     case GPU_CMD_MAXIMIZE: ShowWindow(hwnd, SW_MAXIMIZE); break;
     case GPU_CMD_RESTORE: ShowWindow(hwnd, SW_RESTORE); break;
@@ -749,6 +1225,8 @@ static void gpu_stats_panel(Ui* ui, UiRect r) {
 }
 
 static const UiMenuItem g_document_context[] = {
+    { STR("Find All &References"), STR("Alt+Shift+F"), GPU_CMD_FIND_REFERENCES_AT, 0, 0, 0 },
+    { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
     { STR("Zoom &In"), STR("Ctrl++"), GPU_CMD_ZOOM_IN, 0, 0, 0 },
     { STR("Zoom &Out"), STR("Ctrl+-"), GPU_CMD_ZOOM_OUT, 0, 0, 0 },
     { STR("&Reset Zoom"), STR("Ctrl+0"), GPU_CMD_ZOOM_RESET, 0, 0, 0 },
@@ -821,16 +1299,32 @@ static u32 gpu_document_view(Ui* ui, UiRect r, GpuDocument* doc) {
         u32 end = doc->line_starts[row + 1] - 1;
         if (end > start && doc->text[end - 1] == '\r') --end;
         UiRect text = ui_rect(area.x0 + gutter_w, line.y0, area.x1, line.y1);
+        if (doc->mark_line == row + 1 && doc->mark_end <= end - start) {
+            // The match a search result led to.
+            f32 x0 = text.x0 + ui_text_width(ui, UI_FONT_CODE, str_make(doc->text + start, doc->mark_start));
+            f32 x1 = text.x0 + ui_text_width(ui, UI_FONT_CODE, str_make(doc->text + start, doc->mark_end));
+            if (x1 <= x0) x1 = text.x1;   // a whole line when no column is known
+            ui_fill(ui, ui_snap(ui_rect(x0, line.y0, x1, line.y1)), c->selection);
+        }
         ui_text(ui, UI_FONT_CODE, text, str_make(doc->text + start, end - start), c->text, UI_ALIGN_LEFT);
     }
     ui_reset_clip(ui);
 
-    // Context menu (right click or the Menu key).
-    if (resp.right_clicked) ui_open_context_menu(ui, id, input->mouse_x, input->mouse_y, 0);
+    // Context menu (right click or the Menu key); it can look up the
+    // identifier that was clicked.
+    if (resp.right_clicked) {
+        f32 row = floorf((input->mouse_y - top) / line_h);
+        gpu_identifier_at(ui, doc, first + (u32)MAX(row, 0.0f), input->mouse_x - (area.x0 + gutter_w));
+        ui_open_context_menu(ui, id, input->mouse_x, input->mouse_y, 0);
+    }
     if (focused && ui_key(ui, UI_KEY_MENU, 0)) {
+        g_gpu.context_word[0] = 0;
         ui_open_context_menu(ui, id, area.x0 + pad * 4.0f, area.y0 + pad * 4.0f, 1);
     }
-    return ui_context_menu(ui, id, g_document_context, ARRAY_COUNT(g_document_context));
+    UiMenuItem items[ARRAY_COUNT(g_document_context)];
+    memcpy(items, g_document_context, sizeof(items));
+    if (!g_gpu.context_word[0] || !workspace_ready(&g_gpu.workspace)) items[0].flags = UI_MENU_DISABLED;
+    return ui_context_menu(ui, id, items, ARRAY_COUNT(items));
 }
 
 // "Name: value" lines of the selected node, names in one column.
@@ -990,6 +1484,7 @@ static u32 gpu_build_ui(Ui* ui, UiRect screen) {
     u32 unless_loaded = workspace_ready(ws) ? 0u : (u32)UI_MENU_DISABLED;
     u32 unless_solution = ws->path[0] ? 0u : (u32)UI_MENU_DISABLED;
     u32 unless_tab = g_gpu.active_tab >= 0 ? 0u : (u32)UI_MENU_DISABLED;
+    u32 unless_search = g_gpu.search_ready ? 0u : (u32)UI_MENU_DISABLED;
 
     UiMenuItem recent_items[WORKSPACE_RECENT_CAPACITY];
     u32 recent_count = 0;
@@ -1006,8 +1501,16 @@ static u32 gpu_build_ui(Ui* ui, UiRect screen) {
         { STR("Re&build Symbol Index"), STR(""), GPU_CMD_REBUILD_INDEX, unless_solution, 0, 0 },
         { STR("&Close Solution"), STR(""), GPU_CMD_CLOSE_SOLUTION, unless_solution, 0, 0 },
         { STR("Close &Tab"), STR("Ctrl+W"), GPU_CMD_CLOSE_TAB, unless_tab, 0, 0 },
+        { STR("Exclude Solution Folders from &Defender..."), STR(""), GPU_CMD_DEFENDER_EXCLUDE, unless_loaded, 0, 0 },
+        { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
+        { STR("Open &Any File..."), STR("Alt+Shift+O"), GPU_CMD_OPEN_ANY_FILE, unless_search, 0, 0 },
+        { STR("Go To &Symbol..."), STR("Alt+Shift+S"), GPU_CMD_GOTO_SYMBOL, unless_search, 0, 0 },
         { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
         { STR("E&xit"), STR("Alt+F4"), GPU_CMD_EXIT, 0, 0, 0 },
+    };
+    const UiMenuItem edit_items[] = {
+        { STR("Find in &Files..."), STR("Ctrl+Shift+F"), GPU_CMD_FIND_IN_FILES, unless_search, 0, 0 },
+        { STR("Find All &References"), STR("Alt+Shift+F"), GPU_CMD_FIND_REFERENCES, unless_search, 0, 0 },
     };
     const UiMenuItem view_items[] = {
         { STR("&Expand All"), STR(""), GPU_CMD_EXPAND_ALL, unless_loaded, 0, 0 },
@@ -1026,9 +1529,13 @@ static u32 gpu_build_ui(Ui* ui, UiRect screen) {
     };
     const UiMenu menus[] = {
         { STR("&File"), file_items, ARRAY_COUNT(file_items) },
+        { STR("&Edit"), edit_items, ARRAY_COUNT(edit_items) },
         { STR("&View"), view_items, ARRAY_COUNT(view_items) },
         { STR("&Help"), help_items, ARRAY_COUNT(help_items) },
     };
+
+    // The finder floats over everything (except menus) and takes the keys first.
+    gpu_finder(ui, screen);
 
     UiRect rest = screen;
     UiRect title_bar = ui_cut_top(&rest, m->title_height);
@@ -1076,6 +1583,16 @@ static u32 gpu_build_ui(Ui* ui, UiRect screen) {
                                         "own renderer, font rasterizer and user interface."),
                                     ok, 1, 0);
         if (chosen) g_gpu.about_open = 0;
+    } else if (g_gpu.defender_open) {
+        static const String yes_no[] = { STR("Yes"), STR("No") };
+        u32 chosen = ui_message_box(ui, ui_id(ui, STR("defender")), STR("Speed up indexing"),
+                                    str_cstr(g_gpu.defender_text), yes_no, 2, 0);
+        if (chosen) {
+            g_gpu.defender_open = 0;
+            // Elevation shows a system dialog: run it from the message loop.
+            if (chosen == 1) command = GPU_CMD_DEFENDER_RUN;
+            else if (g_gpu.defender_unprompted) gpu_defender_decline();
+        }
     } else if (g_gpu.error_open) {
         u32 chosen = ui_message_box(ui, ui_id(ui, STR("error")), STR("Jooballin IDE"), str_cstr(g_gpu.error_text), ok,
                                     1, 0);
@@ -1086,6 +1603,10 @@ static u32 gpu_build_ui(Ui* ui, UiRect screen) {
     if (ui_key(ui, 'O', UI_MOD_CTRL)) command = GPU_CMD_OPEN_SOLUTION;
     if (ui_key(ui, UI_KEY_F1 + 4, 0) || ui_key(ui, 'R', UI_MOD_CTRL)) command = GPU_CMD_RELOAD;
     if (ui_key(ui, 'W', UI_MOD_CTRL)) command = GPU_CMD_CLOSE_TAB;
+    if (ui_key(ui, 'O', UI_MOD_ALT | UI_MOD_SHIFT)) command = GPU_CMD_OPEN_ANY_FILE;
+    if (ui_key(ui, 'S', UI_MOD_ALT | UI_MOD_SHIFT)) command = GPU_CMD_GOTO_SYMBOL;
+    if (ui_key(ui, 'F', UI_MOD_CTRL | UI_MOD_SHIFT)) command = GPU_CMD_FIND_IN_FILES;
+    if (ui_key(ui, 'F', UI_MOD_ALT | UI_MOD_SHIFT)) command = GPU_CMD_FIND_REFERENCES;
     if (ui_key(ui, UI_KEY_PLUS, UI_MOD_CTRL) || ui_key(ui, UI_KEY_PLUS, UI_MOD_CTRL | UI_MOD_SHIFT)) {
         command = GPU_CMD_ZOOM_IN;
     }
@@ -1148,15 +1669,30 @@ static b32 gpu_hook(Win32Window* window, UINT message, WPARAM wparam, LPARAM lpa
         *result = 0;
         return 1;
     case WM_TIMER:
+        if (wparam == GPU_TIMER_FINDER) {
+            // Results stream in from the search thread.
+            if (g_gpu.finder_open && workspace_ready(&g_gpu.workspace) &&
+                (finder_poll(&g_gpu.finder, &g_gpu.search) || g_gpu.finder.searching)) {
+                g_gpu.finder_list.selected = g_gpu.finder.selected;
+                gpu_dirty();
+            }
+            *result = 0;
+            return 1;
+        }
         if (wparam != GPU_TIMER_INDEX) return 0;
         gpu_poll_workspace();
+        gpu_defender_poll();
         if (g_gpu.search_ready && workspace_ready(&g_gpu.workspace)) {
+            gpu_defender_check_index();
             SearchProgress progress;
             search_progress(&g_gpu.search, &progress);
-            if (progress.state != SEARCH_STATE_INDEXING) {
+            if (progress.state != SEARCH_STATE_INDEXING && !g_gpu.defender_process && !g_gpu.workspace.index_watch) {
                 KillTimer(window->hwnd, GPU_TIMER_INDEX);
                 g_gpu.index_timer = 0;
             }
+        } else if (!g_gpu.defender_process && g_gpu.workspace.state != WORKSPACE_LOADING) {
+            KillTimer(window->hwnd, GPU_TIMER_INDEX);
+            g_gpu.index_timer = 0;
         }
         gpu_dirty();
         *result = 0;
@@ -1174,7 +1710,9 @@ static b32 gpu_hook(Win32Window* window, UINT message, WPARAM wparam, LPARAM lpa
         return 1;
     case WM_DESTROY:
         if (g_gpu.index_timer) KillTimer(window->hwnd, GPU_TIMER_INDEX);
+        if (g_gpu.finder_timer) KillTimer(window->hwnd, GPU_TIMER_FINDER);
         g_gpu.index_timer = 0;
+        g_gpu.finder_timer = 0;
         if (!g_gpu.shutting_down) PostQuitMessage(0);
         *result = 0;
         return 1;
@@ -1194,6 +1732,7 @@ static void gpu_shutdown(void) {
     g_gpu.shutting_down = 1;
     if (g_gpu.workspace.memory) workspace_shutdown(&g_gpu.workspace);
     if (g_gpu.search_ready) search_shutdown(&g_gpu.search);
+    if (g_gpu.defender_process) CloseHandle(g_gpu.defender_process);
     win32_window_destroy(&g_gpu.window);
     if (g_gpu.renderer) renderer_destroy(g_gpu.renderer);
     g_gpu.renderer = 0;
@@ -1227,7 +1766,10 @@ static b32 gpu_init_documents(void) {
     gpu_index_lines(welcome);
     g_gpu.details = (char*)arena_push(arena, GPU_DETAILS_BYTES, 64);
     g_gpu.wide = ARENA_PUSH_ARRAY(arena, wchar_t, WORKSPACE_PATH_CAPACITY);
-    return g_gpu.details && g_gpu.wide;
+    g_gpu.defender_text = (char*)arena_push_zero(arena, GPU_DEFENDER_BYTES, 64);
+    ui_text_field_init(&g_gpu.finder_field, g_gpu.finder_text, sizeof(g_gpu.finder_text));
+    ui_list_view_init(&g_gpu.finder_list);
+    return g_gpu.details && g_gpu.wide && g_gpu.defender_text && finder_init(&g_gpu.finder, arena);
 }
 
 // Creates the window and everything it draws with. `path` may name a
@@ -1248,7 +1790,9 @@ static b32 gpu_init(HINSTANCE instance, b32 force_software, const wchar_t* path,
     UiBudget ui_budget = ui_default_budget();
     budget.ui = ui_budget_total(ui_budget);
     budget.permanent += gpu_document_memory() + win32_icons_memory_required() +
-                        (u64)WORKSPACE_RECENT_CAPACITY * WORKSPACE_PATH_CAPACITY + 4 * WORKSPACE_PATH_CAPACITY;
+                        (u64)WORKSPACE_RECENT_CAPACITY * WORKSPACE_PATH_CAPACITY + 4 * WORKSPACE_PATH_CAPACITY +
+                        (u64)SEARCH_MAX_RESULTS * sizeof(SearchResult) + (u64)SEARCH_MAX_REFERENCES * sizeof(u64) +
+                        GPU_DEFENDER_BYTES + MB(1);
     if (!memory_init(&g_gpu.memory, budget) || !ui_memory_init(&g_gpu.ui_memory, &g_gpu.memory.ui, ui_budget) ||
         !glyph_atlas_init(&g_gpu.atlas, &g_gpu.ui_memory.glyphs, GPU_ATLAS_SIZE, GPU_ATLAS_SIZE, GPU_GLYPH_SLOTS) ||
         !glyph_atlas_init_images(&g_gpu.atlas, &g_gpu.ui_memory.glyphs, GPU_IMAGE_PAGE_SIZE, GPU_IMAGE_PAGE_SIZE) ||
@@ -1299,6 +1843,9 @@ static b32 gpu_init(HINSTANCE instance, b32 force_software, const wchar_t* path,
         return 0;
     }
     DragAcceptFiles(g_gpu.window.hwnd, TRUE);
+    g_gpu.ui.clipboard_get = win32_clipboard_get;
+    g_gpu.ui.clipboard_set = win32_clipboard_set;
+    g_gpu.ui.clipboard_user = &g_gpu.window;
     BOOL dark = TRUE;
     // Older Windows versions simply reject this optional attribute (it colors
     // the resize borders).

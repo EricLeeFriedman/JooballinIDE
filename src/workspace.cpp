@@ -53,6 +53,7 @@ static void workspace_loader(void* data) {
             cache = str_concat3(&memory->scratch, dir, STR(PATH_SEP_STR ".jooballin" PATH_SEP_STR), name);
             cache = str_concat(&memory->scratch, cache, STR(".index"));
         }
+        ws->index_cpu_ok = platform_cpu_usage(&memory->scratch, &ws->index_cpu);
         u64 start = platform_ticks();
         if (ws->worker_rebuild) search_index_rebuild(ws->search, &ws->tree, &ws->sol, cache);
         else search_index_begin(ws->search, &ws->tree, &ws->sol, cache);
@@ -72,6 +73,8 @@ static void workspace_start(Workspace* ws) {
     ws->discard = 0;
     ws->load_ok = 0;
     ws->thread_done = 0;
+    ws->index_cpu_ok = 0;
+    ws->index_watch = 0;
     memset(&ws->sol, 0, sizeof(ws->sol));
     memset(&ws->tree, 0, sizeof(ws->tree));
     memset(&ws->explorer, 0, sizeof(ws->explorer));
@@ -114,6 +117,7 @@ b32 workspace_reload(Workspace* ws, b32 rebuild_index) {
 
 void workspace_close(Workspace* ws) {
     ws->path[0] = 0;
+    ws->index_watch = 0;
     ws->rebuild_index = 0;
     ws->state = WORKSPACE_EMPTY;
     if (ws->thread_running) {
@@ -145,6 +149,7 @@ b32 workspace_poll(Workspace* ws) {
         return 1;
     }
     ws->state = ws->load_ok ? WORKSPACE_READY : WORKSPACE_FAILED;
+    ws->index_watch = ws->load_ok && ws->search && ws->index_cpu_ok;
     ws->ready_ms = platform_ticks_to_ms(platform_ticks() - ws->request_start);
     if (!ws->load_ok) {
         memset(&ws->sol, 0, sizeof(ws->sol));
@@ -173,6 +178,25 @@ void workspace_shutdown(Workspace* ws) {
         ws->thread_running = 0;
     }
     if (ws->search) search_index_cancel(ws->search);
+}
+
+b32 workspace_take_index_evidence(Workspace* ws, Arena* scratch, ExclusionEvidence* out) {
+    if (!ws->index_watch || ws->state != WORKSPACE_READY || !ws->search) return 0;
+    SearchProgress progress;
+    search_progress(ws->search, &progress);
+    if (progress.state != SEARCH_STATE_READY) return 0;
+    ws->index_watch = 0;
+    PlatformCpuUsage now;
+    ArenaMark mark = arena_mark(scratch);
+    b32 ok = platform_cpu_usage(scratch, &now);
+    arena_restore(mark);
+    if (!ok) return 0;
+    out->files_parsed = progress.files_parsed;
+    out->process_ms = now.process_ms - ws->index_cpu.process_ms;
+    out->antimalware_ms = now.antimalware_ms > ws->index_cpu.antimalware_ms
+                              ? now.antimalware_ms - ws->index_cpu.antimalware_ms : 0;
+    out->antimalware_running = now.antimalware_running && ws->index_cpu.antimalware_running;
+    return 1;
 }
 
 // ---------------------------------------------------------------------------

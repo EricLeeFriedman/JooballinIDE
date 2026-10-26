@@ -604,6 +604,13 @@ static void test_draw_text_layout(void) {
     CHECK(fabsf(draw_text_width(&font, STR("A\r\nA")) - 12.0f) < 1e-4f);
     // Unmapped characters draw the missing glyph; invalid UTF-8 too.
     CHECK(fabsf(draw_text_width(&font, STR("\xE2\x82\xAC\xFF")) - 12.0f) < 1e-4f);
+    // Hit testing finds the nearest character edge, kerning and tabs included.
+    CHECK(draw_text_hit(&font, STR("CAB"), -5.0f) == 0 && draw_text_hit(&font, STR("CAB"), 2.9f) == 0);
+    CHECK(draw_text_hit(&font, STR("CAB"), 3.1f) == 1 && draw_text_hit(&font, STR("CAB"), 8.9f) == 1);
+    CHECK(draw_text_hit(&font, STR("CAB"), 9.1f) == 2 && draw_text_hit(&font, STR("CAB"), 13.9f) == 2);
+    CHECK(draw_text_hit(&font, STR("CAB"), 14.1f) == 3 && draw_text_hit(&font, STR("CAB"), 100.0f) == 3);
+    CHECK(draw_text_hit(&font, STR("A\tA"), 8.9f) == 1 && draw_text_hit(&font, STR("A\tA"), 9.1f) == 2);
+    CHECK(draw_text_hit(&font, STR("\xE2\x82\xAC" "A"), 3.1f) == 3);
 
     // Text outside the clip rectangle never reaches the glyph cache.
     u32 rasterized = atlas.stats.rasterized;

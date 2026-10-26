@@ -27,6 +27,7 @@
 #include "xml.h"
 #include "explorer.h"
 #include "workspace.h"
+#include "finder.h"
 
 static int g_checks = 0;
 static int g_failures = 0;
@@ -3192,6 +3193,14 @@ static void test_workspace_loading(void) {
     // Indexing started with every file of the tree (projects included).
     CHECK(progress.state != SEARCH_STATE_EMPTY && progress.files == 8);
 
+    // Once indexing is done, its cost is judged exactly once per load.
+    ExclusionEvidence evidence;
+    CHECK(ws.index_watch);
+    search_index_wait(&search);
+    CHECK(workspace_take_index_evidence(&ws, &memory.ui, &evidence));
+    CHECK(evidence.files_parsed == 4 && !evidence.antimalware_running && memory.ui.used == 0);
+    CHECK(!workspace_take_index_evidence(&ws, &memory.ui, &evidence));
+
     // Details of the solution and of a file.
     ArenaMark mark = arena_mark(&memory.ui);
     String details = workspace_details(&ws, &memory.ui, 0);
@@ -3320,6 +3329,111 @@ static void test_workspace_text_files(void) {
     test_remove_directory(dir);
 }
 
+// Posts a finder query and copies its final results.
+static void finder_now(Finder* f, SearchIndex* index, u32 mode, const char* text) {
+    finder_query(f, index, mode, str_cstr(text), 1);
+    search_wait_results(index);
+    finder_poll(f, index);
+    // Reference previews are filled after the results.
+    for (u32 i = 0; i < 200 && f->searching; ++i) {
+        platform_sleep_ms(5);
+        finder_poll(f, index);
+    }
+}
+
+static void test_finder(void) {
+    SearchFixture fx;
+    CHECK(search_fixture_create(&fx));
+    SearchSession s;
+    search_session_open(&s, &fx);
+    Finder f;
+    CHECK(finder_init(&f, &s.memory.permanent));
+    if (s.ok) {
+        SearchIndex* index = &s.index;
+        search_index_begin(index, &s.tree, &s.sol, str_cstr(fx.cache));
+        search_index_wait(index);
+        char buffer[1024];
+        char status[256];
+
+        // Open Any File: name, project, folder.
+        finder_now(&f, index, SEARCH_FILES, "wm.h");
+        CHECK(f.count >= 1 && f.selected == 0);
+        CHECK(finder_cell(&f, index, 0, 0, buffer, sizeof(buffer)) == STR("WidgetManager.h"));
+        CHECK(finder_cell(&f, index, 0, 1, buffer, sizeof(buffer)) == STR("Game"));
+        CHECK(finder_cell(&f, index, 0, 2, buffer, sizeof(buffer)).len > 0);
+        FinderTarget target;
+        CHECK(finder_target(&f, index, 0, &target) && target.line == 0 && target.length == 0);
+        CHECK(s.tree.nodes[target.node].label == STR("WidgetManager.h"));
+        CHECK(finder_column_title(SEARCH_FILES, 1) == STR("Project"));
+        finder_status(&f, index, 1, 0, status, sizeof(status));
+        CHECK(strstr(status, "match") && strstr(status, "symbols indexed"));
+        CHECK(!finder_cell(&f, index, f.count, 0, buffer, sizeof(buffer)).len);
+        CHECK(!finder_target(&f, index, f.count, &target));
+
+        // Go To Symbol: scoped name, kind and location.
+        finder_now(&f, index, SEARCH_SYMBOLS, "update");
+        CHECK(f.count >= 1);
+        CHECK(finder_cell(&f, index, 0, 0, buffer, sizeof(buffer)) == STR("Widget::update"));
+        CHECK(finder_cell(&f, index, 0, 1, buffer, sizeof(buffer)) == STR("member function"));
+        CHECK(str_find(finder_cell(&f, index, 0, 2, buffer, sizeof(buffer)), STR(":"), 0) != INVALID_INDEX);
+        CHECK(finder_target(&f, index, 0, &target) && target.line >= 3 && target.length == 0);
+
+        // Find in Files: location and the matched text's place.
+        finder_now(&f, index, SEARCH_FIND_ALL, "g_widget_count");
+        CHECK(f.count == 2);
+        String location = finder_cell(&f, index, 0, 1, buffer, sizeof(buffer));
+        CHECK(str_find(location, STR("Widget.h:6:12"), 0) != INVALID_INDEX ||
+              str_find(location, STR("Widget.cpp:2:5"), 0) != INVALID_INDEX);
+        CHECK(str_find(finder_cell(&f, index, 0, 2, buffer, sizeof(buffer)), STR("g_widget_count"), 0) != INVALID_INDEX);
+        CHECK(finder_target(&f, index, 0, &target) && target.line > 0 && target.length == 14);
+        finder_status(&f, index, 1, 0, status, sizeof(status));
+        CHECK(strstr(status, "2 matches | all files") != 0);
+
+        // Find All References: declarations name their kind; columns show 1-based.
+        finder_now(&f, index, SEARCH_REFERENCES, "  update ");
+        CHECK(f.count == 2 && strcmp(f.query, "update") == 0);
+        u32 header = INVALID_INDEX;
+        for (u32 i = 0; i < f.count; ++i) {
+            if (str_find(finder_cell(&f, index, i, 1, buffer, sizeof(buffer)), STR("Widget.h:4:10"), 0) != INVALID_INDEX) {
+                header = i;
+            }
+        }
+        CHECK(header != INVALID_INDEX);
+        if (header != INVALID_INDEX) {
+            String file = finder_cell(&f, index, header, 0, buffer, sizeof(buffer));
+            CHECK(str_find(file, STR("Widget.h  -  "), 0) == 0);
+            CHECK(str_find(finder_cell(&f, index, header, 2, buffer, sizeof(buffer)), STR("update(float dt)"), 0) !=
+                  INVALID_INDEX);
+            CHECK(finder_target(&f, index, header, &target) && target.line == 4 && target.column == 9 &&
+                  target.length == 6);
+        }
+        finder_status(&f, index, 1, 0, status, sizeof(status));
+        CHECK(strstr(status, "2 references in 2 files") != 0);
+
+        // The selection follows its result while results change; a query
+        // that finds the same results keeps it.
+        f.selected = 1;
+        u64 kept = f.refs[1];
+        CHECK(!finder_poll(&f, index) && f.selected == 1);
+        f.fresh = 0;
+        search_references_query(index, STR("update"));
+        search_wait_results(index);
+        finder_poll(&f, index);
+        CHECK(f.selected != INVALID_INDEX && f.refs[f.selected] == kept);
+
+        // Without a solution, text and reference queries are empty.
+        finder_query(&f, index, SEARCH_REFERENCES, STR("update"), 0);
+        CHECK(f.query[0] == 0 && f.count == 0 && f.selected == INVALID_INDEX);
+        finder_status(&f, index, 0, 1, status, sizeof(status));
+        CHECK(strcmp(status, "Loading solution...") == 0);
+        finder_status(&f, index, 0, 0, status, sizeof(status));
+        CHECK(strcmp(status, "No solution is open.") == 0);
+        CHECK(strcmp(finder_title(SEARCH_SYMBOLS), "Go To Symbol") == 0 && finder_placeholder(SEARCH_FILES)[0]);
+    }
+    search_session_close(&s);
+    search_fixture_destroy(&fx);
+}
+
 static void test_recent_list(void) {
     u8* block = (u8*)malloc(MB(1));
     Arena arena;
@@ -3408,6 +3522,7 @@ int main(void) {
     test_workspace_loading();
     test_workspace_text_files();
     test_recent_list();
+    test_finder();
 
     // Loading with worker threads must produce exactly the same solutions.
     Memory jobs_memory;

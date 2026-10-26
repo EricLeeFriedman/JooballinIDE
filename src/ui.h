@@ -121,6 +121,7 @@ struct UiInput {
     UiKeyEvent keys[UI_MAX_KEYS];
     u32 text_count;
     u32 text[UI_MAX_TEXT];  // typed characters (Unicode code points)
+    u8  text_keys[UI_MAX_TEXT]; // key events that came before each character
     b32 focused;            // the window has the keyboard focus
 };
 
@@ -315,6 +316,10 @@ enum UiCursor {
 #define UI_ID_STACK 64
 #define UI_CLIP_STACK 32
 
+// The platform's clipboard, as UTF-8. `get` returns text copied into `arena`.
+typedef String (*UiClipboardGetFn)(void* user, Arena* arena);
+typedef void (*UiClipboardSetFn)(void* user, String text);
+
 struct Ui {
     UiColors     colors;
     b32          light;
@@ -328,6 +333,9 @@ struct Ui {
     UiViewport*  active_viewport;
     f32          press_x, press_y;  // where the active widget was pressed
     UiId         focus;             // widget receiving keys and text
+    UiClipboardGetFn clipboard_get; // optional
+    UiClipboardSetFn clipboard_set;
+    void*        clipboard_user;
 
     // The frame being built.
     UiViewport*  vp;
@@ -390,6 +398,8 @@ void ui_reset_clip(Ui* ui);
 void ui_fill(Ui* ui, UiRect r, u32 color);
 void ui_outline(Ui* ui, UiRect r, f32 thickness, u32 color);
 f32  ui_text_width(Ui* ui, u32 font, String text);
+// Byte offset of the character boundary nearest to `x` pixels into the text.
+u32  ui_text_hit(Ui* ui, u32 font, String text, f32 x);
 // Draws a line of text vertically centered in `r`; returns its right edge.
 f32  ui_text(Ui* ui, u32 font, UiRect r, String text, u32 color, u32 align);
 // Draws a label whose '&' marks the mnemonic character, which is underlined
@@ -416,6 +426,9 @@ struct UiResponse {
 void ui_register_hit(Ui* ui, UiId id, UiRect r, u8 flags);
 // Button behavior: registers the hit and tracks press, hold and click.
 UiResponse ui_interact(Ui* ui, UiId id, UiRect r, u8 flags);
+// Whether keys may go to ordinary widgets now (not while a menu or a modal
+// dialog of the viewport takes them).
+b32  ui_keys_available(const Ui* ui);
 // Consumes an unconsumed key press with exactly these modifiers.
 b32  ui_key(Ui* ui, u16 key, u8 modifiers);
 // Consumes an unconsumed key press regardless of modifiers; returns them.
@@ -523,6 +536,64 @@ void ui_tree_view_init(UiTreeView* view);
 // activates and the Menu key asks for the context menu.
 void ui_tree_view(Ui* ui, UiId id, UiRect r, UiTreeView* view, u32 row_count, UiTreeRowFn row_fn, void* user,
                   UiTreeResult* out);
+
+// A single-line UTF-8 text field. The buffer is the caller's; text that does
+// not fit `capacity - 1` bytes is not inserted.
+struct UiTextField {
+    char* text;
+    u32   length;
+    u32   capacity;
+    u32   cursor;      // byte offset of the caret
+    u32   anchor;      // other end of the selection (== cursor: none)
+    f32   scroll;      // pixels scrolled to keep the caret visible
+};
+
+enum UiTextFieldResult {
+    UI_TEXT_CHANGED = 1,
+    UI_TEXT_SUBMITTED = 2,    // Enter
+    UI_TEXT_CANCELLED = 4,    // Escape
+};
+
+void ui_text_field_init(UiTextField* field, char* buffer, u32 capacity);
+// Replaces the text and selects all of it.
+void ui_text_field_set(UiTextField* field, String text);
+inline String ui_text_field_string(const UiTextField* field) { return str_make(field->text, field->length); }
+// With the focus the field takes typed text, Backspace, Delete, Left, Right,
+// Home and End (with Shift to select, Ctrl for words), Ctrl+A, Ctrl+C, Ctrl+X
+// and Ctrl+V, Enter and Escape; other keys (Up, Down, Page Up/Down) are left
+// for the caller. The mouse places the caret, drags a selection and selects
+// a word on double click. Returns UiTextFieldResult bits.
+u32  ui_text_field(Ui* ui, UiId id, UiRect r, UiTextField* field, String placeholder);
+
+struct UiListColumn {
+    String title;
+    f32    weight;     // share of the width
+};
+
+// Text of one cell: written into `buffer` or pointing elsewhere.
+typedef String (*UiListCellFn)(void* user, u32 row, u32 column, char* buffer, u32 capacity);
+
+struct UiListView {
+    f32 scroll;
+    u32 selected;      // INVALID_INDEX for none
+    u32 reveal;        // row to scroll into view in the next frame, or INVALID_INDEX
+    u32 page_rows;     // rows that fit, from the last frame
+};
+
+struct UiListResult {
+    u32 selected;      // row newly selected by the mouse or keys, or INVALID_INDEX
+    u32 activated;     // row double clicked or Enter, or INVALID_INDEX
+};
+
+void ui_list_view_init(UiListView* view);
+// Moves the selection by `delta` rows (clamped) and reveals it; returns the
+// new row. For callers that route keys from elsewhere (a search field).
+u32  ui_list_view_move(UiListView* view, s32 delta, u32 row_count);
+// A virtualized list with a header row of columns. Only visible cells are
+// asked for. With `keyboard`, arrows, Home, End, Page Up/Down and Enter work
+// on the list (otherwise the caller routes them with ui_list_view_move).
+void ui_list_view(Ui* ui, UiId id, UiRect r, UiListView* view, u32 row_count, const UiListColumn* columns,
+                  u32 column_count, UiListCellFn cell_fn, void* user, b32 keyboard, UiListResult* out);
 
 // ---------------------------------------------------------------------------
 // Menus.
