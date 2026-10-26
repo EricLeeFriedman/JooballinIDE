@@ -3,7 +3,8 @@
 //
 // usage: jooballin_dump [--kinds] [--quiet] [--profile] [--repeat N] [--threads N]
 //                       [--search-threads N] [--index] [--find-file TEXT]
-//                       [--find-symbol TEXT] [--find-text TEXT] <file.sln|file.slnx>
+//                       [--find-symbol TEXT] [--find-text TEXT] [--find-refs NAME]
+//                       <file.sln|file.slnx>
 //
 //   --profile    print where load time goes (phases, workers, slowest
 //                projects), arena usage and whether the process asked the OS
@@ -20,6 +21,10 @@
 //   --find-text TEXT
 //                literal content search (implies --index), repeated N times;
 //                reports first-result and completion latency
+//   --find-refs NAME
+//                Find All References of an identifier (implies --index),
+//                repeated N times; reports the index scan time, the time to
+//                the published result set and to the loaded previews
 //   --search-threads N
 //                startup index/content workers, independently of load workers
 #include <stdio.h>
@@ -164,6 +169,38 @@ static void find(SearchIndex* index, SearchMode mode, const char* text, b32 prin
     }
 }
 
+static u64 g_reference_keys[SEARCH_MAX_REFERENCES];
+
+static void find_refs(SearchIndex* index, const char* name, b32 print) {
+    u64 start = platform_ticks();
+    search_references_query(index, str_cstr(name));
+    f64 published = -1;
+    u32 count = 0;
+    SearchReferenceInfo info;
+    for (;;) {
+        u32 version = 0;
+        b32 searching = 1;
+        count = search_reference_results(index, g_reference_keys, SEARCH_MAX_REFERENCES, &version, &searching, &info);
+        if (info.generation && published < 0) published = ms(platform_ticks() - start);
+        if (!searching) break;
+        platform_yield();
+    }
+    f64 elapsed = ms(platform_ticks() - start);
+    if (!print) return;
+    SearchProgress progress;
+    search_progress(index, &progress);
+    fprintf(stderr, "references '%s': %u found in %u files (%u kept) of %u indexed; scan %.3f ms, results %.3f ms, "
+                    "previews %.3f ms\n",
+            name, info.total, info.files, count, progress.references, info.scan_ms, published, elapsed);
+    for (u32 i = 0; i < count && i < 20; ++i) {
+        char preview[SEARCH_REFERENCE_PREVIEW];
+        search_reference_preview(index, info.generation, i, preview, sizeof(preview));
+        String file = search_file_path(index, search_reference_file(g_reference_keys[i]));
+        printf("  %.*s:%u:%u  %s\n", (int)file.len, file.data, search_reference_line(g_reference_keys[i]),
+               search_reference_column(g_reference_keys[i]) + 1, preview);
+    }
+}
+
 int main(int argc, char** argv) {
     b32 show_kinds = 0;
     b32 quiet = 0;
@@ -175,6 +212,7 @@ int main(int argc, char** argv) {
     const char* find_file = 0;
     const char* find_symbol = 0;
     const char* find_text = 0;
+    const char* find_references = 0;
     u32 search_threads = 0;
     for (int i = 1; i < argc; ++i) {
         String arg = str_cstr(argv[i]);
@@ -188,12 +226,13 @@ int main(int argc, char** argv) {
         else if (arg == STR("--find-file") && i + 1 < argc) find_file = argv[++i], index_wanted = 1;
         else if (arg == STR("--find-symbol") && i + 1 < argc) find_symbol = argv[++i], index_wanted = 1;
         else if (arg == STR("--find-text") && i + 1 < argc) find_text = argv[++i], index_wanted = 1;
+        else if (arg == STR("--find-refs") && i + 1 < argc) find_references = argv[++i], index_wanted = 1;
         else path = argv[i];
     }
     if (!path) {
         fprintf(stderr, "usage: jooballin_dump [--kinds] [--quiet] [--profile] [--repeat N] [--threads N]\n"
                         "                      [--search-threads N] [--index] [--find-file TEXT] [--find-symbol TEXT]\n"
-                        "                      [--find-text TEXT] <file.sln|file.slnx>\n");
+                        "                      [--find-text TEXT] [--find-refs NAME] <file.sln|file.slnx>\n");
         return 2;
     }
     if (repeat == 0) repeat = 1;
@@ -310,9 +349,9 @@ int main(int argc, char** argv) {
             scan_sum += t;
         }
         f64 mb = (f64)progress.bytes_parsed / (1024.0 * 1024.0);
-        fprintf(stderr, "index: %u files, %u source files, %u parsed (%.2f MB), %u skipped, %u symbols%s\n",
+        fprintf(stderr, "index: %u files, %u source files, %u parsed (%.2f MB), %u skipped, %u symbols, %u references%s\n",
                 progress.files, progress.source_files, progress.files_parsed, mb, progress.files_skipped,
-                progress.symbols, progress.truncated ? " (TRUNCATED)" : "");
+                progress.symbols, progress.references, progress.truncated ? " (TRUNCATED)" : "");
         fprintf(stderr, "  full scan, %u threads, %u runs: min %.2f avg %.2f max %.2f ms (%.0f MB/s)\n", config.threads,
                 repeat, scan_min, scan_sum / repeat, scan_max, scan_min > 0 ? mb * 1000.0 / scan_min : 0.0);
         if (cache_path.len) {
@@ -326,11 +365,15 @@ int main(int argc, char** argv) {
         if (find_file) find(&index, SEARCH_FILES, find_file, 0);
         if (find_symbol) find(&index, SEARCH_SYMBOLS, find_symbol, 0);
         if (find_text) find(&index, SEARCH_FIND_ALL, find_text, 0);
+        if (find_references) find_refs(&index, find_references, 0);
         platform_memory_counters(&index_after);
         if (find_file) find(&index, SEARCH_FILES, find_file, 1);
         if (find_symbol) find(&index, SEARCH_SYMBOLS, find_symbol, 1);
         if (find_text) {
             for (u32 r = 0; r < repeat; ++r) find(&index, SEARCH_FIND_ALL, find_text, 1);
+        }
+        if (find_references) {
+            for (u32 r = 0; r < repeat; ++r) find_refs(&index, find_references, 1);
         }
         if (profile && repeat > 1) {
             long long private_delta = (long long)index_after.private_bytes - (long long)index_first.private_bytes;

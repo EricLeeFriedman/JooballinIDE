@@ -64,6 +64,19 @@ be edited in the right pane and saved with **File > Save File** (`Ctrl+S`).
   C/C++ and C# files. `Type::member` (or `Type.member`) narrows to members of
   a type. Matching is case-insensitive: exact, prefix, word-start and
   substring matches rank above scattered ("fuzzy") subsequence matches.
+* **Edit > Find All References** (`Alt+Shift+F`, or right-click in the editor)
+  lists every occurrence in the solution's C/C++ and C# files of the
+  identifier under the caret (or under the right-click). Matching is lexical,
+  exact and case sensitive: uses, declarations (marked with their kind),
+  locals, macros and code in inactive `#if` branches are all found; comments,
+  string literals and `#include` paths are not. Results are in solution order
+  with `path:line:column` and the source line; typing in the box searches
+  another identifier, and `Enter` opens a reference with the identifier
+  selected. Up to 32768 results are listed (the total is always reported).
+  The search reads a precomputed reference index instead of the files, so
+  the results are complete about a millisecond after the key press, even
+  for millions of identifiers. Source-line previews are loaded in the
+  background right after.
 * Both open instantly, even while the solution is still loading or being
   indexed; results appear and improve as the index fills in. Use the arrow
   keys / Page Up / Page Down to choose, `Enter` (or double-click) to reveal
@@ -75,7 +88,8 @@ be edited in the right pane and saved with **File > Save File** (`Ctrl+S`).
   open only files whose size or modification time changed are rescanned.
 
 `jooballin_dump [--kinds] [--quiet] [--profile] [--repeat N] [--threads N]
-[--index] [--find-file TEXT] [--find-symbol TEXT] file.sln` prints the same
+[--index] [--find-file TEXT] [--find-symbol TEXT] [--find-text TEXT]
+[--find-refs NAME] file.sln` prints the same
 tree to the console (Windows and Linux); it is used for testing and
 benchmarking.
 
@@ -141,6 +155,17 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
   Query generations cancel obsolete work and hide stale results immediately.
   The UI never waits for a complete content scan; workers drain before a
   solution's arrays are replaced or the process shuts down.
+  **Find All References** uses a reference index built in the same pass:
+  every identifier occurrence becomes one row of three parallel columns, a
+  16-bit key and a 32-bit check (two halves of a 64-bit name hash) and a
+  packed line/column, appended per file like the symbols and cached with
+  them. A query hashes the name once and streams over only the key column of
+  each file's live range with SSE2 compares (32 keys per step); the check and
+  position columns are read on key matches only. Files are split into
+  contiguous groups of about equal reference counts, one per content worker,
+  so the per-group hits concatenate into results that are already in
+  solution file and source order: no sorting, no pointer chasing and no
+  allocation. Previews are then filled per file by the same workers.
 
 | Path | Purpose |
 | --- | --- |
@@ -272,6 +297,18 @@ also reports OS memory growth across the repeated index runs, which must be
 `+0`. On a 2-core Linux CI machine, 11,165 system headers (179 MB, 1.0 M
 symbols) took ~500 ms to scan on one index thread (~360 MB/s), ~85 ms to
 reuse from the cache, and searches took 1–2 ms.
+
+For **Find All References**, use `--find-refs NAME`:
+
+```
+build\Release\jooballin_dump.exe --quiet --repeat 5 --find-refs FVector path\to\UE5.slnx
+```
+
+It reports the occurrences and files found, the scan time of the reference
+index, the time until the result set is published and until all previews are
+loaded. On a 4-core Linux VM, a synthetic 4,800-file solution (91 MB of C++,
+6.3 M identifier occurrences) took 0.4–0.5 ms to scan for a rare name and
+1–2 ms for names with thousands of occurrences; previews followed in 3–16 ms.
 
 For **Find in Files**, use `--find-text` (literal ASCII-case-insensitive text):
 

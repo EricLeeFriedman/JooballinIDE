@@ -1,9 +1,14 @@
 // search.cpp - the file/symbol index, its cache and the search thread.
 #include "search.h"
 
+#if defined(_M_X64) || defined(_M_IX86) || defined(__SSE2__)
+#include <emmintrin.h>
+#define SEARCH_SSE2 1
+#endif
+
 #define SEARCH_CACHE_MAGIC     0x3158424Au // "JBX1"
 #define SEARCH_CACHE_END       0x444E454Au // "JEND"
-#define SEARCH_CACHE_VERSION   1u
+#define SEARCH_CACHE_VERSION   2u
 #define SEARCH_MAX_PATH        4096u
 #define SEARCH_PATH_ARENA      KB(256)
 #define SEARCH_CHUNK           65536u
@@ -32,6 +37,17 @@ static void atomic_store_u64_(volatile u64* p, u64 v) {
         if (seen == old) break;
         old = seen;
     }
+}
+
+// Acquire load of a published 64-bit range, without the locked instruction
+// atomic_load_u64 uses: queries do this once per file. (x64 MSVC volatile
+// loads are acquire loads of aligned 64-bit values.)
+static inline u64 load_range(volatile u64* p) {
+#if defined(_MSC_VER)
+    return *p;
+#else
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#endif
 }
 
 static inline char search_lower(char c) {
@@ -139,9 +155,10 @@ SearchConfig search_default_config(u32 logical_processors) {
     c.threads = MIN(threads, 12u);
     c.max_files = 256 * 1024;
     c.max_symbols = 4 * 1024 * 1024;
+    c.max_references = 16 * 1024 * 1024;
     c.file_chars = MB(32);
     c.name_chars = MB(48);
-    c.worker_memory = MB(6);
+    c.worker_memory = MB(10);
     return c;
 }
 
@@ -156,12 +173,17 @@ u64 search_memory_required(SearchConfig c) {
     c.threads = MIN(c.threads, (u32)SEARCH_MAX_THREADS);
     if (c.max_files > 0x40000000u || c.file_chars > 0xFFFFFFFFull || c.name_chars > 0xFFFFFFFFull)
         return ~(u64)0;
-    u64 per_file = 9 * sizeof(u32) + 2 + sizeof(u32) + 3 * sizeof(u64);
+    u64 per_file = 9 * sizeof(u32) + 2 + sizeof(u32) + 4 * sizeof(u64);
     u64 per_symbol = 5 * sizeof(u32) + 2;
+    u64 per_reference = 2 * sizeof(u32) + sizeof(u16);
+    u64 per_result = sizeof(u64) + SEARCH_REFERENCE_PREVIEW + 2 * sizeof(u32);
     u64 fixed = (u64)c.max_files * per_file + map_bytes(c.max_files) + c.file_chars +
                 (u64)c.max_symbols * per_symbol + c.name_chars + 64 * 64 +
+                (u64)c.max_references * per_reference + 64 * 8 +
+                (u64)SEARCH_MAX_REFERENCES * per_result + sizeof(u32) + 64 * 4 +
                 (u64)c.threads * (SEARCH_FIND_BUFFER + SEARCH_PATH_ARENA +
-                                  SEARCH_FIND_BATCH * sizeof(SearchResult));
+                                  SEARCH_FIND_BATCH * sizeof(SearchResult) +
+                                  SEARCH_MAX_REFERENCES * sizeof(u64) + 64);
     if (c.worker_memory > (~(u64)0 - fixed) / c.threads) return ~(u64)0;
     return fixed + (u64)c.threads * c.worker_memory;
 }
@@ -180,6 +202,7 @@ b32 search_init(SearchIndex* x, Arena* arena, SearchConfig config) {
     x->config = config;
     u32 nf = config.max_files;
     u32 ns = config.max_symbols;
+    u32 nr = config.max_references;
     x->file_path = ARENA_PUSH_ARRAY_NOZERO(arena, u32, nf);
     x->file_path_len = ARENA_PUSH_ARRAY_NOZERO(arena, u32, nf);
     x->file_name = ARENA_PUSH_ARRAY_NOZERO(arena, u32, nf);
@@ -193,6 +216,7 @@ b32 search_init(SearchIndex* x, Arena* arena, SearchConfig config) {
     x->find_order = ARENA_PUSH_ARRAY_NOZERO(arena, u32, nf);
     x->file_state = ARENA_PUSH_ARRAY_NOZERO(arena, u32, nf);
     x->file_symbols = ARENA_PUSH_ARRAY_NOZERO(arena, u64, nf);
+    x->file_refs = ARENA_PUSH_ARRAY_NOZERO(arena, u64, nf);
     x->file_size = ARENA_PUSH_ARRAY_NOZERO(arena, u64, nf);
     x->file_modified = ARENA_PUSH_ARRAY_NOZERO(arena, u64, nf);
     x->file_chars = (char*)arena_push(arena, config.file_chars, 1);
@@ -205,7 +229,15 @@ b32 search_init(SearchIndex* x, Arena* arena, SearchConfig config) {
     x->symbol_parent = ARENA_PUSH_ARRAY_NOZERO(arena, u32, ns);
     x->symbol_mask = ARENA_PUSH_ARRAY_NOZERO(arena, u32, ns);
     x->name_chars = (char*)arena_push(arena, config.name_chars, 1);
-    b32 ok = map_ok && x->file_path && x->file_path_len && x->file_name && x->file_project && x->file_project_len &&
+    x->ref_check = ARENA_PUSH_ARRAY_NOZERO(arena, u32, nr);
+    x->ref_pos = ARENA_PUSH_ARRAY_NOZERO(arena, u32, nr);
+    x->ref_key = ARENA_PUSH_ARRAY_NOZERO(arena, u16, nr);
+    x->ref_results = ARENA_PUSH_ARRAY_NOZERO(arena, u64, SEARCH_MAX_REFERENCES);
+    x->ref_previews = (char*)arena_push(arena, (u64)SEARCH_MAX_REFERENCES * SEARCH_REFERENCE_PREVIEW, 1);
+    x->ref_preview_ready = ARENA_PUSH_ARRAY(arena, u32, SEARCH_MAX_REFERENCES);
+    x->ref_runs = ARENA_PUSH_ARRAY_NOZERO(arena, u32, SEARCH_MAX_REFERENCES + 1);
+    b32 ok = (nr == 0 || (x->ref_key && x->ref_pos && x->ref_check)) && x->file_refs && x->ref_results &&
+             x->ref_previews && x->ref_preview_ready && x->ref_runs && map_ok && x->file_path && x->file_path_len && x->file_name && x->file_project && x->file_project_len &&
              x->file_node && x->file_name_mask && x->file_path_mask && x->file_lang && x->file_state &&
              x->file_symbols && x->file_size && x->file_modified && x->file_chars && x->symbol_name &&
              x->symbol_name_len && x->symbol_kind && x->symbol_file && x->symbol_line && x->symbol_parent &&
@@ -222,7 +254,8 @@ b32 search_init(SearchIndex* x, Arena* arena, SearchConfig config) {
         f->buffer = (u8*)arena_push(arena, SEARCH_FIND_BUFFER, 16);
         f->path_memory = (u8*)arena_push(arena, SEARCH_PATH_ARENA, 16);
         f->results = ARENA_PUSH_ARRAY_NOZERO(arena, SearchResult, SEARCH_FIND_BATCH);
-        ok = ok && f->buffer && f->path_memory && f->results;
+        f->ref_hits = ARENA_PUSH_ARRAY_NOZERO(arena, u64, SEARCH_MAX_REFERENCES);
+        ok = ok && f->buffer && f->path_memory && f->results && f->ref_hits;
     }
     if (!ok) {
         memset(x, 0, sizeof(*x));
@@ -335,6 +368,7 @@ void search_progress(SearchIndex* x, SearchProgress* out) {
     out->files_reused = atomic_load_u32(&x->files_reused);
     out->files_skipped = atomic_load_u32(&x->files_skipped);
     out->symbols = atomic_load_u32(&x->symbol_count);
+    out->references = atomic_load_u32(&x->ref_count);
     out->cache_loaded = atomic_load_u32(&x->cache_loaded);
     out->truncated = atomic_load_u32(&x->truncated);
 }
@@ -365,14 +399,25 @@ static u32 copy_name(char* dest, const char* src, u32 len) {
 
 static void retire_file(SearchIndex* x, u32 f) {
     u64 range = atomic_load_u64(&x->file_symbols[f]);
-    if ((u32)range) {
-        atomic_store_u64_(&x->file_symbols[f], 0);
-        atomic_add_u32(&x->version, 1);
-    }
+    u64 refs = atomic_load_u64(&x->file_refs[f]);
+    if ((u32)range) atomic_store_u64_(&x->file_symbols[f], 0);
+    if ((u32)refs) atomic_store_u64_(&x->file_refs[f], 0);
+    if ((u32)range || (u32)refs) atomic_add_u32(&x->version, 1);
 }
 
-// Appends the scanned symbols of file `f` and makes them its live range.
-static b32 publish_scanned(SearchIndex* x, u32 f, const char* text, ScannedSymbol* syms, u32 n) {
+// Scanned references of one file, as parallel columns in worker memory.
+struct ScannedRefs {
+    u16* key;
+    u32* check;
+    u32* pos;
+    u32  count;
+};
+
+// Appends the scanned symbols and references of file `f` and makes them its
+// live ranges. References that no longer fit are dropped (the index is marked
+// truncated) rather than losing the symbols too.
+static b32 publish_scanned(SearchIndex* x, u32 f, const char* text, ScannedSymbol* syms, u32 n,
+                           const ScannedRefs* refs) {
     u64 bytes = 0;
     for (u32 i = 0; i < n; ++i) bytes += MIN(syms[i].name_len, (u32)SEARCH_MAX_NAME);
     spin_lock(&x->publish_lock);
@@ -398,12 +443,26 @@ static b32 publish_scanned(SearchIndex* x, u32 f, const char* text, ScannedSymbo
         used += len;
     }
     x->name_chars_used = used;
+    u32 ref_base = x->ref_count;
+    u32 ref_n = refs->count;
+    if ((u64)ref_base + ref_n > x->config.max_references) {
+        ref_n = 0;
+        atomic_store_u32(&x->truncated, 1);
+    }
+    // Columns are copied whole: the key column stays dense for scanning.
+    memcpy(x->ref_key + ref_base, refs->key, (u64)ref_n * sizeof(u16));
+    memcpy(x->ref_check + ref_base, refs->check, (u64)ref_n * sizeof(u32));
+    memcpy(x->ref_pos + ref_base, refs->pos, (u64)ref_n * sizeof(u32));
     u64 old = atomic_load_u64(&x->file_symbols[f]);
+    u64 old_refs = atomic_load_u64(&x->file_refs[f]);
     // The new range becomes visible before the symbols do, so a reader never
-    // sees a published symbol whose file does not claim it yet.
+    // sees a published symbol whose file does not claim it yet. Reference
+    // readers only follow ranges, which are stored after their data.
     atomic_store_u64_(&x->file_symbols[f], ((u64)base << 32) | n);
-    if ((u32)old) atomic_add_u32(&x->version, 1);
+    atomic_store_u64_(&x->file_refs[f], ((u64)ref_base << 32) | ref_n);
+    if ((u32)old || (u32)old_refs) atomic_add_u32(&x->version, 1);
     atomic_store_u32(&x->symbol_count, base + n);
+    atomic_store_u32(&x->ref_count, ref_base + ref_n);
     spin_unlock(&x->publish_lock);
     return 1;
 }
@@ -450,6 +509,22 @@ static inline u64 read_u64(CacheReader* r) {
     return v;
 }
 
+// Copies `bytes` from the cache into `dest`, or skips them when dest is null.
+static b32 reader_copy(CacheReader* r, void* dest, u64 bytes) {
+    u8* out = (u8*)dest;
+    while (bytes) {
+        u32 chunk = (u32)MIN(bytes, (u64)r->cap);
+        if (!reader_ensure(r, chunk)) return 0;
+        if (out) {
+            memcpy(out, r->buf + r->pos, chunk);
+            out += chunk;
+        }
+        r->pos += chunk;
+        bytes -= chunk;
+    }
+    return 1;
+}
+
 static b32 load_cache(SearchIndex* x, SearchWorker* w, Arena* path_arena) {
     if (!x->cache_path_len) return 0;
     CacheReader r;
@@ -474,12 +549,15 @@ static b32 load_cache(SearchIndex* x, SearchWorker* w, Arena* path_arena) {
             ok = 0;
             break;
         }
-        if (!reader_ensure(&r, 24)) { ok = 0; break; }
+        if (!reader_ensure(&r, 32)) { ok = 0; break; }
         u32 path_len = read_u32(&r);
         u32 count = read_u32(&r);
+        u32 ref_count = read_u32(&r);
+        read_u32(&r);
         u64 size = read_u64(&r);
         u64 modified = read_u64(&r);
-        if (path_len == 0 || path_len > SEARCH_MAX_PATH || count > (1u << 24) || !reader_ensure(&r, path_len)) {
+        if (path_len == 0 || path_len > SEARCH_MAX_PATH || count > (1u << 24) || ref_count > (1u << 26) ||
+            !reader_ensure(&r, path_len)) {
             ok = 0;
             break;
         }
@@ -489,7 +567,9 @@ static b32 load_cache(SearchIndex* x, SearchWorker* w, Arena* path_arena) {
         spin_lock(&x->publish_lock);
         u32 base = x->symbol_count;
         u64 used = x->name_chars_used;
-        if (take && (u64)base + count > x->config.max_symbols) {
+        u32 ref_base = x->ref_count;
+        if (take && ((u64)base + count > x->config.max_symbols ||
+                     (u64)ref_base + ref_count > x->config.max_references)) {
             take = 0;
             atomic_store_u32(&x->truncated, 1);
         }
@@ -523,13 +603,21 @@ static b32 load_cache(SearchIndex* x, SearchWorker* w, Arena* path_arena) {
             }
             r.pos += len;
         }
+        // Reference columns are stored whole and stream straight into place.
+        if (ok) {
+            ok = reader_copy(&r, take ? x->ref_key + ref_base : 0, (u64)ref_count * sizeof(u16)) &&
+                 reader_copy(&r, take ? x->ref_check + ref_base : 0, (u64)ref_count * sizeof(u32)) &&
+                 reader_copy(&r, take ? x->ref_pos + ref_base : 0, (u64)ref_count * sizeof(u32));
+        }
         if (ok && take) {
             x->name_chars_used = used;
             x->file_size[f] = size;
             x->file_modified[f] = modified;
             atomic_store_u64_(&x->file_symbols[f], ((u64)base << 32) | count);
+            atomic_store_u64_(&x->file_refs[f], ((u64)ref_base << 32) | ref_count);
             atomic_store_u32(&x->file_state[f], SEARCH_FILE_CACHED);
             atomic_store_u32(&x->symbol_count, base + count);
+            atomic_store_u32(&x->ref_count, ref_base + ref_count);
             ++used_records;
         }
         spin_unlock(&x->publish_lock);
@@ -565,6 +653,17 @@ static void writer_put(CacheWriter* w, const void* data, u32 size) {
     w->len += size;
 }
 
+// Writes any amount, in pieces that fit the buffer.
+static void writer_put_large(CacheWriter* w, const void* data, u64 size) {
+    const u8* in = (const u8*)data;
+    while (size && w->ok) {
+        u32 chunk = (u32)MIN(size, (u64)w->cap);
+        writer_put(w, in, chunk);
+        in += chunk;
+        size -= chunk;
+    }
+}
+
 static void writer_u32(CacheWriter* w, u32 v) { writer_put(w, &v, 4); }
 static void writer_u64(CacheWriter* w, u64 v) { writer_put(w, &v, 8); }
 
@@ -598,8 +697,13 @@ static void write_cache(SearchIndex* x, SearchWorker* worker, Arena* path_arena)
         u64 range = x->file_symbols[f];
         u32 first = (u32)(range >> 32);
         u32 count = (u32)range;
+        u64 refs = x->file_refs[f];
+        u32 ref_first = (u32)(refs >> 32);
+        u32 ref_count = (u32)refs;
         writer_u32(&w, x->file_path_len[f]);
         writer_u32(&w, count);
+        writer_u32(&w, ref_count);
+        writer_u32(&w, 0);
         writer_u64(&w, x->file_size[f]);
         writer_u64(&w, x->file_modified[f]);
         writer_put(&w, x->file_chars + x->file_path[f], x->file_path_len[f]);
@@ -616,6 +720,9 @@ static void write_cache(SearchIndex* x, SearchWorker* worker, Arena* path_arena)
             writer_put(&w, head, 10);
             writer_put(&w, x->name_chars + x->symbol_name[s], x->symbol_name_len[s]);
         }
+        writer_put_large(&w, x->ref_key + ref_first, (u64)ref_count * sizeof(u16));
+        writer_put_large(&w, x->ref_check + ref_first, (u64)ref_count * sizeof(u32));
+        writer_put_large(&w, x->ref_pos + ref_first, (u64)ref_count * sizeof(u32));
     }
     writer_u32(&w, SEARCH_CACHE_END);
     writer_flush(&w);
@@ -628,10 +735,17 @@ static void write_cache(SearchIndex* x, SearchWorker* worker, Arena* path_arena)
 // Indexing
 
 static void index_files(SearchIndex* x, SearchWorker* w, Arena* path_arena) {
+    // Worker memory: path arena | symbols | reference columns | file contents.
     u64 avail = w->memory_size - SEARCH_PATH_ARENA;
-    u32 sym_cap = (u32)((avail / 5) / sizeof(ScannedSymbol));
+    u32 sym_cap = (u32)((avail / 8) / sizeof(ScannedSymbol));
     ScannedSymbol* syms = (ScannedSymbol*)(w->memory + SEARCH_PATH_ARENA);
-    u8* content = (u8*)(syms + sym_cap);
+    u32 ref_cap = (u32)MIN((avail * 3 / 8) / (2 * sizeof(u32) + sizeof(u16)), (u64)(1u << 26));
+    ScannedRefs refs;
+    refs.check = (u32*)(syms + sym_cap);
+    refs.pos = refs.check + ref_cap;
+    refs.key = (u16*)(refs.pos + ref_cap);
+    refs.count = 0;
+    u8* content = (u8*)(refs.key + ref_cap);
     u64 content_cap = w->memory_size - (u64)(content - w->memory) - 1;
     for (;;) {
         if (atomic_load_u32(&x->cancel)) break;
@@ -681,9 +795,13 @@ static void index_files(SearchIndex* x, SearchWorker* w, Arena* path_arena) {
                 size = units;
             }
             b32 truncated = 0;
-            n = symbols_scan(str_make((const char*)text, (u32)size), lang, syms, sym_cap, &truncated);
+            String source = str_make((const char*)text, (u32)size);
+            n = symbols_scan(source, lang, syms, sym_cap, &truncated);
             if (truncated) atomic_store_u32(&x->truncated, 1);
-            ok = publish_scanned(x, f, (const char*)text, syms, n);
+            truncated = 0;
+            refs.count = symbols_scan_references(source, lang, refs.key, refs.check, refs.pos, ref_cap, &truncated);
+            if (truncated) atomic_store_u32(&x->truncated, 1);
+            ok = publish_scanned(x, f, (const char*)text, syms, n, &refs);
         }
         if (ok) {
             x->file_size[f] = info.size;
@@ -746,6 +864,7 @@ static void reset_index(SearchIndex* x, u32 state) {
     x->file_map.count = 0;
     x->name_chars_used = 0;
     atomic_store_u32(&x->symbol_count, 0);
+    atomic_store_u32(&x->ref_count, 0);
     atomic_store_u32(&x->next_file, 0);
     atomic_store_u32(&x->files_done, 0);
     atomic_store_u32(&x->files_parsed, 0);
@@ -760,6 +879,8 @@ static void reset_index(SearchIndex* x, u32 state) {
     atomic_store_u32(&x->state, state);
     spin_lock(&x->results_lock);
     x->result_count = 0;
+    x->ref_result_count = 0;
+    memset(&x->ref_info, 0, sizeof(x->ref_info));
     atomic_store_u32(&x->searching, 0);
     atomic_add_u32(&x->results_version, 1);
     spin_unlock(&x->results_lock);
@@ -877,6 +998,7 @@ void search_index_begin(SearchIndex* x, Tree* tree, Solution* sol, String cache_
         if (x->file_tier[f] < 3) ++x->find_tier_begin[x->file_tier[f] + 1];
         x->file_state[f] = SEARCH_FILE_PENDING;
         x->file_symbols[f] = 0;
+        x->file_refs[f] = 0;
         x->file_size[f] = 0;
         x->file_modified[f] = 0;
         x->source_file_count += x->file_lang[f] != SOURCE_NONE;
@@ -938,6 +1060,64 @@ void search_find_query(SearchIndex* x, SearchMode mode, u32 file, String text) {
     platform_semaphore_signal(&x->search_wake, 1);
 }
 
+void search_references_query(SearchIndex* x, String name) {
+    if (!x->initialized) return;
+    spin_lock(&x->query_lock);
+    u32 len = 0;
+    while (len < name.len && len < SEARCH_MAX_QUERY && name.data[len] != ' ' && name.data[len] != '\t' &&
+           name.data[len] != '\r' && name.data[len] != '\n') {
+        x->query_text[len] = name.data[len];
+        ++len;
+    }
+    x->query_len = len;
+    x->query_mode = SEARCH_REFERENCES;
+    x->query_file = INVALID_INDEX;
+    replace_query_results(x);
+    spin_unlock(&x->query_lock);
+    platform_semaphore_signal(&x->search_wake, 1);
+}
+
+u32 search_reference_results(SearchIndex* x, u64* out, u32 capacity, u32* version, b32* searching,
+                             SearchReferenceInfo* info) {
+    if (info) memset(info, 0, sizeof(*info));
+    if (!x->initialized) {
+        if (version) *version = 0;
+        if (searching) *searching = 0;
+        return 0;
+    }
+    spin_lock(&x->results_lock);
+    u32 seq = atomic_load_u32(&x->query_seq);
+    b32 current = x->ref_result_seq == seq;
+    u32 n = current ? MIN(x->ref_result_count, capacity) : 0;
+    memcpy(out, x->ref_results, (u64)n * sizeof(u64));
+    if (info && current) *info = x->ref_info;
+    if (version) *version = x->results_version;
+    if (searching) *searching = x->searching || x->result_seq != seq;
+    spin_unlock(&x->results_lock);
+    return n;
+}
+
+b32 search_reference_preview(SearchIndex* x, u32 generation, u32 result, char* out, u32 capacity) {
+    if (!capacity) return 0;
+    out[0] = 0;
+    if (!x->initialized || !generation || result >= SEARCH_MAX_REFERENCES) return 0;
+    // A per-result sequence lock: the generation that wrote the text, read
+    // before and after copying it.
+    if (atomic_load_u32(&x->ref_preview_ready[result]) != generation) return 0;
+    const char* text = x->ref_previews + (u64)result * SEARCH_REFERENCE_PREVIEW;
+    u32 n = 0;
+    while (n + 1 < capacity && n + 1 < SEARCH_REFERENCE_PREVIEW && text[n]) {
+        out[n] = text[n];
+        ++n;
+    }
+    out[n] = 0;
+    if (atomic_load_u32(&x->ref_preview_ready[result]) != generation) {
+        out[0] = 0;
+        return 0;
+    }
+    return 1;
+}
+
 u32 search_results(SearchIndex* x, SearchResult* out, u32 capacity, u32* version, b32* searching) {
     if (!x->initialized) {
         if (version) *version = 0;
@@ -977,6 +1157,8 @@ struct Query {
     b32  match_path;
     u32  seq;
     u32  skip[256];
+    u16  ref_key;    // reference queries
+    u32  ref_check;
 };
 
 static inline b32 better(const SearchResult& a, const SearchResult& b) {
@@ -1320,6 +1502,9 @@ static b32 scan_find_file(SearchFindWorker* w, Query* q, u32 file_index, Arena* 
     return !interrupted(x, q->seq);
 }
 
+static void ref_scan_group(SearchIndex* x, SearchFindWorker* w, Query* q, u32 group);
+static void ref_preview_runs(SearchFindWorker* w, Query* q, Arena* scratch);
+
 static void find_thread(void* data) {
     SearchFindWorker* w = (SearchFindWorker*)data;
     SearchIndex* x = w->index;
@@ -1330,6 +1515,12 @@ static void find_thread(void* data) {
         platform_semaphore_wait(&w->wake);
         if (atomic_load_u32(&x->shutdown)) break;
         Query* q = (Query*)x->find_query;
+        if (q->mode == SEARCH_REFERENCES) {
+            if (x->ref_phase == 0) ref_scan_group(x, w, q, (u32)(w - x->find_workers));
+            else ref_preview_runs(w, q, &scratch);
+            atomic_add_u32(&x->find_pending, (u32)-1);
+            continue;
+        }
         w->count = 0;
         w->last_flush_ticks = 0;
         for (;;) {
@@ -1384,6 +1575,316 @@ static b32 scan_find_files(SearchIndex* x, Query* q) {
     return 1;
 }
 
+// ---------------------------------------------------------------------------
+// Find All References
+
+// Streams over the key column of one file's live range. Only key matches
+// touch the check and position columns.
+static void ref_scan_range(SearchIndex* x, SearchFindWorker* w, Query* q, u32 file, u32 first, u32 count) {
+    const u16* keys = x->ref_key + first;
+    const u16 key = q->ref_key;
+    u32 i = 0;
+#if defined(SEARCH_SSE2)
+    // 32 keys (one cache line) per step; a 16-bit key matches by chance once
+    // in 65536 references, so the check column is almost never read.
+    __m128i want = _mm_set1_epi16((short)key);
+    for (; i + 32 <= count; i += 32) {
+        __m128i a = _mm_cmpeq_epi16(_mm_loadu_si128((const __m128i*)(keys + i)), want);
+        __m128i b = _mm_cmpeq_epi16(_mm_loadu_si128((const __m128i*)(keys + i + 8)), want);
+        __m128i c = _mm_cmpeq_epi16(_mm_loadu_si128((const __m128i*)(keys + i + 16)), want);
+        __m128i d = _mm_cmpeq_epi16(_mm_loadu_si128((const __m128i*)(keys + i + 24)), want);
+        if (!_mm_movemask_epi8(_mm_or_si128(_mm_or_si128(a, b), _mm_or_si128(c, d)))) continue;
+        for (u32 j = i; j < i + 32; ++j) {
+            if (keys[j] != key || x->ref_check[first + j] != q->ref_check) continue;
+            if (w->ref_hit_count < SEARCH_MAX_REFERENCES)
+                w->ref_hits[w->ref_hit_count++] = ((u64)file << 32) | x->ref_pos[first + j];
+            ++w->ref_hit_total;
+        }
+    }
+#endif
+    for (; i < count; ++i) {
+        if (keys[i] != key || x->ref_check[first + i] != q->ref_check) continue;
+        if (w->ref_hit_count < SEARCH_MAX_REFERENCES)
+            w->ref_hits[w->ref_hit_count++] = ((u64)file << 32) | x->ref_pos[first + i];
+        ++w->ref_hit_total;
+    }
+}
+
+// Scans the files of one contiguous group in order, so the hits of a group
+// are sorted and the groups concatenate into a sorted result.
+static void ref_scan_group(SearchIndex* x, SearchFindWorker* w, Query* q, u32 group) {
+    w->ref_hit_count = 0;
+    w->ref_hit_total = 0;
+    u32 end = x->ref_group_begin[group + 1];
+    for (u32 f = x->ref_group_begin[group]; f < end; ++f) {
+        if ((f & 1023) == 0 && interrupted(x, q->seq)) return;
+        // Ranges are published after their data, with whole 64-bit stores.
+        u64 range = load_range(&x->file_refs[f]);
+        if ((u32)range) ref_scan_range(x, w, q, f, (u32)(range >> 32), (u32)range);
+    }
+}
+
+static void ref_copy_preview(char* out, const u8* line, u32 length, u32 column) {
+    // Find the byte of the UTF-16 column, then show the line from a little
+    // before it (or from its first non-blank character).
+    u32 at = 0;
+    for (u32 units = 0; at < length && units < column; ++at) {
+        if ((line[at] & 0xC0) != 0x80) units += (line[at] & 0xF8) == 0xF0 ? 2 : 1;
+    }
+    while (at < length && (line[at] & 0xC0) == 0x80) ++at;
+    u32 begin = 0;
+    while (begin < at && (line[begin] == ' ' || line[begin] == '\t')) ++begin;
+    if (at - begin > 64) {
+        begin = at - 48;
+        while (begin < at && (line[begin] & 0xC0) == 0x80) ++begin;
+    }
+    u32 end = begin;
+    while (end < length && end - begin < SEARCH_REFERENCE_PREVIEW - 1) ++end;
+    if (end < length) {
+        while (end > begin && (line[end] & 0xC0) == 0x80) --end; // whole code points only
+    }
+    for (u32 i = begin; i < end; ++i) out[i - begin] = line[i] == '\t' || !line[i] ? ' ' : (char)line[i];
+    out[end - begin] = 0;
+}
+
+static void ref_store_preview(SearchIndex* x, u32 result, u32 generation, const u8* line, u32 length) {
+    while (length && (line[length - 1] == '\r' || line[length - 1] == ' ' || line[length - 1] == '\t')) --length;
+    atomic_store_u32(&x->ref_preview_ready[result], 0);
+    ref_copy_preview(x->ref_previews + (u64)result * SEARCH_REFERENCE_PREVIEW, line, length,
+                     search_reference_column(x->ref_results[result]));
+    atomic_store_u32(&x->ref_preview_ready[result], generation);
+}
+
+// Reads one file once, in chunks, and fills the previews of its results
+// [begin, end) (sorted by line).
+static void ref_preview_file(SearchFindWorker* w, Query* q, u32 begin, u32 end, u32 generation, Arena* scratch) {
+    SearchIndex* x = w->index;
+    u32 file = search_reference_file(x->ref_results[begin]);
+    arena_reset(scratch);
+    PlatformFile handle;
+    PlatformFileInfo info;
+    if (file >= x->file_count || !platform_file_open_read(scratch, search_file_path(x, file), &handle, &info)) return;
+    u8* buffer = w->buffer;
+    const u32 capacity = SEARCH_FIND_BUFFER;
+    u64 remaining = info.size;
+    u32 length = 0;     // bytes in the buffer
+    u32 line_start = 0; // start of the current line in the buffer
+    u32 cursor = 0;     // next byte to look at for a newline
+    u32 line = 1;
+    b32 first = 1;
+    b32 skipping = 0;   // the rest of an overlong line is being discarded
+    u32 r = begin;
+    while (r < end) {
+        if (interrupted(x, q->seq)) break;
+        u32 target = search_reference_line(x->ref_results[r]);
+        const u8* newline = cursor < length ? (const u8*)memchr(buffer + cursor, '\n', length - cursor) : 0;
+        u32 line_end;
+        if (newline) {
+            line_end = (u32)(newline - buffer);
+        } else if (remaining) {
+            if (skipping) {
+                line_start = cursor = length = 0;
+            } else if (line_start == 0 && length == capacity) {
+                // An overlong line: preview its head, discard the rest.
+                while (r < end && search_reference_line(x->ref_results[r]) == line) {
+                    ref_store_preview(x, r, generation, buffer, length);
+                    ++r;
+                }
+                skipping = 1;
+                line_start = cursor = length = 0;
+            } else {
+                memmove(buffer, buffer + line_start, length - line_start);
+                length -= line_start;
+                cursor = length;
+                line_start = 0;
+            }
+            u32 amount = (u32)MIN((u64)(capacity - length), remaining);
+            if (!platform_file_read(&handle, buffer + length, amount)) break;
+            remaining -= amount;
+            if (first) {
+                first = 0;
+                if (amount >= 2 && ((buffer[0] == 0xFF && buffer[1] == 0xFE) || (buffer[0] == 0xFE && buffer[1] == 0xFF)))
+                    break; // UTF-16 text: no preview
+                if (amount >= 3 && buffer[0] == 0xEF && buffer[1] == 0xBB && buffer[2] == 0xBF) {
+                    memmove(buffer, buffer + 3, amount - 3);
+                    amount -= 3;
+                }
+            }
+            length += amount;
+            continue;
+        } else {
+            if (line_start >= length && !skipping) break; // past the end of the file
+            line_end = length;
+        }
+        if (skipping) {
+            skipping = 0;
+        } else if (line == target) {
+            while (r < end && search_reference_line(x->ref_results[r]) == line) {
+                ref_store_preview(x, r, generation, buffer + line_start, line_end - line_start);
+                ++r;
+            }
+        } else if (target < line) {
+            ++r; // stale position (the file changed since it was indexed)
+            continue;
+        }
+        ++line;
+        line_start = cursor = line_end + 1;
+        if (!newline) break;
+    }
+    platform_file_close(&handle);
+}
+
+static void ref_preview_runs(SearchFindWorker* w, Query* q, Arena* scratch) {
+    SearchIndex* x = w->index;
+    u32 generation = x->ref_generation;
+    for (;;) {
+        if (interrupted(x, q->seq)) break;
+        u32 run = atomic_add_u32(&x->ref_next_run, 1);
+        if (run >= x->ref_run_count) break;
+        ref_preview_file(w, q, x->ref_runs[run], x->ref_runs[run + 1], generation, scratch);
+    }
+}
+
+// Wakes `workers` content workers for the current reference phase and waits
+// for them. Short phases are waited for by yielding, not sleeping.
+static void ref_run_workers(SearchIndex* x, Query* q, u32 workers, b32 publish_progress) {
+    x->find_query = q;
+    atomic_store_u32(&x->find_pending, workers);
+    for (u32 i = 0; i < workers; ++i) platform_semaphore_signal(&x->find_workers[i].wake, 1);
+    u64 last = platform_ticks();
+    while (atomic_load_u32(&x->find_pending)) {
+        if (publish_progress) {
+            platform_sleep_ms(1);
+            u64 now = platform_ticks();
+            if (platform_ticks_to_ms(now - last) >= 16) {
+                // Previews arrived: let readers repaint.
+                spin_lock(&x->results_lock);
+                if (x->ref_result_seq == q->seq) ++x->results_version;
+                spin_unlock(&x->results_lock);
+                last = now;
+            }
+        } else {
+            platform_yield();
+        }
+    }
+}
+
+static void publish_references(SearchIndex* x, Query* q, u32 count, const SearchReferenceInfo* info, b32 searching) {
+    spin_lock(&x->results_lock);
+    if (q->seq == atomic_load_u32(&x->query_seq)) {
+        x->result_count = 0;
+        x->ref_result_count = count;
+        x->ref_info = *info;
+        x->ref_result_seq = q->seq;
+        x->result_seq = q->seq;
+        x->searching = searching;
+        ++x->results_version;
+    }
+    spin_unlock(&x->results_lock);
+}
+
+// One full pass: scan every file's references, then load previews. Returns 0
+// when interrupted.
+static b32 ref_query_pass(SearchIndex* x, Query* q, b32 more_coming) {
+    u64 start = platform_ticks();
+    // Split the files into contiguous groups of about equal reference counts.
+    u32 files = x->file_count;
+    u64 total = 0;
+    for (u32 f = 0; f < files; ++f) total += (u32)load_range(&x->file_refs[f]);
+    u32 workers = (u32)MIN((u64)x->find_thread_count, total / 65536 + 1);
+    if (workers == 0) workers = 1;
+    u32 group = 0;
+    u64 seen = 0;
+    x->ref_group_begin[0] = 0;
+    for (u32 f = 0; f < files && group + 1 < workers; ++f) {
+        seen += (u32)load_range(&x->file_refs[f]);
+        if (seen * workers >= total * (group + 1)) x->ref_group_begin[++group] = f + 1;
+    }
+    while (group < workers) x->ref_group_begin[++group] = files;
+
+    x->ref_phase = 0;
+    if (workers == 1 || x->find_thread_count == 0) {
+        ref_scan_group(x, &x->find_workers[0], q, 0); // small: no thread hop
+    } else {
+        ref_run_workers(x, q, workers, 0);
+    }
+    if (interrupted(x, q->seq)) return 0;
+
+    // Concatenate the groups (already in order) and count distinct files.
+    SearchReferenceInfo info;
+    memset(&info, 0, sizeof(info));
+    u32 count = 0;
+    for (u32 g = 0; g < workers; ++g) {
+        SearchFindWorker* w = &x->find_workers[g];
+        u32 take = MIN(w->ref_hit_count, (u32)SEARCH_MAX_REFERENCES - count);
+        memcpy(x->ref_results + count, w->ref_hits, (u64)take * sizeof(u64));
+        count += take;
+        info.total += w->ref_hit_total;
+    }
+    x->ref_run_count = 0;
+    for (u32 i = 0; i < count; ++i) {
+        if (i == 0 || search_reference_file(x->ref_results[i]) != search_reference_file(x->ref_results[i - 1]))
+            x->ref_runs[x->ref_run_count++] = i;
+    }
+    x->ref_runs[x->ref_run_count] = count;
+    info.files = x->ref_run_count;
+    u32 generation = atomic_add_u32(&x->ref_generation, 1) + 1;
+    if (generation == 0) generation = atomic_add_u32(&x->ref_generation, 1) + 1; // 0 means "not loaded"
+    info.generation = generation;
+    info.scan_ms = platform_ticks_to_ms(platform_ticks() - start);
+    publish_references(x, q, count, &info, 1);
+
+    if (x->ref_run_count) {
+        x->ref_phase = 1;
+        atomic_store_u32(&x->ref_next_run, 0);
+        ref_run_workers(x, q, MIN(x->find_thread_count, x->ref_run_count), 1);
+        if (interrupted(x, q->seq)) return 0;
+    }
+    publish_references(x, q, count, &info, more_coming);
+    return 1;
+}
+
+static b32 run_references(SearchIndex* x, Query* q) {
+    u64 hash = symbols_identifier_hash(q->text, q->len);
+    q->ref_key = reference_key(hash);
+    q->ref_check = reference_check(hash);
+    if (!x->find_thread_count) {
+        SearchReferenceInfo none;
+        memset(&none, 0, sizeof(none));
+        publish_references(x, q, 0, &none, 0);
+        return 1;
+    }
+    u32 scanned_count = INVALID_INDEX;
+    u32 scanned_version = 0;
+    for (;;) {
+        u32 state = atomic_load_u32(&x->state);
+        u32 count = atomic_load_u32(&x->ref_count);
+        u32 version = atomic_load_u32(&x->version);
+        b32 final = state != SEARCH_STATE_INDEXING;
+        if (final && count == scanned_count && version == scanned_version) {
+            // Indexing ended without new references: the last pass stands.
+            spin_lock(&x->results_lock);
+            if (x->ref_result_seq == q->seq && q->seq == atomic_load_u32(&x->query_seq)) {
+                x->searching = 0;
+                ++x->results_version;
+            }
+            spin_unlock(&x->results_lock);
+            return 1;
+        }
+        if (count != scanned_count || version != scanned_version || final) {
+            scanned_count = count;
+            scanned_version = version;
+            if (!ref_query_pass(x, q, !final)) return 0;
+        }
+        if (final) return 1;
+        // While indexing, rescan (a few milliseconds) as references arrive.
+        for (u32 i = 0; i < 25; ++i) {
+            platform_sleep_ms(4);
+            if (interrupted(x, q->seq)) return 0;
+        }
+    }
+}
+
 // Answers one query. Returns 0 when interrupted by a newer query, a hold or
 // shutdown, 1 when the answer is final.
 static b32 run_query(SearchIndex* x, Query* q) {
@@ -1396,6 +1897,7 @@ static b32 run_query(SearchIndex* x, Query* q) {
         publish_results(x, q->seq, 1);
         return scan_find_files(x, q);
     }
+    if (q->mode == SEARCH_REFERENCES) return run_references(x, q);
     u32 scanned = 0;
     u32 version = atomic_load_u32(&x->version);
     b32 published = 0;
@@ -1463,7 +1965,7 @@ static void search_thread(void* data) {
             }
             q.parent_len = 0;
             q.match_path = 0;
-            if (q.mode == SEARCH_FIND_CURRENT || q.mode == SEARCH_FIND_ALL) {
+            if (q.mode == SEARCH_FIND_CURRENT || q.mode == SEARCH_FIND_ALL || q.mode == SEARCH_REFERENCES) {
                 q.parent_len = 0;
                 q.match_path = 0;
                 q.mask = 0;

@@ -1264,6 +1264,144 @@ static void test_symbol_scanner_survives_garbage(void) {
 }
 
 // ---------------------------------------------------------------------------
+// Reference scanner
+
+struct RefScan {
+    u16 key[512];
+    u32 check[512];
+    u32 pos[512];
+    u32 count;
+    b32 truncated;
+};
+
+static void scan_refs(RefScan* r, const char* text, SourceLanguage language) {
+    r->truncated = 0;
+    r->count = symbols_scan_references(str_cstr(text), language, r->key, r->check, r->pos, ARRAY_COUNT(r->key),
+                                       &r->truncated);
+}
+
+// Returns the number of references to `name`; writes "line:column" of each.
+static u32 refs_of(RefScan* r, const char* name, char* where, u32 capacity) {
+    u64 h = symbols_identifier_hash(name, (u32)strlen(name));
+    u32 n = 0;
+    u32 used = 0;
+    if (capacity) where[0] = 0;
+    for (u32 i = 0; i < r->count; ++i) {
+        if (r->key[i] != reference_key(h) || r->check[i] != reference_check(h)) continue;
+        ++n;
+        if (used < capacity) {
+            used += (u32)snprintf(where + used, capacity - used, "%s%u:%u", used ? " " : "",
+                                  reference_line(r->pos[i]), reference_column(r->pos[i]));
+            if (used > capacity) used = capacity;
+        }
+    }
+    return n;
+}
+
+static void test_reference_scanner_cpp(void) {
+    static RefScan r;
+    char where[256];
+    const char* text =
+        "#include \"Widget.h\"\n"                                   // 1 a path, not code
+        "// Widget in a comment\n"                                  // 2
+        "/* Widget\n   Widget */ int Widget_count = 1'000;\n"       // 3-4
+        "const char* s = \"Widget\"; char c = 'W';\n"               // 5
+        "Widget* make(Widget* w) { return w; }\n"                   // 6
+        "#define MAKE(x) Widget(x)\n"                               // 7
+        "#if 0\n"                                                   // 8
+        "Widget hidden;\n"                                          // 9 inactive code is still searched
+        "#endif\n"                                                  // 10
+        "auto r = R\"x(Widget \" )\" Widget)x\"; auto u = u8\"Widget\";\n" // 11
+        "int \xC3\xA9\xF0\x9F\x98\x80 = Widget;\n"                  // 12 columns are UTF-16 units
+        "struct Widget2 { Widget\tinner; };\n";                     // 13
+    scan_refs(&r, text, SOURCE_C_FAMILY);
+    CHECK(!r.truncated);
+    CHECK(refs_of(&r, "Widget", where, sizeof(where)) == 6);
+    CHECK(strcmp(where, "6:0 6:13 7:16 9:0 12:10 13:17") == 0);
+    CHECK(refs_of(&r, "Widget_count", where, sizeof(where)) == 1 && strcmp(where, "4:17") == 0);
+    CHECK(refs_of(&r, "w", where, sizeof(where)) == 2 && strcmp(where, "6:21 6:33") == 0);
+    CHECK(refs_of(&r, "x", where, sizeof(where)) == 2 && strcmp(where, "7:13 7:23") == 0);
+    CHECK(refs_of(&r, "MAKE", where, sizeof(where)) == 1);
+    CHECK(refs_of(&r, "hidden", where, sizeof(where)) == 1 && strcmp(where, "9:7") == 0);
+    CHECK(refs_of(&r, "s", where, sizeof(where)) == 1 && strcmp(where, "5:12") == 0);
+    CHECK(refs_of(&r, "r", where, sizeof(where)) == 1 && refs_of(&r, "u", where, sizeof(where)) == 1);
+    CHECK(refs_of(&r, "inner", where, sizeof(where)) == 1 && strcmp(where, "13:24") == 0);
+    // Not references: keywords, the include path, literals and number suffixes.
+    CHECK(refs_of(&r, "int", where, sizeof(where)) == 0);
+    CHECK(refs_of(&r, "return", where, sizeof(where)) == 0);
+    CHECK(refs_of(&r, "define", where, sizeof(where)) == 0);
+    CHECK(refs_of(&r, "h", where, sizeof(where)) == 0);
+    CHECK(refs_of(&r, "W", where, sizeof(where)) == 0);
+    CHECK(refs_of(&r, "R", where, sizeof(where)) == 0 && refs_of(&r, "u8", where, sizeof(where)) == 0);
+    CHECK(refs_of(&r, "000", where, sizeof(where)) == 0);
+    CHECK(refs_of(&r, "Widget2", where, sizeof(where)) == 1);
+}
+
+static void test_reference_scanner_csharp(void) {
+    static RefScan r;
+    char where[256];
+    const char* text =
+        "using System;\n"                                                         // 1
+        "var s = $\"Hi {user.Name:N2} {{Name}} {(ok ? \"Name\" : other)}\";\n"   // 2
+        "var t = @\"Name \"\"q\"\" \n Name\"; var @class = Name;\n"              // 3-4
+        "var raw = $$\"\"\"{Name} {{Name}}\"\"\";\n"                             // 5
+        "#region Name of a region\n"                                              // 6
+        "string Name => name;\n";                                                 // 7
+    scan_refs(&r, text, SOURCE_CSHARP);
+    CHECK(!r.truncated);
+    CHECK(refs_of(&r, "Name", where, sizeof(where)) == 4);
+    CHECK(strcmp(where, "2:19 4:21 5:24 7:7") == 0);
+    CHECK(refs_of(&r, "user", where, sizeof(where)) == 1 && strcmp(where, "2:14") == 0);
+    CHECK(refs_of(&r, "ok", where, sizeof(where)) == 1 && refs_of(&r, "other", where, sizeof(where)) == 1);
+    CHECK(refs_of(&r, "N2", where, sizeof(where)) == 0);
+    CHECK(refs_of(&r, "class", where, sizeof(where)) == 1 && strcmp(where, "4:13") == 0);
+    CHECK(refs_of(&r, "@class", where, sizeof(where)) == 1);
+    CHECK(refs_of(&r, "System", where, sizeof(where)) == 1);
+    CHECK(refs_of(&r, "name", where, sizeof(where)) == 1);
+    CHECK(refs_of(&r, "string", where, sizeof(where)) == 0);
+    CHECK(refs_of(&r, "q", where, sizeof(where)) == 0);
+}
+
+// Garbage must never crash or report a position past the text; a full
+// buffer and the line limit must be reported.
+static void test_reference_scanner_survives_garbage(void) {
+    static char text[4096];
+    static RefScan r;
+    const char pieces[] = "{}()[]<>;:,=*&#\"'/\\\n$@abc R\"x( u8\"\" @\"\" $\"{x:}\" \"\"\" 0x1'2e+5";
+    u32 seed = 4242;
+    for (u32 iteration = 0; iteration < 2000; ++iteration) {
+        u32 len = (iteration * 41) % (sizeof(text) - 1);
+        u32 lines = 1;
+        for (u32 i = 0; i < len; ++i) {
+            seed = seed * 1103515245u + 12345u;
+            text[i] = (iteration & 1) ? pieces[(seed >> 8) % (sizeof(pieces) - 1)] : (char)(seed >> 16);
+            lines += text[i] == '\n';
+        }
+        b32 truncated = 0;
+        u32 n = symbols_scan_references(str_make(text, len), (iteration & 2) ? SOURCE_CSHARP : SOURCE_C_FAMILY,
+                                        r.key, r.check, r.pos, ARRAY_COUNT(r.key), &truncated);
+        CHECK(n <= ARRAY_COUNT(r.key));
+        for (u32 i = 0; i < n; ++i) {
+            u32 line = reference_line(r.pos[i]);
+            if (line == 0 || line > lines || (i && r.pos[i] < r.pos[i - 1])) {
+                CHECK(0);
+                break;
+            }
+        }
+    }
+    static char many[64 * 16];
+    u32 len = 0;
+    for (u32 i = 0; i < 100 && len + 16 < sizeof(many); ++i) len += (u32)snprintf(many + len, 16, "v%u = 1;\n", i);
+    b32 truncated = 0;
+    CHECK(symbols_scan_references(str_make(many, len), SOURCE_C_FAMILY, r.key, r.check, r.pos, 10, &truncated) == 10);
+    CHECK(truncated);
+    CHECK(symbols_scan_references(str_make("", 0), SOURCE_C_FAMILY, r.key, r.check, r.pos, 10, &truncated) == 0);
+    CHECK(!truncated);
+    CHECK(reference_column(reference_pos(3, 100000)) == REFERENCE_MAX_COLUMN);
+    CHECK(reference_line(reference_pos(REFERENCE_MAX_LINE, 7)) == REFERENCE_MAX_LINE);
+}
+
+// ---------------------------------------------------------------------------
 // Search
 
 static void test_search_score_ranks_like_a_fuzzy_finder(void) {
@@ -1373,9 +1511,10 @@ static SearchConfig test_search_config(void) {
     c.threads = 3;
     c.max_files = 1024;
     c.max_symbols = 64 * 1024;
+    c.max_references = 256 * 1024;
     c.file_chars = MB(1);
     c.name_chars = MB(1);
-    c.worker_memory = MB(2);
+    c.worker_memory = MB(4);
     return c;
 }
 
@@ -2045,6 +2184,206 @@ static void test_search_index_cache_is_reused_and_invalidated(void) {
     search_fixture_destroy(&fx);
 }
 
+static u64 g_reference_keys[SEARCH_MAX_REFERENCES];
+
+static u32 references_now(SearchIndex* index, const char* name, SearchReferenceInfo* info) {
+    search_references_query(index, str_cstr(name));
+    search_wait_results(index);
+    return search_reference_results(index, g_reference_keys, SEARCH_MAX_REFERENCES, 0, 0, info);
+}
+
+// Writes "File:line:column" for each result, separated by spaces.
+static void describe_references(SearchIndex* index, u32 n, char* out, u32 capacity) {
+    u32 used = 0;
+    out[0] = 0;
+    for (u32 i = 0; i < n && used < capacity; ++i) {
+        u64 key = g_reference_keys[i];
+        String name = search_file_name(index, search_reference_file(key));
+        used += (u32)snprintf(out + used, capacity - used, "%s%.*s:%u:%u", i ? " " : "", (int)name.len, name.data,
+                              search_reference_line(key), search_reference_column(key));
+    }
+}
+
+static b32 references_sorted(u32 n) {
+    for (u32 i = 1; i < n; ++i) {
+        if (g_reference_keys[i] <= g_reference_keys[i - 1]) return 0;
+    }
+    return 1;
+}
+
+static u32 reference_file_index(SearchIndex* index, const char* name) {
+    for (u32 i = 0; i < index->file_count; ++i) {
+        if (search_file_name(index, i) == str_cstr(name)) return i;
+    }
+    return INVALID_INDEX;
+}
+
+static void test_find_all_references(void) {
+    SearchFixture fx;
+    CHECK(search_fixture_create(&fx));
+    SearchSession s;
+    SearchReferenceInfo info;
+    char where[1024];
+    char preview[SEARCH_REFERENCE_PREVIEW];
+    // First launch: references come from scanning the sources.
+    search_session_open(&s, &fx);
+    if (s.ok) {
+        SearchIndex* index = &s.index;
+        CHECK(references_now(index, "Widget", &info) == 0); // no solution yet
+        search_index_begin(index, &s.tree, &s.sol, str_cstr(fx.cache));
+        search_index_wait(index);
+        SearchProgress progress;
+        search_progress(index, &progress);
+        CHECK(progress.references > 0 && !progress.truncated);
+        references_now(index, "Widget", &info); // warm up the workers
+        u64 search_used = s.memory.search.used;
+        PlatformMemoryCounters before, after;
+        platform_memory_counters(&before);
+        u32 n = references_now(index, "Widget", &info);
+        CHECK(n == 3 && info.total == 3 && info.files == 3 && info.generation != 0);
+        CHECK(references_sorted(n));
+        describe_references(index, n, where, sizeof(where));
+        // Results are in solution file order; check each file's hit.
+        CHECK(strstr(where, "Widget.h:2:7") != 0);
+        CHECK(strstr(where, "Widget.cpp:3:5") != 0);
+        CHECK(strstr(where, "WidgetManager.h:3:20") != 0);
+        // Text files are not source: "class NotCode" in notes.txt is no reference.
+        CHECK(references_now(index, "NotCode", &info) == 0);
+        // Exact and case sensitive: not "widget", not a prefix.
+        CHECK(references_now(index, "widget", &info) == 0);
+        CHECK(references_now(index, "Widg", &info) == 0);
+        // Locals and members are found too, not just declarations.
+        n = references_now(index, "ignored_local", &info);
+        describe_references(index, n, where, sizeof(where));
+        CHECK(n == 1 && strcmp(where, "Widget.cpp:3:36") == 0);
+        n = references_now(index, "update", &info);
+        describe_references(index, n, where, sizeof(where));
+        CHECK(n == 2 && strstr(where, "Widget.h:4:9") && strstr(where, "Widget.cpp:3:13"));
+        n = references_now(index, "Speed", &info);
+        describe_references(index, n, where, sizeof(where));
+        CHECK(n == 1 && strcmp(where, "Tools.cs:1:55") == 0);
+        // Previews are the source lines (loaded in the background).
+        n = references_now(index, "update", &info);
+        b32 found_cpp = 0;
+        for (u32 i = 0; i < n; ++i) {
+            CHECK(search_reference_preview(index, info.generation, i, preview, sizeof(preview)));
+            if (search_reference_file(g_reference_keys[i]) == reference_file_index(index, "Widget.cpp")) {
+                found_cpp = 1;
+                CHECK(strcmp(preview, "void Widget::update(float dt) { int ignored_local = 0; }") == 0);
+            } else {
+                CHECK(strcmp(preview, "void update(float dt);") == 0); // leading blanks dropped
+            }
+        }
+        CHECK(found_cpp);
+        CHECK(!search_reference_preview(index, info.generation + 1, 0, preview, sizeof(preview)));
+        CHECK(!search_reference_preview(index, 0, 0, preview, sizeof(preview)));
+        // Queries and previews use only the fixed arrays carved at start-up.
+        CHECK(s.memory.search.used == search_used);
+        platform_memory_counters(&after);
+        CHECK(after.private_bytes == before.private_bytes);
+        CHECK(after.heap_bytes == before.heap_bytes);
+        // Other queries do not show reference results, and vice versa.
+        SearchResult r[SEARCH_MAX_RESULTS];
+        CHECK(search_now(index, SEARCH_SYMBOLS, "widget", r, ARRAY_COUNT(r)) > 0);
+        CHECK(search_reference_results(index, g_reference_keys, SEARCH_MAX_REFERENCES, 0, 0, &info) == 0);
+        search_references_query(index, STR("Widget"));
+        search_wait_results(index);
+        CHECK(search_results(index, r, ARRAY_COUNT(r), 0, 0) == 0);
+    }
+    search_session_close(&s);
+
+    // Second launch: every file is reused from the cache, references included.
+    search_session_open(&s, &fx);
+    if (s.ok) {
+        SearchIndex* index = &s.index;
+        search_index_begin(index, &s.tree, &s.sol, str_cstr(fx.cache));
+        search_index_wait(index);
+        SearchProgress progress;
+        search_progress(index, &progress);
+        CHECK(progress.files_parsed == 0 && progress.files_reused == 4);
+        u32 n = references_now(index, "Widget", &info);
+        describe_references(index, n, where, sizeof(where));
+        CHECK(n == 3 && strstr(where, "Widget.cpp:3:5") && strstr(where, "WidgetManager.h:3:20"));
+    }
+    search_session_close(&s);
+
+    // A changed file is re-scanned: its old references disappear, new ones appear.
+    CHECK(write_test_file(fx.dir, "WidgetManager.h",
+                          "class WidgetRegistry {\n"
+                          "public:\n"
+                          "    void register_widget(Widget* w, Widget* other);\n"
+                          "};\n"));
+    search_session_open(&s, &fx);
+    if (s.ok) {
+        SearchIndex* index = &s.index;
+        search_index_begin(index, &s.tree, &s.sol, str_cstr(fx.cache));
+        search_index_wait(index);
+        u32 n = references_now(index, "Widget", &info);
+        describe_references(index, n, where, sizeof(where));
+        CHECK(n == 4 && strstr(where, "WidgetManager.h:3:25") && strstr(where, "WidgetManager.h:3:36"));
+        CHECK(!strstr(where, "WidgetManager.h:3:20"));
+        CHECK(references_now(index, "add_widget", &info) == 0);
+        CHECK(references_now(index, "register_widget", &info) == 1);
+        // Closing the solution empties the reference index.
+        search_index_clear(index);
+        CHECK(references_now(index, "Widget", &info) == 0);
+    }
+    search_session_close(&s);
+    search_fixture_destroy(&fx);
+}
+
+// Many references: the result set is capped but the total is exact, results
+// stay sorted across the parallel file groups, and the scan is fast.
+static void test_find_all_references_at_scale(void) {
+    SearchFixture fx;
+    CHECK(search_fixture_create(&fx));
+    // Large.txt is not source; make Widget.cpp large instead.
+    static char big[1000 * 1024];
+    u32 len = 0;
+    u32 lines = 0;
+    while (len + 64 < sizeof(big)) {
+        len += (u32)snprintf(big + len, sizeof(big) - len, "int f%u() { return Hot + Hot; }\n", lines);
+        ++lines;
+    }
+    char path[512];
+    snprintf(path, sizeof(path), "%s/Widget.cpp", fx.dir);
+    FILE* file = fopen(path, "wb");
+    CHECK(file != 0);
+    if (file) {
+        fwrite(big, 1, len, file);
+        fclose(file);
+    }
+    CHECK(write_test_file(fx.dir, "Widget.h", "extern int Hot;\nstruct Widget { int Hot; };\n"));
+    SearchSession s;
+    search_session_open(&s, &fx);
+    if (s.ok) {
+        SearchIndex* index = &s.index;
+        search_index_begin(index, &s.tree, &s.sol, str_cstr(fx.cache));
+        search_index_wait(index);
+        SearchReferenceInfo info;
+        u32 n = references_now(index, "Hot", &info);
+        CHECK(info.total == lines * 2 + 2);
+        CHECK(n == MIN(info.total, (u32)SEARCH_MAX_REFERENCES));
+        CHECK(references_sorted(n));
+        CHECK(info.scan_ms < 1000.0);
+        u32 header = reference_file_index(index, "Widget.h");
+        u32 source = reference_file_index(index, "Widget.cpp");
+        u32 in_header = 0, in_source = 0;
+        for (u32 i = 0; i < n; ++i) {
+            in_header += search_reference_file(g_reference_keys[i]) == header;
+            in_source += search_reference_file(g_reference_keys[i]) == source;
+        }
+        CHECK(in_header + in_source == n);
+        CHECK(in_header == (header < source ? 2u : (n > lines * 2 ? n - lines * 2 : 0u)));
+        // A newer query interrupts and replaces the old one.
+        search_references_query(index, STR("Hot"));
+        n = references_now(index, "Widget", &info);
+        CHECK(n == 2 && info.total == 2); // Widget.h and WidgetManager.h
+    }
+    search_session_close(&s);
+    search_fixture_destroy(&fx);
+}
+
 // The search arena of the default budget holds the default index.
 static void test_search_default_config_fits_default_budget(void) {
     CHECK(search_memory_required(search_default_config(64)) <= memory_default_budget().search);
@@ -2526,6 +2865,9 @@ int main(void) {
     test_symbol_scanner_cpp();
     test_symbol_scanner_csharp();
     test_symbol_scanner_survives_garbage();
+    test_reference_scanner_cpp();
+    test_reference_scanner_csharp();
+    test_reference_scanner_survives_garbage();
     test_search_score_ranks_like_a_fuzzy_finder();
     test_search_default_config_fits_default_budget();
     test_search_index_finds_files_and_symbols();
@@ -2533,6 +2875,8 @@ int main(void) {
     test_search_source_previews();
     test_content_search_streams_cancels_and_reuses_workers();
     test_search_index_cache_is_reused_and_invalidated();
+    test_find_all_references();
+    test_find_all_references_at_scale();
 
     // Loading with worker threads must produce exactly the same solutions.
     Memory jobs_memory;

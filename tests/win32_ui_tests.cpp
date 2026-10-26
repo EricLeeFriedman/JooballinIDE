@@ -817,7 +817,7 @@ static void test_finder_shortcuts(void) {
     require(table != 0);
     ACCEL accels[16];
     int count = CopyAcceleratorTableW(table, accels, ARRAY_COUNT(accels));
-    b32 files = 0, symbols = 0, find_current = 0, find_all = 0;
+    b32 files = 0, symbols = 0, find_current = 0, find_all = 0, references = 0;
     for (int i = 0; i < count; ++i) {
         b32 alt_shift = (accels[i].fVirt & (FVIRTKEY | FALT | FSHIFT | FCONTROL)) == (FVIRTKEY | FALT | FSHIFT);
         b32 control = (accels[i].fVirt & (FVIRTKEY | FCONTROL | FSHIFT)) == (FVIRTKEY | FCONTROL);
@@ -827,7 +827,12 @@ static void test_finder_shortcuts(void) {
         if (alt_shift && accels[i].key == 'S' && accels[i].cmd == CMD_GOTO_SYMBOL) symbols = 1;
         if (control && accels[i].key == 'F' && accels[i].cmd == CMD_FIND_CURRENT) find_current = 1;
         if (control_shift && accels[i].key == 'F' && accels[i].cmd == CMD_FIND_ALL) find_all = 1;
+        if (alt_shift && accels[i].key == 'F' && accels[i].cmd == CMD_FIND_REFERENCES) references = 1;
     }
+    CHECK(references);
+    // The editor's context menu offers it too.
+    require(g_app.editor_menu != 0);
+    CHECK(GetMenuState(g_app.editor_menu, CMD_FIND_REFERENCES, MF_BYCOMMAND) != (UINT)-1);
     CHECK(files);
     CHECK(symbols);
     CHECK(find_current);
@@ -2012,6 +2017,142 @@ static void test_find_in_current_and_all_files(void) {
     ShowWindow(g_app.window, SW_HIDE);
 }
 
+// Pumps the UI until the reference query is complete with `count` results.
+static b32 wait_for_references(u32 count) {
+    ULONGLONG deadline = GetTickCount64() + 15000;
+    for (;;) {
+        pump_messages();
+        work_slice();
+        if (!g_app.finder_searching && g_app.finder_count == count) return 1;
+        if (GetTickCount64() > deadline) {
+            printf("%u references, wanted %u (%s)\n", g_app.finder_count, count, g_app.finder_status_text);
+            return 0;
+        }
+        Sleep(1);
+    }
+}
+
+static s32 finder_row_with(u32 column, const char* text) {
+    for (u32 i = 0; i < g_app.finder_count; ++i) {
+        char row[1024];
+        finder_text(i, column, row, sizeof(row));
+        if (strcmp(row, text) == 0) return (s32)i;
+    }
+    return -1;
+}
+
+static void test_find_all_references(void) {
+    UiFixture fx;
+    require(ui_fixture_create(&fx));
+    ShowWindow(g_app.window, SW_SHOWNORMAL);
+    SetForegroundWindow(g_app.window);
+    load_solution(str_cstr(fx.sln));
+    settle();
+    wait_for_index();
+    u32 header = INVALID_INDEX, source = INVALID_INDEX;
+    for (u32 i = 0; i < g_app.search.file_count; ++i) {
+        String name = search_file_name(&g_app.search, i);
+        if (name == STR("Widget.h")) header = i;
+        if (name == STR("Widget.cpp")) source = i;
+    }
+    require(header != INVALID_INDEX && source != INVALID_INDEX);
+    g_app.reveal_node = g_app.search.file_node[header];
+    g_app.reveal_line = 0;
+    g_app.reveal_start = platform_ticks();
+    wait_for_reveal();
+    require(g_app.editor_node == g_app.search.file_node[header]);
+
+    // The identifier under the caret: inside it, right after it, not on a blank.
+    s32 line = (s32)SendMessageW(g_app.details, EM_LINEINDEX, 4, 0); // "struct Widget {"
+    require(line >= 0);
+    char name[SEARCH_MAX_QUERY + 1];
+    CHECK(editor_identifier_at((u32)line + 9, name, sizeof(name)) == 6 && strcmp(name, "Widget") == 0);
+    CHECK(editor_identifier_at((u32)line + 13, name, sizeof(name)) == 6 && strcmp(name, "Widget") == 0);
+    CHECK(editor_identifier_at((u32)line + 14, name, sizeof(name)) == 0);
+    CHECK(editor_identifier_at((u32)line, name, sizeof(name)) == 6 && strcmp(name, "struct") == 0);
+    // A right-click position maps to the full character index.
+    DWORD position = (DWORD)SendMessageW(g_app.details, EM_POSFROMCHAR, (WPARAM)(line + 9), 0);
+    POINT client = { (s16)LOWORD(position) + 1, (s16)HIWORD(position) + 1 };
+    CHECK(editor_char_from_point(g_app.details, client) == (u32)line + 9);
+
+    // Alt+Shift+F with the caret on "Widget": every occurrence, at once.
+    SendMessageW(g_app.details, EM_SETSEL, (WPARAM)(line + 9), (LPARAM)(line + 9));
+    u64 start = platform_ticks();
+    SendMessageW(g_app.window, WM_COMMAND, CMD_FIND_REFERENCES, 0);
+    CHECK(platform_ticks_to_ms(platform_ticks() - start) < 250.0);
+    CHECK(finder_visible());
+    CHECK(g_app.finder_mode == SEARCH_REFERENCES);
+    wchar_t query[64];
+    GetWindowTextW(g_app.finder_edit, query, ARRAY_COUNT(query));
+    CHECK(lstrcmpW(query, L"Widget") == 0);
+    CHECK(wait_for_references(2));
+    s32 declaration = finder_row_with(0, "Widget.h  -  struct");
+    s32 use = finder_row_with(0, "Widget.cpp");
+    CHECK(declaration >= 0 && use >= 0);
+    CHECK(finder_status_has("2 references in 2 files"));
+    if (use >= 0) {
+        char text[1024];
+        finder_text((u32)use, 1, text, sizeof(text));
+        String path = search_file_path(&g_app.search, source);
+        CHECK(strlen(text) == path.len + 5 && memcmp(text, path.data, path.len) == 0 &&
+              strcmp(text + path.len, ":3:10") == 0);
+        finder_text((u32)use, 2, text, sizeof(text));
+        CHECK(strcmp(text, "void ui::Widget::update(float dt) { int ignored_local = 0; (void)ignored_local; }") == 0);
+    }
+    if (declaration >= 0) {
+        char text[1024];
+        finder_text((u32)declaration, 2, text, sizeof(text));
+        CHECK(strcmp(text, "struct Widget {") == 0);
+    }
+
+    // Typing searches another exact identifier, locals included.
+    finder_type(L"ignored_local");
+    CHECK(wait_for_references(2));
+    CHECK(finder_row_with(0, "Widget.cpp") == 0);
+    finder_type(L"ignored");
+    CHECK(wait_for_references(0));
+    CHECK(finder_status_has("0 references"));
+    finder_type(L"");
+    CHECK(wait_for_references(0));
+    CHECK(finder_status_has("Alt+Shift+F"));
+
+    // Enter opens the selected reference with the identifier selected.
+    finder_type(L"Widget");
+    CHECK(wait_for_references(2));
+    use = finder_row_with(0, "Widget.cpp");
+    require(use >= 0);
+    finder_select(use);
+    finder_key(VK_RETURN);
+    CHECK(!finder_visible());
+    wait_for_reveal();
+    CHECK(selected_tree_node() == g_app.search.file_node[source]);
+    DWORD begin = 0, end = 0;
+    SendMessageW(g_app.details, EM_GETSEL, (WPARAM)&begin, (LPARAM)&end);
+    CHECK((s32)SendMessageW(g_app.details, EM_LINEFROMCHAR, begin, 0) == 2);
+    s32 line_start = (s32)SendMessageW(g_app.details, EM_LINEINDEX, 2, 0);
+    CHECK((s32)begin - line_start == 9 && end - begin == 6);
+    CHECK(GetFocus() == g_app.details);
+
+    // From there, the caret is on "Widget" again; no identifier keeps the query.
+    SendMessageW(g_app.window, WM_COMMAND, CMD_FIND_REFERENCES, 0);
+    CHECK(wait_for_references(2));
+    finder_hide();
+    SendMessageW(g_app.details, EM_SETSEL, (WPARAM)(line_start + 8), (LPARAM)(line_start + 8)); // "::"
+    SendMessageW(g_app.window, WM_COMMAND, CMD_FIND_REFERENCES, 0);
+    GetWindowTextW(g_app.finder_edit, query, ARRAY_COUNT(query));
+    CHECK(lstrcmpW(query, L"void") != 0 && lstrcmpW(query, L"Widget") == 0);
+    CHECK(wait_for_references(2));
+
+    // Closing the solution clears the results.
+    close_solution();
+    work_slice();
+    CHECK(g_app.finder_count == 0);
+    finder_hide();
+    clear_solution();
+    ui_fixture_destroy(&fx);
+    ShowWindow(g_app.window, SW_HIDE);
+}
+
 static void benchmark_solution(const char* path, u32 runs) {
     f64 sum = 0, minimum = 0, maximum = 0;
     ShowWindow(g_app.window, SW_SHOW);
@@ -2134,6 +2275,7 @@ int main(int argc, char** argv) {
         test_finder_layout();
         test_finder_opens_instantly();
         test_find_in_current_and_all_files();
+        test_find_all_references();
         test_go_to_symbol();
     }
     CHECK(g_ui_shell_calls == 0);
