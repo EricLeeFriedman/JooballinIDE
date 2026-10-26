@@ -839,6 +839,34 @@ static LRESULT CALLBACK editor_proc(HWND window, UINT message, WPARAM wparam, LP
     if (message == WM_SETTEXT || message == EM_REPLACESEL ||
         message == WM_CUT || message == WM_PASTE || message == WM_CLEAR ||
         message == WM_UNDO || message == EM_UNDO) g_app.syntax_dirty = 1;
+    // Mouse selection makes the native EDIT draw the changed line in plain
+    // text straight to the screen, which the compositor can present before
+    // the colored repaint. Suppress that drawing while it updates selection.
+    b32 quiet = g_app.editor_node != INVALID_INDEX && g_app.syntax_text && GetFocus() == window &&
+        (GetWindowLongPtrW(window, GWL_STYLE) & WS_VISIBLE) &&
+        (message == WM_LBUTTONDOWN || message == WM_LBUTTONUP || message == WM_LBUTTONDBLCLK ||
+         (message == WM_MOUSEMOVE && (wparam & MK_LBUTTON)) ||
+         (message == WM_TIMER && GetCapture() == window));
+    if (quiet) {
+        DWORD old_start = 0, old_end = 0, start = 0, end = 0;
+        SendMessageW(window, EM_GETSEL, (WPARAM)&old_start, (LPARAM)&old_end);
+        SendMessageW(window, WM_SETREDRAW, FALSE, 0);
+        LRESULT result = DefSubclassProc(window, message, wparam, lparam);
+        SendMessageW(window, WM_SETREDRAW, TRUE, 0);
+        SendMessageW(window, EM_GETSEL, (WPARAM)&start, (LPARAM)&end);
+        if (start != old_start || end != old_end) {
+            // The EDIT leaves its caret line stale while redraw is off. Reapply
+            // the unchanged selection with the caret on the moving end, which
+            // the native EDIT draws nothing for, then scroll it into view and
+            // repaint through this proc.
+            b32 caret_at_start = start != end && start != old_start && (end == old_start || end == old_end);
+            DefSubclassProc(window, EM_SETSEL, caret_at_start ? end : start, caret_at_start ? start : end);
+            SendMessageW(window, EM_SCROLLCARET, 0, 0);
+        } else {
+            RedrawWindow(window, 0, 0, RDW_INVALIDATE | RDW_UPDATENOW);
+        }
+        return result;
+    }
     LRESULT result = DefSubclassProc(window, message, wparam, lparam);
     switch (message) {
         case WM_SETTEXT: case EM_REPLACESEL: case WM_CHAR: case WM_KEYDOWN:
