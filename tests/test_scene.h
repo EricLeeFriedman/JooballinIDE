@@ -15,21 +15,21 @@
 
 static inline void test_scene_basic(DrawList* list, GlyphAtlas* atlas, Arena* scratch, const Font* font) {
     draw_begin(list, atlas, scratch, TEST_SCENE_WIDTH, TEST_SCENE_HEIGHT);
-    DrawFont small;
-    DrawFont medium;
-    DrawFont large;
-    draw_font_init(&small, font, 0, 12.0f);
-    draw_font_init(&medium, font, 0, 13.0f);   // fractional advances (7.8 px)
-    draw_font_init(&large, font, 0, 24.0f);
+    DrawFont font12;
+    DrawFont font13;
+    DrawFont font24;
+    draw_font_init(&font12, font, 0, 12.0f);
+    draw_font_init(&font13, font, 0, 13.0f);   // fractional advances (7.8 px)
+    draw_font_init(&font24, font, 0, 24.0f);
 
     // Light text on a dark title band.
     draw_rect(list, 0.0f, 0.0f, 192.0f, 18.0f, DRAW_RGB(45, 45, 48));
-    draw_text(list, &small, 4.0f, 13.0f, STR("ABCDE abcd"), DRAW_RGB(230, 230, 230));
+    draw_text(list, &font12, 4.0f, 13.0f, STR("ABCDE abcd"), DRAW_RGB(230, 230, 230));
 
     // Dark text on a light area, starting at a quarter pixel.
     draw_rect(list, 0.0f, 18.0f, 192.0f, 96.0f, DRAW_RGB(250, 250, 250));
-    draw_text(list, &medium, 4.25f, 34.0f, STR("AbCdE ab\xC3\xA9"), DRAW_RGB(20, 20, 20));
-    draw_text(list, &large, 4.0f, 60.0f, STR("BDE\xE2\x82\xAC"), DRAW_RGB(0, 90, 200)); // U+20AC: missing glyph
+    draw_text(list, &font13, 4.25f, 34.0f, STR("AbCdE ab\xC3\xA9"), DRAW_RGB(20, 20, 20));
+    draw_text(list, &font24, 4.0f, 60.0f, STR("BDE\xE2\x82\xAC"), DRAW_RGB(0, 90, 200)); // U+20AC: missing glyph
 
     // Translucent overlapping rectangles.
     draw_rect(list, 120.0f, 24.0f, 170.0f, 64.0f, DRAW_RGBA(255, 0, 0, 128));
@@ -39,7 +39,7 @@ static inline void test_scene_basic(DrawList* list, GlyphAtlas* atlas, Arena* sc
     DrawRect clip = { 8, 66, 88, 90 };
     draw_set_clip(list, clip);
     draw_rect(list, 0.0f, 70.0f, 40.0f, 96.0f, DRAW_RGB(200, 230, 200));
-    draw_text(list, &large, 10.0f, 88.0f, STR("ABCDEABCDE"), DRAW_RGB(120, 0, 120));
+    draw_text(list, &font24, 10.0f, 88.0f, STR("ABCDEABCDE"), DRAW_RGB(120, 0, 120));
     draw_reset_clip(list);
     draw_rect(list, 96.0f, 88.0f, 192.0f, 90.0f, DRAW_RGB(0, 0, 0));
 }
