@@ -287,7 +287,7 @@ static void test_shell_window(void) {
     CHECK(hwnd && g_gpu.renderer && w->surface);
     CHECK(renderer_info(g_gpu.renderer)->software);
     CHECK(g_gpu.font_files[UI_FONT_UI][0] && g_gpu.font_files[UI_FONT_CODE][0]);
-    CHECK(g_gpu.line_count > 10 && w->dirty);
+    CHECK(g_gpu.line_count > 10 && w->frames > 0);
     printf("symbol font: %s\n", g_gpu.font_loaded[UI_FONT_ICON] ? g_gpu.font_files[UI_FONT_ICON] : "(none)");
 
     // Resizing draws immediately.
@@ -440,15 +440,10 @@ static void test_shell_window(void) {
     // nothing, uses the same memory and never touches the heap.
     settle_shell();
     u32 rasterized = 0;
-    PlatformMemoryCounters before, after;
-    memset(&before, 0, sizeof(before));
     f64 best_build = 1e9;
     u64 frame_bytes = 0;
     for (u32 i = 0; i < 22; ++i) {
-        if (i == 2) {
-            rasterized = g_gpu.atlas.stats.rasterized;
-            platform_memory_counters(&before);
-        }
+        if (i == 2) rasterized = g_gpu.atlas.stats.rasterized;
         u64 start = platform_ticks();
         Arena* frame = ui_memory_next_frame(&g_gpu.ui_memory);
         glyph_atlas_begin_frame(&g_gpu.atlas);
@@ -461,9 +456,27 @@ static void test_shell_window(void) {
         if (i == 2) frame_bytes = frame->used;
         CHECK(frame->used == frame_bytes);
     }
-    platform_memory_counters(&after);
     CHECK(g_gpu.atlas.stats.rasterized == rasterized);
-    CHECK(after.heap_bytes == before.heap_bytes);
+    // The window is visible, so Direct3D and DWM threads may be allocating
+    // on the process heap while this runs. Frame building allocating would
+    // show in every attempt; their background work does not.
+    b32 heap_steady = 0;
+    for (u32 attempt = 0; attempt < 5 && !heap_steady; ++attempt) {
+        Sleep(100);
+        PlatformMemoryCounters before, after;
+        platform_memory_counters(&before);
+        for (u32 i = 0; i < 10; ++i) {
+            Arena* frame = ui_memory_next_frame(&g_gpu.ui_memory);
+            glyph_atlas_begin_frame(&g_gpu.atlas);
+            CHECK(ui_begin_frame(&g_gpu.ui, &w->viewport, &g_gpu.atlas, &g_gpu.ui_memory.scratch, frame,
+                                 GPU_QUAD_CAPACITY));
+            gpu_build_ui(&g_gpu.ui, ui_rect(0.0f, 0.0f, (f32)w->width, (f32)w->height));
+            ui_end_frame(&g_gpu.ui);
+        }
+        platform_memory_counters(&after);
+        heap_steady = after.heap_bytes == before.heap_bytes;
+    }
+    CHECK(heap_steady);
     printf("shell frame build: best %.3f ms (%u quads)\n", best_build, g_gpu.quads);
 #if defined(NDEBUG)
     CHECK(best_build < 2.0);

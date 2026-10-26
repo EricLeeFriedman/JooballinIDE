@@ -454,7 +454,7 @@ LRESULT win32_window_message(Win32Window* window, UINT message, WPARAM wparam, L
         PAINTSTRUCT paint;
         BeginPaint(hwnd, &paint);
         EndPaint(hwnd, &paint);
-        window->occluded = 0;
+        window->occluded = IsIconic(hwnd) != 0;
         window->dirty = 1;
         // The modal size/move loop does not return to win32_run.
         if (window->in_size_move) win32_window_render(window);
@@ -464,7 +464,8 @@ LRESULT win32_window_message(Win32Window* window, UINT message, WPARAM wparam, L
         return 1;
     case WM_DISPLAYCHANGE:
     case WM_ACTIVATEAPP:
-        window->occluded = 0;
+        // A minimized window stays hidden whatever else happens.
+        window->occluded = IsIconic(hwnd) != 0;
         window->dirty = 1;
         break;
     case WM_DPICHANGED: {
