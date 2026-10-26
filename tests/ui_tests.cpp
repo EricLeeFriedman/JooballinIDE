@@ -1087,6 +1087,198 @@ static void test_splitter_and_tabs(void) {
     arena_restore(mark);
 }
 
+// A clipboard for the tests.
+static char g_clipboard[256];
+
+static String test_clipboard_get(void* user, Arena* arena) {
+    (void)user;
+    u32 n = (u32)strlen(g_clipboard);
+    char* copy = (char*)arena_push(arena, n, 1);
+    if (copy) memcpy(copy, g_clipboard, n);
+    return str_make(copy, copy ? n : 0);
+}
+
+static void test_clipboard_set(void* user, String text) {
+    (void)user;
+    u32 n = MIN(text.len, (u32)sizeof(g_clipboard) - 1);
+    memcpy(g_clipboard, text.data, n);
+    g_clipboard[n] = 0;
+}
+
+static u32 build_field(Rig* rig, UiTextField* field) {
+    Ui* ui = rig_begin(rig);
+    u32 result = ui_text_field(ui, ui_id(ui, STR("field")), ui_rect(10.0f, 10.0f, 210.0f, 36.0f), field, STR("Type"));
+    rig_end(rig);
+    return result;
+}
+
+static void type_text(Rig* rig, const char* text) {
+    for (const char* c = text; *c; ++c) ui_input_char(&rig->vp.input, (u8)*c);
+}
+
+static void test_text_field(void) {
+    ArenaMark mark = arena_mark(&g_arena);
+    Rig rig;
+    rig_init(&rig, 300.0f, 100.0f);
+    rig.ui.clipboard_get = test_clipboard_get;
+    rig.ui.clipboard_set = test_clipboard_set;
+    char buffer[16];
+    UiTextField field;
+    ui_text_field_init(&field, buffer, sizeof(buffer));
+    // Without the focus typing goes nowhere; a click gives the focus.
+    type_text(&rig, "x");
+    CHECK(build_field(&rig, &field) == 0 && field.length == 0);
+    click(&rig, 50.0f, 20.0f);
+    build_field(&rig, &field);
+    CHECK(ui_has_focus(&rig.ui, ui_id(&rig.ui, STR("field"))) && rig.vp.cursor == UI_CURSOR_TEXT);
+    type_text(&rig, "hello world");
+    CHECK(build_field(&rig, &field) == UI_TEXT_CHANGED);
+    CHECK(ui_text_field_string(&field) == STR("hello world") && field.cursor == 11 && field.anchor == 11);
+    // Keys and characters apply in the order they were typed.
+    rig_key(&rig, UI_KEY_BACKSPACE, UI_MOD_CTRL);
+    type_text(&rig, "there");
+    rig_key(&rig, UI_KEY_HOME, 0);
+    type_text(&rig, ">");
+    build_field(&rig, &field);
+    CHECK(ui_text_field_string(&field) == STR(">hello there"));
+    // Shift selects; typing replaces the selection.
+    rig_key(&rig, UI_KEY_RIGHT, UI_MOD_CTRL | UI_MOD_SHIFT);
+    build_field(&rig, &field);
+    CHECK(field.anchor == 1 && field.cursor == 7);
+    type_text(&rig, "hi ");
+    build_field(&rig, &field);
+    CHECK(ui_text_field_string(&field) == STR(">hi there"));
+    // Copy, cut and paste through the clipboard; the buffer limits the text.
+    rig_key(&rig, 'A', UI_MOD_CTRL);
+    rig_key(&rig, 'C', UI_MOD_CTRL);
+    rig_key(&rig, UI_KEY_END, 0);
+    rig_key(&rig, 'V', UI_MOD_CTRL);
+    build_field(&rig, &field);
+    CHECK(strcmp(g_clipboard, ">hi there") == 0);
+    CHECK(ui_text_field_string(&field) == STR(">hi there>hi th") && field.length == sizeof(buffer) - 1);
+    rig_key(&rig, UI_KEY_LEFT, UI_MOD_SHIFT);
+    rig_key(&rig, UI_KEY_LEFT, UI_MOD_SHIFT);
+    rig_key(&rig, 'X', UI_MOD_CTRL);
+    build_field(&rig, &field);
+    CHECK(strcmp(g_clipboard, "th") == 0 && ui_text_field_string(&field) == STR(">hi there>hi "));
+    // Multi-byte characters move and delete as one.
+    ui_text_field_set(&field, STR("a\xC3\xA9" "b"));
+    CHECK(field.anchor == 0 && field.cursor == 4);
+    rig_key(&rig, UI_KEY_END, 0);
+    rig_key(&rig, UI_KEY_LEFT, 0);
+    rig_key(&rig, UI_KEY_BACKSPACE, 0);
+    build_field(&rig, &field);
+    CHECK(ui_text_field_string(&field) == STR("ab") && field.cursor == 1);
+    rig_key(&rig, UI_KEY_DELETE, 0);
+    build_field(&rig, &field);
+    CHECK(ui_text_field_string(&field) == STR("a"));
+    // Line breaks end a paste; Enter and Escape are reported.
+    strcpy(g_clipboard, "one\r\ntwo");
+    rig_key(&rig, 'V', UI_MOD_CTRL);
+    build_field(&rig, &field);
+    CHECK(ui_text_field_string(&field) == STR("aone"));
+    rig_key(&rig, UI_KEY_ENTER, 0);
+    CHECK(build_field(&rig, &field) == UI_TEXT_SUBMITTED);
+    rig_key(&rig, UI_KEY_ESCAPE, 0);
+    CHECK(build_field(&rig, &field) == UI_TEXT_CANCELLED);
+    // Keys the field does not use stay for others.
+    rig_key(&rig, UI_KEY_DOWN, 0);
+    Ui* ui = rig_begin(&rig);
+    ui_text_field(ui, ui_id(ui, STR("field")), ui_rect(10.0f, 10.0f, 210.0f, 36.0f), &field, STR(""));
+    CHECK(ui_key(ui, UI_KEY_DOWN, 0));
+    rig_end(&rig);
+    // A double click selects a word; a click places the caret.
+    ui_text_field_set(&field, STR("alpha beta"));
+    rig_move(&rig, 12.0f + ui_text_width(&rig.ui, UI_FONT_UI, STR("alpha be")), 20.0f);
+    ui_input_button(&rig.vp.input, UI_BUTTON_LEFT, 1, 1);
+    rig_release(&rig, UI_BUTTON_LEFT);
+    build_field(&rig, &field);
+    CHECK(field.anchor == 6 && field.cursor == 10);
+    click(&rig, 12.0f + ui_text_width(&rig.ui, UI_FONT_UI, STR("al")) + 0.5f, 20.0f);
+    build_field(&rig, &field);
+    CHECK(field.anchor == 2 && field.cursor == 2);
+    // A long text scrolls to keep the caret visible.
+    char long_buffer[256];
+    UiTextField wide;
+    ui_text_field_init(&wide, long_buffer, sizeof(long_buffer));
+    ui_text_field_set(&wide, STR("the quick brown fox jumps over the lazy dog again and again"));
+    wide.anchor = wide.cursor;
+    build_field(&rig, &wide);
+    CHECK(wide.scroll > 0.0f);
+    rig_key(&rig, UI_KEY_HOME, 0);
+    build_field(&rig, &wide);
+    CHECK(wide.scroll == 0.0f);
+    arena_restore(mark);
+}
+
+static String test_cell(void* user, u32 row, u32 column, char* buffer, u32 capacity) {
+    u32* calls = (u32*)user;
+    ++*calls;
+    int n = snprintf(buffer, capacity, "r%u c%u", row, column);
+    return str_make(buffer, (u32)MAX(n, 0));
+}
+
+static void build_list(Rig* rig, UiListView* view, const UiListColumn* columns, u32* calls, UiRect r, u32 rows,
+                       b32 keyboard, UiListResult* out) {
+    Ui* ui = rig_begin(rig);
+    *calls = 0;
+    ui_list_view(ui, ui_id(ui, STR("list")), r, view, rows, columns, 2, test_cell, calls, keyboard, out);
+    rig_end(rig);
+}
+
+static void test_list_view(void) {
+    ArenaMark mark = arena_mark(&g_arena);
+    Rig rig;
+    rig_init(&rig, 300.0f, 200.0f);
+    UiListView view;
+    ui_list_view_init(&view);
+    const UiListColumn columns[] = { { STR("Name"), 2.0f }, { STR("Where"), 1.0f } };
+    u32 calls = 0;
+    UiListResult res;
+    UiRect r = ui_rect(0.0f, 0.0f, 300.0f, 200.0f);
+    build_list(&rig, &view, columns, &calls, r, 1000, 1, &res);
+    f32 row_h = rig.ui.m.row_height;   // metrics exist once a frame was built
+    // Only visible cells are asked for; the header takes one row.
+    u32 visible = (u32)((200.0f - row_h) / row_h) + 1;
+    CHECK(calls <= 2 * (visible + 1) && view.page_rows == (u32)floorf((200.0f - row_h) / row_h));
+    // A click selects (and focuses); a double click activates.
+    click(&rig, 50.0f, row_h * 3.5f);
+    build_list(&rig, &view, columns, &calls, r, 1000, 1, &res);
+    CHECK(res.selected == 2 && view.selected == 2 && res.activated == INVALID_INDEX);
+    rig_move(&rig, 50.0f, row_h * 3.5f);
+    ui_input_button(&rig.vp.input, UI_BUTTON_LEFT, 1, 1);
+    rig_release(&rig, UI_BUTTON_LEFT);
+    build_list(&rig, &view, columns, &calls, r, 1000, 1, &res);
+    CHECK(res.activated == 2);
+    // Keys move the selection and keep it visible; Enter activates.
+    rig_key(&rig, UI_KEY_END, 0);
+    build_list(&rig, &view, columns, &calls, r, 1000, 1, &res);
+    CHECK(view.selected == 999 && res.selected == 999);
+    build_list(&rig, &view, columns, &calls, r, 1000, 1, &res);
+    CHECK(view.scroll == 1000.0f * row_h - (200.0f - row_h));
+    rig_key(&rig, UI_KEY_PAGE_UP, 0);
+    rig_key(&rig, UI_KEY_ENTER, 0);
+    build_list(&rig, &view, columns, &calls, r, 1000, 1, &res);
+    CHECK(view.selected == 999 - view.page_rows && res.activated == view.selected);
+    // Routed moves for callers that keep keys elsewhere.
+    CHECK(ui_list_view_move(&view, -5000, 1000) == 0 && view.reveal == 0);
+    CHECK(ui_list_view_move(&view, 3, 1000) == 3);
+    ui_list_view_init(&view);
+    CHECK(ui_list_view_move(&view, 1, 1000) == 0);
+    CHECK(ui_list_view_move(&view, 1, 0) == INVALID_INDEX);
+    // Without keyboard handling, keys are left alone.
+    rig_key(&rig, UI_KEY_DOWN, 0);
+    Ui* ui = rig_begin(&rig);
+    ui_list_view(ui, ui_id(ui, STR("list")), r, &view, 1000, columns, 2, test_cell, &calls, 0, &res);
+    CHECK(ui_key(ui, UI_KEY_DOWN, 0));
+    rig_end(&rig);
+    // Fewer rows keep the selection in range.
+    view.selected = 500;
+    build_list(&rig, &view, columns, &calls, r, 10, 1, &res);
+    CHECK(view.selected == 9);
+    arena_restore(mark);
+}
+
 static void build_widgets_scene(Rig* rig, TestTree* t, UiTreeView* view) {
     Ui* ui = rig_begin(rig);
     UiRect screen = ui_rect(0.0f, 0.0f, rig->vp.width, rig->vp.height);
@@ -1177,6 +1369,35 @@ static void test_goldens(void) {
     build_widgets_scene(&widgets, t, &view);
     build_widgets_scene(&widgets, t, &view);
     render_golden(&widgets, "ui_widgets");
+
+    // A focused search field with a selection over a list with a header,
+    // a selected row and a scroll bar.
+    Rig search;
+    rig_init(&search, 320.0f, 150.0f);
+    char text[32];
+    UiTextField field;
+    ui_text_field_init(&field, text, sizeof(text));
+    ui_text_field_set(&field, STR("Widget"));
+    field.anchor = 2;
+    ui_set_focus(&search.ui, ui_id(&search.ui, STR("field")));
+    UiListView list;
+    ui_list_view_init(&list);
+    list.selected = 1;
+    const UiListColumn columns[] = { { STR("File"), 1.0f }, { STR("Location"), 1.0f } };
+    rig_move(&search, 315.0f, 145.0f);
+    for (u32 frame = 0; frame < 2; ++frame) {
+        Ui* ui = rig_begin(&search);
+        UiRect r = ui_rect(0.0f, 0.0f, 320.0f, 150.0f);
+        ui_fill(ui, r, ui->colors.popup);
+        r = ui_shrink(r, 8.0f);
+        ui_text_field(ui, ui_id(ui, STR("field")), ui_cut_top(&r, ui->m.button_height), &field, STR(""));
+        ui_cut_top(&r, 4.0f);
+        UiListResult result;
+        u32 calls = 0;
+        ui_list_view(ui, ui_id(ui, STR("list")), r, &list, 12, columns, 2, test_cell, &calls, 0, &result);
+        rig_end(&search);
+    }
+    render_golden(&search, "ui_search");
     arena_restore(mark);
 }
 
@@ -1205,6 +1426,8 @@ int main(void) {
     test_tree_view_large_list();
     test_tree_view_expand_and_navigate();
     test_splitter_and_tabs();
+    test_text_field();
+    test_list_view();
     test_goldens();
 
     platform_free_block(block, size);

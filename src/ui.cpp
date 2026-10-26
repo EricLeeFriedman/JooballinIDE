@@ -96,7 +96,9 @@ void ui_input_key(UiInput* input, u16 key, u8 modifiers) {
 }
 
 void ui_input_char(UiInput* input, u32 codepoint) {
-    if (input->text_count < UI_MAX_TEXT) input->text[input->text_count++] = codepoint;
+    if (input->text_count >= UI_MAX_TEXT) return;
+    input->text_keys[input->text_count] = (u8)MIN(input->key_count, 255u);
+    input->text[input->text_count++] = codepoint;
 }
 
 void ui_input_clear_events(UiInput* input) {
@@ -574,6 +576,11 @@ f32 ui_text_width(Ui* ui, u32 font, String text) {
     return f->font ? draw_text_width(f, text) : 0.0f;
 }
 
+u32 ui_text_hit(Ui* ui, u32 font, String text, f32 x) {
+    const DrawFont* f = ui_font(ui, font);
+    return f->font ? draw_text_hit(f, text, x) : 0;
+}
+
 static f32 ui_baseline(const DrawFont* f, UiRect r) {
     return ui_round(r.y0 + (ui_height(r) + f->ascent - f->descent) * 0.5f);
 }
@@ -776,7 +783,7 @@ UiResponse ui_interact(Ui* ui, UiId id, UiRect r, u8 flags) {
 
 // Keys go to the open modal dialog first, then to open menus, and only then
 // to everything else.
-static b32 ui_keys_allowed(const Ui* ui) {
+b32 ui_keys_available(const Ui* ui) {
     const UiViewport* vp = ui->vp;
     if (vp->modal && !ui->in_modal) return 0;
     if (!vp->modal && (vp->popup_count > 0 || vp->menu_bar_focus >= 0) && !ui->in_menu) return 0;
@@ -784,7 +791,7 @@ static b32 ui_keys_allowed(const Ui* ui) {
 }
 
 b32 ui_key(Ui* ui, u16 key, u8 modifiers) {
-    if (!ui_keys_allowed(ui)) return 0;
+    if (!ui_keys_available(ui)) return 0;
     UiInput* input = &ui->vp->input;
     for (u32 i = 0; i < input->key_count; ++i) {
         UiKeyEvent* e = &input->keys[i];
@@ -797,7 +804,7 @@ b32 ui_key(Ui* ui, u16 key, u8 modifiers) {
 }
 
 b32 ui_key_any(Ui* ui, u16 key, u8* modifiers) {
-    if (!ui_keys_allowed(ui)) return 0;
+    if (!ui_keys_available(ui)) return 0;
     UiInput* input = &ui->vp->input;
     for (u32 i = 0; i < input->key_count; ++i) {
         UiKeyEvent* e = &input->keys[i];
@@ -811,7 +818,7 @@ b32 ui_key_any(Ui* ui, u16 key, u8* modifiers) {
 }
 
 UiKeyEvent* ui_next_key(Ui* ui) {
-    if (!ui_keys_allowed(ui)) return 0;
+    if (!ui_keys_available(ui)) return 0;
     UiInput* input = &ui->vp->input;
     for (u32 i = 0; i < input->key_count; ++i) {
         if (!input->keys[i].consumed) return &input->keys[i];

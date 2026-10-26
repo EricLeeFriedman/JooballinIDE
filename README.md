@@ -133,14 +133,21 @@ solution size, and a splitter resizes it. Selecting a text file opens it in a
 read-only document tab (`Ctrl+W` or a middle click closes it); other nodes show
 their details. Documents scroll with the wheel, the scroll bar, arrows,
 `Page Up`/`Page Down` and `Ctrl+Home`/`Ctrl+End`; `Ctrl` + wheel or `Ctrl` +
-`+`/`-`/`0` changes the code font size. `F5` reloads the solution. Menus work
+`+`/`-`/`0` changes the code font size. `F5` reloads the solution.
+**Open Any File** (`Alt+Shift+O`), **Go To Symbol** (`Alt+Shift+S`), **Find in
+Files** (`Ctrl+Shift+F`) and **Find All References** (`Alt+Shift+F`, or the
+document's context menu on an identifier) open a search box over the window:
+results stream in while you type, arrows choose one and `Enter` reveals it in
+the Solution Explorer and opens it at the match. After a long first index the
+IDE offers, like the native one, to exclude the solution's folders from
+Microsoft Defender (**File > Exclude Solution Folders from Defender**). Menus work
 with the mouse and the keyboard (`Alt`, `Alt` + letter, `F10`, arrows,
 mnemonics); **View > Renderer Statistics** shows frame times, quads, memory
 and glyph cache use, and **View > Dark Mode** switches themes. The window keeps
 Windows snap layouts, resizing and moving although it draws its own caption.
 `--warp` forces the Windows software rasterizer. `JooballinIDE.exe` stays the
-application until the GPU shell reaches parity with it; search, the editor and
-dockable panels follow.
+application until the GPU shell reaches parity with it; the editor (with
+`Ctrl+F`) and dockable panels follow.
 
 ## Design
 
@@ -289,7 +296,8 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
 | `src/ui_memory.*` | frame, font, glyph, scratch, renderer, widget and temporary arenas of the GPU UI |
 | `src/render_d3d11.*`, `src/shaders/ui.hlsl` | Direct3D 11 backend and its shaders |
 | `src/ui.*`, `src/ui_menu.cpp`, `src/ui_chrome.cpp` | immediate-mode UI: layout, input, hit testing, menus, dialogs, title bar |
-| `src/ui_widgets.cpp` | images, scroll bars, splitters, tab bars, virtualized tree view |
+| `src/ui_widgets.cpp` | images, scroll bars, splitters, tab bars, text fields, virtualized tree and list views |
+| `src/finder.*` | search queries, streaming results and result text for the finder |
 | `src/explorer.*`, `src/workspace.*` | Solution Explorer rows, background solution loading, details, text files, recent list |
 | `src/win32_window.*` | GPU-drawn Win32 windows: input, custom caption, DPI, message loop |
 | `src/win32_icons.*` | shell file icons for the GPU UI |

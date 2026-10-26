@@ -12,6 +12,7 @@
 // UI thread, which then calls workspace_poll).
 #pragma once
 
+#include "exclusions.h"
 #include "explorer.h"
 #include "search.h"
 #include "platform.h"
@@ -42,6 +43,10 @@ struct Workspace {
     f64          ready_ms;        // request to ready, last load
     f64          tree_ms;
     f64          index_setup_ms;
+    // CPU usage when the index run started (antivirus evidence).
+    PlatformCpuUsage index_cpu;
+    b32          index_cpu_ok;
+    b32          index_watch;     // the index run of the loaded solution is not judged yet
 
     // Loader thread.
     PlatformThread thread;
@@ -78,6 +83,11 @@ b32  workspace_poll(Workspace* ws);
 // Waits for the running load to end, then polls (tests, shutdown).
 void workspace_wait(Workspace* ws);
 inline b32 workspace_ready(const Workspace* ws) { return ws->state == WORKSPACE_READY; }
+
+// Once the index run of the loaded solution has finished: what Microsoft
+// Defender (or another scanner) cost meanwhile. Returns 1 only once per
+// load; `scratch` holds the process list temporarily.
+b32    workspace_take_index_evidence(Workspace* ws, Arena* scratch, ExclusionEvidence* out);
 
 // The status bar text (UTF-8, zero terminated). Returns its length.
 u32    workspace_status(Workspace* ws, char* out, u32 capacity);

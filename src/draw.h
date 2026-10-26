@@ -99,6 +99,9 @@ void draw_font_init(DrawFont* font, const Font* source, u32 id, f32 pixels_per_e
 f32  draw_text(DrawList* list, const DrawFont* font, f32 x, f32 baseline, String text, u32 color);
 // Width of the text as draw_text would advance it from x = 0.
 f32  draw_text_width(const DrawFont* font, String text);
+// Byte offset of the character boundary nearest to `x` (pixels from the
+// start of the text, laid out as draw_text does).
+u32  draw_text_hit(const DrawFont* font, String text, f32 x);
 
 // Decodes the code point at text[*index] and advances *index (by one byte
 // for invalid sequences, which decode to U+FFFD).

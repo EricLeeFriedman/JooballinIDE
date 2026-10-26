@@ -501,6 +501,46 @@ LRESULT win32_window_message(Win32Window* window, UINT message, WPARAM wparam, L
     return DefWindowProcW(hwnd, message, wparam, lparam);
 }
 
+String win32_clipboard_get(void* user, Arena* arena) {
+    Win32Window* window = (Win32Window*)user;
+    String none = str_make("", 0);
+    if (!OpenClipboard(window ? window->hwnd : 0)) return none;
+    HANDLE data = GetClipboardData(CF_UNICODETEXT);
+    const wchar_t* wide = data ? (const wchar_t*)GlobalLock(data) : 0;
+    String result = none;
+    if (wide) {
+        int bytes = WideCharToMultiByte(CP_UTF8, 0, wide, -1, 0, 0, 0, 0);
+        char* out = bytes > 1 ? (char*)arena_push(arena, (u64)bytes, 1) : 0;
+        if (out && WideCharToMultiByte(CP_UTF8, 0, wide, -1, out, bytes, 0, 0)) result = str_make(out, (u32)bytes - 1);
+        GlobalUnlock(data);
+    }
+    CloseClipboard();
+    return result;
+}
+
+void win32_clipboard_set(void* user, String text) {
+    Win32Window* window = (Win32Window*)user;
+    int units = text.len ? MultiByteToWideChar(CP_UTF8, 0, text.data, (int)text.len, 0, 0) : 0;
+    if (units <= 0) return;
+    // The clipboard owns the memory once the data is set.
+    HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, ((SIZE_T)units + 1) * sizeof(wchar_t));
+    if (!memory) return;
+    wchar_t* wide = (wchar_t*)GlobalLock(memory);
+    if (!wide) {
+        GlobalFree(memory);
+        return;
+    }
+    MultiByteToWideChar(CP_UTF8, 0, text.data, (int)text.len, wide, units);
+    wide[units] = 0;
+    GlobalUnlock(memory);
+    if (OpenClipboard(window ? window->hwnd : 0)) {
+        EmptyClipboard();
+        if (SetClipboardData(CF_UNICODETEXT, memory)) memory = 0;
+        CloseClipboard();
+    }
+    if (memory) GlobalFree(memory);
+}
+
 int win32_run(Win32Window* const* windows, u32 count) {
     HANDLE handles[MAXIMUM_WAIT_OBJECTS];
     Win32Window* owners[MAXIMUM_WAIT_OBJECTS];

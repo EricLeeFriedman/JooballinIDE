@@ -61,6 +61,11 @@ u32  win32_window_dpi(HWND hwnd);
 u16  win32_ui_key(WPARAM vk);
 u8   win32_ui_modifiers(void);
 
+// The clipboard as UTF-8 for the UI (Ui::clipboard_get/set); `user` is the
+// Win32Window that owns the clipboard while copying.
+String win32_clipboard_get(void* user, Arena* arena);
+void   win32_clipboard_set(void* user, String text);
+
 // Runs the message loop until WM_QUIT, drawing each window when it is dirty
 // right after its swap chain is ready for a new frame. Returns the exit code.
 int  win32_run(Win32Window* const* windows, u32 count);

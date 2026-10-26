@@ -240,3 +240,37 @@ f32 draw_text(DrawList* list, const DrawFont* font, f32 x, f32 baseline, String 
 f32 draw_text_width(const DrawFont* font, String text) {
     return draw_text_run(0, font, 0.0f, 0.0f, text, 0);
 }
+
+u32 draw_text_hit(const DrawFont* font, String text, f32 x) {
+    const Font* source = font->font;
+    if (!source) return 0;
+    f32 pen = 0.0f;
+    u32 previous = INVALID_INDEX;
+    u32 i = 0;
+    while (i < text.len) {
+        u32 start = i;
+        u32 codepoint = (u8)text.data[i];
+        if (codepoint < 0x80) ++i;
+        else codepoint = utf8_next(text, &i);
+        f32 next = pen;
+        if (codepoint == '\t') {
+            if (font->tab_width > 0.0f) next = floorf(pen / font->tab_width + 1.0f) * font->tab_width;
+            previous = INVALID_INDEX;
+        } else if (codepoint == '\n' || codepoint == '\r') {
+            previous = INVALID_INDEX;
+        } else {
+            u32 glyph;
+            f32 advance;
+            draw_glyph_info(font, codepoint, &glyph, &advance);
+            if (previous != INVALID_INDEX && source->kern_pair_count) {
+                pen += (f32)font_kerning(source, previous, glyph) * font->scale;
+            }
+            next = pen + advance;
+            previous = glyph;
+        }
+        // The nearer edge of this character wins.
+        if (x < (pen + next) * 0.5f) return start;
+        pen = next;
+    }
+    return text.len;
+}

@@ -346,6 +346,25 @@ static void shell_tree_row(u32 row, s32* x, s32* y) {
     *y = (s32)(top + ((f32)row + 0.5f) * m->row_height - floorf(g_gpu.tree.scroll));
 }
 
+static char g_cell[1024];
+
+static void shell_type(const char* text) {
+    for (const char* c = text; *c; ++c) SendMessageW(g_gpu.window.hwnd, WM_CHAR, (WPARAM)(u8)*c, 0);
+    settle_shell();
+}
+
+// Pumps until the finder has at least `count` results and is done searching.
+static b32 shell_wait_finder(u32 count) {
+    for (u32 i = 0; i < 1000; ++i) {
+        pump_messages();
+        g_gpu.window.dirty = 1;
+        settle_shell();
+        if (g_gpu.finder.count >= count && !g_gpu.finder.searching) return 1;
+        Sleep(10);
+    }
+    return 0;
+}
+
 static void test_shell_solution(void) {
     Win32Window* w = &g_gpu.window;
     HWND hwnd = w->hwnd;
@@ -444,6 +463,70 @@ static void test_shell_solution(void) {
     set_key_down(VK_CONTROL, 0);
     settle_shell();
     CHECK(g_gpu.tab_count == 0 && g_gpu.active_tab == -1);
+
+    printf("shell: finder\n");
+    // Wait for the symbol index so every finder mode has its data.
+    for (u32 i = 0; i < 2000; ++i) {
+        SearchProgress progress;
+        search_progress(&g_gpu.search, &progress);
+        if (progress.state == SEARCH_STATE_READY) break;
+        Sleep(10);
+    }
+    // Alt+Shift+O: Open Any File; typing filters, Enter opens the selection.
+    set_key_down(VK_MENU, 1);
+    set_key_down(VK_SHIFT, 1);
+    SendMessageW(hwnd, WM_SYSKEYDOWN, 'O', 0);
+    set_key_down(VK_SHIFT, 0);
+    set_key_down(VK_MENU, 0);
+    settle_shell();
+    CHECK(g_gpu.finder_open && g_gpu.finder.mode == SEARCH_FILES && w->viewport.menu_bar_open < 0);
+    CHECK(ui_has_focus(&g_gpu.ui, gpu_finder_field_id()));
+    shell_type("widg");
+    CHECK(ui_text_field_string(&g_gpu.finder_field) == STR("widg"));
+    CHECK(shell_wait_finder(1));
+    CHECK(finder_cell(&g_gpu.finder, &g_gpu.search, 0, 0, g_cell, sizeof(g_cell)) == STR("Widget.h"));
+    shell_key(VK_RETURN);
+    CHECK(!g_gpu.finder_open && g_gpu.tab_count == 1 && g_gpu.selected_node == header);
+    CHECK(g_gpu.tree.selected == explorer_row(&ws->explorer, header));
+    // Find in Files: the match is highlighted and scrolled into view.
+    gpu_execute(GPU_CMD_FIND_IN_FILES);
+    settle_shell();
+    CHECK(g_gpu.finder_open && g_gpu.finder.mode == SEARCH_FIND_ALL && g_gpu.finder_field.length == 0);
+    shell_type("int width");
+    CHECK(shell_wait_finder(1));
+    shell_key(VK_RETURN);
+    doc = gpu_active_document();
+    CHECK(doc && doc->node == header && doc->mark_line == 3 && doc->mark_start == 4 && doc->mark_end == 13);
+    // Find All References from the document's context menu on "Widget".
+    s32 code_x = (s32)(gpu_round(g_gpu.explorer_width * m->scale) + m->splitter);
+    const DrawFont* code = &g_gpu.ui.font[UI_FONT_CODE];
+    f32 line_h = ceilf(code->line_height);
+    f32 gutter = gpu_round(3.0f * ui_text_width(&g_gpu.ui, UI_FONT_CODE, STR("0")) + 2.0f * m->padding);
+    f32 word_x = (f32)code_x + gutter + ui_text_width(&g_gpu.ui, UI_FONT_CODE, STR("struct Wid"));
+    f32 word_y = m->title_height + m->tab_height + m->padding * 0.5f + 1.5f * line_h;
+    SendMessageW(hwnd, WM_RBUTTONDOWN, MK_RBUTTON, client_lparam((s32)word_x, (s32)word_y));
+    SendMessageW(hwnd, WM_RBUTTONUP, 0, client_lparam((s32)word_x, (s32)word_y));
+    settle_shell();
+    CHECK(strcmp(g_gpu.context_word, "Widget") == 0 && w->viewport.popup_count == 1);
+    const u32 first_item[] = { (u32)m->popup_item_height };
+    s32 fx, fy;
+    shell_popup_item(0, first_item, 0, &fx, &fy);
+    shell_click(fx, fy);
+    CHECK(g_gpu.finder_open && g_gpu.finder.mode == SEARCH_REFERENCES &&
+          ui_text_field_string(&g_gpu.finder_field) == STR("Widget"));
+    CHECK(shell_wait_finder(1));
+    // Escape closes it and gives the keyboard back to the document.
+    shell_key(VK_ESCAPE);
+    CHECK(!g_gpu.finder_open && ui_has_focus(&g_gpu.ui, ui_id(&g_gpu.ui, STR("document"))));
+    // A click outside closes it too.
+    gpu_execute(GPU_CMD_GOTO_SYMBOL);
+    settle_shell();
+    CHECK(g_gpu.finder_open && g_gpu.finder.mode == SEARCH_SYMBOLS);
+    shell_click(5, (s32)w->height - (s32)m->status_height / 2);   // the status bar
+    CHECK(!g_gpu.finder_open);
+    gpu_execute(GPU_CMD_CLOSE_TAB);
+    settle_shell();
+    CHECK(g_gpu.tab_count == 0);
 
     printf("shell: expanded tree frame\n");
     // Every node visible: frames still cost only the visible rows.
@@ -548,14 +631,14 @@ static void test_shell_window(void) {
     {
         const UiHitList* hits = &w->viewport.hits[w->viewport.hit_current];
         g_gpu.ui.id_depth = 0;
-        UiId view_id = ui_id_int(&g_gpu.ui, bar + 1);
+        UiId view_id = ui_id_int(&g_gpu.ui, bar + 2);   // File, Edit, View
         for (u32 i = 0; i < hits->count; ++i) {
             if (hits->ids[i] == view_id) view_x = (s32)(0.5f * (hits->rects[i].x0 + hits->rects[i].x1));
         }
     }
     CHECK(view_x > file_x);
     shell_click(view_x, title_y);
-    CHECK(w->viewport.menu_bar_open == 1 && w->viewport.popup_count == 1);
+    CHECK(w->viewport.menu_bar_open == 2 && w->viewport.popup_count == 1);
     s32 item = (s32)m->popup_item_height;
     s32 sep = (s32)m->separator_height;
     const u32 view_heights[] = { (u32)item, (u32)item, (u32)sep, (u32)item, (u32)item,
@@ -580,7 +663,7 @@ static void test_shell_window(void) {
     SendMessageW(hwnd, WM_SYSKEYDOWN, 'H', 0);
     set_key_down(VK_MENU, 0);
     settle_shell();
-    CHECK(w->viewport.menu_bar_open == 2);
+    CHECK(w->viewport.menu_bar_open == 3);
     shell_key(VK_RETURN);
     CHECK(g_gpu.about_open && w->viewport.modal != 0);
     shell_key(VK_RETURN);
@@ -636,13 +719,17 @@ static void test_shell_window(void) {
     gpu_zoom(10.0f);
 
     printf("shell: context menu\n");
-    // Right click: the document's context menu; its first item zooms in.
+    // Right click: the document's context menu. Find All References is
+    // disabled without a solution; Zoom In follows the separator.
     SendMessageW(hwnd, WM_RBUTTONDOWN, MK_RBUTTON, client_lparam(doc_x - 200, doc_y));
     SendMessageW(hwnd, WM_RBUTTONUP, 0, client_lparam(doc_x - 200, doc_y));
     settle_shell();
     CHECK(w->viewport.popup_count == 1 && w->viewport.menu_bar_open == -1);
-    const u32 context_heights[] = { (u32)item };
+    const u32 context_heights[] = { (u32)item, (u32)sep, (u32)item };
     shell_popup_item(0, context_heights, 0, &ix, &iy);
+    shell_click(ix, iy);
+    CHECK(w->viewport.popup_count == 1 && !g_gpu.finder_open);
+    shell_popup_item(0, context_heights, 2, &ix, &iy);
     shell_click(ix, iy);
     CHECK(g_gpu.code_points == 11.0f && w->viewport.popup_count == 0);
     gpu_zoom(10.0f);
