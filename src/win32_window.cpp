@@ -153,6 +153,12 @@ void win32_window_destroy(Win32Window* window) {
     window->hwnd = 0;
 }
 
+static void win32_window_set_cursor(Win32Window* window) {
+    LPCWSTR shapes[] = { IDC_ARROW, IDC_IBEAM, IDC_HAND, IDC_SIZEWE, IDC_SIZENS, IDC_SIZEALL };
+    u32 cursor = window->viewport.cursor;
+    SetCursor(LoadCursorW(0, cursor < ARRAY_COUNT(shapes) ? shapes[cursor] : IDC_ARROW));
+}
+
 void win32_window_render(Win32Window* window) {
     if (!window->hwnd || !window->surface || window->width == 0 || window->height == 0 || window->render_failed) {
         return;
@@ -168,6 +174,12 @@ void win32_window_render(Win32Window* window) {
     window->frame_ready = 0;
     ++window->frames;
     if (window->frame) window->frame(window, window->user);
+    // Windows asks for the cursor only when the mouse moves, and never while a
+    // drag holds the mouse: show the frame's cursor now.
+    if (GetCapture() == window->hwnd ||
+        (window->viewport.input.mouse_inside && GetForegroundWindow() == window->hwnd)) {
+        win32_window_set_cursor(window);
+    }
     // The frame changed what is under the mouse or opened something: settle.
     if (window->viewport.needs_frame) window->dirty = 1;
 }
@@ -414,9 +426,7 @@ LRESULT win32_window_message(Win32Window* window, UINT message, WPARAM wparam, L
         return 0;                 // no beep for Alt+letter
     case WM_SETCURSOR:
         if (LOWORD(lparam) == HTCLIENT) {
-            LPCWSTR shapes[] = { IDC_ARROW, IDC_IBEAM, IDC_HAND, IDC_SIZEWE, IDC_SIZENS, IDC_SIZEALL };
-            u32 cursor = window->viewport.cursor;
-            SetCursor(LoadCursorW(0, cursor < ARRAY_COUNT(shapes) ? shapes[cursor] : IDC_ARROW));
+            win32_window_set_cursor(window);
             return TRUE;
         }
         break;

@@ -117,22 +117,30 @@ CPU used by the tool and by Microsoft Defender meanwhile.
 
 ### GPU renderer preview
 
-`JooballinIDE_gpu.exe [--warp] [file]` is the start of the move to a custom,
-hardware-rendered UI. Everything in its window is drawn by the IDE's own
-Direct3D 11 renderer, TrueType rasterizer, glyph atlas and immediate-mode UI,
-including the title bar, menus, context menus, dialogs and status bar; it does
-not use GDI, DirectWrite or common controls (only the native Open dialog). It
-shows a file (**File > Open File**, `Ctrl+O`, or the command line) next to live
-renderer statistics: frame build and submit times, quads, frame memory and
-glyph cache use. Scroll with the mouse wheel, arrows, `Page Up`/`Page Down`
-and `Ctrl+Home`/`Ctrl+End`; change the code font size with `Ctrl` + wheel or
-`Ctrl` + `+`/`-`/`0`. Menus work with the mouse and the keyboard (`Alt`,
-`Alt` + letter, `F10`, arrows, mnemonics); the document has a context menu
-(right click or the Menu key); **View > Dark Mode** switches themes. The
-window keeps Windows snap layouts, resizing and moving although it draws its
-own caption. `--warp` forces the Windows software rasterizer.
-`JooballinIDE.exe` stays the application until the GPU shell reaches parity
-with it; widgets, the editor and dockable panels follow.
+`JooballinIDE_gpu.exe [--warp] [solution or file]` is the start of the move
+to a custom, hardware-rendered UI. Everything in its window is drawn by the
+IDE's own Direct3D 11 renderer, TrueType rasterizer, glyph atlas and
+immediate-mode UI, including the title bar, menus, context menus, dialogs, the
+Solution Explorer, document tabs and the status bar; it does not use GDI,
+DirectWrite or common controls (only the native Open dialogs and the shell's
+file icons). Open a solution with **File > Open Solution** (`Ctrl+O`), **Open
+Recent** (shared with `JooballinIDE.exe`), the command line or by dropping it
+on the window; it loads in the background and indexes symbols like the native
+IDE. The Solution Explorer is a virtualized tree with Explorer's file icons:
+arrows, `Home`/`End`, `Page Up`/`Page Down`, `Left`/`Right` and `Enter`
+navigate it, **View > Expand All**/**Collapse All** are instant on any
+solution size, and a splitter resizes it. Selecting a text file opens it in a
+read-only document tab (`Ctrl+W` or a middle click closes it); other nodes show
+their details. Documents scroll with the wheel, the scroll bar, arrows,
+`Page Up`/`Page Down` and `Ctrl+Home`/`Ctrl+End`; `Ctrl` + wheel or `Ctrl` +
+`+`/`-`/`0` changes the code font size. `F5` reloads the solution. Menus work
+with the mouse and the keyboard (`Alt`, `Alt` + letter, `F10`, arrows,
+mnemonics); **View > Renderer Statistics** shows frame times, quads, memory
+and glyph cache use, and **View > Dark Mode** switches themes. The window keeps
+Windows snap layouts, resizing and moving although it draws its own caption.
+`--warp` forces the Windows software rasterizer. `JooballinIDE.exe` stays the
+application until the GPU shell reaches parity with it; search, the editor and
+dockable panels follow.
 
 ## Design
 
@@ -171,7 +179,8 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
   alternating frame arenas carved from the UI arena (`src/ui_memory.h`). The
   Direct3D 11 backend copies the list into one dynamic instance buffer and
   issues one instanced draw per batch; solid rectangles sample an opaque
-  corner of the glyph atlas, so a single shader pair draws everything. Text
+  corner of the glyph atlas and icons sample an RGBA image page next to it,
+  so a single shader pair draws everything. Text
   outside the clip rectangle is culled while recording and long lines stop at
   the clip edge, so only visible glyphs cost anything. Frames are drawn only
   when something changed, after waiting on the swap chain's frame latency
@@ -202,7 +211,18 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
   own input, hit lists, popups and DPI scale. `src/win32_window.h` turns window
   messages into UI input and answers non-client hit tests from the UI (the
   title bar background moves the window, the caption buttons report
-  `HTMAXBUTTON` and friends so Windows offers snap layouts).
+  `HTMAXBUTTON` and friends so Windows offers snap layouts). Widgets that
+  show many items, like the tree view (`src/ui_widgets.cpp`), register one hit
+  rectangle and describe only their visible rows, so their cost does not
+  depend on the number of items.
+* **Solution Explorer model** (`src/explorer.h`, `src/workspace.h`). The
+  explorer's visible rows are a flat array of node indices rebuilt in one pass
+  when something is expanded or collapsed. A workspace loads a solution on a
+  background thread (parse, tree, rows, index start) and owns the solution
+  arenas only while it runs; requests made meanwhile are coalesced to the
+  newest. File icons (`src/win32_icons.h`) are extracted once per file type on
+  the loader thread, with alpha, and resampled into the atlas for the window's
+  DPI.
 * **Reference renderer** (`src/render_cpu.h`). A software implementation of
   the draw list rules (pixel centers, clipping, texel lookup, text gamma,
   straight alpha blending) defines what every backend must produce. Golden
@@ -266,10 +286,13 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
 | `src/platform_win32.cpp`, `src/platform_posix.cpp` | thin OS layer (POSIX is only for CI/tests) |
 | `src/font.*`, `src/glyph_atlas.*` | TrueType parser and rasterizer, glyph cache and atlas |
 | `src/draw.*`, `src/render_cpu.*` | draw lists, text layout, software reference renderer |
-| `src/ui_memory.*` | frame, font, glyph, scratch and renderer arenas of the GPU UI |
+| `src/ui_memory.*` | frame, font, glyph, scratch, renderer, widget and temporary arenas of the GPU UI |
 | `src/render_d3d11.*`, `src/shaders/ui.hlsl` | Direct3D 11 backend and its shaders |
 | `src/ui.*`, `src/ui_menu.cpp`, `src/ui_chrome.cpp` | immediate-mode UI: layout, input, hit testing, menus, dialogs, title bar |
+| `src/ui_widgets.cpp` | images, scroll bars, splitters, tab bars, virtualized tree view |
+| `src/explorer.*`, `src/workspace.*` | Solution Explorer rows, background solution loading, details, text files, recent list |
 | `src/win32_window.*` | GPU-drawn Win32 windows: input, custom caption, DPI, message loop |
+| `src/win32_icons.*` | shell file icons for the GPU UI |
 | `src/win32_main.cpp` | the Windows application |
 | `src/gpu_main.cpp` | the GPU-rendered shell (preview) |
 | `tools/sln_dump.cpp` | console tree dumper |

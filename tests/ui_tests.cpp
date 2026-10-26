@@ -756,6 +756,359 @@ static void test_frames_settle_and_stay_constant(void) {
 }
 
 // ---------------------------------------------------------------------------
+// Widgets
+
+// A tree in pre-order: every node's children follow it.
+#define TEST_TREE_MAX 2048
+
+struct TestTree {
+    u32 count;
+    u32 parent[TEST_TREE_MAX];
+    u32 depth[TEST_TREE_MAX];
+    b32 expanded[TEST_TREE_MAX];
+    b32 has_children[TEST_TREE_MAX];
+    char labels[TEST_TREE_MAX][16];
+    u32 rows[TEST_TREE_MAX];
+    u32 row_count;
+    u32 calls;            // row callbacks in the last frame
+    DrawImage icon;
+};
+
+static void test_tree_add(TestTree* t, u32 parent, const char* label) {
+    u32 i = t->count++;
+    t->parent[i] = parent;
+    t->depth[i] = parent == INVALID_INDEX ? 0 : t->depth[parent] + 1;
+    t->expanded[i] = 0;
+    t->has_children[i] = 0;
+    if (parent != INVALID_INDEX) t->has_children[parent] = 1;
+    snprintf(t->labels[i], sizeof(t->labels[i]), "%s", label);
+}
+
+static void test_tree_rows(TestTree* t) {
+    static b32 visible[TEST_TREE_MAX];
+    t->row_count = 0;
+    for (u32 i = 0; i < t->count; ++i) {
+        u32 p = t->parent[i];
+        visible[i] = p == INVALID_INDEX || (visible[p] && t->expanded[p]);
+        if (visible[i]) t->rows[t->row_count++] = i;
+    }
+}
+
+static void test_tree_row(void* user, u32 row, UiTreeRow* out) {
+    TestTree* t = (TestTree*)user;
+    u32 node = t->rows[row];
+    ++t->calls;
+    out->label = str_cstr(t->labels[node]);
+    out->icon = t->icon;
+    out->depth = t->depth[node];
+    out->flags = (t->has_children[node] ? (u32)UI_TREE_HAS_CHILDREN : 0u) | (t->expanded[node] ? (u32)UI_TREE_EXPANDED : 0u);
+}
+
+// Builds a frame with only the tree in `r`; applies toggles like an app.
+static UiTreeResult build_tree(Rig* rig, TestTree* t, UiTreeView* view, UiRect r) {
+    Ui* ui = rig_begin(rig);
+    t->calls = 0;
+    UiTreeResult result;
+    ui_tree_view(ui, ui_id(ui, STR("tree")), r, view, t->row_count, test_tree_row, t, &result);
+    rig_end(rig);
+    if (result.toggled != INVALID_INDEX) {
+        u32 node = t->rows[result.toggled];
+        t->expanded[node] = !t->expanded[node];
+        u32 selected = view->selected == INVALID_INDEX ? INVALID_INDEX : t->rows[view->selected];
+        test_tree_rows(t);
+        for (u32 i = 0; i < t->row_count; ++i) {
+            if (t->rows[i] == selected) view->selected = i;
+        }
+    }
+    return result;
+}
+
+static TestTree g_tree;
+
+static void test_tree_view_large_list(void) {
+    ArenaMark mark = arena_mark(&g_arena);
+    Rig rig;
+    rig_init(&rig, 300.0f, 220.0f);
+    TestTree* t = &g_tree;
+    memset(t, 0, sizeof(*t));
+    for (u32 i = 0; i < 2000; ++i) {
+        char label[16];
+        snprintf(label, sizeof(label), "item %u", i);
+        test_tree_add(t, INVALID_INDEX, label);
+    }
+    test_tree_rows(t);
+    UiTreeView view;
+    ui_tree_view_init(&view);
+    UiRect r = ui_rect(0.0f, 0.0f, 300.0f, 220.0f);
+    build_tree(&rig, t, &view, r);
+    f32 row_h = rig.ui.m.row_height;
+    u32 visible = (u32)(220.0f / row_h) + 1;
+    // Only the rows on screen are described.
+    CHECK(t->calls <= visible + 1);
+    CHECK(view.selected == INVALID_INDEX);
+
+    // A click selects the row under the mouse and takes the focus.
+    click(&rig, 100.0f, row_h * 3.5f);
+    UiTreeResult res = build_tree(&rig, t, &view, r);
+    CHECK(res.selected == 3 && view.selected == 3 && res.activated == INVALID_INDEX);
+    CHECK(ui_has_focus(&rig.ui, ui_id(&rig.ui, STR("tree"))));
+    // Keys move the selection and keep it in view.
+    rig_key(&rig, UI_KEY_DOWN, 0);
+    rig_key(&rig, UI_KEY_DOWN, 0);
+    res = build_tree(&rig, t, &view, r);
+    CHECK(view.selected == 5 && res.selected == 5);
+    rig_key(&rig, UI_KEY_END, 0);
+    res = build_tree(&rig, t, &view, r);
+    CHECK(view.selected == 1999);
+    CHECK(view.scroll == 2000.0f * row_h - 220.0f);
+    build_tree(&rig, t, &view, r);
+    CHECK(t->calls <= visible + 1);
+    rig_key(&rig, UI_KEY_HOME, 0);
+    build_tree(&rig, t, &view, r);
+    CHECK(view.selected == 0 && view.scroll == 0.0f);
+    u32 page = (u32)floorf(220.0f / row_h);
+    rig_key(&rig, UI_KEY_PAGE_DOWN, 0);
+    build_tree(&rig, t, &view, r);
+    CHECK(view.selected == page);
+    rig_key(&rig, UI_KEY_PAGE_UP, 0);
+    rig_key(&rig, UI_KEY_UP, 0);
+    build_tree(&rig, t, &view, r);
+    CHECK(view.selected == 0);
+    // Keys with modifiers are left for shortcuts.
+    rig_key(&rig, UI_KEY_DOWN, UI_MOD_CTRL);
+    build_tree(&rig, t, &view, r);
+    CHECK(view.selected == 0);
+
+    // The wheel scrolls three rows per notch, within bounds.
+    rig_move(&rig, 100.0f, 100.0f);
+    ui_input_wheel(&rig.vp.input, -2.0f, 0.0f);
+    build_tree(&rig, t, &view, r);
+    CHECK(view.scroll == 6.0f * row_h);
+    ui_input_wheel(&rig.vp.input, 10.0f, 0.0f);
+    build_tree(&rig, t, &view, r);
+    CHECK(view.scroll == 0.0f);
+    // Revealing a row scrolls just enough.
+    view.reveal = 100;
+    build_tree(&rig, t, &view, r);
+    CHECK(view.scroll == 101.0f * row_h - 220.0f);
+    // Without the focus, keys go elsewhere.
+    ui_set_focus(&rig.ui, 0);
+    rig_key(&rig, UI_KEY_DOWN, 0);
+    build_tree(&rig, t, &view, r);
+    CHECK(view.selected == 0);
+
+    // The scroll bar thumb drags the view.
+    ui_set_focus(&rig.ui, ui_id(&rig.ui, STR("tree")));
+    view.scroll = 0.0f;
+    build_tree(&rig, t, &view, r);
+    f32 bar_x = 300.0f - rig.ui.m.scrollbar_width * 0.5f;
+    rig_move(&rig, bar_x, 5.0f);
+    rig_press(&rig, UI_BUTTON_LEFT);
+    build_tree(&rig, t, &view, r);
+    CHECK(view.scroll == 0.0f);
+    rig_move(&rig, bar_x, 5.0f + 100.0f);
+    build_tree(&rig, t, &view, r);
+    f32 content = 2000.0f * row_h;
+    f32 thumb = MAX(220.0f * 220.0f / content, 20.0f);
+    f32 expected = 100.0f / (220.0f - thumb) * (content - 220.0f);
+    CHECK(fabsf(view.scroll - expected) < 0.5f);
+    // Far past the end it stops at the bottom.
+    rig_move(&rig, bar_x, 1000.0f);
+    build_tree(&rig, t, &view, r);
+    CHECK(view.scroll == content - 220.0f);
+    rig_release(&rig, UI_BUTTON_LEFT);
+    build_tree(&rig, t, &view, r);
+    // Pressing the track above the thumb pages up.
+    rig_move(&rig, bar_x, 10.0f);
+    rig_press(&rig, UI_BUTTON_LEFT);
+    rig_release(&rig, UI_BUTTON_LEFT);
+    build_tree(&rig, t, &view, r);
+    CHECK(view.scroll < content - 220.0f - 100.0f);
+    arena_restore(mark);
+}
+
+static void test_tree_view_expand_and_navigate(void) {
+    ArenaMark mark = arena_mark(&g_arena);
+    Rig rig;
+    rig_init(&rig, 300.0f, 220.0f);
+    TestTree* t = &g_tree;
+    memset(t, 0, sizeof(*t));
+    test_tree_add(t, INVALID_INDEX, "Solution");   // 0
+    test_tree_add(t, 0, "Game");                    // 1
+    test_tree_add(t, 1, "main.cpp");                // 2
+    test_tree_add(t, 1, "game.h");                  // 3
+    test_tree_add(t, 0, "Tools");                   // 4
+    test_tree_add(t, 4, "tool.cs");                 // 5
+    test_tree_rows(t);
+    CHECK(t->row_count == 1);
+    UiTreeView view;
+    ui_tree_view_init(&view);
+    UiRect r = ui_rect(0.0f, 0.0f, 300.0f, 220.0f);
+    build_tree(&rig, t, &view, r);
+    const UiMetrics* m = &rig.ui.m;
+    f32 row_h = m->row_height;
+
+    // A click on the chevron toggles; elsewhere on the row it only selects.
+    click(&rig, m->padding * 0.5f + m->indent * 0.5f, row_h * 0.5f);
+    UiTreeResult res = build_tree(&rig, t, &view, r);
+    CHECK(res.toggled == 0 && res.selected == 0 && t->row_count == 3);
+    click(&rig, 150.0f, row_h * 1.5f);
+    res = build_tree(&rig, t, &view, r);
+    CHECK(res.toggled == INVALID_INDEX && res.selected == 1 && t->row_count == 3);
+    // A double click on a row with children toggles it.
+    rig_move(&rig, 150.0f, row_h * 1.5f);
+    ui_input_button(&rig.vp.input, UI_BUTTON_LEFT, 1, 1);
+    rig_release(&rig, UI_BUTTON_LEFT);
+    res = build_tree(&rig, t, &view, r);
+    CHECK(res.toggled == 1 && t->row_count == 5 && res.activated == INVALID_INDEX);
+    // A double click on a leaf activates it.
+    rig_move(&rig, 150.0f, row_h * 2.5f);
+    ui_input_button(&rig.vp.input, UI_BUTTON_LEFT, 1, 1);
+    rig_release(&rig, UI_BUTTON_LEFT);
+    res = build_tree(&rig, t, &view, r);
+    CHECK(res.activated == 2 && res.toggled == INVALID_INDEX && view.selected == 2);
+
+    // Left on a leaf goes to the parent; Left on an expanded row collapses it.
+    rig_key(&rig, UI_KEY_LEFT, 0);
+    res = build_tree(&rig, t, &view, r);
+    CHECK(view.selected == 1 && res.selected == 1);
+    rig_key(&rig, UI_KEY_LEFT, 0);
+    res = build_tree(&rig, t, &view, r);
+    CHECK(res.toggled == 1 && t->row_count == 3 && view.selected == 1);
+    // Right expands, then moves to the first child.
+    rig_key(&rig, UI_KEY_RIGHT, 0);
+    res = build_tree(&rig, t, &view, r);
+    CHECK(res.toggled == 1 && t->row_count == 5);
+    rig_key(&rig, UI_KEY_RIGHT, 0);
+    build_tree(&rig, t, &view, r);
+    CHECK(view.selected == 2);
+    // Keys typed after a toggle wait for the new rows.
+    rig_key(&rig, UI_KEY_LEFT, 0);
+    rig_key(&rig, UI_KEY_LEFT, 0);
+    rig_key(&rig, UI_KEY_DOWN, 0);
+    res = build_tree(&rig, t, &view, r);
+    CHECK(view.selected == 1 && res.toggled == 1 && t->row_count == 3);
+    build_tree(&rig, t, &view, r);
+    CHECK(view.selected == 2 && t->rows[view.selected] == 4);
+    // Enter activates; the Menu key asks for the context menu at the row.
+    rig_key(&rig, UI_KEY_ENTER, 0);
+    res = build_tree(&rig, t, &view, r);
+    CHECK(res.activated == 2);
+    rig_key(&rig, UI_KEY_MENU, 0);
+    res = build_tree(&rig, t, &view, r);
+    CHECK(res.context == 2 && res.context_keyboard && res.context_y > 2.0f * row_h);
+    // A right click selects the row and asks for its context menu there.
+    click(&rig, 150.0f, row_h * 0.5f);
+    build_tree(&rig, t, &view, r);
+    rig_move(&rig, 120.0f, row_h * 1.5f);
+    rig_press(&rig, UI_BUTTON_RIGHT);
+    rig_release(&rig, UI_BUTTON_RIGHT);
+    res = build_tree(&rig, t, &view, r);
+    CHECK(res.context == 1 && !res.context_keyboard && res.context_x == 120.0f && view.selected == 1);
+    // Rows that disappear take the selection with them.
+    t->row_count = 1;
+    build_tree(&rig, t, &view, r);
+    CHECK(view.selected == 0);
+    arena_restore(mark);
+}
+
+static void build_split_tabs(Rig* rig, f32* position, UiTab* tabs, u32 count, s32 active, UiTabResult* out) {
+    Ui* ui = rig_begin(rig);
+    UiRect splitter = ui_rect(*position, 30.0f, *position + 5.0f, 200.0f);
+    ui_splitter(ui, ui_id(ui, STR("split")), splitter, 1, position, 50.0f, 300.0f);
+    *out = ui_tab_bar(ui, ui_id(ui, STR("tabs")), ui_rect(0.0f, 0.0f, 400.0f, 30.0f), tabs, count, active, 1);
+    rig_end(rig);
+}
+
+static void test_splitter_and_tabs(void) {
+    ArenaMark mark = arena_mark(&g_arena);
+    Rig rig;
+    rig_init(&rig, 400.0f, 200.0f);
+    f32 position = 150.0f;
+    UiTab tabs[3];
+    tabs[0].label = STR("first.cpp");
+    tabs[1].label = STR("second.h");
+    tabs[2].label = STR("third.txt");
+    for (u32 i = 0; i < 3; ++i) {
+        memset(&tabs[i].icon, 0, sizeof(tabs[i].icon));
+        tabs[i].flags = i == 1 ? (u32)UI_TAB_DIRTY : 0u;
+    }
+    s32 active = 0;
+    UiTabResult tab_result;
+    build_split_tabs(&rig, &position, tabs, 3, active, &tab_result);
+    // Dragging the splitter moves it with the mouse, within its limits.
+    rig_move(&rig, 152.0f, 100.0f);
+    build_split_tabs(&rig, &position, tabs, 3, active, &tab_result);
+    CHECK(rig.vp.cursor == UI_CURSOR_SIZE_WE);
+    rig_press(&rig, UI_BUTTON_LEFT);
+    build_split_tabs(&rig, &position, tabs, 3, active, &tab_result);
+    rig_move(&rig, 182.0f, 120.0f);
+    build_split_tabs(&rig, &position, tabs, 3, active, &tab_result);
+    CHECK(position == 180.0f);
+    rig_move(&rig, 0.0f, 120.0f);
+    build_split_tabs(&rig, &position, tabs, 3, active, &tab_result);
+    CHECK(position == 50.0f && rig.vp.cursor == UI_CURSOR_SIZE_WE);
+    rig_move(&rig, 399.0f, 120.0f);
+    build_split_tabs(&rig, &position, tabs, 3, active, &tab_result);
+    CHECK(position == 300.0f);
+    rig_release(&rig, UI_BUTTON_LEFT);
+    build_split_tabs(&rig, &position, tabs, 3, active, &tab_result);
+
+    // Tabs: a press selects, the close button and a middle click close.
+    rig_move(&rig, 10.0f, 10.0f);
+    build_split_tabs(&rig, &position, tabs, 3, active, &tab_result);
+    // The second tab starts after the first one's label and close button.
+    f32 first_w = rig.ui.m.padding + ui_text_width(&rig.ui, UI_FONT_UI, tabs[0].label) + 28.0f;
+    click(&rig, first_w + 10.0f, 10.0f);
+    build_split_tabs(&rig, &position, tabs, 3, active, &tab_result);
+    CHECK(tab_result.clicked == 1 && tab_result.closed == -1);
+    active = 1;
+    build_split_tabs(&rig, &position, tabs, 3, active, &tab_result);
+    rig_move(&rig, 10.0f, 10.0f);
+    rig_press(&rig, UI_BUTTON_MIDDLE);
+    rig_release(&rig, UI_BUTTON_MIDDLE);
+    build_split_tabs(&rig, &position, tabs, 3, active, &tab_result);
+    CHECK(tab_result.closed == 0 && tab_result.clicked == -1);
+    // The close button of the first tab appears on hover.
+    build_split_tabs(&rig, &position, tabs, 3, active, &tab_result);
+    click(&rig, first_w - 14.0f, 14.0f);
+    build_split_tabs(&rig, &position, tabs, 3, active, &tab_result);
+    CHECK(tab_result.closed == 0 && tab_result.clicked == -1);
+    // Too many tabs shrink to fit (down to a minimum width).
+    UiTab many[8];
+    for (u32 i = 0; i < 8; ++i) many[i] = tabs[i % 3];
+    build_split_tabs(&rig, &position, many, 8, 7, &tab_result);
+    const UiHitList* hits = &rig.vp.hits[rig.vp.hit_current];
+    f32 right = 0.0f;
+    for (u32 i = 0; i < hits->count; ++i) {
+        if (hits->rects[i].y1 <= 30.0f) right = MAX(right, hits->rects[i].x1);
+    }
+    CHECK(right <= 400.0f && right > 380.0f);
+    arena_restore(mark);
+}
+
+static void build_widgets_scene(Rig* rig, TestTree* t, UiTreeView* view) {
+    Ui* ui = rig_begin(rig);
+    UiRect screen = ui_rect(0.0f, 0.0f, rig->vp.width, rig->vp.height);
+    UiTab tabs[2];
+    tabs[0].label = STR("main.cpp");
+    tabs[0].icon = t->icon;
+    tabs[0].flags = UI_TAB_DIRTY;
+    tabs[1].label = STR("notes.txt");
+    tabs[1].icon = t->icon;
+    tabs[1].flags = 0;
+    UiRect left = ui_cut_left(&screen, 180.0f);
+    ui_fill(ui, left, ui->colors.panel);
+    UiTreeResult result;
+    ui_tree_view(ui, ui_id(ui, STR("tree")), left, view, t->row_count, test_tree_row, t, &result);
+    f32 split = 180.0f;
+    ui_splitter(ui, ui_id(ui, STR("split")), ui_cut_left(&screen, 5.0f), 1, &split, 0.0f, 400.0f);
+    ui_tab_bar(ui, ui_id(ui, STR("tabs")), ui_cut_top(&screen, ui->m.tab_height), tabs, 2, 0, 1);
+    ui_fill(ui, screen, ui->colors.background);
+    rig_end(rig);
+}
+
+// ---------------------------------------------------------------------------
 // Golden images
 
 static void render_golden(Rig* rig, const char* name) {
@@ -797,6 +1150,33 @@ static void test_goldens(void) {
     build_dialog(&rig, 1);
     build_dialog(&rig, 1);
     render_golden(&rig, "ui_dialog");
+
+    // Tree (focused, with a selection and icons), splitter and tabs.
+    Rig widgets;
+    rig_init(&widgets, 360.0f, 160.0f);
+    CHECK(glyph_atlas_init_images(&widgets.atlas, &g_arena, 64, 64));
+    u32 icon[12 * 12];
+    for (u32 i = 0; i < 12 * 12; ++i) icon[i] = (i % 12 == 0 || i % 12 == 11 || i < 12 || i >= 132)
+                                                     ? DRAW_RGB(220, 180, 60) : DRAW_RGBA(250, 210, 90, 200);
+    TestTree* t = &g_tree;
+    memset(t, 0, sizeof(*t));
+    CHECK(glyph_atlas_add_image(&widgets.atlas, icon, 12, 12, 12, &t->icon));
+    test_tree_add(t, INVALID_INDEX, "Solution");
+    test_tree_add(t, 0, "Game");
+    test_tree_add(t, 1, "main.cpp");
+    test_tree_add(t, 1, "game.h");
+    test_tree_add(t, 0, "Tools");
+    test_tree_add(t, 4, "tool.cs");
+    t->expanded[0] = t->expanded[1] = 1;
+    test_tree_rows(t);
+    UiTreeView view;
+    ui_tree_view_init(&view);
+    view.selected = 2;
+    ui_set_focus(&widgets.ui, ui_id(&widgets.ui, STR("tree")));
+    rig_move(&widgets, 350.0f, 150.0f);
+    build_widgets_scene(&widgets, t, &view);
+    build_widgets_scene(&widgets, t, &view);
+    render_golden(&widgets, "ui_widgets");
     arena_restore(mark);
 }
 
@@ -822,6 +1202,9 @@ int main(void) {
     test_message_box();
     test_title_bar_hits();
     test_frames_settle_and_stay_constant();
+    test_tree_view_large_list();
+    test_tree_view_expand_and_navigate();
+    test_splitter_and_tabs();
     test_goldens();
 
     platform_free_block(block, size);

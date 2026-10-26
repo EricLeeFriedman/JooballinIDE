@@ -44,22 +44,35 @@ static void render_cpu_list(const DrawList* list, const GlyphAtlas* atlas, u32* 
             s32 y_end = MIN((s32)ceilf(quad->y1 - 0.5f), clip_y1);
             f32 du = (quad->u1 - quad->u0) / (quad->x1 - quad->x0);
             f32 dv = (quad->v1 - quad->v0) / (quad->y1 - quad->y0);
+            b32 image = quad->texture == DRAW_TEXTURE_IMAGES;
+            if (image && !atlas->images) continue;
+            u32 tex_w = image ? atlas->image_width : atlas->width;
+            u32 tex_h = image ? atlas->image_height : atlas->height;
             for (s32 y = y_begin; y < y_end; ++y) {
                 f32 v = quad->v0 + ((f32)y + 0.5f - quad->y0) * dv;
                 s32 ty = (s32)floorf(v);
-                ty = MAX(0, MIN(ty, (s32)atlas->height - 1));
+                ty = MAX(0, MIN(ty, (s32)tex_h - 1));
                 u32* row = pixels + (u64)y * width;
                 for (s32 x = x_begin; x < x_end; ++x) {
                     f32 u = quad->u0 + ((f32)x + 0.5f - quad->x0) * du;
                     s32 tx = (s32)floorf(u);
-                    tx = MAX(0, MIN(tx, (s32)atlas->width - 1));
-                    f32 coverage = (f32)atlas->pixels[(u64)ty * atlas->width + (u32)tx] / 255.0f;
-                    f32 alpha = a * powf(coverage, gamma);
+                    tx = MAX(0, MIN(tx, (s32)tex_w - 1));
+                    f32 sr = r, sg = g, sb = bl, alpha = 0.0f;
+                    if (image) {
+                        u32 texel = atlas->images[(u64)ty * tex_w + (u32)tx];
+                        sr = r * unorm(texel, 0);
+                        sg = g * unorm(texel, 8);
+                        sb = bl * unorm(texel, 16);
+                        alpha = a * unorm(texel, 24);
+                    } else {
+                        f32 coverage = (f32)atlas->pixels[(u64)ty * tex_w + (u32)tx] / 255.0f;
+                        alpha = a * powf(coverage, gamma);
+                    }
                     u32 dst = row[x];
                     f32 inv = 1.0f - alpha;
-                    u32 out_r = to_unorm(r * alpha + unorm(dst, 0) * inv);
-                    u32 out_g = to_unorm(g * alpha + unorm(dst, 8) * inv);
-                    u32 out_b = to_unorm(bl * alpha + unorm(dst, 16) * inv);
+                    u32 out_r = to_unorm(sr * alpha + unorm(dst, 0) * inv);
+                    u32 out_g = to_unorm(sg * alpha + unorm(dst, 8) * inv);
+                    u32 out_b = to_unorm(sb * alpha + unorm(dst, 16) * inv);
                     u32 out_a = to_unorm(alpha + unorm(dst, 24) * inv);
                     row[x] = DRAW_RGBA(out_r, out_g, out_b, out_a);
                 }

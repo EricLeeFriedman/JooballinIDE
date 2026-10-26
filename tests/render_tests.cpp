@@ -703,6 +703,86 @@ static void test_golden_basic_scene(void) {
     arena_restore(mark);
 }
 
+static void test_image_page(void) {
+    ArenaMark mark = arena_mark(&g_arena);
+    GlyphAtlas atlas;
+    CHECK(glyph_atlas_init(&atlas, &g_arena, 64, 64, 16));
+    DrawImage image;
+    u32 pixels[20 * 20];
+    for (u32 i = 0; i < 20 * 20; ++i) pixels[i] = DRAW_RGBA(i & 0xFF, 255 - (i & 0xFF), 7, 200);
+    // No page yet: nothing can be added.
+    CHECK(!glyph_atlas_add_image(&atlas, pixels, 4, 4, 4, &image) && image.width == 0);
+    CHECK(!glyph_atlas_init_images(&atlas, &g_arena, 8, 64));
+    CHECK(glyph_atlas_init_images(&atlas, &g_arena, 32, 32));
+    CHECK(atlas.image_dirty_x1 == 32 && atlas.image_dirty_y1 == 32);
+    glyph_atlas_clear_dirty(&atlas);
+
+    // Images fill shelves left to right with a one pixel gap, copied row by
+    // row from a source with its own stride.
+    DrawImage a, b, c, d;
+    CHECK(glyph_atlas_add_image(&atlas, pixels, 10, 10, 16, &a));
+    CHECK(a.x == 0 && a.y == 0 && a.width == 10 && a.height == 10);
+    CHECK(atlas.image_dirty_x0 == 0 && atlas.image_dirty_x1 == 10 && atlas.image_dirty_y1 == 10);
+    CHECK(atlas.images[0] == pixels[0] && atlas.images[9 * 32 + 9] == pixels[9 * 16 + 9]);
+    CHECK(atlas.images[10] == 0 && atlas.images[10 * 32] == 0);
+    CHECK(glyph_atlas_add_image(&atlas, pixels, 12, 6, 16, &b));
+    CHECK(b.x == 11 && b.y == 0);
+    // 23 + 12 > 32: a new shelf below the tallest image of the first one.
+    CHECK(glyph_atlas_add_image(&atlas, pixels, 12, 12, 16, &c));
+    CHECK(c.x == 0 && c.y == 11);
+    // The page is full when no shelf fits.
+    CHECK(!glyph_atlas_add_image(&atlas, pixels, 20, 20, 20, &d) && d.width == 0);
+    CHECK(!glyph_atlas_add_image(&atlas, pixels, 33, 1, 33, &d));
+    // Mark-all covers both pages; clearing forgets every image.
+    glyph_atlas_mark_all_dirty(&atlas);
+    CHECK(atlas.image_dirty_x1 == 32 && atlas.dirty_x1 == 64);
+    glyph_atlas_clear_images(&atlas);
+    CHECK(atlas.images[0] == 0);
+    CHECK(glyph_atlas_add_image(&atlas, pixels, 16, 16, 16, &d) && d.x == 0 && d.y == 0);
+
+    // Drawing: images multiply the tint; empty images draw nothing.
+    DrawList list;
+    CHECK(draw_list_init(&list, &g_arena, 16, 4));
+    draw_begin(&list, &atlas, &g_arena, 4, 2);
+    DrawImage none = { 0, 0, 0, 0 };
+    draw_image(&list, 0.0f, 0.0f, 4.0f, 2.0f, none, DRAW_RGB(255, 255, 255));
+    CHECK(list.quad_count == 0);
+    u32 opaque[2] = { DRAW_RGB(255, 128, 0), DRAW_RGBA(0, 0, 255, 0) };
+    glyph_atlas_clear_images(&atlas);
+    CHECK(glyph_atlas_add_image(&atlas, opaque, 2, 1, 2, &a));
+    draw_image(&list, 0.0f, 0.0f, 2.0f, 1.0f, a, DRAW_RGB(255, 255, 255));
+    draw_image(&list, 0.0f, 1.0f, 2.0f, 2.0f, a, DRAW_RGBA(255, 0, 255, 128));
+    draw_image(&list, 2.0f, 0.0f, 4.0f, 2.0f, a, DRAW_RGB(255, 255, 255));  // stretched x1, y2
+    CHECK(list.quad_count == 3 && list.quads[0].texture == DRAW_TEXTURE_IMAGES);
+    u32 out[4 * 2];
+    const u32 gray = DRAW_RGB(100, 100, 100);
+    render_cpu(&list, &atlas, out, 4, 2, gray);
+    CHECK(out[0] == DRAW_RGB(255, 128, 0));
+    CHECK(out[1] == gray);                    // transparent texel
+    CHECK(out[4] == DRAW_RGB(178, 50, 50));   // (255, 0, 0) at 0.5 over gray
+    CHECK(out[2] == DRAW_RGB(255, 128, 0) && out[6] == DRAW_RGB(255, 128, 0) && out[3] == gray);
+    arena_restore(mark);
+}
+
+static void test_golden_image_scene(void) {
+    ArenaMark mark = arena_mark(&g_arena);
+    GlyphAtlas atlas;
+    CHECK(glyph_atlas_init(&atlas, &g_arena, 64, 64, 16));
+    CHECK(glyph_atlas_init_images(&atlas, &g_arena, 64, 64));
+    DrawList list;
+    CHECK(draw_list_init(&list, &g_arena, 256, 16));
+    CHECK(test_scene_images(&list, &atlas, &g_arena));
+    CHECK(!list.overflowed);
+    u32* pixels = ARENA_PUSH_ARRAY(&g_arena, u32, TEST_IMAGE_SCENE_WIDTH * TEST_IMAGE_SCENE_HEIGHT);
+    CHECK(pixels != 0);
+    if (pixels) {
+        render_cpu(&list, &atlas, pixels, TEST_IMAGE_SCENE_WIDTH, TEST_IMAGE_SCENE_HEIGHT, TEST_SCENE_CLEAR);
+        CHECK(golden_check(JOOBALLIN_GOLDEN_DIR, "image_scene", pixels, TEST_IMAGE_SCENE_WIDTH,
+                           TEST_IMAGE_SCENE_HEIGHT, 1, 1, &g_arena));
+    }
+    arena_restore(mark);
+}
+
 static void test_png_round_trip(void) {
     ArenaMark mark = arena_mark(&g_arena);
     const u32 width = 300, height = 250; // more than one stored block
@@ -730,6 +810,7 @@ static void test_ui_memory_partition(void) {
     budget.scratch = KB(10);
     budget.render = 1;
     budget.widgets = KB(20);
+    budget.temp = KB(8);
     u64 total = ui_budget_total(budget);
     arena_init(&parent, arena_push(&g_arena, total, 64), total, "parent");
     UiMemory too_small;
@@ -739,14 +820,14 @@ static void test_ui_memory_partition(void) {
 
     UiMemory memory;
     CHECK(ui_memory_init(&memory, &parent, budget));
-    Arena* arenas[7] = { &memory.frame[0], &memory.frame[1], &memory.fonts,  &memory.glyphs,
-                         &memory.scratch,  &memory.render,   &memory.widgets };
-    u64 minimum[7] = { budget.frame,  budget.frame,  budget.fonts,  budget.glyphs,
-                       budget.scratch, budget.render, budget.widgets };
-    for (u32 i = 0; i < 7; ++i) {
+    Arena* arenas[8] = { &memory.frame[0], &memory.frame[1], &memory.fonts,  &memory.glyphs,
+                         &memory.scratch,  &memory.render,   &memory.widgets, &memory.temp };
+    u64 minimum[8] = { budget.frame,  budget.frame,  budget.fonts,  budget.glyphs,
+                       budget.scratch, budget.render, budget.widgets, budget.temp };
+    for (u32 i = 0; i < 8; ++i) {
         CHECK(arenas[i]->capacity >= minimum[i]);
         CHECK(arenas[i]->base >= parent.base && arenas[i]->base + arenas[i]->capacity <= parent.base + parent.capacity);
-        for (u32 j = i + 1; j < 7; ++j) {
+        for (u32 j = i + 1; j < 8; ++j) {
             CHECK(arenas[i]->base + arenas[i]->capacity <= arenas[j]->base ||
                   arenas[j]->base + arenas[j]->capacity <= arenas[i]->base);
         }
@@ -761,6 +842,8 @@ static void test_ui_memory_partition(void) {
     ARENA_PUSH_STRUCT(second, u32);
     CHECK(ui_memory_next_frame(&memory) == first && first->used == 0);
     CHECK(ui_default_budget().frame >= MB(4));
+    // The whole UI stays within its 64 MiB budget.
+    CHECK(ui_budget_total(ui_default_budget()) <= MB(64));
     arena_restore(mark);
 }
 
@@ -863,6 +946,8 @@ int main(void) {
     test_reference_renderer_rules();
     test_png_round_trip();
     test_golden_basic_scene();
+    test_image_page();
+    test_golden_image_scene();
     test_ui_memory_partition();
     test_frame_build_speed_and_steady_state();
 

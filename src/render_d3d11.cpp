@@ -41,6 +41,8 @@ struct Renderer {
     u32 max_quads;
     u32 atlas_width;
     u32 atlas_height;
+    u32 image_width;      // 0 when the atlas has no image page
+    u32 image_height;
     b32 atlas_full_upload;
     ID3D11Device* device;
     ID3D11DeviceContext* context;
@@ -54,6 +56,8 @@ struct Renderer {
     ID3D11RasterizerState* raster;
     ID3D11Texture2D* atlas;
     ID3D11ShaderResourceView* atlas_view;
+    ID3D11Texture2D* images;
+    ID3D11ShaderResourceView* images_view;
     RendererInfo info;
     RenderSurface surfaces[RENDER_MAX_SURFACES];
 };
@@ -71,6 +75,8 @@ static void renderer_release_device(Renderer* r) {
         r->context->ClearState();
         r->context->Flush();
     }
+    RENDER_RELEASE(r->images_view);
+    RENDER_RELEASE(r->images);
     RENDER_RELEASE(r->atlas_view);
     RENDER_RELEASE(r->atlas);
     RENDER_RELEASE(r->raster);
@@ -135,7 +141,7 @@ static b32 renderer_create_device(Renderer* r) {
     r->info.software = warp;
     r->info.feature_level = (u32)level;
 
-    D3D11_INPUT_ELEMENT_DESC elements[3];
+    D3D11_INPUT_ELEMENT_DESC elements[4];
     memset(elements, 0, sizeof(elements));
     elements[0].SemanticName = "RECT";
     elements[0].Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
@@ -146,6 +152,9 @@ static b32 renderer_create_device(Renderer* r) {
     elements[2].SemanticName = "COLOR";
     elements[2].Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     elements[2].AlignedByteOffset = 32;
+    elements[3].SemanticName = "PAGE";
+    elements[3].Format = DXGI_FORMAT_R32_UINT;
+    elements[3].AlignedByteOffset = 36;
     for (u32 i = 0; i < ARRAY_COUNT(elements); ++i) {
         elements[i].InputSlotClass = D3D11_INPUT_PER_INSTANCE_DATA;
         elements[i].InstanceDataStepRate = 1;
@@ -201,6 +210,12 @@ static b32 renderer_create_device(Renderer* r) {
     texture.BindFlags = D3D11_BIND_SHADER_RESOURCE;
     if (SUCCEEDED(hr)) hr = r->device->CreateTexture2D(&texture, 0, &r->atlas);
     if (SUCCEEDED(hr)) hr = r->device->CreateShaderResourceView(r->atlas, 0, &r->atlas_view);
+    // Without an image page a 1 x 1 texture keeps the slot bound.
+    texture.Width = MAX(r->image_width, 1u);
+    texture.Height = MAX(r->image_height, 1u);
+    texture.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    if (SUCCEEDED(hr)) hr = r->device->CreateTexture2D(&texture, 0, &r->images);
+    if (SUCCEEDED(hr)) hr = r->device->CreateShaderResourceView(r->images, 0, &r->images_view);
     if (FAILED(hr)) {
         renderer_release_device(r);
         return 0;
@@ -209,8 +224,10 @@ static b32 renderer_create_device(Renderer* r) {
     return 1;
 }
 
-Renderer* renderer_create(Arena* arena, b32 force_software, u32 max_quads, u32 atlas_width, u32 atlas_height) {
+Renderer* renderer_create(Arena* arena, b32 force_software, u32 max_quads, u32 atlas_width, u32 atlas_height,
+                          u32 image_width, u32 image_height) {
     if (max_quads == 0 || atlas_width == 0 || atlas_height == 0) return 0;
+    if ((image_width == 0) != (image_height == 0)) return 0;
     ArenaMark mark = arena_mark(arena);
     Renderer* r = ARENA_PUSH_STRUCT(arena, Renderer);
     if (!r) return 0;
@@ -218,6 +235,8 @@ Renderer* renderer_create(Arena* arena, b32 force_software, u32 max_quads, u32 a
     r->max_quads = max_quads;
     r->atlas_width = atlas_width;
     r->atlas_height = atlas_height;
+    r->image_width = image_width;
+    r->image_height = image_height;
     if (!renderer_create_device(r)) {
         arena_restore(mark);
         return 0;
@@ -393,8 +412,14 @@ u32 renderer_surface_height(const RenderSurface* surface) {
 static void renderer_upload_atlas(Renderer* r, GlyphAtlas* atlas) {
     if (r->atlas_full_upload) {
         r->context->UpdateSubresource(r->atlas, 0, 0, atlas->pixels, atlas->width, 0);
+        if (atlas->images) {
+            r->context->UpdateSubresource(r->images, 0, 0, atlas->images, atlas->image_width * 4, 0);
+        }
         r->atlas_full_upload = 0;
-    } else if (atlas->dirty_x0 < atlas->dirty_x1 && atlas->dirty_y0 < atlas->dirty_y1) {
+        glyph_atlas_clear_dirty(atlas);
+        return;
+    }
+    if (atlas->dirty_x0 < atlas->dirty_x1 && atlas->dirty_y0 < atlas->dirty_y1) {
         D3D11_BOX box;
         box.left = atlas->dirty_x0;
         box.top = atlas->dirty_y0;
@@ -404,6 +429,18 @@ static void renderer_upload_atlas(Renderer* r, GlyphAtlas* atlas) {
         box.back = 1;
         const u8* source = atlas->pixels + (u64)atlas->dirty_y0 * atlas->width + atlas->dirty_x0;
         r->context->UpdateSubresource(r->atlas, 0, &box, source, atlas->width, 0);
+    }
+    if (atlas->images && atlas->image_dirty_x0 < atlas->image_dirty_x1 &&
+        atlas->image_dirty_y0 < atlas->image_dirty_y1) {
+        D3D11_BOX box;
+        box.left = atlas->image_dirty_x0;
+        box.top = atlas->image_dirty_y0;
+        box.front = 0;
+        box.right = atlas->image_dirty_x1;
+        box.bottom = atlas->image_dirty_y1;
+        box.back = 1;
+        const u32* source = atlas->images + (u64)atlas->image_dirty_y0 * atlas->image_width + atlas->image_dirty_x0;
+        r->context->UpdateSubresource(r->images, 0, &box, source, atlas->image_width * 4, 0);
     }
     glyph_atlas_clear_dirty(atlas);
 }
@@ -419,6 +456,9 @@ RenderResult renderer_draw_lists(Renderer* renderer, RenderSurface* surface, con
     if (!r->device) return RENDER_DEVICE_LOST;
     if (!surface || !surface->used || !surface->target) return RENDER_FAILED;
     if (atlas->width != r->atlas_width || atlas->height != r->atlas_height) return RENDER_FAILED;
+    if (atlas->images && (atlas->image_width != r->image_width || atlas->image_height != r->image_height)) {
+        return RENDER_FAILED;
+    }
     ID3D11DeviceContext* context = r->context;
 
     renderer_upload_atlas(r, atlas);
@@ -482,7 +522,8 @@ RenderResult renderer_draw_lists(Renderer* renderer, RenderSurface* surface, con
     context->VSSetConstantBuffers(0, 1, &r->constants);
     context->PSSetShader(r->pixel_shader, 0, 0);
     context->PSSetConstantBuffers(0, 1, &r->constants);
-    context->PSSetShaderResources(0, 1, &r->atlas_view);
+    ID3D11ShaderResourceView* views[2] = { r->atlas_view, r->images_view };
+    context->PSSetShaderResources(0, 2, views);
     for (u32 l = 0; l < list_count; ++l) {
         const DrawList* list = lists[l];
         for (u32 i = 0; i < list->batch_count; ++i) {

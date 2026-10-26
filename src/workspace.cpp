@@ -1,0 +1,420 @@
+// workspace.cpp - background solution loading, status text, details and
+// text previews.
+#include "workspace.h"
+
+#include <stdio.h>
+
+static const char* const k_kind_names[NODE_KIND_COUNT] = {
+    "Solution", "Solution Folder", "Solution Item", "Project", "Unavailable Project", "Folder",
+    "File", "Group", "Reference", "Target", "Configuration", "Property", "Diagnostic",
+};
+
+const char* workspace_kind_name(u32 kind) {
+    return kind < NODE_KIND_COUNT ? k_kind_names[kind] : "Item";
+}
+
+b32 workspace_init(Workspace* ws, Memory* memory, SearchIndex* search, WorkspaceHookFn worker,
+                   WorkspaceHookFn notify, void* user) {
+    memset(ws, 0, sizeof(*ws));
+    ws->path = (char*)arena_push_zero(&memory->permanent, WORKSPACE_PATH_CAPACITY, 1);
+    ws->worker_path = (char*)arena_push_zero(&memory->permanent, WORKSPACE_PATH_CAPACITY, 1);
+    if (!ws->path || !ws->worker_path) return 0;
+    ws->memory = memory;
+    ws->search = search;
+    ws->capacity = solution_default_capacity();
+    ws->worker = worker;
+    ws->notify = notify;
+    ws->user = user;
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// Loading.
+
+static void workspace_loader(void* data) {
+    Workspace* ws = (Workspace*)data;
+    Memory* memory = ws->memory;
+    b32 ok = solution_load(memory, str_cstr(ws->worker_path), ws->capacity, &ws->sol);
+    if (ok) {
+        u64 start = platform_ticks();
+        ok = tree_build(&ws->tree, &ws->sol, memory) && explorer_init(&ws->explorer, &memory->scratch, &ws->tree);
+        ws->tree_ms = platform_ticks_to_ms(platform_ticks() - start);
+    }
+    if (ok && ws->worker) ws->worker(ws, ws->user);
+    if (ok && ws->search) {
+        // The symbol cache lives next to the solution in a hidden .jooballin
+        // directory.
+        ArenaMark mark = arena_mark(&memory->scratch);
+        String sln = ws->sol.path;
+        String dir = path_directory(sln);
+        String name = path_file_name(sln);
+        String cache = str_make("", 0);
+        if (dir.len) {
+            cache = str_concat3(&memory->scratch, dir, STR(PATH_SEP_STR ".jooballin" PATH_SEP_STR), name);
+            cache = str_concat(&memory->scratch, cache, STR(".index"));
+        }
+        u64 start = platform_ticks();
+        if (ws->worker_rebuild) search_index_rebuild(ws->search, &ws->tree, &ws->sol, cache);
+        else search_index_begin(ws->search, &ws->tree, &ws->sol, cache);
+        ws->index_setup_ms = platform_ticks_to_ms(platform_ticks() - start);
+        arena_restore(mark);
+    }
+    ws->load_ok = ok;
+    atomic_store_u32(&ws->thread_done, 1);
+    if (ws->notify) ws->notify(ws, ws->user);
+}
+
+static void workspace_start(Workspace* ws) {
+    memcpy(ws->worker_path, ws->path, strlen(ws->path) + 1);
+    ws->worker_rebuild = ws->rebuild_index;
+    ws->rebuild_index = 0;
+    ws->pending = 0;
+    ws->discard = 0;
+    ws->load_ok = 0;
+    ws->thread_done = 0;
+    memset(&ws->sol, 0, sizeof(ws->sol));
+    memset(&ws->tree, 0, sizeof(ws->tree));
+    memset(&ws->explorer, 0, sizeof(ws->explorer));
+    memory_reset_solution(ws->memory);
+    ws->state = WORKSPACE_LOADING;
+    if (platform_thread_start(&ws->thread, workspace_loader, ws)) {
+        ws->thread_running = 1;
+    } else {
+        ws->state = WORKSPACE_FAILED;
+    }
+}
+
+b32 workspace_open(Workspace* ws, String path) {
+    if (!path.len || path.len >= WORKSPACE_PATH_CAPACITY) return 0;
+    // A queued index rebuild only survives a reload of the same solution.
+    if (strlen(ws->path) != path.len || memcmp(ws->path, path.data, path.len) != 0) ws->rebuild_index = 0;
+    memmove(ws->path, path.data, path.len);
+    ws->path[path.len] = 0;
+    ws->request_start = platform_ticks();
+    if (ws->thread_running) {
+        // The loader owns the solution arenas until it ends; the newest
+        // request is loaded then.
+        ws->pending = 1;
+        ws->discard = 1;
+        ws->state = WORKSPACE_LOADING;
+        return 1;
+    }
+    workspace_start(ws);
+    return 1;
+}
+
+b32 workspace_reload(Workspace* ws, b32 rebuild_index) {
+    if (!ws->path[0]) return 0;
+    ws->rebuild_index = rebuild_index;
+    char* path = ws->path;
+    String current = str_make(path, (u32)strlen(path));
+    // workspace_open keeps rebuild_index for the same path.
+    return workspace_open(ws, current);
+}
+
+void workspace_close(Workspace* ws) {
+    ws->path[0] = 0;
+    ws->rebuild_index = 0;
+    ws->state = WORKSPACE_EMPTY;
+    if (ws->thread_running) {
+        ws->pending = 0;
+        ws->discard = 1;
+        return;
+    }
+    if (ws->search) search_index_cancel(ws->search);
+    memset(&ws->sol, 0, sizeof(ws->sol));
+    memset(&ws->tree, 0, sizeof(ws->tree));
+    memset(&ws->explorer, 0, sizeof(ws->explorer));
+    memory_reset_solution(ws->memory);
+}
+
+b32 workspace_poll(Workspace* ws) {
+    if (!ws->thread_running || !atomic_load_u32(&ws->thread_done)) return 0;
+    platform_thread_join(&ws->thread);
+    ws->thread_running = 0;
+    if (ws->pending) {
+        workspace_start(ws);
+        return 1;
+    }
+    if (ws->discard) {
+        if (ws->search) search_index_cancel(ws->search);
+        memset(&ws->sol, 0, sizeof(ws->sol));
+        memset(&ws->tree, 0, sizeof(ws->tree));
+        memset(&ws->explorer, 0, sizeof(ws->explorer));
+        memory_reset_solution(ws->memory);
+        return 1;
+    }
+    ws->state = ws->load_ok ? WORKSPACE_READY : WORKSPACE_FAILED;
+    ws->ready_ms = platform_ticks_to_ms(platform_ticks() - ws->request_start);
+    if (!ws->load_ok) {
+        memset(&ws->sol, 0, sizeof(ws->sol));
+        memset(&ws->tree, 0, sizeof(ws->tree));
+        memset(&ws->explorer, 0, sizeof(ws->explorer));
+        memory_reset_solution(ws->memory);
+    }
+    return 1;
+}
+
+void workspace_wait(Workspace* ws) {
+    while (ws->thread_running) {
+        if (!atomic_load_u32(&ws->thread_done)) {
+            platform_sleep_ms(1);
+            continue;
+        }
+        workspace_poll(ws);
+    }
+}
+
+void workspace_shutdown(Workspace* ws) {
+    if (ws->thread_running) {
+        ws->pending = 0;
+        ws->discard = 1;
+        platform_thread_join(&ws->thread);
+        ws->thread_running = 0;
+    }
+    if (ws->search) search_index_cancel(ws->search);
+}
+
+// ---------------------------------------------------------------------------
+// Status and details.
+
+u32 workspace_status(Workspace* ws, char* out, u32 capacity) {
+    if (capacity == 0) return 0;
+    int n = 0;
+    Memory* m = ws->memory;
+    switch (ws->state) {
+    case WORKSPACE_READY: {
+        u64 used = m->files.used + m->strings.used + m->model.used + m->tree.used + m->scratch.used;
+        n = snprintf(out, capacity,
+                     "%u of %u projects loaded | %u files | %u nodes | ready %.1f ms (load %.1f, tree %.1f) | "
+                     "%.1f MB of %.0f MB%s",
+                     ws->tree.loaded_projects, ws->sol.project_count, ws->tree.file_count, ws->tree.count,
+                     ws->ready_ms, ws->sol.load_ms, ws->tree_ms, (f64)used / (1024.0 * 1024.0),
+                     (f64)m->block_size / (1024.0 * 1024.0),
+                     (ws->sol.truncated || ws->tree.truncated) ? " | TRUNCATED: capacity exhausted" : "");
+        break;
+    }
+    case WORKSPACE_LOADING:
+        n = snprintf(out, capacity, "%s",
+                     ws->pending ? "Waiting for the previous load; latest solution queued..."
+                                 : "Loading solution in background...");
+        break;
+    case WORKSPACE_FAILED:
+        n = snprintf(out, capacity, "Unable to open %s", ws->path);
+        break;
+    default:
+        n = snprintf(out, capacity, "Ready - open a .sln or .slnx file (Ctrl+O) or drop one on the window");
+        break;
+    }
+    if (n < 0) n = 0;
+    if ((u32)n >= capacity) n = (int)capacity - 1;
+    return (u32)n;
+}
+
+static void workspace_append(Arena* arena, String s) {
+    if (!s.len) return;
+    char* dest = (char*)arena_push(arena, s.len, 1);
+    if (dest) memcpy(dest, s.data, s.len);
+}
+
+static void workspace_line(Arena* arena, String name, String value) {
+    workspace_append(arena, name);
+    workspace_append(arena, STR(": "));
+    workspace_append(arena, value);
+    workspace_append(arena, STR("\n"));
+}
+
+String workspace_details(Workspace* ws, Arena* arena, u32 node_index) {
+    char* start = (char*)arena_push(arena, 0, 1);
+    if (ws->state != WORKSPACE_READY || node_index >= ws->tree.count) return str_make(start, 0);
+    TreeNode* node = &ws->tree.nodes[node_index];
+    Solution* sol = &ws->sol;
+    char number[32];
+    workspace_line(arena, STR("Name"), node->label);
+    workspace_line(arena, STR("Kind"), str_cstr(workspace_kind_name(node->kind)));
+    String path = tree_node_path(&ws->tree, sol, node_index);
+    if (path.len) workspace_line(arena, STR("Full Path"), path);
+    snprintf(number, sizeof(number), "%u", node->child_count);
+    workspace_line(arena, STR("Children"), str_cstr(number));
+    if ((node->kind == NODE_PROJECT || node->kind == NODE_PROJECT_UNAVAILABLE) && node->ref < sol->project_count) {
+        Project* project = &sol->projects[node->ref];
+        if (project->guid.len) workspace_line(arena, STR("Project Guid"), project->guid);
+        if (project->type_guid.len) workspace_line(arena, STR("Project Type"), project->type_guid);
+        if (project->load_error.len) workspace_line(arena, STR("Load Error"), project->load_error);
+        for (u32 i = 0; i < project->property_count; ++i) {
+            ProjectProperty* p = &sol->properties[project->first_property + i];
+            workspace_line(arena, p->name, p->value);
+        }
+    } else if (node->kind == NODE_FILE && node->ref < sol->item_count) {
+        ProjectItem* item = &sol->items[node->ref];
+        workspace_line(arena, STR("Item Type"), item->item_type);
+        workspace_line(arena, STR("Include"), item->include);
+        if (item->virtual_dir.len) workspace_line(arena, STR("Shown In"), item->virtual_dir);
+    } else if (node->kind == NODE_REFERENCE && node->ref < sol->reference_count) {
+        ProjectReference* r = &sol->references[node->ref];
+        if (r->detail.len) workspace_line(arena, STR("Detail"), r->detail);
+    } else if (node->kind == NODE_TARGET && node->ref < sol->target_count) {
+        ProjectTarget* t = &sol->targets[node->ref];
+        if (t->depends_on.len) workspace_line(arena, STR("Ordering"), t->depends_on);
+    } else if (node->kind == NODE_SOLUTION) {
+        snprintf(number, sizeof(number), "%u", sol->project_count);
+        workspace_line(arena, STR("Projects"), str_cstr(number));
+        snprintf(number, sizeof(number), "%u", ws->tree.file_count);
+        workspace_line(arena, STR("Files"), str_cstr(number));
+        workspace_line(arena, STR("Format"), sol->format == SOLUTION_FORMAT_SLNX ? STR(".slnx (XML)") : STR(".sln"));
+    }
+    char* end = (char*)arena_push(arena, 0, 1);
+    return str_make(start, (u32)(end - start));
+}
+
+// ---------------------------------------------------------------------------
+// Text files.
+
+b32 workspace_is_text_file(String path) {
+    String ext = path_extension(path);
+    // Names like ".editorconfig" are all extension.
+    if (!ext.len) ext = path_file_name(path);
+    static const char* const extensions[] = {
+        ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".m", ".mm",
+        ".cs", ".vb", ".fs", ".java", ".js", ".jsx", ".ts", ".tsx", ".py", ".rs", ".go",
+        ".html", ".htm", ".css", ".xml", ".xaml", ".resx", ".json", ".yaml", ".yml", ".toml",
+        ".ini", ".cfg", ".conf", ".cmake", ".md", ".txt", ".sql", ".sh", ".bat", ".ps1",
+        ".sln", ".slnx", ".vcxproj", ".vcxitems", ".csproj", ".vbproj", ".fsproj", ".props",
+        ".targets", ".filters", ".editorconfig", ".gradle",
+    };
+    for (u32 i = 0; i < ARRAY_COUNT(extensions); ++i) {
+        if (str_eq_nocase(ext, str_cstr(extensions[i]))) return 1;
+    }
+    return 0;
+}
+
+// Whether `text` is well-formed UTF-8 (no overlong forms or surrogates).
+static b32 workspace_valid_utf8(const u8* s, u32 length) {
+    u32 i = 0;
+    while (i < length) {
+        u32 c = s[i];
+        if (c < 0x80) {
+            ++i;
+            continue;
+        }
+        u32 need = 0;
+        u32 cp = 0;
+        u32 minimum = 0;
+        if ((c & 0xE0) == 0xC0) {
+            need = 1;
+            cp = c & 0x1F;
+            minimum = 0x80;
+        } else if ((c & 0xF0) == 0xE0) {
+            need = 2;
+            cp = c & 0x0F;
+            minimum = 0x800;
+        } else if ((c & 0xF8) == 0xF0) {
+            need = 3;
+            cp = c & 0x07;
+            minimum = 0x10000;
+        } else {
+            return 0;
+        }
+        if (i + need >= length) return 0;
+        for (u32 k = 1; k <= need; ++k) {
+            u32 next = s[i + k];
+            if ((next & 0xC0) != 0x80) return 0;
+            cp = (cp << 6) | (next & 0x3F);
+        }
+        if (cp < minimum || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return 0;
+        i += need + 1;
+    }
+    return 1;
+}
+
+b32 workspace_read_text(Arena* dest, Arena* scratch, String path, u64 max_bytes, String* out, const char** error) {
+    *out = str_make("", 0);
+    *error = 0;
+    PlatformFileInfo info;
+    ArenaMark scratch_mark = arena_mark(scratch);
+    b32 found = platform_file_info(scratch, path, &info);
+    arena_restore(scratch_mark);
+    if (!found) {
+        *error = "Unable to read this file.";
+        return 0;
+    }
+    if (info.size > max_bytes) {
+        *error = "File is too large to open here.";
+        return 0;
+    }
+    ArenaMark mark = arena_mark(dest);
+    String contents;
+    if (!platform_read_file(dest, scratch, path, &contents)) {
+        arena_restore(mark);
+        *error = "Unable to read this file.";
+        return 0;
+    }
+    if (contents.len > max_bytes) {
+        arena_restore(mark);
+        *error = "File is too large to open here.";
+        return 0;
+    }
+    const u8* bytes = (const u8*)contents.data;
+    for (u32 i = 0; i < contents.len; ++i) {
+        if (bytes[i] == 0) {
+            arena_restore(mark);
+            *error = "This file contains binary data and cannot be shown.";
+            return 0;
+        }
+    }
+    u32 start = contents.len >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF ? 3 : 0;
+    if (!workspace_valid_utf8(bytes + start, contents.len - start)) {
+        arena_restore(mark);
+        *error = "File is not valid UTF-8 text.";
+        return 0;
+    }
+    *out = str_make(contents.data + start, contents.len - start);
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// Recent solutions.
+
+b32 recent_init(RecentList* list, Arena* arena) {
+    list->count = 0;
+    list->paths = (char*)arena_push_zero(arena, (u64)WORKSPACE_RECENT_CAPACITY * WORKSPACE_PATH_CAPACITY, 1);
+    return list->paths != 0;
+}
+
+static char* recent_slot(const RecentList* list, u32 index) {
+    return list->paths + (u64)index * WORKSPACE_PATH_CAPACITY;
+}
+
+String recent_get(const RecentList* list, u32 index) {
+    if (!list->paths || index >= list->count) return str_make("", 0);
+    char* path = recent_slot(list, index);
+    return str_make(path, (u32)strlen(path));
+}
+
+void recent_remove(RecentList* list, u32 index) {
+    if (!list->paths || index >= list->count) return;
+    for (u32 i = index; i + 1 < list->count; ++i) {
+        char* next = recent_slot(list, i + 1);
+        memmove(recent_slot(list, i), next, strlen(next) + 1);
+    }
+    --list->count;
+    recent_slot(list, list->count)[0] = 0;
+}
+
+void recent_add(RecentList* list, String path) {
+    if (!list->paths || !path.len || path.len >= WORKSPACE_PATH_CAPACITY) return;
+    for (u32 i = 0; i < list->count; ++i) {
+        if (recent_get(list, i) == path) {
+            recent_remove(list, i);
+            break;
+        }
+    }
+    if (list->count == WORKSPACE_RECENT_CAPACITY) --list->count;
+    for (u32 i = list->count; i > 0; --i) {
+        char* previous = recent_slot(list, i - 1);
+        memmove(recent_slot(list, i), previous, strlen(previous) + 1);
+    }
+    memcpy(recent_slot(list, 0), path.data, path.len);
+    recent_slot(list, 0)[path.len] = 0;
+    ++list->count;
+}

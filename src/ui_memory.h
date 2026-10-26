@@ -10,6 +10,8 @@
 //   render   - renderer bookkeeping (backend state, surfaces)
 //   widgets  - retained UI state: the widget state table and the viewports'
 //              hit lists
+//   temp     - temporaries of UI thread work outside frames (path
+//              conversions, opening files, details text); always restored
 // Later parts of the UI (dock layout, editor buffers) get their own
 // sub-arenas here as they are added.
 #pragma once
@@ -23,6 +25,7 @@ struct UiBudget {
     u64 scratch;
     u64 render;
     u64 widgets;
+    u64 temp;
 };
 
 struct UiMemory {
@@ -32,6 +35,7 @@ struct UiMemory {
     Arena scratch;
     Arena render;
     Arena widgets;
+    Arena temp;
     u32   frame_index;   // frame[frame_index] is the current frame
 };
 

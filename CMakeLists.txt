@@ -69,6 +69,9 @@ set(JOOBALLIN_CORE_SOURCES
     src/ui.cpp
     src/ui_menu.cpp
     src/ui_chrome.cpp
+    src/ui_widgets.cpp
+    src/explorer.cpp
+    src/workspace.cpp
 )
 if(WIN32)
     list(APPEND JOOBALLIN_CORE_SOURCES src/platform_win32.cpp)
@@ -144,12 +147,12 @@ if(WIN32)
     target_link_libraries(jooballin_d3d11 PUBLIC jooballin_core d3d11 dxgi)
 
     # Windows drawn by the GPU UI (input, custom frame, DPI).
-    add_library(jooballin_win32_ui STATIC src/win32_window.cpp)
-    target_link_libraries(jooballin_win32_ui PUBLIC jooballin_d3d11 user32 gdi32)
+    add_library(jooballin_win32_ui STATIC src/win32_window.cpp src/win32_icons.cpp)
+    target_link_libraries(jooballin_win32_ui PUBLIC jooballin_d3d11 user32 gdi32 comctl32 shell32 ole32)
 
     # The GPU-rendered shell (preview of the new UI; see README).
     add_executable(JooballinIDE_gpu WIN32 src/gpu_main.cpp src/gpu.manifest)
-    target_link_libraries(JooballinIDE_gpu PRIVATE jooballin_win32_ui comdlg32 shell32 dwmapi)
+    target_link_libraries(JooballinIDE_gpu PRIVATE jooballin_win32_ui comdlg32 shell32 ole32 dwmapi)
 endif()
 
 # Console tool that prints the explorer tree (all platforms).
@@ -186,7 +189,7 @@ if(BUILD_TESTING)
         set_tests_properties(jooballin_ui_tests PROPERTIES TIMEOUT 90)
 
         add_executable(jooballin_gpu_tests tests/gpu_tests.cpp src/gpu.manifest)
-        target_link_libraries(jooballin_gpu_tests PRIVATE jooballin_win32_ui comdlg32 shell32 dwmapi)
+        target_link_libraries(jooballin_gpu_tests PRIVATE jooballin_win32_ui comdlg32 shell32 ole32 dwmapi)
         target_include_directories(jooballin_gpu_tests PRIVATE tests)
         target_compile_definitions(jooballin_gpu_tests PRIVATE JOOBALLIN_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/golden")
         add_test(NAME jooballin_gpu_tests COMMAND jooballin_gpu_tests)

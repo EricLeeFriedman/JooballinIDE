@@ -1,8 +1,9 @@
 // draw.h - platform independent draw lists.
 //
 // Everything the UI draws is a textured, colored, axis-aligned quad: solid
-// rectangles sample the opaque corner of the glyph atlas and glyphs sample
-// their coverage. A frame is one flat array of quads split into batches that
+// rectangles sample the opaque corner of the glyph atlas, glyphs sample their
+// coverage and images (icons) sample the atlas's RGBA image page, tinted by
+// the quad's color. A frame is one flat array of quads split into batches that
 // share a clip rectangle, which a GPU backend draws as one instanced draw call
 // per batch. Quads outside the clip rectangle are culled while recording, so
 // off-screen text never reaches the glyph cache.
@@ -25,10 +26,16 @@
 #define DRAW_RGBA(r, g, b, a) ((u32)(r) | ((u32)(g) << 8) | ((u32)(b) << 16) | ((u32)(a) << 24))
 #define DRAW_RGB(r, g, b) DRAW_RGBA(r, g, b, 255)
 
+enum DrawTexture {
+    DRAW_TEXTURE_GLYPHS = 0,   // 8-bit coverage: color with coverage as alpha
+    DRAW_TEXTURE_IMAGES = 1,   // RGBA: texel * color
+};
+
 struct DrawQuad {
     f32 x0, y0, x1, y1;   // pixels, y down
     f32 u0, v0, u1, v1;   // atlas texels
     u32 color;
+    u32 texture;          // DrawTexture
 };
 
 struct DrawRect {
@@ -76,6 +83,9 @@ void draw_begin(DrawList* list, GlyphAtlas* atlas, Arena* scratch, u32 width, u3
 void draw_set_clip(DrawList* list, DrawRect clip);
 void draw_reset_clip(DrawList* list);
 void draw_rect(DrawList* list, f32 x0, f32 y0, f32 x1, f32 y1, u32 color);
+// Draws an image of the atlas's image page (one texel per pixel when the
+// rectangle has the image's size), multiplied by `tint`.
+void draw_image(DrawList* list, f32 x0, f32 y0, f32 x1, f32 y1, DrawImage image, u32 tint);
 
 void draw_font_init(DrawFont* font, const Font* source, u32 id, f32 pixels_per_em);
 // Draws UTF-8 text with its baseline at `baseline`. Glyph positions are
