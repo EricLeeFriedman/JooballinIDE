@@ -141,7 +141,7 @@ enum GpuCommand {
     GPU_CMD_PANEL_GROUP_RIGHT,    // New Vertical Document Group
     GPU_CMD_PANEL_GROUP_BELOW,    // New Horizontal Document Group
     GPU_CMD_BUILD_START,          // build the startup project, then start it (Ctrl+F5)
-    GPU_CMD_BUILD_DEBUG,          // build it, then start it under raddbg (Alt+F5)
+    GPU_CMD_BUILD_DEBUG,          // build it, then start it under raddbg (F5)
     GPU_CMD_TOGGLE_BREAKPOINT,    // in raddbg, on the caret's line (F9)
     GPU_CMD_BUILD,                // Ctrl+Shift+B
     GPU_CMD_BUILD_REBUILD,
@@ -338,7 +338,7 @@ static const char g_welcome_text[] =
     "\n"
     "  File > Open Solution (Ctrl+O), or drop a .sln/.slnx on the window\n"
     "  Alt+Shift+O, Alt+Shift+S, Ctrl+Shift+F         open any file, go to symbol, find in files\n"
-    "  Ctrl+F5, Ctrl+Shift+B                          start or build the toolbar's startup project\n"
+    "  F5, Ctrl+F5, Ctrl+Shift+B                      debug, start or build the toolbar's startup project\n"
     "  Arrows, Home, End, Page Up/Down, Left/Right    navigate the Solution Explorer\n"
     "  Ctrl+Alt+click, Alt+drag                       more carets, column selection\n"
     "  Ctrl + wheel, Ctrl + '+' / '-' / '0'           change the code font size\n"
@@ -2955,7 +2955,7 @@ static u32 gpu_build_ui(Ui* ui, UiRect screen) {
         { STR("Open &File..."), STR(""), GPU_CMD_OPEN_FILE, 0, 0, 0 },
         { STR("Open &Recent"), STR(""), 0, 0, recent_items, recent_count },
         { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
-        { STR("&Reload Solution"), STR("F5"), GPU_CMD_RELOAD, unless_solution, 0, 0 },
+        { STR("&Reload Solution"), STR(""), GPU_CMD_RELOAD, unless_solution, 0, 0 },
         { STR("Re&build Symbol Index"), STR(""), GPU_CMD_REBUILD_INDEX, unless_solution, 0, 0 },
         { STR("&Close Solution"), STR(""), GPU_CMD_CLOSE_SOLUTION, unless_solution, 0, 0 },
         { STR("&Save"), STR("Ctrl+S"), GPU_CMD_SAVE, unless_tab, 0, 0 },
@@ -3023,7 +3023,7 @@ static u32 gpu_build_ui(Ui* ui, UiRect screen) {
     b32 program_running = g_gpu.build_ready && build_runner_program_running(&g_gpu.build);
     u32 unless_build = gpu_build_possible() ? 0u : (u32)UI_MENU_DISABLED;
     const UiMenuItem build_items[] = {
-        { STR("Start &Debugging (raddbg)"), STR("Alt+F5"), GPU_CMD_BUILD_DEBUG,
+        { STR("Start &Debugging (raddbg)"), STR("F5"), GPU_CMD_BUILD_DEBUG,
           g_gpu.debugger[0] ? unless_build : (u32)UI_MENU_DISABLED, 0, 0 },
         { STR("&Start Without Debugging"), STR("Ctrl+F5"), GPU_CMD_BUILD_START, unless_build, 0, 0 },
         { STR("Toggle Brea&kpoint (raddbg)"), STR("F9"), GPU_CMD_TOGGLE_BREAKPOINT,
@@ -3113,7 +3113,6 @@ static u32 gpu_build_ui(Ui* ui, UiRect screen) {
 static u32 gpu_shortcuts(Ui* ui) {
     u32 command = 0;
     if (ui_key(ui, 'O', UI_MOD_CTRL)) command = GPU_CMD_OPEN_SOLUTION;
-    if (ui_key(ui, UI_KEY_F1 + 4, 0) || ui_key(ui, 'R', UI_MOD_CTRL)) command = GPU_CMD_RELOAD;
     if (ui_key(ui, 'W', UI_MOD_CTRL)) command = GPU_CMD_CLOSE_TAB;
     if (ui_key(ui, 'O', UI_MOD_ALT | UI_MOD_SHIFT)) command = GPU_CMD_OPEN_ANY_FILE;
     if (ui_key(ui, 'S', UI_MOD_ALT | UI_MOD_SHIFT)) command = GPU_CMD_GOTO_SYMBOL;
@@ -3132,7 +3131,7 @@ static u32 gpu_shortcuts(Ui* ui) {
     if (ui_key(ui, '0', UI_MOD_CTRL)) command = GPU_CMD_ZOOM_RESET;
     if (ui_key(ui, 'L', UI_MOD_CTRL | UI_MOD_ALT)) command = GPU_CMD_SHOW_EXPLORER;
     if (ui_key(ui, UI_KEY_F1 + 4, UI_MOD_CTRL)) command = GPU_CMD_BUILD_START;
-    if (ui_key(ui, UI_KEY_F1 + 4, UI_MOD_ALT)) command = GPU_CMD_BUILD_DEBUG;
+    if (ui_key(ui, UI_KEY_F1 + 4, 0)) command = GPU_CMD_BUILD_DEBUG;
     if (ui_key(ui, UI_KEY_F1 + 8, 0)) command = GPU_CMD_TOGGLE_BREAKPOINT;
     if (ui_key(ui, UI_KEY_F1 + 4, UI_MOD_SHIFT)) command = GPU_CMD_BUILD_STOP;
     if (ui_key(ui, 'B', UI_MOD_CTRL | UI_MOD_SHIFT)) command = GPU_CMD_BUILD;

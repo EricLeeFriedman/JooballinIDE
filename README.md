@@ -25,7 +25,7 @@ software rasterizer.
   (**File > Open File...**).
 * **File > Open Recent** lists the eight most recently opened solutions and
   persists them between runs in the user's local app-data directory.
-* **File > Reload Solution** (`F5` / `Ctrl+R`) re-reads everything from disk.
+* **File > Reload Solution** re-reads everything from disk.
 * **File > Rebuild Symbol Index** deletes the solution's index cache and
   reloads the solution, so every source file is scanned again (useful to
   test indexing changes or to measure a first-time index).
@@ -152,7 +152,7 @@ software rasterizer.
     also from the `.vcxproj.user` file) or, for .NET, `StartProgram` /
     `RunCommand` / the target. Console programs get a window that stays open
     until a key is pressed.
-  * **Debug** (`Alt+F5`, **Build > Start Debugging**) does the same but
+  * **Debug** (`F5`, **Build > Start Debugging**) does the same but
     starts the program under the [RAD Debugger](https://github.com/EpicGamesExt/raddebugger)
     (`raddbg --auto_run program arguments`, in the program's working
     directory), so it runs with the debugger attached at once. raddbg is
@@ -170,7 +170,10 @@ software rasterizer.
     `raddbg --ipc` does, whatever the raddbg version: v0.9.29 takes the bare
     command over TCP on `127.0.0.1:7423`, later builds take it framed (the
     IDE notices from raddbg's answer), and versions without the port (up to
-    v0.9.28) get it through `raddbg --ipc` itself. Only the newest location
+    v0.9.28) get it through `raddbg --ipc` itself. A debugging session sends
+    everything over one connection that stays open until it ends: raddbg
+    takes no more commands from anyone once a connection to it has closed
+    (so do not use `raddbg --ipc` on the raddbg the IDE drives). Only the newest location
     is sent; toggles are sent in order, and what raddbg was not ready for
     yet (it starts listening a moment after it starts) is retried for a few
     seconds. Paths containing `;` or two spaces in a row are not sent,

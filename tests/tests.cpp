@@ -4884,24 +4884,25 @@ static void test_debugger_find(void) {
     test_remove_directory(root);
 }
 
-// Serves one connection like a raddbg would: v0.9.29 (`framed` 0) runs
-// the bare text and answers "done"; later builds (`framed` 1) run only a
-// framed packet and answer framed, dropping bare text. Returns 1 with the
-// command run (empty when it was dropped).
-static b32 test_raddbg_serve(PlatformSocket* listener, b32 framed, char* text, u32 capacity, u32* length) {
-    PlatformSocket c;
+// Takes one command from a connection like a raddbg would: v0.9.29
+// (`framed` 0) runs the bare text and answers "done"; later builds
+// (`framed` 1) run only a framed packet and answer framed, dropping bare
+// text. Returns 1 with the command run (empty when it was dropped). The
+// connection stays open: raddbg never closes it.
+static b32 test_raddbg_serve(PlatformSocket* c, b32 framed, char* text, u32 capacity, u32* length) {
     *length = 0;
-    if (!platform_socket_accept(listener, &c, 8000)) return 0;
     char data[DEBUGGER_PACKET_CAPACITY];
     u32 got = 0;
     for (u32 i = 0; i < 100 && got < sizeof(data); ++i) {
         b32 closed = 0;
-        u32 n = platform_socket_receive(&c, data + got, (u32)sizeof(data) - got, 50, &closed);
+        u32 n = platform_socket_receive(c, data + got, (u32)sizeof(data) - got, 50, &closed);
         got += n;
         u64 size = 0;
         if (debugger_packet_header(data, got, &size) && got >= DEBUGGER_IPC_HEADER + size) break;
-        if (closed || (got && n == 0)) break;
+        if (closed) return 0;
+        if (got && n == 0) break;
     }
+    if (!got) return 0;
     u64 size = 0;
     b32 is_framed = debugger_packet_header(data, got, &size);
     String command = str_make("", 0);
@@ -4913,12 +4914,31 @@ static b32 test_raddbg_serve(PlatformSocket* listener, b32 framed, char* text, u
     if (framed) {
         char reply[DEBUGGER_PACKET_CAPACITY];
         u32 n = debugger_packet(reply, sizeof(reply), str_make("", 0));
-        platform_socket_send(&c, reply, n);
+        platform_socket_send(c, reply, n);
     } else {
-        platform_socket_send(&c, "done", 4);
+        platform_socket_send(c, "done", 4);
     }
-    platform_socket_close(&c);
     return 1;
+}
+
+// raddbg runs nothing sent after a connection to it closed, so a session
+// must not open another one: none is waiting.
+static b32 test_raddbg_no_new_connection(PlatformSocket* listener) {
+    PlatformSocket extra;
+    if (!platform_socket_accept(listener, &extra, 100)) return 1;
+    platform_socket_close(&extra);
+    return 0;
+}
+
+// Waits for the sync to close the session's connection.
+static b32 test_raddbg_hung_up(PlatformSocket* c) {
+    for (u32 i = 0; i < 100; ++i) {
+        char data[64];
+        b32 closed = 0;
+        platform_socket_receive(c, data, sizeof(data), 50, &closed);
+        if (closed) return 1;
+    }
+    return 0;
 }
 
 static void test_sync_wait(DebuggerSync* sync) {
@@ -4961,14 +4981,17 @@ static void test_debugger_sync(void) {
     }
     char text[DEBUGGER_PACKET_CAPACITY];
     u32 length = 0;
+    PlatformSocket c;
     // Nothing is sent before a debugger runs.
     CHECK(!debugger_sync_post(&sync, STR("C:\\src\\a.cpp"), 3, 1));
     CHECK(!debugger_sync_toggle_breakpoint(&sync, STR("C:\\src\\a.cpp"), 3));
 
-    // raddbg v0.9.29 takes bare text.
+    // raddbg v0.9.29 takes bare text, every command of the session over one
+    // connection.
     debugger_sync_enable(&sync, 1, STR("raddbg"));
     CHECK(debugger_sync_post(&sync, STR("C:\\src\\a.cpp"), 3, 1));
-    CHECK(test_raddbg_serve(&listener, 0, text, sizeof(text), &length));
+    CHECK(platform_socket_accept(&listener, &c, 8000));
+    CHECK(test_raddbg_serve(&c, 0, text, sizeof(text), &length));
     CHECK(str_make(text, length) == STR("find_code_location C:\\src\\a.cpp:3:1"));
     test_sync_wait(&sync);
     CHECK(sync.transport == DEBUGGER_TRANSPORT_TEXT);
@@ -4977,33 +5000,51 @@ static void test_debugger_sync(void) {
     CHECK(debugger_sync_toggle_breakpoint(&sync, STR("C:\\src\\a.cpp"), 12));
     CHECK(debugger_sync_toggle_breakpoint(&sync, STR("C:\\src\\b.cpp"), 7));
     CHECK(debugger_sync_post(&sync, STR("C:\\src\\a.cpp"), 90, 1));
-    CHECK(test_raddbg_serve(&listener, 0, text, sizeof(text), &length));
+    CHECK(test_raddbg_serve(&c, 0, text, sizeof(text), &length));
     CHECK(str_make(text, length) == STR("toggle_breakpoint C:\\src\\a.cpp:12"));
-    CHECK(test_raddbg_serve(&listener, 0, text, sizeof(text), &length));
+    CHECK(test_raddbg_serve(&c, 0, text, sizeof(text), &length));
     CHECK(str_make(text, length) == STR("toggle_breakpoint C:\\src\\b.cpp:7"));
-    CHECK(test_raddbg_serve(&listener, 0, text, sizeof(text), &length));
+    CHECK(test_raddbg_serve(&c, 0, text, sizeof(text), &length));
     CHECK(str_make(text, length) == STR("find_code_location C:\\src\\a.cpp:90:1"));
     test_sync_wait(&sync);
+    CHECK(test_raddbg_no_new_connection(&listener));
+    CHECK(atomic_load_u32(&sync.connections) == 1);
+    // The connection ends with the session.
     debugger_sync_enable(&sync, 0, STR(""));
     CHECK(!debugger_sync_post(&sync, STR("C:\\src\\b.cpp"), 1, 1));
+    CHECK(test_raddbg_hung_up(&c));
+    platform_socket_close(&c);
 
     // A later raddbg drops bare text and answers framed: the session sends
-    // framed packets from then on, and shows the current location again.
+    // framed packets from then on (on the same connection), and shows the
+    // current location again.
     debugger_sync_enable(&sync, 1, STR("raddbg"));
     CHECK(sync.transport == DEBUGGER_TRANSPORT_UNKNOWN);
     CHECK(debugger_sync_post(&sync, STR("C:\\src\\a.cpp"), 90, 1));
-    CHECK(test_raddbg_serve(&listener, 1, text, sizeof(text), &length));
+    CHECK(platform_socket_accept(&listener, &c, 8000));
+    CHECK(test_raddbg_serve(&c, 1, text, sizeof(text), &length));
     CHECK(length == 0);   // the bare text, dropped
-    CHECK(test_raddbg_serve(&listener, 1, text, sizeof(text), &length));
+    CHECK(test_raddbg_serve(&c, 1, text, sizeof(text), &length));
     CHECK(str_make(text, length) == STR("find_code_location C:\\src\\a.cpp:90:1"));
     test_sync_wait(&sync);
     CHECK(sync.transport == DEBUGGER_TRANSPORT_FRAMED);
     CHECK(debugger_sync_toggle_breakpoint(&sync, STR("C:\\src\\a.cpp"), 90));
-    CHECK(test_raddbg_serve(&listener, 1, text, sizeof(text), &length));
+    CHECK(test_raddbg_serve(&c, 1, text, sizeof(text), &length));
     CHECK(str_make(text, length) == STR("toggle_breakpoint C:\\src\\a.cpp:90"));
+    test_sync_wait(&sync);
+    CHECK(test_raddbg_no_new_connection(&listener));
+    CHECK(atomic_load_u32(&sync.connections) == 2);
+    // A raddbg that closed the connection (it went away) gets a new one,
+    // and the command is not lost.
+    platform_socket_close(&c);
+    CHECK(debugger_sync_toggle_breakpoint(&sync, STR("C:\\src\\a.cpp"), 91));
+    CHECK(platform_socket_accept(&listener, &c, 8000));
+    CHECK(test_raddbg_serve(&c, 1, text, sizeof(text), &length));
+    CHECK(str_make(text, length) == STR("toggle_breakpoint C:\\src\\a.cpp:91"));
     test_sync_wait(&sync);
     debugger_sync_enable(&sync, 0, STR(""));
     debugger_sync_shutdown(&sync);
+    platform_socket_close(&c);
     platform_socket_close(&listener);
 
     // Without a debugger listening the location is retried, not lost...
@@ -5018,10 +5059,12 @@ static void test_debugger_sync(void) {
     CHECK(atomic_load_u32(&sync.failures) > 0 && atomic_load_u32(&sync.delivered) == 0);
     // ...until raddbg starts listening.
     CHECK(platform_socket_listen_local(&listener, port, 0));
-    CHECK(test_raddbg_serve(&listener, 0, text, sizeof(text), &length));
+    CHECK(platform_socket_accept(&listener, &c, 8000));
+    CHECK(test_raddbg_serve(&c, 0, text, sizeof(text), &length));
     CHECK(str_make(text, length) == STR("find_code_location C:\\src\\c.cpp:5:2"));
     test_sync_wait(&sync);
     debugger_sync_enable(&sync, 0, STR(""));
+    platform_socket_close(&c);
     platform_socket_close(&listener);
 
     // A raddbg without the port (v0.9.28 and older) gets the commands

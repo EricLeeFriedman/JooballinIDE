@@ -910,7 +910,8 @@ static void test_shell_build(void) {
     // the active document.
     CHECK(g_gpu.debugger[0] != 0);
     require(shell_hit("build debug", &x, &y), "debug button");
-    shell_click(x, y);
+    // F5 is Start Debugging (Reload Solution has no key).
+    SendMessageW(g_gpu.window.hwnd, WM_KEYDOWN, VK_F5, 0);
     require(shell_wait_build(), "build and debug");
     CHECK(g_gpu.build.result == BUILD_RESULT_SUCCEEDED);
     CHECK(shell_output_has("--fake-raddbg --auto_run "));

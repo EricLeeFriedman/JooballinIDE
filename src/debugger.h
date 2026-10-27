@@ -23,6 +23,13 @@
 // on the session sends framed packets. When nothing ever listens on the
 // port, the session falls back to running `raddbg --ipc <command>`.
 //
+// Every command of a session goes over one connection, kept until the
+// session ends. raddbg's Windows socket code takes a closed connection's
+// end for an endless stream of empty commands, and runs nothing anyone
+// sends after that (so a raddbg `raddbg --ipc` has talked to takes no
+// commands from the IDE either). A connection raddbg closes (it exited) is
+// opened again.
+//
 // A DebuggerSync owns one thread created at init. Locations the UI posts
 // replace each other (scrolling never queues up work); breakpoint toggles
 // are queued and sent in order, before the location.
@@ -98,6 +105,7 @@ struct DebuggerSync {
     volatile u32      toggles_posted;
     volatile u32      toggles_delivered;
     volatile u32      failures;    // deliveries that found no debugger
+    volatile u32      connections; // connections made to raddbg
     volatile u32      transport;   // DebuggerTransport of this session
     u16               port;
     u32               sender_after_ms;   // how long the port may stay closed before `raddbg --ipc` is used
@@ -112,6 +120,7 @@ struct DebuggerSync {
     u32   toggle_head;   // toggles queued
     u32   toggle_tail;   // toggles taken
     // The sending thread's.
+    PlatformSocket connection;   // the session's connection to raddbg
     char  text[DEBUGGER_TEXT_CAPACITY];
     char  packet[DEBUGGER_PACKET_CAPACITY];
     char  reply[1024];
@@ -127,7 +136,8 @@ b32  debugger_sync_init(DebuggerSync* s, u16 port);
 void debugger_sync_shutdown(DebuggerSync* s);
 // Enabling starts a session with the raddbg that `debugger` (its command
 // line prefix) runs: what is posted after it is sent even when it equals
-// what an earlier session sent. Disabling drops what is pending.
+// what an earlier session sent. Disabling drops what is pending and closes
+// the session's connection.
 void debugger_sync_enable(DebuggerSync* s, b32 enabled, String debugger);
 // Posts the location raddbg should show; the newest one wins. A location
 // equal to the one posted last is ignored. Returns 1 when it was posted.

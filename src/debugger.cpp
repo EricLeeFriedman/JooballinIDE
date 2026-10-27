@@ -130,34 +130,45 @@ static void sync_unlock(DebuggerSync* s) {
     atomic_store_u32(&s->lock, 0);
 }
 
-// Sends `size` bytes of s->packet on a new connection and reads raddbg's
-// answer into s->reply (it answers once its next frame ran the command).
-// Returns 0 when nothing listens; *reply_length is 0 when no answer came.
+// Sends `size` bytes on the session's connection (connecting when there is
+// none, see debugger.h) and reads raddbg's answer into s->reply (it answers
+// once its next frame ran the command). Returns 0 when nothing listens or
+// the connection closed before an answer; *reply_length is 0 when no answer
+// came.
 static b32 sync_exchange(DebuggerSync* s, const char* data, u32 size, u32* reply_length) {
     *reply_length = 0;
-    PlatformSocket socket;
-    if (!platform_socket_connect_local(&socket, s->port, 1000)) return 0;
-    b32 ok = platform_socket_send(&socket, data, size);
-    if (ok) {
-        const u32 capacity = (u32)sizeof(s->reply);
-        u32 got = 0;
-        u64 start = platform_ticks();
-        while (got < capacity && platform_ticks_to_ms(platform_ticks() - start) < 2000.0) {
-            b32 closed = 0;
-            u32 n = platform_socket_receive(&socket, s->reply + got, capacity - got, 50, &closed);
-            got += n;
-            u64 expected = 0;
-            if (debugger_packet_header(s->reply, got, &expected)) {
-                if (got - DEBUGGER_IPC_HEADER >= MIN(expected, (u64)(capacity - DEBUGGER_IPC_HEADER))) break;
-            } else if (got >= DEBUGGER_IPC_HEADER || (got && n == 0)) {
-                break;   // an unframed answer arrives in one piece
-            }
-            if (closed || atomic_load_u32(&s->quit)) break;
+    b32 sent = 0;
+    for (u32 attempt = 0; attempt < 2 && !sent; ++attempt) {
+        if (!s->connection.open) {
+            if (!platform_socket_connect_local(&s->connection, s->port, 1000)) return 0;
+            atomic_add_u32(&s->connections, 1);
         }
-        *reply_length = got;
+        // Drops what is left of a late answer, and notices a raddbg that
+        // went away (then connects again).
+        b32 closed = 0;
+        while (platform_socket_receive(&s->connection, s->reply, sizeof(s->reply), 0, &closed)) {}
+        sent = !closed && platform_socket_send(&s->connection, data, size);
+        if (!sent) platform_socket_close(&s->connection);
     }
-    platform_socket_close(&socket);
-    return ok;
+    if (!sent) return 0;
+    const u32 capacity = (u32)sizeof(s->reply);
+    u32 got = 0;
+    b32 closed = 0;
+    u64 start = platform_ticks();
+    while (got < capacity && platform_ticks_to_ms(platform_ticks() - start) < 2000.0) {
+        u32 n = platform_socket_receive(&s->connection, s->reply + got, capacity - got, 50, &closed);
+        got += n;
+        u64 expected = 0;
+        if (debugger_packet_header(s->reply, got, &expected)) {
+            if (got - DEBUGGER_IPC_HEADER >= MIN(expected, (u64)(capacity - DEBUGGER_IPC_HEADER))) break;
+        } else if (got >= DEBUGGER_IPC_HEADER || (got && n == 0)) {
+            break;   // an unframed answer arrives in one piece
+        }
+        if (closed || atomic_load_u32(&s->quit)) break;
+    }
+    *reply_length = got;
+    if (closed) platform_socket_close(&s->connection);
+    return got != 0 || !closed;
 }
 
 // Runs `raddbg --ipc <text>` and waits for it (it gives up after 10 s).
@@ -227,10 +238,12 @@ static void sync_thread(void* data) {
             // Toggles first, in order; then the newest location.
             sync_lock(s);
             b32 enabled = atomic_load_u32(&s->enabled) != 0;
+            b32 hang_up = !enabled;
             if (atomic_load_u32(&s->session) != session) {
                 session = atomic_load_u32(&s->session);
                 session_start = platform_ticks();
                 memcpy(s->sender_debugger, s->debugger, sizeof(s->debugger));
+                hang_up = 1;
             }
             u32 length = 0;
             b32 toggle = 0;
@@ -249,6 +262,8 @@ static void sync_thread(void* data) {
                 taken = posted;
             }
             sync_unlock(s);
+            // The session's connection ends with it.
+            if (hang_up) platform_socket_close(&s->connection);
             if (!length) {
                 if (toggle) continue;
                 break;
@@ -294,6 +309,7 @@ void debugger_sync_shutdown(DebuggerSync* s) {
     atomic_store_u32(&s->quit, 1);
     platform_semaphore_signal(&s->wake, 1);
     platform_thread_join(&s->thread);
+    platform_socket_close(&s->connection);
     platform_semaphore_destroy(&s->wake);
     s->started = 0;
 }
@@ -313,7 +329,7 @@ void debugger_sync_enable(DebuggerSync* s, b32 enabled, String debugger) {
     if (!enabled) s->toggle_tail = s->toggle_head;
     atomic_store_u32(&s->enabled, enabled ? 1u : 0u);
     sync_unlock(s);
-    if (enabled) platform_semaphore_signal(&s->wake, 1);
+    platform_semaphore_signal(&s->wake, 1);   // disabling hangs up
 }
 
 b32 debugger_sync_post(DebuggerSync* s, String path, u32 line, u32 column) {
