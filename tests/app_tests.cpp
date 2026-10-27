@@ -436,16 +436,28 @@ static void shell_type(const char* text) {
     settle_shell();
 }
 
-// Pumps until the finder has at least `count` results and is done searching.
-static b32 shell_wait_finder(u32 count) {
+// Pumps until `finder` has at least `count` results and is done searching.
+static b32 shell_wait_results(const Finder* finder, u32 count) {
     for (u32 i = 0; i < 1000; ++i) {
         pump_messages();
         g_gpu.window.dirty = 1;
         settle_shell();
-        if (g_gpu.finder.count >= count && !g_gpu.finder.searching) return 1;
+        if (finder->count >= count && !finder->searching) return 1;
         Sleep(10);
     }
     return 0;
+}
+
+static b32 shell_wait_finder(u32 count) {
+    return shell_wait_results(&g_gpu.finder, count);
+}
+
+static u32 shell_panels_of_kind(u32 kind) {
+    u32 count = 0;
+    for (u32 p = 0; p < g_gpu.dock.panel_count; ++p) {
+        if (dock_panel_used(&g_gpu.dock, p) && g_gpu.dock.panel_kind[p] == kind) ++count;
+    }
+    return count;
 }
 
 static void test_shell_solution(void) {
@@ -606,13 +618,61 @@ static void test_shell_solution(void) {
     s32 fx, fy;
     shell_popup_item(0, first_item, 0, &fx, &fy);
     shell_click(fx, fy);
-    CHECK(g_gpu.finder_open && g_gpu.finder.mode == SEARCH_REFERENCES &&
-          ui_text_field_string(&g_gpu.finder_field) == STR("Widget"));
+    // The results come up in the Find Results panel, docked along the bottom
+    // of the main window, and the keyboard goes to them.
+    CHECK(!g_gpu.finder_open);
+    u32 results = dock_find(&g_gpu.dock, GPU_PANEL_FIND_RESULTS, 0);
+    CHECK(results != INVALID_INDEX && dock_panel_shown(&g_gpu.dock, results));
+    CHECK(dock_panel_window(&g_gpu.dock, results) == 0);
+    UiRect results_rect = shell_panel_rect(results);
+    CHECK(results_rect.y0 > code_rect.y0 && results_rect.x0 <= code_rect.x0);
+    CHECK(ui_text_field_string(&g_gpu.refs_field) == STR("Widget"));
+    CHECK(ui_has_focus(&g_gpu.ui, gpu_refs_list_id()));
+    CHECK(shell_wait_results(&g_gpu.refs, 1));
+    CHECK(g_gpu.refs.count == 1 && g_gpu.refs.selected == 0);
+    CHECK(finder_cell(&g_gpu.refs, &g_gpu.search, 0, 0, g_cell, sizeof(g_cell)) == STR("Widget.h  -  struct"));
+    // Enter opens the result with the identifier selected (line 2) and gives
+    // the keyboard to the document.
+    shell_key(VK_RETURN);
+    CHECK(gpu_active_document() == doc && ui_has_focus(&g_gpu.ui, gpu_document_id(doc)));
+    CHECK(doc->editor.carets[0].anchor == 20 && doc->editor.carets[0].head == 26);
+    // The finder and its searches leave the results alone.
+    gpu_execute(GPU_CMD_GOTO_SYMBOL);
+    settle_shell();
+    CHECK(g_gpu.finder_open && g_gpu.finder.mode == SEARCH_SYMBOLS);
+    shell_type("widg");
     CHECK(shell_wait_finder(1));
     // Escape closes it and gives the keyboard back to the document.
     shell_key(VK_ESCAPE);
     CHECK(!g_gpu.finder_open && ui_has_focus(&g_gpu.ui, gpu_document_id(doc)));
-    // A click outside closes it too.
+    CHECK(shell_wait_results(&g_gpu.refs, 1) && g_gpu.refs.count == 1);
+    // Finding again (Alt+Shift+F) reuses the one panel.
+    set_key_down(VK_MENU, 1);
+    set_key_down(VK_SHIFT, 1);
+    SendMessageW(hwnd, WM_SYSKEYDOWN, 'F', 0);
+    set_key_down(VK_SHIFT, 0);
+    set_key_down(VK_MENU, 0);
+    settle_shell();
+    CHECK(shell_panels_of_kind(GPU_PANEL_FIND_RESULTS) == 1 && dock_find(&g_gpu.dock, GPU_PANEL_FIND_RESULTS, 0) == results);
+    CHECK(ui_text_field_string(&g_gpu.refs_field) == STR("Widget") && shell_wait_results(&g_gpu.refs, 1));
+    // The Output panel opens where the results are, as another tab.
+    gpu_execute(GPU_CMD_SHOW_OUTPUT);
+    settle_shell();
+    u32 output = dock_find(&g_gpu.dock, GPU_PANEL_OUTPUT, 0);
+    CHECK(output != INVALID_INDEX && g_gpu.dock.panel_node[output] == g_gpu.dock.panel_node[results]);
+    // An identifier typed into the panel is found as it is typed; one that
+    // does not occur finds nothing.
+    gpu_execute(GPU_CMD_SHOW_FIND_RESULTS);
+    settle_shell();
+    CHECK(dock_panel_shown(&g_gpu.dock, results) && ui_has_focus(&g_gpu.ui, gpu_refs_field_id()));
+    shell_type("Gadget");   // replaces the selected identifier
+    CHECK(ui_text_field_string(&g_gpu.refs_field) == STR("Gadget"));
+    CHECK(shell_wait_results(&g_gpu.refs, 0) && g_gpu.refs.count == 0);
+    gpu_request_close_panel(output);
+    gpu_request_close_panel(results);
+    settle_shell();
+    CHECK(dock_find(&g_gpu.dock, GPU_PANEL_FIND_RESULTS, 0) == INVALID_INDEX);
+    // A click outside the finder closes it too.
     gpu_execute(GPU_CMD_GOTO_SYMBOL);
     settle_shell();
     CHECK(g_gpu.finder_open && g_gpu.finder.mode == SEARCH_SYMBOLS);
