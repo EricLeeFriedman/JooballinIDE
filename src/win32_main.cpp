@@ -34,6 +34,7 @@
 #include "editor.h"
 #include "exclusions.h"
 #include "finder.h"
+#include "jobs.h"
 #include "memory.h"
 #include "platform.h"
 #include "render_d3d11.h"
@@ -3201,6 +3202,7 @@ static void gpu_shutdown(void) {
     g_gpu.shutting_down = 1;
     if (g_gpu.workspace.memory) workspace_shutdown(&g_gpu.workspace);
     if (g_gpu.search_ready) search_shutdown(&g_gpu.search);
+    jobs_shutdown();
     if (g_gpu.build_ready) build_runner_shutdown(&g_gpu.build);
     if (g_gpu.defender_process) CloseHandle(g_gpu.defender_process);
     for (u32 i = 1; i < DOCK_MAX_WINDOWS; ++i) win32_window_destroy(&g_gpu.floats[i]);
@@ -3318,7 +3320,10 @@ static b32 gpu_init(HINSTANCE instance, b32 force_software, const wchar_t* path,
         gpu_shutdown();
         return 0;
     }
-    SearchConfig search = search_default_config(platform_logical_processor_count());
+    // Loading fans out over every core but one; the UI thread stays free.
+    u32 cores = platform_logical_processor_count();
+    jobs_init(&g_gpu.memory.permanent, cores > 1 ? cores - 1 : 0);
+    SearchConfig search = search_default_config(cores);
     g_gpu.search_ready = search_memory_required(search) <= arena_remaining(&g_gpu.memory.search) &&
                          search_init(&g_gpu.search, &g_gpu.memory.search, search);
     if (!workspace_init(&g_gpu.workspace, &g_gpu.memory, g_gpu.search_ready ? &g_gpu.search : 0,
