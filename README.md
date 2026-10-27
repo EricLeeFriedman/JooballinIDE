@@ -163,12 +163,18 @@ software rasterizer.
   * While that raddbg runs it follows the editor: opening or switching to a
     file, moving the caret or scrolling makes raddbg show the same file and
     line (the caret's when it is on screen, else the line in the middle of
-    the view). The IDE sends raddbg's `find_code_location` command to its
-    IPC port (`127.0.0.1:7423`, as `raddbg --ipc` does) from a background
-    thread; only the newest location is sent, and a location raddbg was not
-    ready for yet (it starts listening a moment after it starts) is retried
-    for a few seconds. Paths containing `;` or two spaces in a row are not
-    sent, because raddbg's command parser would change them.
+    the view), and `F9` (**Build > Toggle Breakpoint**) places or removes a
+    breakpoint in raddbg on the caret's line (the Output panel lists each
+    one sent). The IDE sends raddbg's `find_code_location` and
+    `toggle_breakpoint` commands from a background thread the way
+    `raddbg --ipc` does, whatever the raddbg version: v0.9.29 takes the bare
+    command over TCP on `127.0.0.1:7423`, later builds take it framed (the
+    IDE notices from raddbg's answer), and versions without the port (up to
+    v0.9.28) get it through `raddbg --ipc` itself. Only the newest location
+    is sent; toggles are sent in order, and what raddbg was not ready for
+    yet (it starts listening a moment after it starts) is retried for a few
+    seconds. Paths containing `;` or two spaces in a row are not sent,
+    because raddbg's command parser would change them.
   * The first time, the startup project is the one named like the solution
     (Unreal Engine names the game's project that way), else the first one;
     the configuration is "Development Editor" or "Debug" on x64 when there is
@@ -368,7 +374,7 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
 | `src/ui_dock.*` | docking UI: tab groups, splitters, auto-hide strips and flyouts, drag and drop guides |
 | `src/finder.*` | search queries, streaming results and result text for the finder |
 | `src/build.*` | configuration mapping, startup project, MSBuild command lines, what Start runs, the build runner thread |
-| `src/debugger.*` | finding raddbg, its command line, the IPC packets and the thread that makes raddbg follow the editor |
+| `src/debugger.*` | finding raddbg, its command lines, its text commands and the thread that sends them (locations, breakpoints) |
 | `src/explorer.*`, `src/workspace.*` | Solution Explorer rows, background solution loading, details, text files, recent list |
 | `src/win32_window.*` | GPU-drawn Win32 windows (main and floating): input, custom caption, DPI, message loop |
 | `src/win32_icons.*` | shell file icons for the UI |
