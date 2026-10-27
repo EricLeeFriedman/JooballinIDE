@@ -21,8 +21,21 @@ static int test_message_box(HWND, LPCWSTR text, LPCWSTR, UINT) {
     return IDOK;
 }
 
+// Closing the IDE ends its process at once (WM_CLOSE); in the tests it is
+// recorded instead.
+static int g_terminations;
+
+static BOOL test_terminate_process(HANDLE process, UINT code) {
+    (void)process;
+    (void)code;
+    ++g_terminations;
+    return TRUE;
+}
+
 #define MessageBoxW test_message_box
+#define TerminateProcess test_terminate_process
 #include "../src/win32_main.cpp"
+#undef TerminateProcess
 #undef MessageBoxW
 
 #include "render_cpu.h"
@@ -1434,7 +1447,8 @@ static void test_shell_window(void) {
     CHECK(!w->occluded);
 
     printf("shell: close button\n");
-    // The close button closes the window through the app.
+    // The close button closes the window through the app: the layout is
+    // saved and the process ends, with nothing torn down first.
     settle_shell();
     width = (s32)w->width;
     title_y = (s32)(g_gpu.ui.m.title_height * 0.5f);
@@ -1446,11 +1460,10 @@ static void test_shell_window(void) {
     settle_shell();
     pump_messages();
     CHECK(g_gpu.last_command == GPU_CMD_CLOSE);
-    CHECK(w->hwnd == 0);
-
-    gpu_shutdown();
-    CHECK(!g_gpu.window.hwnd && !g_gpu.renderer);
-    pump_messages();
+    CHECK(g_terminations == 1);
+    CHECK(GetFileAttributesW(g_gpu.layout_file) != INVALID_FILE_ATTRIBUTES);
+    DeleteFileW(g_gpu.layout_file);
+    DeleteFileW(g_gpu.recent_file);
 }
 
 // Opens a solution from the recent list `runs` times in a visible window
@@ -1483,7 +1496,6 @@ static void benchmark_solution(const char* path, u32 runs) {
            sum / (f64)MAX(runs, 1u), maximum);
     DeleteFileW(g_gpu.recent_file);
     DeleteFileW(g_gpu.layout_file);
-    gpu_shutdown();
 }
 
 int main(int argc, char** argv) {
