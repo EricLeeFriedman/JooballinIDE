@@ -217,8 +217,6 @@ struct GpuApp {
     b32         font_loaded[UI_FONT_COUNT];
     char        font_files[UI_FONT_COUNT][32];
     b32         force_software;
-    b32         shutting_down;
-    b32         com_initialized;
 
     Workspace   workspace;
     SearchIndex search;
@@ -3170,20 +3168,13 @@ static b32 gpu_hook(Win32Window* window, UINT message, WPARAM wparam, LPARAM lpa
     }
     case WM_CLOSE:
         // Unsaved changes are asked about first; the answer closes again.
+        // Then the layout is saved and the process ends at once: the OS
+        // reclaims memory, threads, handles and windows faster than tearing
+        // them down would, and the index cache is only ever replaced whole.
         if (g_gpu.exit_confirmed || gpu_check_unsaved(GPU_CMD_CLOSE, -1)) {
             gpu_layout_save();
-            DestroyWindow(window->hwnd);
+            TerminateProcess(GetCurrentProcess(), 0);
         }
-        *result = 0;
-        return 1;
-    case WM_DESTROY:
-        if (g_gpu.index_timer) KillTimer(window->hwnd, GPU_TIMER_INDEX);
-        if (g_gpu.finder_timer) KillTimer(window->hwnd, GPU_TIMER_FINDER);
-        if (g_gpu.build_timer) KillTimer(window->hwnd, GPU_TIMER_BUILD);
-        g_gpu.index_timer = 0;
-        g_gpu.finder_timer = 0;
-        g_gpu.build_timer = 0;
-        if (!g_gpu.shutting_down) PostQuitMessage(0);
         *result = 0;
         return 1;
     default:
@@ -3196,22 +3187,6 @@ static b32 gpu_hook(Win32Window* window, UINT message, WPARAM wparam, LPARAM lpa
 
 static void gpu_error(const wchar_t* text) {
     MessageBoxW(g_gpu.window.hwnd, text, L"Jooballin IDE", MB_OK | MB_ICONERROR);
-}
-
-static void gpu_shutdown(void) {
-    g_gpu.shutting_down = 1;
-    if (g_gpu.workspace.memory) workspace_shutdown(&g_gpu.workspace);
-    if (g_gpu.search_ready) search_shutdown(&g_gpu.search);
-    jobs_shutdown();
-    if (g_gpu.build_ready) build_runner_shutdown(&g_gpu.build);
-    if (g_gpu.defender_process) CloseHandle(g_gpu.defender_process);
-    for (u32 i = 1; i < DOCK_MAX_WINDOWS; ++i) win32_window_destroy(&g_gpu.floats[i]);
-    win32_window_destroy(&g_gpu.window);
-    if (g_gpu.renderer) renderer_destroy(g_gpu.renderer);
-    g_gpu.renderer = 0;
-    if (g_gpu.memory.block) memory_shutdown(&g_gpu.memory);
-    if (g_gpu.com_initialized) CoUninitialize();
-    memset(&g_gpu, 0, sizeof(g_gpu));
 }
 
 static u64 gpu_document_memory(void) {
@@ -3301,7 +3276,7 @@ static b32 gpu_init(HINSTANCE instance, b32 force_software, const wchar_t* path,
     g_gpu.drag_target = INVALID_INDEX;
     g_gpu.moving_panel = INVALID_INDEX;
     gpu_default_layout();
-    g_gpu.com_initialized = SUCCEEDED(CoInitializeEx(0, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE));
+    (void)CoInitializeEx(0, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
 
     MemoryBudget budget = memory_default_budget();
     UiBudget ui_budget = ui_default_budget();
@@ -3317,7 +3292,6 @@ static b32 gpu_init(HINSTANCE instance, b32 force_software, const wchar_t* path,
         !recent_init(&g_gpu.recent, &g_gpu.memory.permanent) ||
         !win32_icons_init(&g_gpu.icons, &g_gpu.memory.permanent)) {
         gpu_error(L"Unable to reserve the memory required to start.");
-        gpu_shutdown();
         return 0;
     }
     // Loading fans out over every core but one; the UI thread stays free.
@@ -3329,7 +3303,6 @@ static b32 gpu_init(HINSTANCE instance, b32 force_software, const wchar_t* path,
     if (!workspace_init(&g_gpu.workspace, &g_gpu.memory, g_gpu.search_ready ? &g_gpu.search : 0,
                         gpu_workspace_worker, gpu_workspace_notify, 0)) {
         gpu_error(L"Unable to reserve the memory required to start.");
-        gpu_shutdown();
         return 0;
     }
     // JOOBALLIN_MSBUILD replaces the MSBuild found with vswhere (a command
@@ -3349,7 +3322,6 @@ static b32 gpu_init(HINSTANCE instance, b32 force_software, const wchar_t* path,
     if (!gpu_load_font(UI_FONT_UI, ui_fonts, ARRAY_COUNT(ui_fonts)) ||
         !gpu_load_font(UI_FONT_CODE, code_fonts, ARRAY_COUNT(code_fonts))) {
         gpu_error(L"No usable TrueType font was found in the Windows font directory.");
-        gpu_shutdown();
         return 0;
     }
     // The symbol font is optional: the UI draws simple shapes without it.
@@ -3362,7 +3334,6 @@ static b32 gpu_init(HINSTANCE instance, b32 force_software, const wchar_t* path,
                                      GPU_ATLAS_SIZE, GPU_IMAGE_PAGE_SIZE, GPU_IMAGE_PAGE_SIZE);
     if (!g_gpu.renderer) {
         gpu_error(L"Direct3D 11 is not available on this computer.");
-        gpu_shutdown();
         return 0;
     }
     // Every window's hit lists are carved now: floating windows come and go
@@ -3375,7 +3346,6 @@ static b32 gpu_init(HINSTANCE instance, b32 force_software, const wchar_t* path,
         !win32_window_create(&g_gpu.window, instance, g_gpu.renderer, 0, L"Jooballin IDE",
                              CW_USEDEFAULT, CW_USEDEFAULT, 1280, 800, gpu_frame, gpu_hook, 0)) {
         gpu_error(L"Unable to create the window.");
-        gpu_shutdown();
         return 0;
     }
     DragAcceptFiles(g_gpu.window.hwnd, TRUE);
@@ -3405,13 +3375,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR command_line, int 
         if (lstrcmpiW(argv[i], L"--warp") == 0) force_software = 1;
         else path = argv[i];
     }
-    int result = 1;
-    if (gpu_init(instance, force_software, path, show == SW_SHOWDEFAULT ? SW_SHOWMAXIMIZED : show)) {
-        Win32Window* windows[DOCK_MAX_WINDOWS];
-        for (u32 i = 0; i < DOCK_MAX_WINDOWS; ++i) windows[i] = gpu_window(i);
-        result = win32_run(windows, DOCK_MAX_WINDOWS);
-        gpu_shutdown();
-    }
-    if (argv) LocalFree(argv);
-    return result;
+    if (!gpu_init(instance, force_software, path, show == SW_SHOWDEFAULT ? SW_SHOWMAXIMIZED : show)) return 1;
+    Win32Window* windows[DOCK_MAX_WINDOWS];
+    for (u32 i = 0; i < DOCK_MAX_WINDOWS; ++i) windows[i] = gpu_window(i);
+    return win32_run(windows, DOCK_MAX_WINDOWS);
 }
