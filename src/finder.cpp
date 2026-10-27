@@ -119,6 +119,13 @@ u32 finder_status(Finder* finder, SearchIndex* index, b32 loaded, b32 loading, c
         }
         if (finder->mode == SEARCH_REFERENCES) {
             const SearchReferenceInfo* info = &finder->ref_info;
+            char missing[96];
+            if (progress.files_without_references) {
+                // Say plainly that results can be missing, and where.
+                snprintf(missing, sizeof(missing), " | INCOMPLETE: %u source file%s did not fit the index",
+                         progress.files_without_references, progress.files_without_references == 1 ? "" : "s");
+                truncated = missing;
+            }
             if (!finder->query[0]) {
                 n = snprintf(out, capacity, "Type an identifier%s", indexing);
             } else if (info->total > finder->count) {

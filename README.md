@@ -92,9 +92,19 @@ software rasterizer.
   total is always reported). The search reads a precomputed reference index
   instead of the files, so the results are complete about a millisecond
   after the key press, even for millions of identifiers.
-* These four open a search box over the window that opens instantly, even
-  while the solution is still loading or being indexed; results appear and
-  improve as the index fills in. Arrows choose a result, `Enter` (or a
+* The references are listed in the **Find Results** panel (**View > Find
+  Results**), a tool panel docked along the bottom of the main window with
+  the Output panel (as another tab of its group when Output is open, and the
+  Output panel joins it the same way). There is only one: finding again
+  replaces its results, and the finder and other searches leave them alone.
+  Its field takes another identifier (results follow as you type); arrows
+  choose a result, `Enter` or a double click opens it with the identifier
+  selected, and `Escape` returns to the document. When the index ran out of
+  room, the status line says how many source files have no references
+  indexed.
+* The first three open a search box over the window that opens instantly,
+  even while the solution is still loading or being indexed; results appear
+  and improve as the index fills in. Arrows choose a result, `Enter` (or a
   double click) reveals it in the Solution Explorer and opens it at the
   match, and `Escape` closes the box.
 * The index is built in the background after each load (one thread per
@@ -340,6 +350,14 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
   so the per-group hits concatenate into results that are already in
   solution file and source order: no sorting, no pointer chasing and no
   allocation. Previews are then filled per file by the same workers.
+  Reference queries have their own query slot and results, so a newer
+  query of the other kind interrupts but never replaces them; the
+  interrupted query is answered again afterwards, and queries that only
+  wait for indexing take turns. The index holds up to 128 M identifier
+  occurrences and 8 M symbols (about 1.3 GB and 0.3 GB of the 2 GB search
+  arena), sized for an Unreal Engine solution. A file whose symbols or
+  references no longer fit keeps the other, is counted, and is left out of
+  the cache so the next run scans it again.
 * **Building** (`src/build.h`). One build thread is started with the
   program and takes one request at a time; the request is copied out of the
   solution, so reloading meanwhile is safe. MSBuild runs as a child process

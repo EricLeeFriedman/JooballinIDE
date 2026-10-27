@@ -26,6 +26,12 @@
 // republishes them whenever the index grows. Content queries are coordinated
 // there but run on separate fixed-budget workers. The UI polls search_results.
 //
+// Reference queries have a slot of their own, so their results stay while
+// other searches come and go (a results panel next to the search box). The
+// search thread answers one query at a time: a query posted to the other
+// slot interrupts the running one, which is answered again afterwards, and
+// queries that only wait for the index to grow take turns.
+//
 // Find All References uses a second, wider index built in the same pass:
 // every identifier occurrence of every source file (symbols.h) is appended to
 // three parallel arrays (a 16-bit key, a 32-bit check, a packed line/column),
@@ -103,6 +109,7 @@ struct SearchProgress {
     u32 references;     // identifier occurrences published (including retired ones)
     b32 cache_loaded;
     b32 truncated;      // a capacity was exceeded
+    u32 files_without_references; // source files whose references did not fit
 };
 
 struct SearchIndex;
@@ -153,6 +160,7 @@ struct SearchIndex {
     u32*  file_path_mask;
     u8*   file_lang;        // SourceLanguage
     u8*   file_tier;        // classified once when the solution is loaded
+    u8*   file_incomplete;  // its symbols or references did not fit (not cached)
     u32*  find_order;       // stable file indices, grouped by content-search tier
     u32   find_tier_begin[4];
     volatile u32* file_state;
@@ -204,6 +212,7 @@ struct SearchIndex {
     volatile u32  cache_loaded;
     volatile u32  dirty;         // the cache needs rewriting
     volatile u32  truncated;
+    volatile u32  files_without_references;
     volatile u32  version;       // bumped whenever symbols are retired
     SearchWorker  workers[SEARCH_MAX_THREADS];
     PlatformSemaphore start_main;    // wakes index thread 0
@@ -217,7 +226,14 @@ struct SearchIndex {
     u32          query_len;
     u32          query_mode;
     u32          query_file;
-    volatile u32 query_seq;
+    volatile u32 query_seq;      // the posted file, symbol or text query
+    volatile u32 main_answered;  // the last of those answered in full
+    volatile u32 seq_counter;    // both slots take their query numbers from it
+    char         ref_query_text[SEARCH_MAX_QUERY];
+    u32          ref_query_len;
+    volatile u32 ref_query_seq;  // the posted reference query
+    volatile u32 ref_answered;
+    u32          search_prefer;  // 1 / 2: answer the main / reference slot next (query_lock)
     volatile u32 search_busy;
     volatile u32 search_hold;    // index_begin asks the search thread to let go
     volatile u32 results_lock;
@@ -243,13 +259,15 @@ struct SearchIndex {
 
     // Reference queries. Results are (file << 32) | reference_pos keys, in
     // file then source order; written by the coordinator, copied by readers
-    // under results_lock. Previews are written by content workers and guarded
+    // under results_lock, versioned and flagged separately from the others. Previews are written by content workers and guarded
     // per result by ref_preview_ready (the generation that wrote it, 0 while
     // being written).
     u64*  ref_results;
     u32   ref_result_count;      // published under results_lock
     u32   ref_result_seq;        // query the reference results belong to
     SearchReferenceInfo ref_info;  // published under results_lock
+    u32   ref_searching;         // published under results_lock
+    volatile u32 ref_results_version;
     char* ref_previews;          // SEARCH_REFERENCE_PREVIEW bytes per result
     volatile u32* ref_preview_ready;
     volatile u32  ref_generation;
@@ -297,11 +315,12 @@ void search_find_query(SearchIndex* index, SearchMode mode, u32 file, String tex
 // Finds every occurrence of the identifier `name` (exact and case sensitive;
 // "@name" equals "name") in the indexed source files. Answered on the search
 // thread; results improve while indexing runs. Read them with
-// search_reference_results.
+// search_reference_results. Other queries neither replace nor hide them.
 void search_references_query(SearchIndex* index, String name);
-// Copies the newest reference results of the current reference query: keys
+// Copies the newest results of the last reference query: keys
 // (file << 32) | reference_pos, in solution file order then source order.
-// Returns their count; *version and *searching behave as in search_results.
+// Returns their count; *version changes whenever they change and *searching
+// is set while they may still improve.
 u32  search_reference_results(SearchIndex* index, u64* out, u32 capacity, u32* version, b32* searching,
                               SearchReferenceInfo* info);
 // Copies the source line excerpt of reference result `result` of the result
@@ -314,7 +333,8 @@ inline u32 search_reference_column(u64 key) { return reference_column((u32)key);
 // Copies the newest results. Returns their count; *version changes whenever
 // they change, *searching is set while they may still improve.
 u32  search_results(SearchIndex* index, SearchResult* out, u32 capacity, u32* version, b32* searching);
-// Blocks until the current query has been fully answered (tests and tools).
+// Blocks until the current queries of both slots have been fully answered
+// (tests and tools).
 void search_wait_results(SearchIndex* index);
 
 String search_file_path(SearchIndex* index, u32 file);

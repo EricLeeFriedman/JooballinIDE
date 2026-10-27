@@ -1538,17 +1538,21 @@ struct SearchSession {
     b32 ok;
 };
 
-static void search_session_open(SearchSession* s, SearchFixture* fx) {
+static void search_session_open_with(SearchSession* s, SearchFixture* fx, SearchConfig config) {
     s->ok = memory_init(&s->memory, test_budget());
     CHECK(s->ok);
     if (!s->ok) return;
-    CHECK(search_memory_required(test_search_config()) <= s->memory.search.capacity);
-    s->ok = search_init(&s->index, &s->memory.search, test_search_config());
+    CHECK(search_memory_required(config) <= s->memory.search.capacity);
+    s->ok = search_init(&s->index, &s->memory.search, config);
     CHECK(s->ok);
     if (!s->ok) return;
     String path = platform_absolute_path(&s->memory.permanent, &s->memory.scratch, str_cstr(fx->sln));
     s->ok = solution_load(&s->memory, path, test_capacity(), &s->sol) && tree_build(&s->tree, &s->sol, &s->memory);
     CHECK(s->ok);
+}
+
+static void search_session_open(SearchSession* s, SearchFixture* fx) {
+    search_session_open_with(s, fx, test_search_config());
 }
 
 static void search_session_close(SearchSession* s) {
@@ -2528,13 +2532,43 @@ static void test_find_all_references(void) {
         platform_memory_counters(&after);
         CHECK(after.private_bytes == before.private_bytes);
         CHECK(after.heap_bytes == before.heap_bytes);
-        // Other queries do not show reference results, and vice versa.
+        // Reference results have a slot of their own: other searches neither
+        // replace nor hide them (a results panel keeps showing them while the
+        // search box is used), and a reference query leaves the others alone.
         SearchResult r[SEARCH_MAX_RESULTS];
-        CHECK(search_now(index, SEARCH_SYMBOLS, "widget", r, ARRAY_COUNT(r)) > 0);
-        CHECK(search_reference_results(index, g_reference_keys, SEARCH_MAX_REFERENCES, 0, 0, &info) == 0);
+        n = references_now(index, "Widget", &info);
+        u32 generation = info.generation;
+        u32 version = 0;
+        b32 searching = 1;
+        search_reference_results(index, g_reference_keys, SEARCH_MAX_REFERENCES, &version, &searching, 0);
+        CHECK(n == 3 && !searching);
+        u32 symbols = search_now(index, SEARCH_SYMBOLS, "widget", r, ARRAY_COUNT(r));
+        CHECK(symbols > 0);
+        u32 version_after = 0;
+        CHECK(search_reference_results(index, g_reference_keys, SEARCH_MAX_REFERENCES, &version_after, &searching,
+                                       &info) == 3);
+        CHECK(!searching && version_after == version && info.generation == generation);
+        CHECK(search_reference_preview(index, generation, 0, preview, sizeof(preview)));
+        CHECK(search_now(index, SEARCH_FIND_ALL, "update", r, ARRAY_COUNT(r)) > 0);
+        CHECK(search_reference_results(index, g_reference_keys, SEARCH_MAX_REFERENCES, 0, 0, 0) == 3);
+        u32 found = search_now(index, SEARCH_SYMBOLS, "widget", r, ARRAY_COUNT(r));
+        CHECK(references_now(index, "update", &info) == 2);
+        CHECK(search_results(index, r, ARRAY_COUNT(r), 0, &searching) == found && !searching);
+        // Posting to both slots at once answers both.
+        search_query(index, SEARCH_FILES, STR("widget"));
         search_references_query(index, STR("Widget"));
         search_wait_results(index);
-        CHECK(search_results(index, r, ARRAY_COUNT(r), 0, 0) == 0);
+        CHECK(search_results(index, r, ARRAY_COUNT(r), 0, 0) > 0);
+        CHECK(search_reference_results(index, g_reference_keys, SEARCH_MAX_REFERENCES, 0, 0, 0) == 3);
+        search_references_query(index, STR("Widget"));
+        search_find_query(index, SEARCH_FIND_ALL, INVALID_INDEX, STR("ignored_local"));
+        search_wait_results(index);
+        CHECK(search_results(index, r, ARRAY_COUNT(r), 0, 0) == 1);
+        CHECK(search_reference_results(index, g_reference_keys, SEARCH_MAX_REFERENCES, 0, 0, 0) == 3);
+        // An empty reference query is answered with nothing.
+        CHECK(references_now(index, "", &info) == 0);
+        search_reference_results(index, g_reference_keys, SEARCH_MAX_REFERENCES, 0, &searching, 0);
+        CHECK(!searching);
     }
     search_session_close(&s);
 
@@ -2578,6 +2612,65 @@ static void test_find_all_references(void) {
     search_fixture_destroy(&fx);
 }
 
+// A full index keeps what fits: a file whose symbols no longer fit keeps its
+// references, and files whose references do not fit are counted.
+static void test_find_all_references_when_full(void) {
+    SearchFixture fx;
+    CHECK(search_fixture_create(&fx));
+    SearchSession s;
+    SearchConfig config = test_search_config();
+    config.max_symbols = 1;
+    search_session_open_with(&s, &fx, config);
+    if (s.ok) {
+        SearchIndex* index = &s.index;
+        search_index_begin(index, &s.tree, &s.sol, str_cstr(fx.cache));
+        search_index_wait(index);
+        SearchProgress progress;
+        search_progress(index, &progress);
+        CHECK(progress.truncated && progress.symbols <= 1 && progress.files_without_references == 0);
+        CHECK(progress.files_skipped == 0);
+        SearchReferenceInfo info;
+        u32 n = references_now(index, "Widget", &info);
+        CHECK(n == 3 && info.files == 3);
+    }
+    search_session_close(&s);
+    remove(fx.cache); // scan again
+
+    u32 missing = 0;
+    config = test_search_config();
+    config.max_references = 8; // fewer than the sources hold
+    search_session_open_with(&s, &fx, config);
+    if (s.ok) {
+        SearchIndex* index = &s.index;
+        search_index_begin(index, &s.tree, &s.sol, str_cstr(fx.cache));
+        search_index_wait(index);
+        SearchProgress progress;
+        search_progress(index, &progress);
+        CHECK(progress.truncated && progress.references <= 8);
+        CHECK(progress.files_without_references >= 1 && progress.files_without_references <= 4);
+        CHECK(progress.symbols > 0 && progress.files_skipped == 0);
+        missing = progress.files_without_references;
+    }
+    search_session_close(&s);
+
+    // With room again, the files that did not fit are scanned again instead
+    // of coming back empty from the cache.
+    search_session_open(&s, &fx);
+    if (s.ok) {
+        SearchIndex* index = &s.index;
+        search_index_begin(index, &s.tree, &s.sol, str_cstr(fx.cache));
+        search_index_wait(index);
+        SearchProgress progress;
+        search_progress(index, &progress);
+        CHECK(progress.cache_loaded && progress.files_parsed == missing && !progress.truncated);
+        SearchReferenceInfo info;
+        CHECK(references_now(index, "Widget", &info) == 3);
+        CHECK(references_now(index, "update", &info) == 2);
+    }
+    search_session_close(&s);
+    search_fixture_destroy(&fx);
+}
+
 // Many references: the result set is capped but the total is exact, results
 // stay sorted across the parallel file groups, and the scan is fast.
 static void test_find_all_references_at_scale(void) {
@@ -2604,9 +2697,21 @@ static void test_find_all_references_at_scale(void) {
     search_session_open(&s, &fx);
     if (s.ok) {
         SearchIndex* index = &s.index;
+        // Queries in both slots while indexing: they take turns and both end
+        // with the complete answer.
         search_index_begin(index, &s.tree, &s.sol, str_cstr(fx.cache));
-        search_index_wait(index);
+        search_query(index, SEARCH_SYMBOLS, STR("widget"));
+        search_references_query(index, STR("Hot"));
+        search_wait_results(index);
+        SearchProgress progress;
+        search_progress(index, &progress);
+        CHECK(progress.state == SEARCH_STATE_READY && progress.files_without_references == 0);
         SearchReferenceInfo info;
+        search_reference_results(index, g_reference_keys, SEARCH_MAX_REFERENCES, 0, 0, &info);
+        CHECK(info.total == lines * 2 + 2);
+        SearchResult r[SEARCH_MAX_RESULTS];
+        CHECK(search_results(index, r, ARRAY_COUNT(r), 0, 0) > 0);
+        search_index_wait(index);
         u32 n = references_now(index, "Hot", &info);
         CHECK(info.total == lines * 2 + 2);
         CHECK(n == MIN(info.total, (u32)SEARCH_MAX_REFERENCES));
@@ -5551,6 +5656,7 @@ int main(int argc, char** argv) {
     test_content_search_streams_cancels_and_reuses_workers();
     test_search_index_cache_is_reused_and_invalidated();
     test_find_all_references();
+    test_find_all_references_when_full();
     test_find_all_references_at_scale();
     test_explorer_rows();
     test_workspace_loading();

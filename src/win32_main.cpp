@@ -83,6 +83,7 @@
 #define GPU_WM_SYNC_WINDOWS (WM_APP + 3)
 #define GPU_WM_BUILD (WM_APP + 4)
 #define GPU_TIMER_BUILD 3
+#define GPU_TIMER_REFERENCES 4
 #define GPU_BUILD_TIMER_MS 50
 #define GPU_OUTPUT_TEXT MB(4)                             // the Output panel keeps the newest 4 MiB
 #define GPU_OUTPUT_LINES 131072
@@ -148,6 +149,7 @@ enum GpuCommand {
     GPU_CMD_BUILD_CLEAN,
     GPU_CMD_BUILD_STOP,           // cancel the build, or stop the program started (Shift+F5)
     GPU_CMD_SHOW_OUTPUT,          // Ctrl+Alt+O
+    GPU_CMD_SHOW_FIND_RESULTS,
     GPU_CMD_RECENT_BASE = 100,   // + index into the recent list
     GPU_CMD_CLOSE_WINDOW_BASE = 200,   // + floating window: close it and its panels
 };
@@ -160,12 +162,13 @@ enum GpuPanelKind {
     GPU_PANEL_EXPLORER,          // instance: Solution Explorer view
     GPU_PANEL_STATISTICS,
     GPU_PANEL_OUTPUT,            // the build's output
+    GPU_PANEL_FIND_RESULTS,      // Find All References results
     GPU_PANEL_KINDS,
 };
 
 // Names in the saved layout.
 static const char* const g_panel_names[GPU_PANEL_KINDS] = {
-    "document", "welcome", "details", "solution-explorer", "statistics", "output",
+    "document", "welcome", "details", "solution-explorer", "statistics", "output", "find-results",
 };
 
 struct GpuDocument;
@@ -288,6 +291,15 @@ struct GpuApp {
     UiRect      finder_rect;     // where it was drawn last
     UiId        finder_return;   // focus to give back when it closes
     b32         finder_timer;
+
+    // Find Results: Find All References lists its results in this panel,
+    // which keeps them while the finder and other searches are used.
+    Finder      refs;
+    UiTextField refs_field;
+    char        refs_text[SEARCH_MAX_QUERY + 1];
+    UiListView  refs_list;
+    b32         refs_loaded;     // the query was posted with the solution loaded
+    b32         refs_timer;
 
     // Building: the toolbar's choices for the loaded solution, the runner
     // and the Output panel (a read-only document).
@@ -488,7 +500,8 @@ static void gpu_check_layout(void) {
         if (!dock_panel_used(d, p)) continue;
         u32 kind = d->panel_kind[p];
         b32 ok = (kind == GPU_PANEL_EXPLORER && d->panel_instance[p] < GPU_EXPLORER_VIEWS) ||
-                 ((kind == GPU_PANEL_STATISTICS || kind == GPU_PANEL_OUTPUT) && d->panel_instance[p] == 0);
+                 ((kind == GPU_PANEL_STATISTICS || kind == GPU_PANEL_OUTPUT || kind == GPU_PANEL_FIND_RESULTS) &&
+                  d->panel_instance[p] == 0);
         if (!ok) dock_panel_remove(d, p);
     }
 }
@@ -932,10 +945,14 @@ static void gpu_tree_row(void* user, u32 row, UiTreeRow* out) {
 static void gpu_build_targets_reset(void);
 static b32 gpu_debugger_find(void);
 
+static void gpu_refs_post(void);
+
 static void gpu_workspace_loaded(void) {
     Workspace* ws = &g_gpu.workspace;
     gpu_build_targets_reset();
     if (ws->state == WORKSPACE_READY) {
+        // Find Results finds its identifier in the solution loaded now.
+        if (g_gpu.search_ready && g_gpu.refs_field.length) gpu_refs_post();
         recent_add(&g_gpu.recent, str_cstr(ws->path));
         gpu_recent_save();
         if (g_gpu.search_ready) symbol_colors_reset(&g_gpu.symbol_colors, &g_gpu.search);
@@ -1079,9 +1096,10 @@ static u32 gpu_utf16_to_byte(String line, u32 column) {
 }
 
 // Selects a result's file in the tree, opens it and shows the match.
-static void gpu_open_target(const FinderTarget* target) {
+// Returns where the keyboard should go: the document, else the tree.
+static UiId gpu_open_target(const FinderTarget* target) {
     Workspace* ws = &g_gpu.workspace;
-    if (!workspace_ready(ws) || target->node >= ws->tree.count) return;
+    if (!workspace_ready(ws) || target->node >= ws->tree.count) return g_gpu.ui.focus;
     u32 view = g_gpu.explorer_view;
     Explorer* explorer = gpu_view_explorer(view);
     if (explorer) {
@@ -1105,11 +1123,11 @@ static void gpu_open_target(const FinderTarget* target) {
         f32 line_h = MAX(ceilf(g_gpu.ui.font[UI_FONT_CODE].line_height), 1.0f);
         doc->view.scroll_y = (f32)(line > 5 ? line - 5 : 0) * line_h;
         doc->view.reveal = 1;
-        g_gpu.finder_return = gpu_document_id(doc);
-    } else {
-        g_gpu.finder_return = gpu_explorer_id(view);
+        gpu_dirty();
+        return gpu_document_id(doc);
     }
     gpu_dirty();
+    return gpu_explorer_id(view);
 }
 
 static String gpu_finder_cell(void* user, u32 row, u32 column, char* buffer, u32 capacity) {
@@ -1197,11 +1215,129 @@ static void gpu_finder(Ui* ui, UiRect screen) {
         FinderTarget target;
         if (finder_target(f, &g_gpu.search, open, &target)) {
             // The target decides where the keyboard goes once the finder closes.
-            gpu_open_target(&target);
+            g_gpu.finder_return = gpu_open_target(&target);
             gpu_close_finder();
         }
     } else if ((result & UI_TEXT_CANCELLED) || close_resp.clicked) {
         gpu_close_finder();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Find Results: the results of Find All References in a tool panel docked
+// with the Output panel. There is one; finding again replaces its results.
+
+static u32 gpu_show_bottom_panel(u32 kind, u32 companion);
+
+static UiId gpu_refs_field_id(void) {
+    return ui_id(&g_gpu.ui, STR("references field"));
+}
+
+static UiId gpu_refs_list_id(void) {
+    return ui_id(&g_gpu.ui, STR("references list"));
+}
+
+// Posts the field's identifier; results stream in on the timer.
+static void gpu_refs_post(void) {
+    g_gpu.refs_loaded = workspace_ready(&g_gpu.workspace);
+    finder_query(&g_gpu.refs, &g_gpu.search, SEARCH_REFERENCES, ui_text_field_string(&g_gpu.refs_field),
+                 g_gpu.refs_loaded);
+    ui_list_view_init(&g_gpu.refs_list);
+    if (g_gpu.window.hwnd && !g_gpu.refs_timer) {
+        g_gpu.refs_timer = SetTimer(g_gpu.window.hwnd, GPU_TIMER_REFERENCES, GPU_FINDER_TIMER_MS, 0) != 0;
+    }
+    gpu_dirty();
+}
+
+// Shows the Find Results panel (made with the Output panel when missing).
+// With `name`, finds its references and gives the keyboard to the results;
+// without, the identifier field takes it.
+static void gpu_show_references(const char* name) {
+    if (!g_gpu.search_ready) return;
+    if (gpu_show_bottom_panel(GPU_PANEL_FIND_RESULTS, GPU_PANEL_OUTPUT) == INVALID_INDEX) return;
+    if (name) {
+        ui_text_field_set(&g_gpu.refs_field, str_cstr(name));
+        gpu_refs_post();
+        ui_set_focus(&g_gpu.ui, gpu_refs_list_id());
+    } else {
+        ui_text_field_set(&g_gpu.refs_field, ui_text_field_string(&g_gpu.refs_field));
+        ui_set_focus(&g_gpu.ui, gpu_refs_field_id());
+    }
+}
+
+// Copies newer results; returns 1 when there is something to repaint. The
+// timer stops once the results are final.
+static b32 gpu_refs_poll(void) {
+    if (!g_gpu.search_ready || !workspace_ready(&g_gpu.workspace)) return 0;
+    b32 changed = finder_poll(&g_gpu.refs, &g_gpu.search);
+    if (changed) {
+        g_gpu.refs_list.selected = g_gpu.refs.selected;
+        if (g_gpu.refs.selected != INVALID_INDEX) g_gpu.refs_list.reveal = g_gpu.refs.selected;
+    }
+    return changed || g_gpu.refs.searching;
+}
+
+static String gpu_refs_cell(void* user, u32 row, u32 column, char* buffer, u32 capacity) {
+    (void)user;
+    return finder_cell(&g_gpu.refs, &g_gpu.search, row, column, buffer, capacity);
+}
+
+static void gpu_references_view(Ui* ui, UiRect r) {
+    const UiColors* c = &ui->colors;
+    const UiMetrics* m = &ui->m;
+    Finder* f = &g_gpu.refs;
+    b32 loaded = g_gpu.search_ready && workspace_ready(&g_gpu.workspace);
+    ui_fill(ui, r, c->background);
+    if (!g_gpu.search_ready) return;
+    f->mode = SEARCH_REFERENCES;
+    // The solution came or went since the query was posted: post it again.
+    if (loaded != g_gpu.refs_loaded) gpu_refs_post();
+    if (!loaded) finder_reset(f);
+    else gpu_refs_poll();
+
+    UiRect body = ui_shrink(r, m->padding * 0.5f);
+    UiRect top = ui_cut_top(&body, m->button_height);
+    ui_cut_top(&body, m->padding * 0.5f);
+    UiRect status = ui_cut_bottom(&body, m->row_height);
+    UiRect label = ui_cut_left(&top, ui_text_width(ui, UI_FONT_UI, STR("References to")) + m->padding);
+    ui_text(ui, UI_FONT_UI, label, STR("References to"), c->text_dim, UI_ALIGN_LEFT);
+    UiRect field = ui_cut_left(&top, MIN(ui_width(top), floorf(360.0f * m->scale)));
+    UiId field_id = gpu_refs_field_id();
+    u32 edit = ui_text_field(ui, field_id, field, &g_gpu.refs_field, str_cstr(finder_placeholder(SEARCH_REFERENCES)));
+    if (edit & UI_TEXT_CHANGED) gpu_refs_post();
+    // The field keeps the keyboard; arrows and pages move through the results.
+    if (ui_has_focus(ui, field_id)) {
+        s32 page = (s32)g_gpu.refs_list.page_rows;
+        if (ui_key(ui, UI_KEY_DOWN, 0)) ui_list_view_move(&g_gpu.refs_list, 1, f->count);
+        if (ui_key(ui, UI_KEY_UP, 0)) ui_list_view_move(&g_gpu.refs_list, -1, f->count);
+        if (ui_key(ui, UI_KEY_PAGE_DOWN, 0)) ui_list_view_move(&g_gpu.refs_list, page, f->count);
+        if (ui_key(ui, UI_KEY_PAGE_UP, 0)) ui_list_view_move(&g_gpu.refs_list, -page, f->count);
+    }
+
+    UiListColumn columns[FINDER_COLUMNS];
+    const f32 weights[FINDER_COLUMNS] = { 20.0f, 35.0f, 45.0f };
+    for (u32 i = 0; i < FINDER_COLUMNS; ++i) {
+        columns[i].title = finder_column_title(SEARCH_REFERENCES, i);
+        columns[i].weight = weights[i];
+    }
+    UiListResult list;
+    ui_list_view(ui, gpu_refs_list_id(), body, &g_gpu.refs_list, f->count, columns, FINDER_COLUMNS, gpu_refs_cell, 0,
+                 1, &list);
+    f->selected = g_gpu.refs_list.selected;
+    char text[256];
+    u32 length = finder_status(f, &g_gpu.search, loaded, g_gpu.workspace.state == WORKSPACE_LOADING, text,
+                               sizeof(text));
+    ui_text(ui, UI_FONT_UI, status, str_make(text, length), c->text_dim, UI_ALIGN_LEFT);
+
+    // Double click or Enter opens a result and gives the keyboard to it.
+    u32 open = list.activated;
+    if (open == INVALID_INDEX && (edit & UI_TEXT_SUBMITTED)) open = f->selected;
+    FinderTarget target;
+    if (open != INVALID_INDEX && finder_target(f, &g_gpu.search, open, &target)) {
+        ui_set_focus(ui, gpu_open_target(&target));
+    } else if (edit & UI_TEXT_CANCELLED) {
+        GpuDocument* doc = gpu_active_document();
+        if (doc) ui_set_focus(ui, gpu_document_id(doc));
     }
 }
 
@@ -1479,22 +1615,34 @@ static void gpu_build_timer(u32 ms) {
     }
 }
 
-// Shows the Output panel, made along the bottom of the main window when
-// it is missing.
-static void gpu_show_output(b32 focus) {
+// The one panel of a bottom tool kind (Output, Find Results), shown. A
+// missing one is made where the other one is docked, as another tab of its
+// group, else along the bottom of the main window. INVALID_INDEX when the
+// layout is full.
+static u32 gpu_show_bottom_panel(u32 kind, u32 companion) {
     Dock* d = &g_gpu.dock;
-    u32 panel = dock_find(d, GPU_PANEL_OUTPUT, 0);
+    u32 panel = dock_find(d, kind, 0);
     if (panel == INVALID_INDEX) {
-        panel = dock_panel_add(d, GPU_PANEL_OUTPUT, 0, 0);
-        if (panel == INVALID_INDEX) return;
-        if (!dock_place_edge(d, panel, 0, DOCK_BOTTOM, 0.3f)) {
+        panel = dock_panel_add(d, kind, 0, 0);
+        if (panel == INVALID_INDEX) return INVALID_INDEX;
+        u32 other = dock_find(d, companion, 0);
+        u32 group = other != INVALID_INDEX ? d->panel_node[other] : INVALID_INDEX;
+        b32 placed = dock_is_group(d, group) ? dock_place(d, panel, group, DOCK_CENTER, INVALID_INDEX, 0.0f)
+                                             : dock_place_edge(d, panel, 0, DOCK_BOTTOM, 0.3f);
+        if (!placed) {
             dock_panel_remove(d, panel);
-            return;
+            return INVALID_INDEX;
         }
     }
     gpu_activate_panel(panel);
-    if (focus) gpu_focus_panel(panel);
     gpu_dirty();
+    return panel;
+}
+
+// Shows the Output panel.
+static void gpu_show_output(b32 focus) {
+    u32 panel = gpu_show_bottom_panel(GPU_PANEL_OUTPUT, GPU_PANEL_FIND_RESULTS);
+    if (panel != INVALID_INDEX && focus) gpu_focus_panel(panel);
 }
 
 // Moves the build's output into the Output panel (which follows the end
@@ -1984,10 +2132,12 @@ static void gpu_execute(u32 command) {
     case GPU_CMD_OPEN_ANY_FILE: gpu_show_finder(SEARCH_FILES, 0); break;
     case GPU_CMD_GOTO_SYMBOL: gpu_show_finder(SEARCH_SYMBOLS, 0); break;
     case GPU_CMD_FIND_IN_FILES: gpu_show_finder(SEARCH_FIND_ALL, 0); break;
-    case GPU_CMD_FIND_REFERENCES: gpu_show_finder(SEARCH_REFERENCES, 0); break;
+    case GPU_CMD_FIND_REFERENCES:
+    case GPU_CMD_SHOW_FIND_RESULTS: gpu_show_references(0); break;
     case GPU_CMD_FIND_REFERENCES_AT: {
         char word[SEARCH_MAX_QUERY + 1];
-        gpu_show_finder(SEARCH_REFERENCES, gpu_caret_word(word, sizeof(word)) ? word : 0);
+        gpu_close_finder();
+        gpu_show_references(gpu_caret_word(word, sizeof(word)) ? word : 0);
         break;
     }
     case GPU_CMD_BUILD_START: gpu_build_run(BUILD_ACTION_RUN); break;
@@ -2333,6 +2483,9 @@ static u32 gpu_panel_view(Ui* ui, u32 panel, UiRect r) {
     } else if (kind == GPU_PANEL_DETAILS) {
         if (workspace_ready(&g_gpu.workspace) && g_gpu.details_node != INVALID_INDEX) gpu_details_view(ui, r);
         else ui_fill(ui, r, ui->colors.background);
+    } else if (kind == GPU_PANEL_FIND_RESULTS) {
+        gpu_references_view(ui, r);
+        focus_id = ui_has_focus(ui, gpu_refs_field_id()) ? gpu_refs_field_id() : gpu_refs_list_id();
     } else {
         gpu_stats_panel(ui, r);
     }
@@ -2388,6 +2541,7 @@ static void gpu_dock_panel_info(void* user, u32 panel, UiDockPanel* out) {
     case GPU_PANEL_WELCOME: out->label = STR("Welcome"); break;
     case GPU_PANEL_DETAILS: out->label = STR("Details"); break;
     case GPU_PANEL_OUTPUT: out->label = STR("Output"); break;
+    case GPU_PANEL_FIND_RESULTS: out->label = STR("Find Results"); break;
     case GPU_PANEL_EXPLORER: {
         static const String names[GPU_EXPLORER_VIEWS] = {
             STR("Solution Explorer"), STR("Solution Explorer (2)"), STR("Solution Explorer (3)"),
@@ -2997,6 +3151,7 @@ static u32 gpu_build_ui(Ui* ui, UiRect screen) {
         { STR("&New Solution Explorer View"), STR(""), GPU_CMD_NEW_EXPLORER, every_view ? (u32)UI_MENU_DISABLED : 0u,
           0, 0 },
         { STR("O&utput"), STR("Ctrl+Alt+O"), GPU_CMD_SHOW_OUTPUT, 0, 0, 0 },
+        { STR("&Find Results"), STR(""), GPU_CMD_SHOW_FIND_RESULTS, unless_search, 0, 0 },
         { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
         { STR("&Expand All"), STR(""), GPU_CMD_EXPAND_ALL, unless_loaded, 0, 0 },
         { STR("&Collapse All"), STR(""), GPU_CMD_COLLAPSE_ALL, unless_loaded, 0, 0 },
@@ -3251,6 +3406,16 @@ static b32 gpu_hook(Win32Window* window, UINT message, WPARAM wparam, LPARAM lpa
             *result = 0;
             return 1;
         }
+        if (wparam == GPU_TIMER_REFERENCES) {
+            // Results stream into the Find Results panel; the timer stops with them.
+            if (gpu_refs_poll()) gpu_dirty();
+            if (!g_gpu.refs.searching || !workspace_ready(&g_gpu.workspace)) {
+                KillTimer(window->hwnd, GPU_TIMER_REFERENCES);
+                g_gpu.refs_timer = 0;
+            }
+            *result = 0;
+            return 1;
+        }
         if (wparam == GPU_TIMER_FINDER) {
             // Results stream in from the search thread.
             if (g_gpu.finder_open && workspace_ready(&g_gpu.workspace) &&
@@ -3370,10 +3535,13 @@ static b32 gpu_init_documents(void) {
     g_gpu.pending_path = ARENA_PUSH_ARRAY(arena, wchar_t, WORKSPACE_PATH_CAPACITY);
     g_gpu.defender_text = (char*)arena_push_zero(arena, GPU_DEFENDER_BYTES, 64);
     ui_text_field_init(&g_gpu.finder_field, g_gpu.finder_text, sizeof(g_gpu.finder_text));
+    ui_text_field_init(&g_gpu.refs_field, g_gpu.refs_text, sizeof(g_gpu.refs_text));
+    ui_list_view_init(&g_gpu.refs_list);
     ui_text_field_init(&g_gpu.find_field, g_gpu.find_text, sizeof(g_gpu.find_text));
     ui_list_view_init(&g_gpu.finder_list);
     return kinds_ok && g_gpu.layout_text && g_gpu.kinds_wide && g_gpu.kinds_scratch && g_gpu.details && g_gpu.wide && g_gpu.pending_path &&
-           g_gpu.defender_text && finder_init(&g_gpu.finder, arena) && symbol_colors_init(&g_gpu.symbol_colors, arena);
+           g_gpu.defender_text && finder_init(&g_gpu.finder, arena) && finder_init(&g_gpu.refs, arena) &&
+           symbol_colors_init(&g_gpu.symbol_colors, arena);
 }
 
 // Creates the window and everything it draws with. `path` may name a
@@ -3403,7 +3571,7 @@ static b32 gpu_init(HINSTANCE instance, b32 force_software, const wchar_t* path,
     budget.ui = ui_budget_total(ui_budget);
     budget.permanent += gpu_document_memory() + win32_icons_memory_required() +
                         (u64)WORKSPACE_RECENT_CAPACITY * WORKSPACE_PATH_CAPACITY + 4 * WORKSPACE_PATH_CAPACITY +
-                        (u64)SEARCH_MAX_RESULTS * sizeof(SearchResult) + (u64)SEARCH_MAX_REFERENCES * sizeof(u64) +
+                        2 * ((u64)SEARCH_MAX_RESULTS * sizeof(SearchResult) + (u64)SEARCH_MAX_REFERENCES * sizeof(u64)) +
                         GPU_DEFENDER_BYTES + MB(1);
     if (!memory_init(&g_gpu.memory, budget) || !ui_memory_init(&g_gpu.ui_memory, &g_gpu.memory.ui, ui_budget) ||
         !glyph_atlas_init(&g_gpu.atlas, &g_gpu.ui_memory.glyphs, GPU_ATLAS_SIZE, GPU_ATLAS_SIZE, GPU_GLYPH_SLOTS) ||
