@@ -92,6 +92,11 @@ b32  editor_init(EditorBuffer* e, Arena* arena, u32 text_capacity, u32 line_capa
 // Replaces the whole text (a newly opened file): one caret at the start, no
 // undo, saved. Returns 0 when it does not fit.
 b32  editor_set_text(EditorBuffer* e, String text);
+// Appends text at the end like an output log: no undo, and when it does not
+// fit the oldest lines are dropped (only the newest lines of a text larger
+// than half the buffer are kept). Carets keep their place in the remaining
+// text. Returns the bytes dropped from the start.
+u32  editor_append(EditorBuffer* e, String text);
 
 // ---------------------------------------------------------------------------
 // Reading.

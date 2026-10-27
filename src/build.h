@@ -1,0 +1,247 @@
+// build.h - building and running the solution's projects (the toolbar's
+// configuration, platform and startup project, Start, Build, Rebuild and
+// Clean).
+//
+// The solution configuration chosen in the toolbar maps to each project's
+// own configuration the way Visual Studio maps it: by the solution's rules
+// (solution.h), and for a .slnx by its defaults where it says nothing.
+// Building runs MSBuild on the startup project with that configuration and
+// with the Solution* properties Visual Studio passes, so projects that use
+// $(SolutionDir) (Unreal Engine's NMake projects do) build as they do there.
+// Starting asks MSBuild for the project's debugger settings
+// (LocalDebuggerCommand, RunCommand, StartProgram, ...; the .user file is
+// evaluated too) and starts the program they name, like Visual Studio's
+// Start Without Debugging.
+//
+// A BuildRunner owns one thread created at init; requests run on it one at a
+// time. Its output goes to a fixed ring buffer the UI drains.
+#pragma once
+
+#include "solution.h"
+#include "platform.h"
+
+// ---------------------------------------------------------------------------
+// Configurations and the startup project.
+
+struct BuildProjectConfig {
+    String configuration;  // the project's build type ("Development_Editor")
+    String platform;       // the project's platform, as MSBuild takes it ("x64", "AnyCPU")
+    b32    build;          // the solution configuration builds the project
+    b32    known;          // the project declares this configuration (or declares none)
+};
+
+// Projects MSBuild can build (loaded .vcxproj, .csproj, ...; not shared
+// item projects or web sites).
+b32  build_project_buildable(const Solution* sol, u32 project);
+// The project configuration solution configuration `config` (an index into
+// sol->configs) selects for `project`.
+void build_project_config(const Solution* sol, u32 project, u32 config, BuildProjectConfig* out);
+// The configuration whose names match (case-insensitively), or INVALID_INDEX.
+u32  build_find_config(const Solution* sol, String configuration, String platform);
+// Choosing a configuration name in the toolbar keeps the platform of
+// `current` when that pair exists (and the other way round for a platform).
+u32  build_pick_configuration(const Solution* sol, u32 current, String configuration);
+u32  build_pick_platform(const Solution* sol, u32 current, String platform);
+// Distinct configuration names / platforms, as indexes into sol->configs of
+// their first occurrence, in solution order. Return the count.
+u32  build_configuration_names(const Solution* sol, u32* out, u32 capacity);
+u32  build_platform_names(const Solution* sol, u32* out, u32 capacity);
+// Buildable projects sorted by name. Returns the count.
+u32  build_projects(const Solution* sol, u32* out, u32 capacity);
+
+struct BuildSelection {
+    u32 project;   // INVALID_INDEX when nothing can be built
+    u32 config;    // INVALID_INDEX when the solution has no configurations
+};
+
+// Without saved choices: the project named like the solution (Unreal Engine
+// and many generators name the game or app that way), else the first
+// buildable one; "Development Editor" (Unreal Engine's everyday
+// configuration) or "Debug", on x64/Win64 when there is a choice.
+void build_selection_default(const Solution* sol, BuildSelection* out);
+// The choices are kept in .jooballin/<solution file name>.build next to the
+// solution. Loading starts from the defaults and keeps what still exists.
+String build_settings_path(Arena* arena, const Solution* sol);
+void build_selection_load(const Solution* sol, Arena* scratch, BuildSelection* out);
+b32  build_selection_save(const Solution* sol, Arena* scratch, const BuildSelection* selection);
+
+// ---------------------------------------------------------------------------
+// MSBuild.
+
+enum BuildAction {
+    BUILD_ACTION_BUILD = 0,
+    BUILD_ACTION_REBUILD,
+    BUILD_ACTION_CLEAN,
+    BUILD_ACTION_RUN,       // build, then start the program
+};
+
+#define BUILD_NAME_CAPACITY 256
+#define BUILD_PATH_CAPACITY 4096
+
+// Everything a build needs, copied out of the solution so the solution can
+// be reloaded while it runs.
+struct BuildRequest {
+    u32  action;
+    u32  kind;                                  // ProjectKind
+    char project_name[BUILD_NAME_CAPACITY];
+    char project_path[BUILD_PATH_CAPACITY];
+    char solution_path[BUILD_PATH_CAPACITY];
+    char configuration[BUILD_NAME_CAPACITY];    // the project's
+    char platform[BUILD_NAME_CAPACITY];
+    char solution_configuration[BUILD_NAME_CAPACITY];
+    char solution_platform[BUILD_NAME_CAPACITY];
+};
+
+// Returns 0 when the project cannot be built or a name does not fit.
+b32 build_request_init(BuildRequest* request, const Solution* sol, u32 project, u32 config, u32 action);
+
+// Appends the MSBuild arguments of a request (after the MSBuild command):
+// the project, its configuration, the Solution* properties and the target
+// (Build, Rebuild or Clean), or with `query` the -getProperty switches that
+// ask for what to run. Returns 0 when they do not fit.
+b32 build_msbuild_arguments(const BuildRequest* request, b32 query, char* line, u32* length, u32 capacity);
+
+enum BuildRunProperty {
+    BUILD_PROP_LOCAL_DEBUGGER_COMMAND = 0,
+    BUILD_PROP_LOCAL_DEBUGGER_ARGUMENTS,
+    BUILD_PROP_LOCAL_DEBUGGER_DIRECTORY,
+    BUILD_PROP_NMAKE_OUTPUT,
+    BUILD_PROP_TARGET_PATH,
+    BUILD_PROP_CONFIGURATION_TYPE,
+    BUILD_PROP_RUN_COMMAND,
+    BUILD_PROP_RUN_ARGUMENTS,
+    BUILD_PROP_RUN_DIRECTORY,
+    BUILD_PROP_START_ACTION,
+    BUILD_PROP_START_PROGRAM,
+    BUILD_PROP_START_ARGUMENTS,
+    BUILD_PROP_START_DIRECTORY,
+    BUILD_PROP_OUTPUT_TYPE,
+    BUILD_PROP_PROJECT_DIR,
+    BUILD_PROP_COUNT,
+};
+
+struct BuildRunProperties {
+    String values[BUILD_PROP_COUNT];   // "" when MSBuild did not report one
+};
+
+// MSBuild property names, by BuildRunProperty.
+String build_run_property_name(u32 property);
+// Reads the JSON MSBuild prints for -getProperty:
+//   { "Properties": { "TargetPath": "C:\\out\\Game.exe", ... } }
+// Strings are decoded into `arena`. Returns 0 when no Properties object is
+// found.
+b32 build_parse_properties(Arena* arena, String output, BuildRunProperties* out);
+
+struct BuildLaunch {
+    String program;       // absolute path, or a bare command name ("dotnet")
+    String arguments;     // as written (passed through unchanged)
+    String working_dir;
+};
+
+// Chooses what Start runs, like Visual Studio: C++ projects use
+// LocalDebuggerCommand (default: the NMake output or the target), its
+// arguments and working directory (default: the project directory); .NET
+// projects use StartProgram when StartAction is Program, then RunCommand,
+// then the target. Relative paths are relative to the project directory.
+// Returns 0 with a message in *error when the project does not build a
+// program.
+b32 build_choose_launch(Arena* arena, const BuildRequest* request, const BuildRunProperties* properties,
+                        BuildLaunch* out, String* error);
+
+// Whether the first bytes of an executable describe a console (CUI)
+// program, which gets a console window that stays open after it ends.
+b32 build_is_console_program(String header);
+
+// Counts MSBuild's canonical error and warning lines
+// ("file(12,5): error C2065: ...", "MSBUILD : error MSB1009: ...").
+void build_count_line(String line, u32* errors, u32* warnings);
+
+// ---------------------------------------------------------------------------
+// The runner.
+
+enum BuildPhase {
+    BUILD_PHASE_IDLE = 0,
+    BUILD_PHASE_LOCATING,   // finding MSBuild
+    BUILD_PHASE_BUILDING,
+    BUILD_PHASE_QUERYING,   // asking MSBuild what to run
+    BUILD_PHASE_DONE,
+};
+
+enum BuildResult {
+    BUILD_RESULT_NONE = 0,
+    BUILD_RESULT_SUCCEEDED,   // built (and, for Start, started the program)
+    BUILD_RESULT_FAILED,      // MSBuild reported failure
+    BUILD_RESULT_CANCELLED,
+    BUILD_RESULT_ERROR,       // MSBuild was not found, or the program could not start
+};
+
+#define BUILD_RING_CAPACITY MB(1)
+#define BUILD_QUERY_CAPACITY KB(256)
+#define BUILD_SCRATCH_CAPACITY MB(1)
+#define BUILD_COMMAND_CAPACITY KB(48)
+#define BUILD_MESSAGE_CAPACITY 1024
+
+typedef void (*BuildNotifyFn)(void* user);
+
+struct BuildRunner {
+    PlatformThread    thread;
+    PlatformSemaphore wake;
+    volatile u32      quit;
+    volatile u32      cancel;
+    volatile u32      phase;       // BuildPhase
+    volatile u32      result;      // BuildResult, valid in BUILD_PHASE_DONE
+    volatile u32      errors;
+    volatile u32      warnings;
+    volatile u32      generation;  // counts requests
+    f64               elapsed_ms;  // valid in BUILD_PHASE_DONE
+    BuildRequest      request;
+    BuildNotifyFn     notify;      // called on the runner thread when the phase changes
+    void*             user;
+
+    // MSBuild: the override command line prefix (JOOBALLIN_MSBUILD) or the
+    // quoted path found once.
+    char  msbuild[BUILD_PATH_CAPACITY];
+    b32   msbuild_found;
+
+    // The build's process; killed by build_runner_cancel from the UI thread.
+    PlatformProcess   process;
+    volatile u32      process_lock;
+    volatile u32      process_live;
+
+    // The program Start ran last (the UI's after BUILD_PHASE_DONE).
+    PlatformProcess   program;
+    char  program_name[BUILD_NAME_CAPACITY];
+    char  message[BUILD_MESSAGE_CAPACITY];   // the result in a sentence, valid in BUILD_PHASE_DONE
+
+    // Output: a single producer, single consumer ring.
+    char*        ring;
+    volatile u64 ring_head;    // bytes written
+    volatile u64 ring_tail;    // bytes read
+    char*        query;        // -getProperty output
+    char*        command;      // command line being built
+    char         line[1024];   // partial output line, for counting errors
+    u32          line_length;
+    Arena        scratch;
+    b32          started;
+};
+
+u64  build_runner_memory_required(void);
+// Carves the buffers from `arena` and starts the thread. `msbuild_override`
+// (may be empty) is a command line prefix used instead of finding MSBuild
+// (the JOOBALLIN_MSBUILD environment variable; tests use a stand-in).
+b32  build_runner_init(BuildRunner* r, Arena* arena, String msbuild_override, BuildNotifyFn notify, void* user);
+void build_runner_shutdown(BuildRunner* r);
+// Starts a request; returns 0 while another runs.
+b32  build_runner_start(BuildRunner* r, const BuildRequest* request);
+inline b32 build_runner_busy(BuildRunner* r) {
+    u32 phase = atomic_load_u32(&r->phase);
+    return phase != BUILD_PHASE_IDLE && phase != BUILD_PHASE_DONE;
+}
+// Ends the build (and every process it started). The request finishes as
+// cancelled.
+void build_runner_cancel(BuildRunner* r);
+// Moves output written so far into `out`; returns the bytes copied.
+u32  build_runner_read(BuildRunner* r, char* out, u32 capacity);
+// The program Start ran: whether it still runs, and stopping it.
+b32  build_runner_program_running(BuildRunner* r);
+void build_runner_stop_program(BuildRunner* r);

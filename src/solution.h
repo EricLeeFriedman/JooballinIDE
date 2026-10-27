@@ -65,6 +65,21 @@ struct SolutionConfig {
     String platform;      // "x64"
 };
 
+// How a solution configuration maps to a project's own configuration, and
+// whether the project builds in it. A rule applies to one project and to the
+// solution configurations matching its pattern; it changes only what it
+// names. A .sln file has one rule per project and solution configuration
+// (ActiveCfg / Build.0 lines); a .slnx file has rules only where a project
+// differs from the defaults (<BuildType>, <Platform>, <Build> children).
+struct SolutionConfigRule {
+    String solution_configuration; // "" (or "*") matches every solution build type
+    String solution_platform;      // "" (or "*") matches every solution platform
+    String configuration;          // project build type, "" leaves it unchanged
+    String platform;               // project platform, "" leaves it unchanged
+    u32    project;
+    s32    build;                  // 1: builds, 0: does not, -1: unchanged
+};
+
 struct Project {
     String      name;
     String      path;      // as written in the solution
@@ -124,6 +139,7 @@ struct SolutionCapacity {
     u32 project_configs;
     u32 properties;
     u32 diagnostics;
+    u32 config_rules;
 };
 
 // Load diagnostics. Ticks are platform_ticks units; times stored relative to
@@ -188,6 +204,7 @@ struct Solution {
     ProjectConfig*    project_configs; u32 project_config_count;
     ProjectProperty*  properties;      u32 property_count;
     String*           diagnostics;     u32 diagnostic_count;
+    SolutionConfigRule* config_rules;  u32 config_rule_count;
 
     SolutionCapacity capacity;
     b32 truncated;   // some capacity was exhausted; the model is partial
@@ -269,3 +286,7 @@ u32  solution_add_folder(Solution* sol, String name, u32 parent);
 u32  solution_add_project(Solution* sol, Memory* memory, String name, String path, String type_guid, String guid, u32 parent);
 u32  solution_add_file(Solution* sol, Memory* memory, String path, u32 parent);
 void solution_add_config(Solution* sol, String configuration, String platform);
+// Appends a rule (null when the capacity is exhausted; the model is marked
+// truncated). The rule starts unchanged: build -1, empty project values.
+SolutionConfigRule* solution_add_config_rule(Solution* sol, u32 project, String solution_configuration,
+                                             String solution_platform);

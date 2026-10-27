@@ -97,3 +97,51 @@ struct PlatformCpuUsage {
     b32 antimalware_running;
 };
 b32 platform_cpu_usage(Arena* scratch, PlatformCpuUsage* out);
+
+// Environment variables (UTF-8, copied into `arena`). Returns 0 when unset.
+b32 platform_environment(Arena* arena, Arena* scratch, const char* name, String* out);
+
+// Command lines. platform_append_argument quotes one argument the way the
+// platform's programs split their command lines (the Microsoft C runtime
+// rules on Windows, the shell elsewhere) and appends it, after a space when
+// the line is not empty. Returns 0 (leaving the line unchanged) when it does
+// not fit `capacity` bytes including the terminator.
+b32 platform_append_argument(char* line, u32* length, u32 capacity, String argument);
+
+// Child processes. A command line is run as the platform starts programs
+// (CreateProcess on Windows, the shell elsewhere). A process and every
+// process it starts form a group: platform_process_kill ends all of them.
+enum PlatformProcessFlags {
+    // Standard output and error go to one pipe read with
+    // platform_process_read; no window is shown. The group is ended when the
+    // process handle is closed.
+    PLATFORM_PROCESS_CAPTURE = 1,
+    // A console program gets a window of its own that waits for a key after
+    // the program ends (Windows), like Visual Studio's Start Without
+    // Debugging. The group outlives the IDE.
+    PLATFORM_PROCESS_PAUSE = 2,
+};
+struct PlatformProcess {
+    u64 process;
+    u64 output;   // read end of the output pipe
+    u64 group;    // Windows job object; process group on POSIX
+    u32 flags;
+    b32 exited;
+    s32 exit_code;
+};
+// `working_dir` may be empty (the IDE's). The scratch arena holds the
+// converted command line while the process starts.
+b32  platform_process_start(PlatformProcess* p, Arena* scratch, String command_line, String working_dir, u32 flags);
+// Waits up to `timeout_ms` for output and reads what is there. Returns the
+// bytes read; *finished is set once the process has exited and its output
+// is drained (output still held open by processes it started is not waited
+// for).
+u32  platform_process_read(PlatformProcess* p, void* buffer, u32 capacity, u32 timeout_ms, b32* finished);
+// Returns 1 when the process has exited (waiting up to `timeout_ms`), with
+// its exit code.
+b32  platform_process_wait(PlatformProcess* p, u32 timeout_ms, s32* exit_code);
+// Ends the process and every process it started. Safe to call from another
+// thread while one reads its output.
+void platform_process_kill(PlatformProcess* p);
+// Releases the handles (a captured group is ended).
+void platform_process_close(PlatformProcess* p);

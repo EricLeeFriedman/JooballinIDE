@@ -12,7 +12,10 @@
 // views, statistics, details) lives in the docking layout (dock.h): it can
 // be dragged into any group, beside any group or to any window edge, and
 // tool panels can be auto-hidden or float in windows of their own. The
-// layout is saved between runs.
+// layout is saved between runs. A toolbar under the title bar chooses the
+// solution configuration, platform and startup project and builds and starts
+// it with MSBuild (build.h); the build's output streams into the Output
+// panel.
 //
 // Frames are drawn only when something changed, right after the swap chain is
 // ready for a new one (win32_window.h), into one of two alternating frame
@@ -25,6 +28,7 @@
 #include <math.h>
 #include <stdio.h>
 
+#include "build.h"
 #include "dock.h"
 #include "draw.h"
 #include "editor.h"
@@ -76,6 +80,13 @@
 #define GPU_MAIN_HITS 8192
 #define GPU_FLOAT_HITS 2048
 #define GPU_WM_SYNC_WINDOWS (WM_APP + 3)
+#define GPU_WM_BUILD (WM_APP + 4)
+#define GPU_TIMER_BUILD 3
+#define GPU_BUILD_TIMER_MS 50
+#define GPU_OUTPUT_TEXT MB(4)                             // the Output panel keeps the newest 4 MiB
+#define GPU_OUTPUT_LINES 131072
+#define GPU_OUTPUT_CHUNK KB(64)                           // output moved into it per step
+#define GPU_BUILD_CONFIGS 1024                            // configuration names and platforms listed
 
 enum GpuCommand {
     GPU_CMD_NONE = 0,
@@ -128,6 +139,12 @@ enum GpuCommand {
     GPU_CMD_PANEL_DOCK,           // an auto-hidden panel docks again
     GPU_CMD_PANEL_GROUP_RIGHT,    // New Vertical Document Group
     GPU_CMD_PANEL_GROUP_BELOW,    // New Horizontal Document Group
+    GPU_CMD_BUILD_START,          // build the startup project, then start it (Ctrl+F5)
+    GPU_CMD_BUILD,                // Ctrl+Shift+B
+    GPU_CMD_BUILD_REBUILD,
+    GPU_CMD_BUILD_CLEAN,
+    GPU_CMD_BUILD_STOP,           // cancel the build, or stop the program started (Shift+F5)
+    GPU_CMD_SHOW_OUTPUT,          // Ctrl+Alt+O
     GPU_CMD_RECENT_BASE = 100,   // + index into the recent list
     GPU_CMD_CLOSE_WINDOW_BASE = 200,   // + floating window: close it and its panels
 };
@@ -139,12 +156,13 @@ enum GpuPanelKind {
     GPU_PANEL_DETAILS,           // details of the selected node
     GPU_PANEL_EXPLORER,          // instance: Solution Explorer view
     GPU_PANEL_STATISTICS,
+    GPU_PANEL_OUTPUT,            // the build's output
     GPU_PANEL_KINDS,
 };
 
 // Names in the saved layout.
 static const char* const g_panel_names[GPU_PANEL_KINDS] = {
-    "document", "welcome", "details", "solution-explorer", "statistics",
+    "document", "welcome", "details", "solution-explorer", "statistics", "output",
 };
 
 struct GpuDocument;
@@ -270,6 +288,24 @@ struct GpuApp {
     UiId        finder_return;   // focus to give back when it closes
     b32         finder_timer;
 
+    // Building: the toolbar's choices for the loaded solution, the runner
+    // and the Output panel (a read-only document).
+    BuildRunner build;
+    b32         build_ready;
+    BuildSelection build_selection;
+    u32*        build_projects;      // buildable projects by name (solution capacity)
+    u32         build_project_count;
+    u32*        build_names;         // configuration names, as indexes into the configurations
+    u32         build_name_count;
+    u32*        build_platforms;
+    u32         build_platform_count;
+    BuildRequest* build_request;
+    u32         build_timer;         // the interval of GPU_TIMER_BUILD, 0 when stopped
+    u32         build_seen;          // phase, result and "program runs" the toolbar showed last
+    GpuDocument output;
+    char*       output_chunk;        // GPU_OUTPUT_CHUNK
+    b32         output_cr;           // the last chunk ended with a carriage return
+
     // Microsoft Defender exclusion offer.
     char*       defender_text;   // GPU_DEFENDER_BYTES
     b32         defender_open;
@@ -294,6 +330,7 @@ static const char g_welcome_text[] =
     "\n"
     "  File > Open Solution (Ctrl+O), or drop a .sln/.slnx on the window\n"
     "  Alt+Shift+O, Alt+Shift+S, Ctrl+Shift+F         open any file, go to symbol, find in files\n"
+    "  Ctrl+F5, Ctrl+Shift+B                          start or build the toolbar's startup project\n"
     "  Arrows, Home, End, Page Up/Down, Left/Right    navigate the Solution Explorer\n"
     "  Ctrl+Alt+click, Alt+drag                       more carets, column selection\n"
     "  Ctrl + wheel, Ctrl + '+' / '-' / '0'           change the code font size\n"
@@ -443,7 +480,7 @@ static void gpu_check_layout(void) {
         if (!dock_panel_used(d, p)) continue;
         u32 kind = d->panel_kind[p];
         b32 ok = (kind == GPU_PANEL_EXPLORER && d->panel_instance[p] < GPU_EXPLORER_VIEWS) ||
-                 (kind == GPU_PANEL_STATISTICS && d->panel_instance[p] == 0);
+                 ((kind == GPU_PANEL_STATISTICS || kind == GPU_PANEL_OUTPUT) && d->panel_instance[p] == 0);
         if (!ok) dock_panel_remove(d, p);
     }
 }
@@ -491,7 +528,9 @@ static void gpu_reset_layout(void) {
 
 // Focus ids of panel contents (stable whatever group shows them).
 static UiId gpu_document_id(const GpuDocument* doc) {
-    u64 slot = doc == &g_gpu.welcome ? (u64)GPU_DOCUMENT_SLOTS : (u64)(doc - g_gpu.documents);
+    u64 slot = doc == &g_gpu.welcome  ? (u64)GPU_DOCUMENT_SLOTS
+             : doc == &g_gpu.output ? (u64)GPU_DOCUMENT_SLOTS + 1
+                                    : (u64)(doc - g_gpu.documents);
     return ui_part_id(0x646F63756D656E74ull, slot);
 }
 
@@ -499,13 +538,20 @@ static UiId gpu_explorer_id(u32 view) {
     return ui_part_id(0x6578706C6F726572ull, view);
 }
 
-// The document a panel shows (a file or the welcome page), or null.
+// The document a panel shows (a file, the welcome page or the build's
+// output), or null.
 static GpuDocument* gpu_panel_document(u32 panel) {
     Dock* d = &g_gpu.dock;
     if (!dock_panel_used(d, panel)) return 0;
     if (d->panel_kind[panel] == GPU_PANEL_DOCUMENT) return &g_gpu.documents[d->panel_instance[panel]];
     if (d->panel_kind[panel] == GPU_PANEL_WELCOME) return &g_gpu.welcome;
+    if (d->panel_kind[panel] == GPU_PANEL_OUTPUT) return &g_gpu.output;
     return 0;
+}
+
+// Documents nothing edits: the welcome page and the build's output.
+static b32 gpu_read_only(const GpuDocument* doc) {
+    return doc == &g_gpu.welcome || doc == &g_gpu.output;
 }
 
 // The file activated last (not the welcome page), or null.
@@ -875,8 +921,11 @@ static void gpu_tree_row(void* user, u32 row, UiTreeRow* out) {
                                   (u32)g_gpu.ui.m.icon_size);
 }
 
+static void gpu_build_targets_reset(void);
+
 static void gpu_workspace_loaded(void) {
     Workspace* ws = &g_gpu.workspace;
+    gpu_build_targets_reset();
     if (ws->state == WORKSPACE_READY) {
         recent_add(&g_gpu.recent, str_cstr(ws->path));
         gpu_recent_save();
@@ -1373,6 +1422,160 @@ static void gpu_defender_check_index(void) {
 }
 
 // ---------------------------------------------------------------------------
+// Building: the toolbar's choices, MSBuild runs and the Output panel.
+
+static Solution* gpu_build_solution(void) {
+    return g_gpu.build_ready && workspace_ready(&g_gpu.workspace) ? &g_gpu.workspace.sol : 0;
+}
+
+// The toolbar's lists and choices for the solution that just loaded: the
+// choices saved for it, else the defaults.
+static void gpu_build_targets_reset(void) {
+    g_gpu.build_project_count = 0;
+    g_gpu.build_name_count = 0;
+    g_gpu.build_platform_count = 0;
+    g_gpu.build_selection.project = INVALID_INDEX;
+    g_gpu.build_selection.config = INVALID_INDEX;
+    Solution* sol = gpu_build_solution();
+    if (!sol) return;
+    g_gpu.build_project_count = build_projects(sol, g_gpu.build_projects, solution_default_capacity().projects);
+    g_gpu.build_name_count = build_configuration_names(sol, g_gpu.build_names, GPU_BUILD_CONFIGS);
+    g_gpu.build_platform_count = build_platform_names(sol, g_gpu.build_platforms, GPU_BUILD_CONFIGS);
+    build_selection_load(sol, &g_gpu.ui_memory.temp, &g_gpu.build_selection);
+}
+
+// A choice that cannot be saved (a read-only folder) is simply not
+// remembered.
+static void gpu_build_save(void) {
+    Solution* sol = gpu_build_solution();
+    if (sol) build_selection_save(sol, &g_gpu.ui_memory.temp, &g_gpu.build_selection);
+    gpu_dirty();
+}
+
+static b32 gpu_build_possible(void) {
+    Solution* sol = gpu_build_solution();
+    return sol && !build_runner_busy(&g_gpu.build) && g_gpu.build_selection.project < sol->project_count &&
+           g_gpu.build_selection.config < sol->config_count;
+}
+
+static void gpu_build_timer(u32 ms) {
+    HWND hwnd = g_gpu.window.hwnd;
+    if (!hwnd || ms == g_gpu.build_timer) return;
+    if (ms) {
+        g_gpu.build_timer = SetTimer(hwnd, GPU_TIMER_BUILD, ms, 0) != 0 ? ms : 0;
+    } else {
+        KillTimer(hwnd, GPU_TIMER_BUILD);
+        g_gpu.build_timer = 0;
+    }
+}
+
+// Shows the Output panel, made along the bottom of the main window when
+// it is missing.
+static void gpu_show_output(b32 focus) {
+    Dock* d = &g_gpu.dock;
+    u32 panel = dock_find(d, GPU_PANEL_OUTPUT, 0);
+    if (panel == INVALID_INDEX) {
+        panel = dock_panel_add(d, GPU_PANEL_OUTPUT, 0, 0);
+        if (panel == INVALID_INDEX) return;
+        if (!dock_place_edge(d, panel, 0, DOCK_BOTTOM, 0.3f)) {
+            dock_panel_remove(d, panel);
+            return;
+        }
+    }
+    gpu_activate_panel(panel);
+    if (focus) gpu_focus_panel(panel);
+    gpu_dirty();
+}
+
+// Moves the build's output into the Output panel (which follows the end
+// while its caret is there) and keeps the timer going while there is
+// something to watch.
+static void gpu_build_poll(void) {
+    if (!g_gpu.build_ready) return;
+    BuildRunner* r = &g_gpu.build;
+    GpuDocument* out = &g_gpu.output;
+    EditorBuffer* e = &out->editor;
+    char* chunk = g_gpu.output_chunk;
+    b32 changed = 0;
+    for (u32 step = 0; step < 64; ++step) {
+        u32 n = build_runner_read(r, chunk, GPU_OUTPUT_CHUNK);
+        if (n == 0) break;
+        // Line breaks become "\n"; a carriage return on its own ends a line.
+        u32 kept = 0;
+        b32 cr = g_gpu.output_cr;
+        for (u32 i = 0; i < n; ++i) {
+            char ch = chunk[i];
+            b32 skip = ch == '\n' && cr;
+            cr = ch == '\r';
+            if (!skip) chunk[kept++] = cr ? '\n' : ch;
+        }
+        g_gpu.output_cr = cr;
+        u32 length = editor_length(e);
+        b32 follow = e->caret_count == 1 && e->carets[0].head == length && e->carets[0].anchor == length;
+        editor_append(e, str_make(chunk, kept));
+        if (follow) {
+            u32 end = editor_length(e);
+            editor_set_caret(e, end, end);
+            out->view.reveal = 1;
+        }
+        changed = 1;
+    }
+    b32 busy = build_runner_busy(r);
+    b32 running = build_runner_program_running(r);
+    u32 seen = atomic_load_u32(&r->phase) | (atomic_load_u32(&r->result) << 8) | (running ? 1u << 16 : 0u) |
+               (atomic_load_u32(&r->errors) << 17);
+    if (seen != g_gpu.build_seen) changed = 1;
+    g_gpu.build_seen = seen;
+    gpu_build_timer(busy ? GPU_BUILD_TIMER_MS : running ? 250 : 0);
+    if (changed) gpu_dirty();
+}
+
+// Runs on the build thread when its phase changes.
+static void gpu_build_notify(void* user) {
+    (void)user;
+    HWND hwnd = g_gpu.window.hwnd;
+    if (hwnd) PostMessageW(hwnd, GPU_WM_BUILD, 0, 0);
+}
+
+static void gpu_build_run(u32 action) {
+    Solution* sol = gpu_build_solution();
+    BuildRunner* r = &g_gpu.build;
+    if (!sol || build_runner_busy(r)) return;
+    BuildSelection* selection = &g_gpu.build_selection;
+    if (selection->project >= sol->project_count) {
+        gpu_show_error("No project of this solution can be built with MSBuild.", STR(""));
+        return;
+    }
+    if (selection->config >= sol->config_count) {
+        gpu_show_error("The solution has no configurations to build.", STR(""));
+        return;
+    }
+    // Like Visual Studio, building saves the changed documents first.
+    if (!gpu_save_all()) return;
+    if (!build_request_init(g_gpu.build_request, sol, selection->project, selection->config, action)) {
+        gpu_show_error("The project's path or configuration name is too long to build:\n",
+                       sol->projects[selection->project].abs_path);
+        return;
+    }
+    gpu_build_poll();   // what is left of the last run
+    editor_set_text(&g_gpu.output.editor, STR(""));
+    ui_editor_view_init(&g_gpu.output.view);
+    g_gpu.output.view.read_only = 1;
+    g_gpu.output_cr = 0;
+    gpu_show_output(0);
+    if (build_runner_start(r, g_gpu.build_request)) gpu_build_timer(GPU_BUILD_TIMER_MS);
+    gpu_dirty();
+}
+
+// Cancels the build, or else stops the program Start ran.
+static void gpu_build_stop(void) {
+    if (!g_gpu.build_ready) return;
+    if (build_runner_busy(&g_gpu.build)) build_runner_cancel(&g_gpu.build);
+    else build_runner_stop_program(&g_gpu.build);
+    gpu_build_poll();
+}
+
+// ---------------------------------------------------------------------------
 // Commands.
 
 static void gpu_zoom(f32 points) {
@@ -1394,7 +1597,7 @@ static void gpu_edit(u32 command) {
     GpuDocument* doc = gpu_edit_document();
     if (!doc) return;
     EditorBuffer* e = &doc->editor;
-    b32 read_only = doc == &g_gpu.welcome;
+    b32 read_only = gpu_read_only(doc);
     switch (command) {
     case GPU_CMD_COPY: ui_editor_copy(&g_gpu.ui, e); break;
     case GPU_CMD_SELECT_ALL: editor_select_all(e); break;
@@ -1684,6 +1887,12 @@ static void gpu_execute(u32 command) {
         gpu_show_finder(SEARCH_REFERENCES, gpu_caret_word(word, sizeof(word)) ? word : 0);
         break;
     }
+    case GPU_CMD_BUILD_START: gpu_build_run(BUILD_ACTION_RUN); break;
+    case GPU_CMD_BUILD: gpu_build_run(BUILD_ACTION_BUILD); break;
+    case GPU_CMD_BUILD_REBUILD: gpu_build_run(BUILD_ACTION_REBUILD); break;
+    case GPU_CMD_BUILD_CLEAN: gpu_build_run(BUILD_ACTION_CLEAN); break;
+    case GPU_CMD_BUILD_STOP: gpu_build_stop(); break;
+    case GPU_CMD_SHOW_OUTPUT: gpu_show_output(1); break;
     case GPU_CMD_DEFENDER_EXCLUDE: gpu_defender_offer(0); break;
     case GPU_CMD_DEFENDER_RUN:
         if (workspace_ready(ws)) gpu_defender_exclude();
@@ -1869,7 +2078,7 @@ static void gpu_find_bar(Ui* ui, UiRect r, GpuDocument* doc) {
 static u32 gpu_document_view(Ui* ui, UiRect r, GpuDocument* doc) {
     UiInput* input = &ui->vp->input;
     UiId id = gpu_document_id(doc);
-    b32 welcome = doc == &g_gpu.welcome;
+    b32 read_only = gpu_read_only(doc);
     b32 active = doc == gpu_active_document();
     // Ctrl + wheel over the text zooms.
     if (input->wheel != 0.0f && (input->modifiers & UI_MOD_CTRL) && ui_mouse_over(ui, r)) {
@@ -1879,11 +2088,12 @@ static u32 gpu_document_view(Ui* ui, UiRect r, GpuDocument* doc) {
     // Find works on the active document.
     b32 find = g_gpu.find_open && active;
     if (find) gpu_find_bar(ui, ui_cut_top(&r, ui->m.button_height + ui->m.padding), doc);
-    const GpuKinds* kinds = gpu_classify(doc);
+    // The build's output is plain text that changes while it streams in.
+    const GpuKinds* kinds = doc == &g_gpu.output ? 0 : gpu_classify(doc);
     doc->view.find = find ? ui_text_field_string(&g_gpu.find_field) : str_make("", 0);
-    doc->view.read_only = welcome;
+    doc->view.read_only = read_only;
     UiEditorResult result;
-    ui_editor(ui, id, r, &doc->editor, &doc->view, kinds->kinds, kinds->length, &result);
+    ui_editor(ui, id, r, &doc->editor, &doc->view, kinds ? kinds->kinds : 0, kinds ? kinds->length : 0, &result);
     if (result.changed) gpu_dirty();
     if (result.context) ui_open_context_menu(ui, id, result.context_x, result.context_y, 0);
     if (ui_has_focus(ui, id) && ui_key(ui, UI_KEY_MENU, 0)) {
@@ -1892,10 +2102,10 @@ static u32 gpu_document_view(Ui* ui, UiRect r, GpuDocument* doc) {
     UiMenuItem items[ARRAY_COUNT(g_document_context)];
     memcpy(items, g_document_context, sizeof(items));
     char word[SEARCH_MAX_QUERY + 1];
-    if (welcome || !workspace_ready(&g_gpu.workspace) || !gpu_caret_word(word, sizeof(word))) {
+    if (read_only || !workspace_ready(&g_gpu.workspace) || !gpu_caret_word(word, sizeof(word))) {
         items[0].flags = UI_MENU_DISABLED;
     }
-    if (welcome) {
+    if (read_only) {
         for (u32 i = 2; i < ARRAY_COUNT(items); ++i) {
             u32 command = items[i].command;
             if (command && command != GPU_CMD_COPY && command != GPU_CMD_SELECT_ALL) items[i].flags = UI_MENU_DISABLED;
@@ -2072,6 +2282,7 @@ static void gpu_dock_panel_info(void* user, u32 panel, UiDockPanel* out) {
     }
     case GPU_PANEL_WELCOME: out->label = STR("Welcome"); break;
     case GPU_PANEL_DETAILS: out->label = STR("Details"); break;
+    case GPU_PANEL_OUTPUT: out->label = STR("Output"); break;
     case GPU_PANEL_EXPLORER: {
         static const String names[GPU_EXPLORER_VIEWS] = {
             STR("Solution Explorer"), STR("Solution Explorer (2)"), STR("Solution Explorer (3)"),
@@ -2378,6 +2589,199 @@ static u32 gpu_dock_area(Ui* ui, UiRect r, u32 window) {
     return command;
 }
 
+// ---------------------------------------------------------------------------
+// The toolbar: configuration, platform, startup project, Start, Build, Stop.
+
+static String gpu_build_name_item(void* user, u32 index) {
+    (void)user;
+    return g_gpu.workspace.sol.configs[g_gpu.build_names[index]].configuration;
+}
+
+static String gpu_build_platform_item(void* user, u32 index) {
+    (void)user;
+    return g_gpu.workspace.sol.configs[g_gpu.build_platforms[index]].platform;
+}
+
+static String gpu_build_project_item(void* user, u32 index) {
+    (void)user;
+    return g_gpu.workspace.sol.projects[g_gpu.build_projects[index]].name;
+}
+
+// Wide enough for the widest item (and the chevron), within limits.
+static f32 gpu_combo_width(Ui* ui, u32 count, UiComboItemFn item, f32 min_width, f32 max_width) {
+    f32 w = 0.0f;
+    for (u32 i = 0; i < MIN(count, 256u); ++i) w = MAX(w, ui_text_width(ui, UI_FONT_UI, item(0, i)));
+    w += ui->m.button_height + 1.5f * ui->m.padding;
+    return gpu_round(MIN(MAX(w, min_width * ui->m.scale), max_width * ui->m.scale));
+}
+
+enum GpuToolIcon {
+    GPU_TOOL_NONE = 0,
+    GPU_TOOL_PLAY,    // a green triangle
+    GPU_TOOL_STOP,    // a red square
+};
+
+static f32 gpu_toolbar_height(const UiMetrics* m) {
+    return gpu_round(m->button_height + 0.75f * m->padding);
+}
+
+// A flat toolbar button with an icon and/or a label. Returns 1 when clicked.
+static b32 gpu_tool_button(Ui* ui, UiRect* row, UiId id, u32 icon, String label, b32 enabled) {
+    const UiColors* c = &ui->colors;
+    const UiMetrics* m = &ui->m;
+    f32 h = ui_height(*row);
+    f32 w = (icon ? h : m->padding) + (label.len ? ui_text_width(ui, UI_FONT_UI, label) + m->padding : 0.0f);
+    UiRect b = ui_cut_left(row, gpu_round(w));
+    UiResponse resp;
+    memset(&resp, 0, sizeof(resp));
+    if (enabled) resp = ui_interact(ui, id, b, 0);
+    if (resp.held) ui_fill(ui, b, c->pressed);
+    else if (resp.hovered) ui_fill(ui, b, c->hover);
+    UiRect content = b;
+    if (icon) {
+        UiRect glyph = ui_cut_left(&content, h);
+        u32 color = !enabled ? c->text_disabled
+                  : icon == GPU_TOOL_PLAY ? (ui->light ? DRAW_RGB(0x38, 0x8A, 0x34) : DRAW_RGB(0x89, 0xD1, 0x85))
+                                          : (ui->light ? DRAW_RGB(0xC5, 0x0F, 0x1F) : DRAW_RGB(0xF4, 0x87, 0x71));
+        if (icon == GPU_TOOL_PLAY) {
+            // Rows of a triangle pointing right.
+            f32 size = gpu_round(12.0f * m->scale);
+            f32 x = gpu_round(glyph.x0 + (h - size * 0.8f) * 0.5f);
+            f32 y = gpu_round(glyph.y0 + (h - size) * 0.5f);
+            for (u32 i = 0; i < (u32)size; ++i) {
+                f32 t = ((f32)i + 0.5f) / size;
+                f32 span = gpu_round(size * 0.8f * (1.0f - fabsf(2.0f * t - 1.0f)));
+                if (span > 0.0f) ui_fill(ui, ui_rect(x, y + (f32)i, x + span, y + (f32)i + 1.0f), color);
+            }
+        } else {
+            f32 size = gpu_round(9.0f * m->scale);
+            f32 x = gpu_round(glyph.x0 + (h - size) * 0.5f);
+            f32 y = gpu_round(glyph.y0 + (h - size) * 0.5f);
+            ui_fill(ui, ui_rect(x, y, x + size, y + size), color);
+        }
+    } else {
+        content.x0 += m->padding;
+    }
+    if (label.len) ui_text(ui, UI_FONT_UI, content, label, enabled ? c->text : c->text_disabled, UI_ALIGN_LEFT);
+    return resp.clicked;
+}
+
+static u32 gpu_toolbar(Ui* ui, UiRect r) {
+    const UiColors* c = &ui->colors;
+    const UiMetrics* m = &ui->m;
+    u32 command = 0;
+    ui_fill(ui, r, c->title_bar);
+    ui_fill(ui, ui_rect(r.x0, r.y1 - m->border, r.x1, r.y1), c->border);
+    Solution* sol = gpu_build_solution();
+    BuildSelection* selection = &g_gpu.build_selection;
+    BuildRunner* runner = &g_gpu.build;
+    b32 busy = g_gpu.build_ready && build_runner_busy(runner);
+    b32 running = g_gpu.build_ready && build_runner_program_running(runner);
+    b32 choose = sol != 0 && !busy;
+    f32 inset = gpu_round((ui_height(r) - m->button_height) * 0.5f);
+    UiRect row = ui_rect(r.x0 + m->padding, r.y0 + inset, r.x1 - m->padding, r.y0 + inset + m->button_height);
+    f32 gap = gpu_round(m->padding * 0.5f);
+
+    // Configuration and platform.
+    u32 names = sol ? g_gpu.build_name_count : 0;
+    u32 platforms = sol ? g_gpu.build_platform_count : 0;
+    s32 name = -1, platform = -1;
+    if (sol && selection->config < sol->config_count) {
+        const SolutionConfig* current = &sol->configs[selection->config];
+        for (u32 i = 0; i < names && name < 0; ++i) {
+            if (str_eq_nocase(sol->configs[g_gpu.build_names[i]].configuration, current->configuration)) name = (s32)i;
+        }
+        for (u32 i = 0; i < platforms && platform < 0; ++i) {
+            if (str_eq_nocase(sol->configs[g_gpu.build_platforms[i]].platform, current->platform)) platform = (s32)i;
+        }
+    }
+    UiRect box = ui_cut_left(&row, gpu_combo_width(ui, names, gpu_build_name_item, 96.0f, 220.0f));
+    s32 chosen = ui_combo(ui, ui_id(ui, STR("build configuration")), box, names, name, gpu_build_name_item, 0,
+                          choose && names > 0);
+    if (chosen >= 0 && sol) {
+        selection->config = build_pick_configuration(sol, selection->config,
+                                                     sol->configs[g_gpu.build_names[chosen]].configuration);
+        gpu_build_save();
+    }
+    ui_cut_left(&row, gap);
+    box = ui_cut_left(&row, gpu_combo_width(ui, platforms, gpu_build_platform_item, 72.0f, 160.0f));
+    chosen = ui_combo(ui, ui_id(ui, STR("build platform")), box, platforms, platform, gpu_build_platform_item, 0,
+                      choose && platforms > 0);
+    if (chosen >= 0 && sol) {
+        selection->config = build_pick_platform(sol, selection->config,
+                                                sol->configs[g_gpu.build_platforms[chosen]].platform);
+        gpu_build_save();
+    }
+    ui_cut_left(&row, 3.0f * gap);
+
+    // The startup project and what to do with it.
+    u32 projects = sol ? g_gpu.build_project_count : 0;
+    s32 project = -1;
+    for (u32 i = 0; i < projects && project < 0; ++i) {
+        if (g_gpu.build_projects[i] == selection->project) project = (s32)i;
+    }
+    box = ui_cut_left(&row, gpu_combo_width(ui, projects, gpu_build_project_item, 140.0f, 280.0f));
+    chosen = ui_combo(ui, ui_id(ui, STR("build project")), box, projects, project, gpu_build_project_item, 0,
+                      choose && projects > 0);
+    if (chosen >= 0) {
+        selection->project = g_gpu.build_projects[chosen];
+        gpu_build_save();
+    }
+    ui_cut_left(&row, gap);
+    b32 possible = gpu_build_possible();
+    if (gpu_tool_button(ui, &row, ui_id(ui, STR("build start")), GPU_TOOL_PLAY, STR("Start"), possible)) {
+        command = GPU_CMD_BUILD_START;
+    }
+    ui_cut_left(&row, gap);
+    if (gpu_tool_button(ui, &row, ui_id(ui, STR("build build")), GPU_TOOL_NONE, STR("Build"), possible)) {
+        command = GPU_CMD_BUILD;
+    }
+    ui_cut_left(&row, gap);
+    if (gpu_tool_button(ui, &row, ui_id(ui, STR("build stop")), GPU_TOOL_STOP, STR(""), busy || running)) {
+        command = GPU_CMD_BUILD_STOP;
+    }
+    ui_cut_left(&row, m->padding);
+
+    // What the build is doing; a click shows its output.
+    char text[BUILD_MESSAGE_CAPACITY + 2 * BUILD_NAME_CAPACITY + 64];
+    int n = 0;
+    u32 color = c->text_dim;
+    if (g_gpu.build_ready) {
+        u32 phase = atomic_load_u32(&runner->phase);
+        const BuildRequest* q = &runner->request;
+        const char* verb = q->action == BUILD_ACTION_CLEAN ? "Cleaning" : q->action == BUILD_ACTION_REBUILD ? "Rebuilding" : "Building";
+        if (phase == BUILD_PHASE_LOCATING) {
+            n = snprintf(text, sizeof(text), "Finding MSBuild...");
+        } else if (phase == BUILD_PHASE_BUILDING) {
+            u32 errors = atomic_load_u32(&runner->errors);
+            n = errors ? snprintf(text, sizeof(text), "%s %s (%s|%s)... %u error%s", verb, q->project_name,
+                                  q->configuration, q->platform, errors, errors == 1 ? "" : "s")
+                       : snprintf(text, sizeof(text), "%s %s (%s|%s)...", verb, q->project_name, q->configuration,
+                                  q->platform);
+        } else if (phase == BUILD_PHASE_QUERYING) {
+            n = snprintf(text, sizeof(text), "Starting %s...", q->project_name);
+        } else if (phase == BUILD_PHASE_DONE) {
+            u32 result = atomic_load_u32(&runner->result);
+            n = running ? snprintf(text, sizeof(text), "Running %s", runner->program_name)
+                        : snprintf(text, sizeof(text), "%s", runner->message);
+            if (!running && (result == BUILD_RESULT_FAILED || result == BUILD_RESULT_ERROR)) {
+                color = ui->light ? DRAW_RGB(0xC5, 0x0F, 0x1F) : DRAW_RGB(0xF4, 0x87, 0x71);
+            }
+        }
+    }
+    if (n > 0 && ui_width(row) > 0.0f) {
+        String label = str_make(text, MIN((u32)n, (u32)sizeof(text) - 1));
+        UiRect status = row;
+        status.x1 = MIN(status.x1, status.x0 + ui_text_width(ui, UI_FONT_UI, label) + m->padding);
+        UiResponse resp = ui_interact(ui, ui_id(ui, STR("build status")), status, 0);
+        if (resp.clicked) command = GPU_CMD_SHOW_OUTPUT;
+        ui_set_clip(ui, row);
+        ui_text(ui, UI_FONT_UI, row, label, resp.hovered ? c->text : color, UI_ALIGN_LEFT);
+        ui_reset_clip(ui);
+    }
+    return command;
+}
+
 static void gpu_status(Ui* ui, UiRect r) {
     char left[GPU_STATUS_BYTES];
     u32 left_length = workspace_status(&g_gpu.workspace, left, sizeof(left));
@@ -2480,6 +2884,7 @@ static u32 gpu_build_ui(Ui* ui, UiRect screen) {
         { STR("Solution E&xplorer"), STR("Ctrl+Alt+L"), GPU_CMD_SHOW_EXPLORER, 0, 0, 0 },
         { STR("&New Solution Explorer View"), STR(""), GPU_CMD_NEW_EXPLORER, every_view ? (u32)UI_MENU_DISABLED : 0u,
           0, 0 },
+        { STR("O&utput"), STR("Ctrl+Alt+O"), GPU_CMD_SHOW_OUTPUT, 0, 0, 0 },
         { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
         { STR("&Expand All"), STR(""), GPU_CMD_EXPAND_ALL, unless_loaded, 0, 0 },
         { STR("&Collapse All"), STR(""), GPU_CMD_COLLAPSE_ALL, unless_loaded, 0, 0 },
@@ -2493,6 +2898,29 @@ static u32 gpu_build_ui(Ui* ui, UiRect screen) {
         { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
         { STR("Reset &Layout"), STR(""), GPU_CMD_RESET_LAYOUT, 0, 0, 0 },
     };
+    // Build.
+    Solution* build_sol = gpu_build_solution();
+    String startup = build_sol && g_gpu.build_selection.project < build_sol->project_count
+                         ? build_sol->projects[g_gpu.build_selection.project].name
+                         : STR("Startup Project");
+    char build_label[BUILD_NAME_CAPACITY + 16], rebuild_label[BUILD_NAME_CAPACITY + 16], clean_label[BUILD_NAME_CAPACITY + 16];
+    int build_n = snprintf(build_label, sizeof(build_label), "&Build %.*s", (int)MIN(startup.len, 200u), startup.data);
+    int rebuild_n = snprintf(rebuild_label, sizeof(rebuild_label), "&Rebuild %.*s", (int)MIN(startup.len, 200u), startup.data);
+    int clean_n = snprintf(clean_label, sizeof(clean_label), "&Clean %.*s", (int)MIN(startup.len, 200u), startup.data);
+    b32 build_busy = g_gpu.build_ready && build_runner_busy(&g_gpu.build);
+    b32 program_running = g_gpu.build_ready && build_runner_program_running(&g_gpu.build);
+    u32 unless_build = gpu_build_possible() ? 0u : (u32)UI_MENU_DISABLED;
+    const UiMenuItem build_items[] = {
+        { STR("&Start Without Debugging"), STR("Ctrl+F5"), GPU_CMD_BUILD_START, unless_build, 0, 0 },
+        { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
+        { str_make(build_label, (u32)MAX(build_n, 0)), STR("Ctrl+Shift+B"), GPU_CMD_BUILD, unless_build, 0, 0 },
+        { str_make(rebuild_label, (u32)MAX(rebuild_n, 0)), STR(""), GPU_CMD_BUILD_REBUILD, unless_build, 0, 0 },
+        { str_make(clean_label, (u32)MAX(clean_n, 0)), STR(""), GPU_CMD_BUILD_CLEAN, unless_build, 0, 0 },
+        { build_busy ? STR("Cance&l Build") : STR("S&top Program"), STR("Shift+F5"), GPU_CMD_BUILD_STOP,
+          build_busy || program_running ? 0u : (u32)UI_MENU_DISABLED, 0, 0 },
+        { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
+        { STR("&Output"), STR("Ctrl+Alt+O"), GPU_CMD_SHOW_OUTPUT, 0, 0, 0 },
+    };
     static const UiMenuItem help_items[] = {
         { STR("&About Jooballin IDE"), STR(""), GPU_CMD_ABOUT, 0, 0, 0 },
     };
@@ -2500,6 +2928,7 @@ static u32 gpu_build_ui(Ui* ui, UiRect screen) {
         { STR("&File"), file_items, ARRAY_COUNT(file_items) },
         { STR("&Edit"), edit_items, ARRAY_COUNT(edit_items) },
         { STR("&View"), view_items, ARRAY_COUNT(view_items) },
+        { STR("&Build"), build_items, ARRAY_COUNT(build_items) },
         { STR("&Help"), help_items, ARRAY_COUNT(help_items) },
     };
 
@@ -2525,6 +2954,8 @@ static u32 gpu_build_ui(Ui* ui, UiRect screen) {
     else if (action == UI_CHROME_RESTORE) command = GPU_CMD_RESTORE;
     else if (action == UI_CHROME_CLOSE) command = GPU_CMD_CLOSE;
 
+    u32 tool_command = gpu_toolbar(ui, ui_cut_top(&rest, gpu_toolbar_height(m)));
+    if (tool_command) command = tool_command;
     gpu_status(ui, ui_cut_bottom(&rest, m->status_height));
     u32 dock_command = gpu_dock_area(ui, rest, 0);
     if (dock_command) command = dock_command;
@@ -2584,6 +3015,10 @@ static u32 gpu_shortcuts(Ui* ui) {
     if (ui_key(ui, UI_KEY_MINUS, UI_MOD_CTRL)) command = GPU_CMD_ZOOM_OUT;
     if (ui_key(ui, '0', UI_MOD_CTRL)) command = GPU_CMD_ZOOM_RESET;
     if (ui_key(ui, 'L', UI_MOD_CTRL | UI_MOD_ALT)) command = GPU_CMD_SHOW_EXPLORER;
+    if (ui_key(ui, UI_KEY_F1 + 4, UI_MOD_CTRL)) command = GPU_CMD_BUILD_START;
+    if (ui_key(ui, UI_KEY_F1 + 4, UI_MOD_SHIFT)) command = GPU_CMD_BUILD_STOP;
+    if (ui_key(ui, 'B', UI_MOD_CTRL | UI_MOD_SHIFT)) command = GPU_CMD_BUILD;
+    if (ui_key(ui, 'O', UI_MOD_CTRL | UI_MOD_ALT)) command = GPU_CMD_SHOW_OUTPUT;
     return command;
 }
 
@@ -2688,7 +3123,16 @@ static b32 gpu_hook(Win32Window* window, UINT message, WPARAM wparam, LPARAM lpa
         gpu_poll_workspace();
         *result = 0;
         return 1;
+    case GPU_WM_BUILD:
+        gpu_build_poll();
+        *result = 0;
+        return 1;
     case WM_TIMER:
+        if (wparam == GPU_TIMER_BUILD) {
+            gpu_build_poll();
+            *result = 0;
+            return 1;
+        }
         if (wparam == GPU_TIMER_FINDER) {
             // Results stream in from the search thread.
             if (g_gpu.finder_open && workspace_ready(&g_gpu.workspace) &&
@@ -2735,8 +3179,10 @@ static b32 gpu_hook(Win32Window* window, UINT message, WPARAM wparam, LPARAM lpa
     case WM_DESTROY:
         if (g_gpu.index_timer) KillTimer(window->hwnd, GPU_TIMER_INDEX);
         if (g_gpu.finder_timer) KillTimer(window->hwnd, GPU_TIMER_FINDER);
+        if (g_gpu.build_timer) KillTimer(window->hwnd, GPU_TIMER_BUILD);
         g_gpu.index_timer = 0;
         g_gpu.finder_timer = 0;
+        g_gpu.build_timer = 0;
         if (!g_gpu.shutting_down) PostQuitMessage(0);
         *result = 0;
         return 1;
@@ -2757,6 +3203,7 @@ static void gpu_shutdown(void) {
     if (g_gpu.workspace.memory) workspace_shutdown(&g_gpu.workspace);
     if (g_gpu.search_ready) search_shutdown(&g_gpu.search);
     jobs_shutdown();
+    if (g_gpu.build_ready) build_runner_shutdown(&g_gpu.build);
     if (g_gpu.defender_process) CloseHandle(g_gpu.defender_process);
     for (u32 i = 1; i < DOCK_MAX_WINDOWS; ++i) win32_window_destroy(&g_gpu.floats[i]);
     win32_window_destroy(&g_gpu.window);
@@ -2774,7 +3221,10 @@ static u64 gpu_document_memory(void) {
     u64 welcome = editor_memory_required(sizeof(g_welcome_text), 64, 0, 0);
     u64 kinds = (u64)GPU_EDITOR_TEXT * (GPU_KINDS_CACHE + 1 + sizeof(wchar_t)) + (GPU_KINDS_CACHE + 2) * 64 +
                 (u64)WORKSPACE_PATH_CAPACITY * sizeof(wchar_t) + GPU_LAYOUT_BYTES + 64;
-    return editors + welcome + kinds + (u64)SYMBOL_COLORS_CAPACITY * sizeof(u32) + 64;
+    u64 build = editor_memory_required(GPU_OUTPUT_TEXT, GPU_OUTPUT_LINES, 0, 0) + GPU_OUTPUT_CHUNK +
+                sizeof(BuildRequest) + build_runner_memory_required() +
+                ((u64)solution_default_capacity().projects + 2 * GPU_BUILD_CONFIGS) * sizeof(u32) + 8 * 64;
+    return editors + welcome + kinds + build + (u64)SYMBOL_COLORS_CAPACITY * sizeof(u32) + 64;
 }
 
 static b32 gpu_init_documents(void) {
@@ -2795,6 +3245,23 @@ static b32 gpu_init_documents(void) {
     String text = str_make(g_welcome_text, (u32)sizeof(g_welcome_text) - 1);
     if (!editor_init(&welcome->editor, arena, text.len, 64, 0, 0) || !editor_set_text(&welcome->editor, text)) return 0;
     ui_editor_view_init(&welcome->view);
+    // The Output panel: the build's log, read only and without undo.
+    GpuDocument* output = &g_gpu.output;
+    output->path = (char*)"Output";
+    output->node = INVALID_INDEX;
+    output->language = SYNTAX_LANG_PLAIN;
+    if (!editor_init(&output->editor, arena, GPU_OUTPUT_TEXT, GPU_OUTPUT_LINES, 0, 0)) return 0;
+    ui_editor_view_init(&output->view);
+    output->view.read_only = 1;
+    g_gpu.output_chunk = (char*)arena_push(arena, GPU_OUTPUT_CHUNK, 64);
+    g_gpu.build_request = ARENA_PUSH_STRUCT(arena, BuildRequest);
+    g_gpu.build_projects = ARENA_PUSH_ARRAY_NOZERO(arena, u32, solution_default_capacity().projects);
+    g_gpu.build_names = ARENA_PUSH_ARRAY_NOZERO(arena, u32, GPU_BUILD_CONFIGS);
+    g_gpu.build_platforms = ARENA_PUSH_ARRAY_NOZERO(arena, u32, GPU_BUILD_CONFIGS);
+    if (!g_gpu.output_chunk || !g_gpu.build_request || !g_gpu.build_projects || !g_gpu.build_names ||
+        !g_gpu.build_platforms) {
+        return 0;
+    }
     b32 kinds_ok = 1;
     for (u32 i = 0; i < GPU_KINDS_CACHE; ++i) {
         g_gpu.kinds[i].kinds = (u8*)arena_push(arena, GPU_EDITOR_TEXT, 64);
@@ -2823,6 +3290,9 @@ static b32 gpu_init(HINSTANCE instance, b32 force_software, const wchar_t* path,
     g_gpu.code_points = 10.0f;
     g_gpu.details_node = INVALID_INDEX;
     g_gpu.welcome.panel = INVALID_INDEX;
+    g_gpu.output.panel = INVALID_INDEX;
+    g_gpu.build_selection.project = INVALID_INDEX;
+    g_gpu.build_selection.config = INVALID_INDEX;
     g_gpu.context_panel = INVALID_INDEX;
     for (u32 i = 0; i < GPU_DOCUMENT_SLOTS; ++i) g_gpu.documents[i].panel = INVALID_INDEX;
     gpu_reset_views();
@@ -2862,6 +3332,13 @@ static b32 gpu_init(HINSTANCE instance, b32 force_software, const wchar_t* path,
         gpu_shutdown();
         return 0;
     }
+    // JOOBALLIN_MSBUILD replaces the MSBuild found with vswhere (a command
+    // line prefix). Without the runner the toolbar stays disabled.
+    ArenaMark temp_mark = arena_mark(&g_gpu.ui_memory.temp);
+    String msbuild = str_make("", 0);
+    platform_environment(&g_gpu.ui_memory.temp, &g_gpu.ui_memory.scratch, "JOOBALLIN_MSBUILD", &msbuild);
+    g_gpu.build_ready = build_runner_init(&g_gpu.build, &g_gpu.memory.permanent, msbuild, gpu_build_notify, 0);
+    arena_restore(temp_mark);
     gpu_recent_load();
     gpu_layout_load();
     gpu_show_welcome();

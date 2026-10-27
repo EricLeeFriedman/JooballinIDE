@@ -721,7 +721,224 @@ static void test_shell_solution(void) {
     DeleteFileW(g_gpu.recent_file);
 }
 
+// ---------------------------------------------------------------------------
+// The toolbar: building and starting the startup project
+
+// The test executable stands in for MSBuild (JOOBALLIN_MSBUILD) and for the
+// program the build makes.
+static void fake_json_string(const char* text) {
+    putchar('"');
+    for (const char* c = text; *c; ++c) {
+        if (*c == '"' || *c == '\\') putchar('\\');
+        putchar(*c);
+    }
+    putchar('"');
+}
+
+static int fake_msbuild(int argc, char** argv) {
+    const char* configuration = "";
+    b32 query = 0;
+    for (int i = 2; i < argc; ++i) {
+        if (strncmp(argv[i], "-p:Configuration=", 17) == 0) configuration = argv[i] + 17;
+        if (strncmp(argv[i], "-getProperty:", 13) == 0) query = 1;
+    }
+    if (query) {
+        char arguments[1024];
+        snprintf(arguments, sizeof(arguments), "--fake-program \"%s.ran\"", argv[2]);
+        char self[MAX_PATH];
+        GetModuleFileNameA(0, self, MAX_PATH);
+        printf("{\n  \"Properties\": {\n    \"LocalDebuggerCommand\": ");
+        fake_json_string(self);
+        printf(",\n    \"LocalDebuggerCommandArguments\": ");
+        fake_json_string(arguments);
+        printf("\n  }\n}\n");
+        return 0;
+    }
+    for (int i = 2; i < argc; ++i) printf("arg: %s\r\n", argv[i]);
+    if (strcmp(configuration, "Broken") == 0) {
+        printf("Game.cpp(3): error C2065: 'y': undeclared identifier\r\n");
+        return 1;
+    }
+    printf("  Game.vcxproj -> Game.exe\r\n");
+    return 0;
+}
+
+static int fake_program(int argc, char** argv) {
+    if (argc < 3) return 2;
+    FILE* file = fopen(argv[2], "wb");
+    if (!file) return 3;
+    fputs("ran", file);
+    fclose(file);
+    return 0;
+}
+
+// Center of the hit rectangle `label` registered in the last frame.
+static b32 shell_hit(const char* label, s32* x, s32* y) {
+    UiId id = ui_id(&g_gpu.ui, str_cstr(label));
+    const UiViewport* vp = &g_gpu.window.viewport;
+    const UiHitList* list = &vp->hits[vp->hit_current];
+    for (u32 i = 0; i < list->count; ++i) {
+        if (list->ids[i] != id) continue;
+        *x = (s32)(0.5f * (list->rects[i].x0 + list->rects[i].x1));
+        *y = (s32)(0.5f * (list->rects[i].y0 + list->rects[i].y1));
+        return 1;
+    }
+    return 0;
+}
+
+// Pumps messages until the build (and the Start that follows it) ends.
+static b32 shell_wait_build(void) {
+    for (u32 i = 0; i < 3000; ++i) {
+        pump_messages();
+        settle_shell();
+        if (!build_runner_busy(&g_gpu.build)) {
+            gpu_build_poll();
+            settle_shell();
+            return 1;
+        }
+        Sleep(10);
+    }
+    return 0;
+}
+
+static b32 shell_output_has(const char* text) {
+    return str_find(editor_text(&g_gpu.output.editor), str_cstr(text), 0) != INVALID_INDEX;
+}
+
+static void test_shell_build(void) {
+    wchar_t dir[MAX_PATH];
+    GetTempPathW(MAX_PATH, dir);
+    wchar_t name[64];
+    swprintf(name, 64, L"jooballin_build_%llu", (unsigned long long)platform_ticks());
+    wcscat_s(dir, MAX_PATH, name);
+    require(CreateDirectoryW(dir, 0) != 0, "build solution directory");
+    static const char project[] =
+        "<Project><ItemGroup>"
+        "<ProjectConfiguration Include=\"Debug|x64\" /><ProjectConfiguration Include=\"Release|x64\" />"
+        "<ProjectConfiguration Include=\"Broken|x64\" /><ClCompile Include=\"Game.cpp\" />"
+        "</ItemGroup></Project>";
+    CHECK(shell_write_file(dir, L"Game.vcxproj", project));
+    CHECK(shell_write_file(dir, L"Tool.vcxproj", project));
+    CHECK(shell_write_file(dir, L"Game.cpp", "int main() { return 0; }\n"));
+    CHECK(shell_write_file(dir, L"Game.sln",
+        "Microsoft Visual Studio Solution File, Format Version 12.00\r\n"
+        "Project(\"{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}\") = \"Tool\", \"Tool.vcxproj\", \"{A1}\"\r\nEndProject\r\n"
+        "Project(\"{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}\") = \"Game\", \"Game.vcxproj\", \"{B2}\"\r\nEndProject\r\n"
+        "Global\r\n\tGlobalSection(SolutionConfigurationPlatforms) = preSolution\r\n"
+        "\t\tDebug|x64 = Debug|x64\r\n\t\tRelease|x64 = Release|x64\r\n\t\tBroken|x64 = Broken|x64\r\n"
+        "\tEndGlobalSection\r\n\tGlobalSection(ProjectConfigurationPlatforms) = postSolution\r\n"
+        "\t\t{B2}.Debug|x64.ActiveCfg = Debug|x64\r\n\t\t{B2}.Debug|x64.Build.0 = Debug|x64\r\n"
+        "\t\t{B2}.Release|x64.ActiveCfg = Release|x64\r\n\t\t{B2}.Release|x64.Build.0 = Release|x64\r\n"
+        "\t\t{B2}.Broken|x64.ActiveCfg = Broken|x64\r\n\t\t{B2}.Broken|x64.Build.0 = Broken|x64\r\n"
+        "\tEndGlobalSection\r\nEndGlobal\r\n"));
+    wchar_t sln[MAX_PATH];
+    swprintf(sln, MAX_PATH, L"%ls\\Game.sln", dir);
+
+    printf("shell: toolbar\n");
+    // Before a solution loads, the toolbar has nothing to offer.
+    s32 x, y;
+    CHECK(shell_hit("build start", &x, &y) == 0);
+    gpu_open_path(sln);
+    require(shell_wait_workspace(), "build solution load");
+    Solution* sol = &g_gpu.workspace.sol;
+    require(workspace_ready(&g_gpu.workspace) && g_gpu.build_ready, "toolbar ready");
+    // The project named like the solution starts; Debug|x64 is chosen.
+    BuildSelection* selection = &g_gpu.build_selection;
+    CHECK(selection->project < sol->project_count && sol->projects[selection->project].name == STR("Game"));
+    CHECK(selection->config < sol->config_count && sol->configs[selection->config].configuration == STR("Debug"));
+    CHECK(g_gpu.build_project_count == 2 && g_gpu.build_name_count == 3 && g_gpu.build_platform_count == 1);
+    // The configuration list: Debug, Release, Broken; choosing Release.
+    require(shell_hit("build configuration", &x, &y), "configuration box");
+    shell_click(x, y);
+    UiId configuration_id = ui_id(&g_gpu.ui, STR("build configuration"));
+    CHECK(g_gpu.window.viewport.popup_count == 1 && g_gpu.window.viewport.popups[0].owner == configuration_id);
+    const UiPopup* popup = &g_gpu.window.viewport.popups[0];
+    s32 row_x = (s32)(popup->rect.x0 + 20.0f);
+    s32 row_y = (s32)(popup->rect.y0 + g_gpu.ui.m.popup_padding + 1.5f * g_gpu.ui.m.popup_item_height);
+    shell_click(row_x, row_y);
+    CHECK(sol->configs[selection->config].configuration == STR("Release"));
+    CHECK(g_gpu.window.viewport.popup_count == 0);
+    // The choice is remembered next to the solution.
+    wchar_t settings[MAX_PATH];
+    swprintf(settings, MAX_PATH, L"%ls\\.jooballin\\Game.sln.build", dir);
+    CHECK(GetFileAttributesW(settings) != INVALID_FILE_ATTRIBUTES);
+
+    printf("shell: start\n");
+    // Start builds with MSBuild, shows the output and runs the program.
+    wchar_t marker[MAX_PATH];
+    swprintf(marker, MAX_PATH, L"%ls\\Game.vcxproj.ran", dir);
+    DeleteFileW(marker);
+    require(shell_hit("build start", &x, &y), "start button");
+    shell_click(x, y);
+    CHECK(build_runner_busy(&g_gpu.build) || g_gpu.build.phase == BUILD_PHASE_DONE);
+    CHECK(dock_find(&g_gpu.dock, GPU_PANEL_OUTPUT, 0) != INVALID_INDEX);
+    require(shell_wait_build(), "build and start");
+    CHECK(g_gpu.build.result == BUILD_RESULT_SUCCEEDED);
+    CHECK(shell_output_has("------ Build started: Project: Game, Configuration: Release x64 ------"));
+    CHECK(shell_output_has("arg: -p:Configuration=Release"));
+    CHECK(shell_output_has("arg: -p:SolutionName=Game"));
+    CHECK(shell_output_has("========== Build succeeded"));
+    CHECK(shell_output_has("Starting "));
+    CHECK(!shell_output_has("\r"));   // line breaks are "\n" in the panel
+    b32 ran = 0;
+    for (u32 i = 0; i < 1000 && !ran; ++i) {
+        ran = GetFileAttributesW(marker) != INVALID_FILE_ATTRIBUTES;
+        if (!ran) Sleep(10);
+    }
+    CHECK(ran);
+    // The console program waits for a key; the Stop button ends it.
+    CHECK(build_runner_program_running(&g_gpu.build));
+    settle_shell();
+    require(shell_hit("build stop", &x, &y), "stop button");
+    shell_click(x, y);
+    for (u32 i = 0; i < 500 && build_runner_program_running(&g_gpu.build); ++i) Sleep(10);
+    CHECK(!build_runner_program_running(&g_gpu.build));
+    DeleteFileW(marker);
+
+    printf("shell: failed build\n");
+    // Ctrl+Shift+B builds; errors are counted and the result is shown.
+    selection->config = build_find_config(sol, STR("Broken"), STR("x64"));
+    set_key_down(VK_CONTROL, 1);
+    set_key_down(VK_SHIFT, 1);
+    SendMessageW(g_gpu.window.hwnd, WM_KEYDOWN, 'B', 0);
+    set_key_down(VK_SHIFT, 0);
+    set_key_down(VK_CONTROL, 0);
+    settle_shell();
+    require(shell_wait_build(), "failed build");
+    CHECK(g_gpu.build.result == BUILD_RESULT_FAILED && g_gpu.build.errors == 1);
+    CHECK(shell_output_has("error C2065") && shell_output_has("========== Build failed: 1 error"));
+    CHECK(GetFileAttributesW(marker) == INVALID_FILE_ATTRIBUTES);   // nothing was started
+
+    printf("shell: toolbar choices persist\n");
+    selection->config = build_find_config(sol, STR("Release"), STR("x64"));
+    gpu_build_save();
+    gpu_execute(GPU_CMD_RELOAD);
+    require(shell_wait_workspace(), "reload");
+    CHECK(sol->configs[g_gpu.build_selection.config].configuration == STR("Release"));
+    gpu_execute(GPU_CMD_CLOSE_SOLUTION);
+    settle_shell();
+    CHECK(!gpu_build_possible());
+
+    const wchar_t* files[] = { L"Game.vcxproj", L"Tool.vcxproj", L"Game.cpp", L"Game.sln", L".jooballin\\Game.sln.build",
+                               L".jooballin\\Game.sln.index" };
+    for (u32 i = 0; i < ARRAY_COUNT(files); ++i) {
+        wchar_t path[MAX_PATH];
+        swprintf(path, MAX_PATH, L"%ls\\%ls", dir, files[i]);
+        DeleteFileW(path);
+    }
+    wchar_t cache[MAX_PATH];
+    swprintf(cache, MAX_PATH, L"%ls\\.jooballin", dir);
+    RemoveDirectoryW(cache);
+    RemoveDirectoryW(dir);
+}
+
 static void test_shell_window(void) {
+    // MSBuild is this executable (see fake_msbuild).
+    wchar_t msbuild[MAX_PATH + 32];
+    msbuild[0] = L'"';
+    DWORD self_length = GetModuleFileNameW(0, msbuild + 1, MAX_PATH);
+    swprintf(msbuild + 1 + self_length, 32, L"\" --fake-msbuild");
+    SetEnvironmentVariableW(L"JOOBALLIN_MSBUILD", msbuild);
     // A visible window: hidden windows may never retire presented frames.
     require(gpu_init(GetModuleHandleW(0), 1, 0, SW_SHOWNOACTIVATE), "application");
     printf("shell: created\n");
@@ -1091,6 +1308,7 @@ static void test_shell_window(void) {
     DeleteFileW(g_gpu.layout_file);
 
     test_shell_solution();
+    test_shell_build();
 
     printf("shell: dpi change\n");
     // Moving to a 150% monitor rescales the layout and resizes the window.
@@ -1211,6 +1429,8 @@ static void benchmark_solution(const char* path, u32 runs) {
 }
 
 int main(int argc, char** argv) {
+    if (argc > 1 && strcmp(argv[1], "--fake-msbuild") == 0) return fake_msbuild(argc, argv);
+    if (argc > 1 && strcmp(argv[1], "--fake-program") == 0) return fake_program(argc, argv);
     // Unbuffered, so a test that hangs still shows how far it got.
     setvbuf(stdout, 0, _IONBF, 0);
     const u64 size = MB(96);

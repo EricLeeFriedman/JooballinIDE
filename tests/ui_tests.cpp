@@ -1956,6 +1956,149 @@ static void test_dock_golden(void) {
     arena_restore(mark);
 }
 
+// ---------------------------------------------------------------------------
+// Drop-down lists
+
+static char g_combo_labels[200][16];
+
+static String combo_item(void* user, u32 index) {
+    (void)user;
+    return str_cstr(g_combo_labels[index]);
+}
+
+struct ComboResult {
+    s32 chosen;
+    UiResponse below;
+};
+
+// A combo box at the top left over an area that reacts to clicks.
+static ComboResult build_combo(Rig* rig, u32 count, s32 selected, b32 enabled) {
+    Ui* ui = rig_begin(rig);
+    ComboResult r;
+    UiRect screen = ui_rect(0.0f, 0.0f, rig->vp.width, rig->vp.height);
+    UiRect box = ui_rect(10.0f, 10.0f, 110.0f, 10.0f + ui->m.button_height);
+    // Registered first, so the box is on top of it.
+    r.below = ui_interact(ui, ui_id(ui, STR("below")), screen, 0);
+    r.chosen = ui_combo(ui, ui_id(ui, STR("combo")), box, count, selected, combo_item, 0, enabled);
+    rig_end(rig);
+    return r;
+}
+
+// The center of row `row` of the open list.
+static void combo_row(Rig* rig, u32 row, f32 scroll, f32* x, f32* y) {
+    const UiPopup* popup = &rig->vp.popups[0];
+    *x = popup->rect.x0 + 30.0f;
+    *y = popup->rect.y0 + rig->ui.m.popup_padding + ((f32)row + 0.5f) * rig->ui.m.popup_item_height - scroll;
+}
+
+static void test_combo(void) {
+    ArenaMark mark = arena_mark(&g_arena);
+    for (u32 i = 0; i < ARRAY_COUNT(g_combo_labels); ++i) snprintf(g_combo_labels[i], 16, "Item %03u", i);
+    snprintf(g_combo_labels[3], 16, "Release");
+    snprintf(g_combo_labels[5], 16, "Retail");
+    Rig rig;
+    rig_init(&rig, 400.0f, 500.0f);
+    UiId id = ui_id(&rig.ui, STR("combo"));
+    build_combo(&rig, 8, 2, 1);
+    CHECK(!ui_combo_open(&rig.ui, id));
+
+    // A click opens the list under the box with the selection highlighted;
+    // releasing that click chooses nothing.
+    click(&rig, 50.0f, 20.0f);
+    ComboResult r = build_combo(&rig, 8, 2, 1);
+    CHECK(ui_combo_open(&rig.ui, id) && r.chosen == -1 && !r.below.clicked);
+    const UiPopup* popup = &rig.vp.popups[0];
+    CHECK(popup->rect.y0 == 10.0f + rig.ui.m.button_height && popup->highlight == 2);
+    CHECK(popup->rect.x1 - popup->rect.x0 >= 100.0f);
+    // A click on a row chooses it and closes the list.
+    f32 x, y;
+    combo_row(&rig, 4, 0.0f, &x, &y);
+    click(&rig, x, y);
+    r = build_combo(&rig, 8, 2, 1);
+    CHECK(r.chosen == 4 && !ui_combo_open(&rig.ui, id) && !r.below.clicked);
+
+    // Keys: Down moves the highlight, a letter jumps to the next item
+    // starting with it, Enter chooses.
+    click(&rig, 50.0f, 20.0f);
+    build_combo(&rig, 8, 4, 1);
+    rig_move(&rig, 300.0f, 250.0f);   // away from the list
+    rig_key(&rig, UI_KEY_DOWN, 0);
+    build_combo(&rig, 8, 4, 1);
+    CHECK(rig.vp.popups[0].highlight == 5);
+    rig_key(&rig, 'R', 0);
+    build_combo(&rig, 8, 4, 1);
+    CHECK(rig.vp.popups[0].highlight == 3);   // wraps around to "Release"
+    rig_key(&rig, 'R', 0);
+    build_combo(&rig, 8, 4, 1);
+    CHECK(rig.vp.popups[0].highlight == 5);
+    rig_key(&rig, UI_KEY_HOME, 0);
+    build_combo(&rig, 8, 4, 1);
+    rig_key(&rig, UI_KEY_ENTER, 0);
+    r = build_combo(&rig, 8, 4, 1);
+    CHECK(r.chosen == 0 && !ui_combo_open(&rig.ui, id));
+    // Escape closes without choosing.
+    click(&rig, 50.0f, 20.0f);
+    build_combo(&rig, 8, 0, 1);
+    rig_key(&rig, UI_KEY_ESCAPE, 0);
+    r = build_combo(&rig, 8, 0, 1);
+    CHECK(r.chosen == -1 && !ui_combo_open(&rig.ui, id));
+    // A click outside closes it and goes nowhere else; so does a click on
+    // the box itself.
+    click(&rig, 50.0f, 20.0f);
+    build_combo(&rig, 8, 0, 1);
+    click(&rig, 300.0f, 250.0f);
+    r = build_combo(&rig, 8, 0, 1);
+    CHECK(r.chosen == -1 && !ui_combo_open(&rig.ui, id) && !r.below.clicked);
+    click(&rig, 50.0f, 20.0f);
+    build_combo(&rig, 8, 0, 1);
+    click(&rig, 50.0f, 20.0f);
+    build_combo(&rig, 8, 0, 1);
+    CHECK(!ui_combo_open(&rig.ui, id));
+
+    // Long lists scroll: 16 rows show, End reveals the last item, and the
+    // list opens scrolled to the selection.
+    click(&rig, 50.0f, 20.0f);
+    build_combo(&rig, 200, 0, 1);
+    popup = &rig.vp.popups[0];
+    f32 shown = popup->rect.y1 - popup->rect.y0 - 2.0f * rig.ui.m.popup_padding;
+    CHECK(shown == 16.0f * rig.ui.m.popup_item_height);
+    rig_key(&rig, UI_KEY_END, 0);
+    build_combo(&rig, 200, 0, 1);
+    rig_key(&rig, UI_KEY_ENTER, 0);
+    r = build_combo(&rig, 200, 0, 1);
+    CHECK(r.chosen == 199);
+    // The list does not fit under the box in a short window: it is clamped
+    // inside the window with fewer rows.
+    rig.vp.height = 200.0f;
+    click(&rig, 50.0f, 20.0f);
+    build_combo(&rig, 200, 150, 1);
+    popup = &rig.vp.popups[0];
+    CHECK(popup->rect.y0 >= 0.0f && popup->rect.y1 <= 200.0f);
+    f32 scroll = ui_state(&rig.ui, ui_part_id(id, 1), 0)->f[0];
+    CHECK(scroll > 0.0f);
+    // The wheel scrolls it; a click chooses the row under the mouse.
+    combo_row(&rig, 150, scroll, &x, &y);
+    rig_move(&rig, x, y);
+    build_combo(&rig, 200, 150, 1);
+    ui_input_wheel(&rig.vp.input, -1.0f, 0.0f);
+    build_combo(&rig, 200, 150, 1);
+    f32 scrolled = ui_state(&rig.ui, ui_part_id(id, 1), 0)->f[0];
+    CHECK(scrolled > scroll);
+    u32 row = (u32)(scrolled / rig.ui.m.popup_item_height) + 2;
+    combo_row(&rig, row, scrolled, &x, &y);
+    click(&rig, x, y);
+    r = build_combo(&rig, 200, 150, 1);
+    CHECK(r.chosen == (s32)row && row > 150);
+    rig.vp.height = 500.0f;
+
+    // Disabled boxes do not open.
+    click(&rig, 50.0f, 20.0f);
+    build_combo(&rig, 8, 0, 0);
+    build_combo(&rig, 8, 0, 0);
+    CHECK(!ui_combo_open(&rig.ui, id));
+    arena_restore(mark);
+}
+
 int main(void) {
     const u64 size = MB(64);
     void* block = platform_alloc_block(size);
@@ -1983,6 +2126,7 @@ int main(void) {
     test_splitter_and_tabs();
     test_text_field();
     test_list_view();
+    test_combo();
     test_editor_view();
     test_goldens();
     test_dock_view();
