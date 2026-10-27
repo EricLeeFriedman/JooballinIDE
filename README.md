@@ -140,12 +140,20 @@ software rasterizer.
     and `<Build>` rules, and otherwise the project's own configurations with
     the same name (`Win64` is `x64`, `Any CPU` is `AnyCPU`, a space is an
     underscore).
-  * Building runs MSBuild (found with `vswhere`; Visual Studio 2026 or its
-    Build Tools) on the startup project with that configuration and the
-    `SolutionDir`, `SolutionPath`, `SolutionName`, ... properties Visual Studio
-    passes, saving changed documents first. Its output streams into the
+  * Building runs MSBuild on the startup project with that configuration and
+    the `SolutionDir`, `SolutionPath`, `SolutionName`, ... properties Visual
+    Studio passes, saving changed documents first. Its output streams into the
     **Output** panel (**View > Output**, `Ctrl+Alt+O`) with the errors and
-    warnings counted. Set `JOOBALLIN_MSBUILD` to use another MSBuild command.
+    warnings counted.
+  * MSBuild is looked for when the IDE starts (the toolbar says "Finding
+    MSBuild..." meanwhile): with `vswhere`, else in Visual Studio's default
+    folders under Program Files and Program Files (x86) (Visual Studio 2026,
+    then 2022, ...; Enterprise, Professional, Community, then Build Tools).
+    The newest is used and kept in `%LOCALAPPDATA%\JooballinIDE\toolchain.ini`
+    (`msbuild=<path>`), which later starts use while it exists; name another
+    `MSBuild.exe` there (Visual Studio 2022's, say) to build with it. When
+    none is found, each build looks again. Set `JOOBALLIN_MSBUILD` to use
+    another MSBuild command instead.
   * NMake projects (`ConfigurationType` `Makefile`, which is what Unreal
     Engine generates) build without MSBuild: the IDE evaluates the project
     for the chosen configuration (the project file, the files it imports

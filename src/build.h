@@ -228,6 +228,23 @@ String build_script_text(Arena* arena, String command);
 b32    build_script_command(String script, char* line, u32* length, u32 capacity);
 
 // ---------------------------------------------------------------------------
+// Finding MSBuild.
+
+// Visual Studio's MSBuild in its default install folders under `roots`
+// (Program Files, Program Files (x86)):
+// <root>\Microsoft Visual Studio\<version>\<edition>\MSBuild\Current\Bin\MSBuild.exe,
+// where the version folder is the year up to Visual Studio 2022 ("2022")
+// and the major version from Visual Studio 2026 on ("18"). The newest version
+// wins, then Enterprise, Professional, Community, Build Tools and any other
+// edition (Insiders, Preview). The path is copied into `arena`; returns 0
+// when there is none.
+b32    build_find_msbuild_in(Arena* arena, Arena* scratch, const String* roots, u32 root_count, String* out);
+// The toolchain file keeps the MSBuild found ("msbuild=<path>" lines, "#"
+// comments). The MSBuild path it names, "" when none.
+String build_toolchain_msbuild(String text);
+String build_toolchain_text(Arena* arena, String msbuild);
+
+// ---------------------------------------------------------------------------
 // The runner.
 
 enum BuildPhase {
@@ -274,6 +291,9 @@ struct BuildRunner {
     // quoted path found once.
     char  msbuild[BUILD_PATH_CAPACITY];
     b32   msbuild_found;
+    // Where the MSBuild found is kept ("" for nowhere): later starts use it
+    // while it exists, and editing it chooses another one.
+    char  toolchain_file[BUILD_PATH_CAPACITY];
 
     // The build's process; killed by build_runner_cancel from the UI thread.
     PlatformProcess   process;
@@ -306,7 +326,13 @@ u64  build_runner_memory_required(void);
 // Carves the buffers from `arena` and starts the thread. `msbuild_override`
 // (may be empty) is a command line prefix used instead of finding MSBuild
 // (the JOOBALLIN_MSBUILD environment variable; tests use a stand-in).
-b32  build_runner_init(BuildRunner* r, Arena* arena, String msbuild_override, BuildNotifyFn notify, void* user);
+// Without one the thread looks for MSBuild at once (BUILD_PHASE_LOCATING,
+// then BUILD_PHASE_IDLE): first the one `toolchain_file` (may be empty)
+// names, then with vswhere, then in Visual Studio's default folders. What it
+// finds is written to `toolchain_file`; when nothing is found, each build
+// looks again.
+b32  build_runner_init(BuildRunner* r, Arena* arena, String msbuild_override, String toolchain_file,
+                       BuildNotifyFn notify, void* user);
 void build_runner_shutdown(BuildRunner* r);
 // Starts a request; returns 0 while another runs.
 b32  build_runner_start(BuildRunner* r, const BuildRequest* request);

@@ -99,7 +99,8 @@ struct PlatformCpuUsage {
 };
 b32 platform_cpu_usage(Arena* scratch, PlatformCpuUsage* out);
 
-// Environment variables (UTF-8, copied into `arena`). Returns 0 when unset.
+// Environment variables (UTF-8, copied into `arena`, which may be `scratch`).
+// Returns 0 when unset.
 b32 platform_environment(Arena* arena, Arena* scratch, const char* name, String* out);
 
 // Command lines. platform_append_argument quotes one argument the way the
