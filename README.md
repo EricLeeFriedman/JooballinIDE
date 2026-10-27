@@ -72,6 +72,14 @@ software rasterizer.
 * **File > Open Any File...** (`Alt+Shift+O`) finds any file in the solution
   (source files, projects, solution items, the solution itself) by name, or by
   path when the query contains `/` or `\`.
+* **File > Toggle Header/Source File** (`Alt+O`, also in the editor's context
+  menu) switches between a C/C++ header (`.h`, `.hpp`, `.hh`, `.hxx`) and its
+  source file (`.cpp`, `.cc`, `.cxx`, `.c`) of the same name, ignoring case.
+  A solution file in the same folder comes first, then one next to it on disk
+  (even when the solution does not list it, or no solution is open), then the
+  solution's file whose folder is nearest (so `Public\Widget.h` and
+  `Private\Widget.cpp` pair up). `.cpp` is preferred to `.c`, and `.h` to
+  `.hpp`. When nothing pairs with the file, it beeps.
 * **File > Go To Symbol...** (`Alt+Shift+S`) finds classes, structs, unions,
   enums and enumerators, interfaces, namespaces, functions and methods,
   global and member variables, properties, typedefs/aliases and macros in

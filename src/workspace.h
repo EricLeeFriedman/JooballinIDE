@@ -98,6 +98,13 @@ const char* workspace_kind_name(u32 kind);
 // Whether a file is shown as text when it is opened (by extension).
 b32    workspace_is_text_file(String path);
 
+// Toggle Header/Source: the file that pairs with the C/C++ file at `path`
+// (tree_find_counterpart). A solution file in `path`'s folder comes first,
+// then a file next to it on disk, then the solution's nearest one elsewhere.
+// Sets *out (built in `arena`) and *node (INVALID_INDEX when the file is not
+// one of the loaded solution's); returns 0 when nothing pairs with it.
+b32    workspace_find_counterpart(Workspace* ws, Arena* arena, Arena* scratch, String path, String* out, u32* node);
+
 // Reads a text file for viewing: at most `max_bytes`, no NUL bytes, valid
 // UTF-8 (a byte order mark is skipped). On failure returns 0 and sets
 // *error to a sentence for the user.

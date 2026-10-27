@@ -5033,6 +5033,169 @@ static b32 test_write_file(const char* path, const char* text) {
     return 1;
 }
 
+// The tree node of the file `rel` (relative to `dir`), or INVALID_INDEX.
+static u32 test_file_node(Tree* tree, Solution* sol, Arena* scratch, String dir, const char* rel) {
+    ArenaMark mark = arena_mark(scratch);
+    String path = path_join_normalize(scratch, dir, str_cstr(rel), PATH_SEP);
+    u32 found = INVALID_INDEX;
+    for (u32 i = 0; i < tree->count && found == INVALID_INDEX; ++i) {
+        if (tree->nodes[i].kind == NODE_FILE && tree_node_path(tree, sol, i) == path) found = i;
+    }
+    arena_restore(mark);
+    return found;
+}
+
+// The node Toggle Header/Source goes to from the file `rel`.
+static u32 test_counterpart(Tree* tree, Solution* sol, Arena* scratch, String dir, const char* rel) {
+    ArenaMark mark = arena_mark(scratch);
+    u32 found = tree_find_counterpart(tree, sol, path_join_normalize(scratch, dir, str_cstr(rel), PATH_SEP));
+    arena_restore(mark);
+    return found;
+}
+
+// Toggle Header/Source (Alt+O) goes from a C/C++ source file to its header
+// and back: the same name in the same folder first, then the solution's
+// file nearest to it (Unreal's Public/Private folders), then a file on disk.
+static void test_toggle_header_source(void) {
+    CHECK(tree_counterpart_kind(STR("a/b/Widget.h")) == COUNTERPART_HEADER);
+    CHECK(tree_counterpart_kind(STR("Widget.HPP")) == COUNTERPART_HEADER);
+    CHECK(tree_counterpart_kind(STR("Widget.hh")) == COUNTERPART_HEADER);
+    CHECK(tree_counterpart_kind(STR("Widget.hxx")) == COUNTERPART_HEADER);
+    CHECK(tree_counterpart_kind(STR("Widget.cpp")) == COUNTERPART_SOURCE);
+    CHECK(tree_counterpart_kind(STR("Widget.C")) == COUNTERPART_SOURCE);
+    CHECK(tree_counterpart_kind(STR("Widget.cc")) == COUNTERPART_SOURCE);
+    CHECK(tree_counterpart_kind(STR("Widget.cxx")) == COUNTERPART_SOURCE);
+    CHECK(tree_counterpart_kind(STR("Widget.cs")) == COUNTERPART_NONE);
+    CHECK(tree_counterpart_kind(STR("notes.txt")) == COUNTERPART_NONE);
+    CHECK(tree_counterpart_kind(STR("Makefile")) == COUNTERPART_NONE);
+    CHECK(tree_counterpart_kind(STR(".h")) == COUNTERPART_NONE);
+
+    char root[160], dir[200], path[260];
+    snprintf(root, sizeof(root), "jooballin_counterpart_test_%llu", (unsigned long long)platform_ticks());
+    const char* folders[] = { "", "/Mod", "/Other", "/Loose" };
+    for (u32 i = 0; i < ARRAY_COUNT(folders); ++i) {
+        snprintf(dir, sizeof(dir), "%s%s", root, folders[i]);
+        CHECK(test_make_directory(dir));
+    }
+    // On disk only: next to a header of the solution, and a folder without a solution.
+    const char* disk_files[] = { "/Mod/Disk.cpp", "/Loose/a.h", "/Loose/a.hpp", "/Loose/a.cpp", "/Loose/b.cpp" };
+    for (u32 i = 0; i < ARRAY_COUNT(disk_files); ++i) {
+        snprintf(path, sizeof(path), "%s%s", root, disk_files[i]);
+        CHECK(test_write_file(path, "// test\n"));
+    }
+
+    Fixture f;
+    CHECK(fixture_begin(&f, test_capacity()));
+    u32 p = solution_add_project(&f.sol, &f.memory, STR("Mod"), STR("Mod.vcxproj"), STR(""), STR(""), INVALID_INDEX);
+    snprintf(dir, sizeof(dir), "%s/Mod", root);
+    String mod = str_cstr(dir);
+    f.sol.projects[p].dir = mod;
+    project_parse(&f.sol, &f.memory, p, STR(
+        "<Project><ItemGroup>"
+        "<ClInclude Include='Public/Widget.h'/><ClCompile Include='Private/Widget.cpp'/>"
+        "<ClCompile Include='../Other/Widget.cpp'/>"
+        "<ClInclude Include='Foo.h'/><ClCompile Include='Foo.c'/><ClCompile Include='Foo.cpp'/>"
+        "<ClInclude Include='Foo.hpp'/><ClCompile Include='FooBar.cpp'/>"
+        "<ClInclude Include='Bar.hpp'/><ClCompile Include='Detail/Bar.cpp'/>"
+        "<ClInclude Include='MIXED.H'/><ClCompile Include='mixed.CPP'/>"
+        "<ClInclude Include='Same/Thing.h'/><ClCompile Include='Same/Deeper/Thing.cpp'/>"
+        "<ClCompile Include='Same/Thing.cpp'/><ClCompile Include='Thing.cpp'/>"
+        "<ClInclude Include='Disk.h'/><ClCompile Include='../Other/Disk.cpp'/>"
+        "<ClInclude Include='Gizmo.h'/><ClCompile Include='../Other/Gizmo.cpp'/>"
+        "<ClCompile Include='Lonely.cpp'/><None Include='Notes.txt'/><None Include='Notes.h.txt'/>"
+        "</ItemGroup></Project>"));
+    CHECK(f.sol.projects[p].load_error.len == 0);
+    Tree tree;
+    CHECK(tree_build(&tree, &f.sol, &f.memory));
+    Arena* scratch = &f.memory.scratch;
+#define NODE(rel) test_file_node(&tree, &f.sol, scratch, mod, rel)
+#define PAIR(rel) test_counterpart(&tree, &f.sol, scratch, mod, rel)
+    CHECK(NODE("Foo.cpp") != INVALID_INDEX && NODE("Public/Widget.h") != INVALID_INDEX);
+    // Both ways, in the same folder; .cpp before .c and .h before .hpp.
+    CHECK(PAIR("Foo.h") == NODE("Foo.cpp"));
+    CHECK(PAIR("Foo.hpp") == NODE("Foo.cpp"));
+    CHECK(PAIR("Foo.cpp") == NODE("Foo.h"));
+    CHECK(PAIR("Foo.c") == NODE("Foo.h"));
+    CHECK(PAIR("FooBar.cpp") == INVALID_INDEX);   // the whole name pairs, not a prefix
+    // Public/Private: the sibling folder beats another module's file.
+    CHECK(PAIR("Public/Widget.h") == NODE("Private/Widget.cpp"));
+    CHECK(PAIR("Private/Widget.cpp") == NODE("Public/Widget.h"));
+    CHECK(PAIR("../Other/Widget.cpp") == NODE("Public/Widget.h"));
+    CHECK(PAIR("Bar.hpp") == NODE("Detail/Bar.cpp"));
+    CHECK(PAIR("Detail/Bar.cpp") == NODE("Bar.hpp"));
+    // Names and extensions ignore case.
+    CHECK(PAIR("MIXED.H") == NODE("mixed.CPP"));
+    CHECK(PAIR("mixed.CPP") == NODE("MIXED.H"));
+    // The same folder beats one below it and one above it.
+    CHECK(PAIR("Same/Thing.h") == NODE("Same/Thing.cpp"));
+    CHECK(PAIR("Same/Deeper/Thing.cpp") == NODE("Same/Thing.h"));
+    CHECK(PAIR("Thing.cpp") == NODE("Same/Thing.h"));
+    CHECK(PAIR("Lonely.cpp") == INVALID_INDEX);
+    CHECK(PAIR("Notes.txt") == INVALID_INDEX);
+    // A file outside the solution still finds its counterpart in it.
+    CHECK(PAIR("Unlisted/Gizmo.cpp") == NODE("Gizmo.h"));
+
+    // The workspace adds the files on disk next to the file.
+    Workspace ws;
+    memset(&ws, 0, sizeof(ws));
+    ws.sol = f.sol;
+    ws.tree = tree;
+    ws.state = WORKSPACE_READY;
+    Arena* arena = &f.memory.strings;
+    String out;
+    u32 node;
+    snprintf(path, sizeof(path), "%s/Foo.h", dir);
+    CHECK(workspace_find_counterpart(&ws, arena, scratch, str_cstr(path), &out, &node));
+    CHECK(node == NODE("Foo.cpp") && out == tree_node_path(&tree, &f.sol, node));
+    // Disk.cpp next to Disk.h is not in the solution but beats Other/Disk.cpp.
+    snprintf(path, sizeof(path), "%s/Disk.h", dir);
+    CHECK(workspace_find_counterpart(&ws, arena, scratch, str_cstr(path), &out, &node));
+    snprintf(path, sizeof(path), "%s/Disk.cpp", dir);
+    CHECK(node == INVALID_INDEX && out == str_cstr(path));
+    // Nothing next to it on disk: the solution's nearest one.
+    snprintf(path, sizeof(path), "%s/Gizmo.h", dir);
+    CHECK(workspace_find_counterpart(&ws, arena, scratch, str_cstr(path), &out, &node));
+    CHECK(node == NODE("../Other/Gizmo.cpp") && out == tree_node_path(&tree, &f.sol, node));
+    snprintf(path, sizeof(path), "%s/Lonely.cpp", dir);
+    CHECK(!workspace_find_counterpart(&ws, arena, scratch, str_cstr(path), &out, &node));
+    CHECK(out.len == 0 && node == INVALID_INDEX);
+    snprintf(path, sizeof(path), "%s/Notes.txt", dir);
+    CHECK(!workspace_find_counterpart(&ws, arena, scratch, str_cstr(path), &out, &node));
+#undef PAIR
+#undef NODE
+
+    // Without a solution only the disk is searched.
+    memset(&ws, 0, sizeof(ws));
+    ws.state = WORKSPACE_EMPTY;
+    char expected[260];
+    snprintf(path, sizeof(path), "%s/Loose/a.h", root);
+    snprintf(expected, sizeof(expected), "%s/Loose/a.cpp", root);
+    CHECK(workspace_find_counterpart(&ws, arena, scratch, str_cstr(path), &out, &node));
+    CHECK(out == str_cstr(expected) && node == INVALID_INDEX);
+    snprintf(path, sizeof(path), "%s/Loose/a.cpp", root);
+    snprintf(expected, sizeof(expected), "%s/Loose/a.h", root);
+    CHECK(workspace_find_counterpart(&ws, arena, scratch, str_cstr(path), &out, &node));
+    CHECK(out == str_cstr(expected));
+    snprintf(path, sizeof(path), "%s/Loose/b.cpp", root);
+    CHECK(!workspace_find_counterpart(&ws, arena, scratch, str_cstr(path), &out, &node));
+    // Not while a load owns the tree either.
+    ws.state = WORKSPACE_LOADING;
+    snprintf(path, sizeof(path), "%s/Loose/a.hpp", root);
+    snprintf(expected, sizeof(expected), "%s/Loose/a.cpp", root);
+    CHECK(workspace_find_counterpart(&ws, arena, scratch, str_cstr(path), &out, &node));
+    CHECK(out == str_cstr(expected));
+    memory_shutdown(&f.memory);
+
+    for (u32 i = 0; i < ARRAY_COUNT(disk_files); ++i) {
+        snprintf(path, sizeof(path), "%s%s", root, disk_files[i]);
+        CHECK(remove(path) == 0);
+    }
+    for (u32 i = ARRAY_COUNT(folders); i-- > 0;) {
+        snprintf(dir, sizeof(dir), "%s%s", root, folders[i]);
+        test_remove_directory(dir);
+    }
+}
+
 // raddbg is looked for next to the IDE, then on PATH.
 static void test_debugger_find(void) {
     char root[160], a[200], b[200], exe_a[260], exe_b[260];
@@ -5774,6 +5937,7 @@ int main(int argc, char** argv) {
     test_build_runner();
     test_build_runner_without_msbuild();
     test_debugger_packets();
+    test_toggle_header_source();
     test_debugger_find();
     test_debugger_sync();
     test_build_nmake_evaluation();

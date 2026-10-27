@@ -383,3 +383,102 @@ String tree_node_path(Tree* tree, Solution* sol, u32 node) {
     default: return str_make("", 0);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Toggle Header/Source.
+
+static const char* const g_header_extensions[] = { ".h", ".hpp", ".hh", ".hxx" };
+static const char* const g_source_extensions[] = { ".cpp", ".cc", ".cxx", ".c" };
+
+static u32 tree_extension_rank(String path, const char* const* extensions, u32 count) {
+    String ext = path_extension(path);
+    for (u32 i = 0; i < count; ++i) {
+        if (str_eq_nocase(ext, str_cstr(extensions[i]))) return i;
+    }
+    return INVALID_INDEX;
+}
+
+u32 tree_counterpart_kind(String path) {
+    if (tree_extension_rank(path, g_header_extensions, ARRAY_COUNT(g_header_extensions)) != INVALID_INDEX) {
+        return COUNTERPART_HEADER;
+    }
+    if (tree_extension_rank(path, g_source_extensions, ARRAY_COUNT(g_source_extensions)) != INVALID_INDEX) {
+        return COUNTERPART_SOURCE;
+    }
+    return COUNTERPART_NONE;
+}
+
+u32 tree_counterpart_extensions(u32 kind, const char* const** out) {
+    *out = 0;
+    if (kind == COUNTERPART_HEADER) {
+        *out = g_source_extensions;
+        return ARRAY_COUNT(g_source_extensions);
+    }
+    if (kind == COUNTERPART_SOURCE) {
+        *out = g_header_extensions;
+        return ARRAY_COUNT(g_header_extensions);
+    }
+    return 0;
+}
+
+// Splits off the next folder name of `path` (separators skipped); 0 when
+// none is left.
+static b32 tree_next_name(String* path, String* name) {
+    u32 i = 0;
+    while (i < path->len && char_is_sep(path->data[i])) ++i;
+    u32 start = i;
+    while (i < path->len && !char_is_sep(path->data[i])) ++i;
+    *name = str_make(path->data + start, i - start);
+    *path = str_skip(*path, i);
+    return name->len > 0;
+}
+
+// How far apart folders `a` and `b` are: *shared is how many names they share
+// from the root (ignoring case); returns how many names either has past them.
+static u32 tree_folder_distance(String a, String b, u32* shared) {
+    String name_a, name_b;
+    b32 more_a = tree_next_name(&a, &name_a);
+    b32 more_b = tree_next_name(&b, &name_b);
+    u32 same = 0;
+    while (more_a && more_b && str_eq_nocase(name_a, name_b)) {
+        ++same;
+        more_a = tree_next_name(&a, &name_a);
+        more_b = tree_next_name(&b, &name_b);
+    }
+    u32 rest = 0;
+    for (; more_a; more_a = tree_next_name(&a, &name_a)) ++rest;
+    for (; more_b; more_b = tree_next_name(&b, &name_b)) ++rest;
+    *shared = same;
+    return rest;
+}
+
+u32 tree_find_counterpart(Tree* tree, Solution* sol, String path) {
+    const char* const* extensions;
+    u32 extension_count = tree_counterpart_extensions(tree_counterpart_kind(path), &extensions);
+    if (!extension_count) return INVALID_INDEX;
+    String stem = path_stem(path);
+    String folder = path_directory(path);
+    u32 best = INVALID_INDEX, best_shared = 0, best_distance = 0, best_rank = 0;
+    for (u32 i = 0; i < tree->count; ++i) {
+        u8 kind = tree->nodes[i].kind;
+        if (kind != NODE_FILE && kind != NODE_SOLUTION_FILE) continue;
+        String candidate = tree_node_path(tree, sol, i);
+        if (!str_eq_nocase(path_stem(candidate), stem)) continue;
+        u32 rank = tree_extension_rank(candidate, extensions, extension_count);
+        if (rank == INVALID_INDEX) continue;
+        u32 shared;
+        u32 distance = tree_folder_distance(folder, path_directory(candidate), &shared);
+        // The most folders shared, then the fewest apart (the same folder
+        // has both), then the more usual extension.
+        b32 better = best == INVALID_INDEX || shared > best_shared ||
+                     (shared == best_shared && (distance < best_distance ||
+                                                (distance == best_distance && rank < best_rank)));
+        if (better) {
+            best = i;
+            best_shared = shared;
+            best_distance = distance;
+            best_rank = rank;
+        }
+    }
+    return best;
+}

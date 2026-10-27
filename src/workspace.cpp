@@ -312,6 +312,38 @@ b32 workspace_is_text_file(String path) {
     return 0;
 }
 
+b32 workspace_find_counterpart(Workspace* ws, Arena* arena, Arena* scratch, String path, String* out, u32* node) {
+    *out = str_make("", 0);
+    *node = INVALID_INDEX;
+    const char* const* extensions;
+    u32 extension_count = tree_counterpart_extensions(tree_counterpart_kind(path), &extensions);
+    if (!extension_count) return 0;
+    // The tree belongs to the loader while it runs.
+    u32 found = workspace_ready(ws) ? tree_find_counterpart(&ws->tree, &ws->sol, path) : INVALID_INDEX;
+    String found_path = found != INVALID_INDEX ? tree_node_path(&ws->tree, &ws->sol, found) : str_make("", 0);
+    if (found != INVALID_INDEX && path_eq(path_directory(found_path), path_directory(path))) {
+        *out = str_copy(arena, found_path);
+        *node = found;
+        return out->len > 0;
+    }
+    String name = path_file_name(path);
+    String folder = str_prefix(path, path.len - name.len);   // with its separator
+    String stem = path_stem(path);
+    for (u32 i = 0; i < extension_count; ++i) {
+        ArenaMark mark = arena_mark(arena);
+        String candidate = str_concat3(arena, folder, stem, str_cstr(extensions[i]));
+        if (candidate.len && platform_file_exists(scratch, candidate)) {
+            *out = candidate;
+            return 1;
+        }
+        arena_restore(mark);
+    }
+    if (found == INVALID_INDEX) return 0;
+    *out = str_copy(arena, found_path);
+    *node = found;
+    return out->len > 0;
+}
+
 // Whether `text` is well-formed UTF-8 (no overlong forms or surrogates).
 static b32 workspace_valid_utf8(const u8* s, u32 length) {
     u32 i = 0;
