@@ -9,8 +9,9 @@
 //   --targets    print what the toolbar offers (configurations, platforms,
 //                startup projects) and, for the chosen solution configuration
 //                (--config, else the saved or default one), the configuration
-//                every project builds in and the MSBuild command of the
-//                startup project
+//                every project builds in and what Build runs for the
+//                startup project (its NMake command line, else the MSBuild
+//                arguments)
 //   --profile    print where load time goes (phases, workers, slowest
 //                projects), arena usage and whether the process asked the OS
 //                for memory while loading
@@ -328,9 +329,25 @@ static void print_targets(Solution* sol, Memory* memory, const char* config_text
     BuildRequest* request = ARENA_PUSH_STRUCT(&memory->scratch, BuildRequest);
     char* line = (char*)arena_push(&memory->scratch, BUILD_COMMAND_CAPACITY, 1);
     u32 length = 0;
-    if (request && line && build_request_init(request, sol, selection.project, selection.config, BUILD_ACTION_BUILD) &&
-        build_msbuild_arguments(request, 0, line, &length, BUILD_COMMAND_CAPACITY)) {
-        printf("MSBuild arguments for %s:\n  %s\n", request->project_name, line);
+    BuildEvaluation* evaluation = ARENA_PUSH_STRUCT(&memory->scratch, BuildEvaluation);
+    b32 ready = request && line && evaluation &&
+                build_request_init(request, sol, selection.project, selection.config, BUILD_ACTION_BUILD);
+    BuildNmake nmake;
+    memset(&nmake, 0, sizeof(nmake));
+    if (ready && request->kind == PROJECT_KIND_CPP && build_evaluate(evaluation, &memory->files, &memory->scratch, request)) {
+        build_nmake_commands(evaluation, BUILD_ACTION_BUILD, &nmake);
+    }
+    if (nmake.makefile && nmake.unresolved.len == 0) {
+        printf("NMake command line for %s (%.*s):\n  %.*s\n", request->project_name, (int)nmake.names[0].len,
+               nmake.names[0].data, (int)nmake.commands[0].len, nmake.commands[0].data);
+    } else {
+        if (nmake.makefile) {
+            printf("%.*s of %s refers to %.*s, which only MSBuild can evaluate.\n", (int)nmake.unresolved_in.len,
+                   nmake.unresolved_in.data, request->project_name, (int)nmake.unresolved.len, nmake.unresolved.data);
+        }
+        if (ready && build_msbuild_arguments(request, 0, line, &length, BUILD_COMMAND_CAPACITY)) {
+            printf("MSBuild arguments for %s:\n  %s\n", request->project_name, line);
+        }
     }
     arena_restore(mark);
 }

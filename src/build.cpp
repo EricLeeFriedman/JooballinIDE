@@ -1,5 +1,6 @@
 // build.cpp - configurations, the startup project, MSBuild command lines and
-// the build runner (see build.h).
+// the build runner (see build.h; NMake projects are evaluated in
+// build_eval.cpp).
 #include "build.h"
 #include "hash.h"
 #include "tree.h"
@@ -537,9 +538,10 @@ b32 build_parse_properties(Arena* arena, String output, BuildRunProperties* out)
 static String build_resolve(Arena* arena, String dir, String path) {
     path = str_trim(path);
     if (path.len >= 2 && path.data[0] == '"' && path.data[path.len - 1] == '"') path = str_make(path.data + 1, path.len - 2);
-    if (path.len == 0 || path_is_absolute(path)) return path;
+    if (path.len == 0) return path;
     // A bare command name ("dotnet") is found on the PATH.
-    if (!str_contains_char(path, '\\') && !str_contains_char(path, '/')) return path;
+    if (!path_is_absolute(path) && !str_contains_char(path, '\\') && !str_contains_char(path, '/')) return path;
+    // "$(ProjectDir)..\..\Binaries\Game.exe" is shown without the "..".
     return path_join_normalize(arena, dir, path, PATH_SEP);
 }
 
@@ -809,30 +811,54 @@ static void runner_finish(BuildRunner* r, u32 result, u64 start) {
     runner_set_phase(r, BUILD_PHASE_DONE);
 }
 
+// Asks MSBuild for what Start runs.
+static b32 runner_query(BuildRunner* r, const BuildRequest* q, BuildRunProperties* properties, String* error) {
+    Arena* scratch = &r->scratch;
+    if (!runner_find_msbuild(r)) {
+        *error = STR("MSBuild was not found, so what to start cannot be found out. Install Visual Studio 2026 or its "
+                     "Build Tools, or set JOOBALLIN_MSBUILD to the MSBuild command.");
+        return 0;
+    }
+    u32 length = 0;
+    b32 ok = runner_msbuild_command(r, q, 1, &length);
+    String output = str_make("", 0);
+    s32 code = 1;
+    if (ok) ok = runner_run(r, str_make(r->command, length), path_directory(str_cstr(q->project_path)), 0, &output, &code);
+    if (atomic_load_u32(&r->cancel)) {
+        *error = STR("Start cancelled");
+        return 0;
+    }
+    if (!ok || code != 0 || !build_parse_properties(scratch, output, properties)) {
+        if (output.len) runner_print(r, output);
+        *error = STR("MSBuild could not tell what to start (Visual Studio 2022 17.8 or later is needed).");
+        return 0;
+    }
+    return 1;
+}
+
 // Starts the program a successful build made.
 static b32 runner_launch(BuildRunner* r, const BuildRequest* q) {
     Arena* scratch = &r->scratch;
     ArenaMark mark = arena_mark(scratch);
     u32 length = 0;
-    b32 ok = runner_msbuild_command(r, q, 1, &length);
-    String output = str_make("", 0);
-    s32 code = 1;
     String error = str_make("", 0);
-    if (ok) ok = runner_run(r, str_make(r->command, length), path_directory(str_cstr(q->project_path)), 0, &output, &code);
     BuildRunProperties properties;
     BuildLaunch launch;
     memset(&properties, 0, sizeof(properties));
     memset(&launch, 0, sizeof(launch));
-    if (atomic_load_u32(&r->cancel)) {
-        error = STR("Start cancelled");
-        ok = 0;
-    } else if (!ok || code != 0 || !build_parse_properties(scratch, output, &properties)) {
-        if (output.len) runner_print(r, output);
-        error = STR("MSBuild could not tell what to start (Visual Studio 2022 17.8 or later is needed).");
-        ok = 0;
-    } else {
-        ok = build_choose_launch(scratch, q, &properties, &launch, &error);
+    // NMake projects say what to start in the properties already evaluated.
+    String unresolved = str_make("", 0);
+    b32 ok = r->nmake && build_evaluation_run_properties(&r->evaluation, &properties, &unresolved);
+    if (!ok) {
+        if (unresolved.len) {
+            String text = str_concat3(scratch, STR("The debugger settings refer to "), unresolved,
+                                      STR(", which only MSBuild can evaluate; asking MSBuild what to start.\n"));
+            runner_print(r, text);
+        }
+        memset(&properties, 0, sizeof(properties));
+        ok = runner_query(r, q, &properties, &error);
     }
+    if (ok) ok = build_choose_launch(scratch, q, &properties, &launch, &error);
     if (ok && path_is_absolute(launch.program) && !platform_file_exists(scratch, launch.program)) {
         error = str_concat(scratch, STR("The program does not exist: "), launch.program);
         ok = 0;
@@ -882,6 +908,54 @@ static b32 runner_launch(BuildRunner* r, const BuildRequest* q) {
     return ok;
 }
 
+// Runs the NMake command lines from a script next to the solution (in
+// .jooballin), in the project's directory, until one fails. Returns 0 when
+// one could not be run, else 1 with the exit code of the last.
+static b32 runner_nmake(BuildRunner* r, const BuildRequest* q, const BuildNmake* nmake, s32* code) {
+    Arena* scratch = &r->scratch;
+    String project_dir = path_directory(str_cstr(q->project_path));
+    *code = 0;
+    for (u32 i = 0; i < nmake->count && *code == 0; ++i) {
+        ArenaMark mark = arena_mark(scratch);
+        String command = str_trim(nmake->commands[i]);
+        if (command.len == 0) {
+            // Visual Studio skips an action without a command line, with a warning.
+            char text[BUILD_PATH_CAPACITY + 2 * BUILD_NAME_CAPACITY + 128];
+            int n = snprintf(text, sizeof(text), "%s : warning : %.*s is not set for %s|%s, so there is nothing to run.\n",
+                             q->project_path, (int)nmake->names[i].len, nmake->names[i].data, q->configuration,
+                             q->platform);
+            if (n > 0) runner_output(r, text, MIN((u32)n, (u32)sizeof(text) - 1));
+            arena_restore(mark);
+            continue;
+        }
+        runner_print(r, str_concat(scratch, command, STR("\n")));
+#if defined(_WIN32)
+        const char* extension = ".cmd";
+#else
+        const char* extension = ".sh";
+#endif
+        char name[64];
+        snprintf(name, sizeof(name), "nmake-%u%s", atomic_load_u32(&r->generation), extension);
+        String dir = str_concat(scratch, path_directory(str_cstr(q->solution_path)), STR(PATH_SEP_STR ".jooballin"));
+        String script = str_concat3(scratch, dir, STR(PATH_SEP_STR), str_cstr(name));
+        String body = build_script_text(scratch, command);
+        PlatformFile file;
+        b32 ok = dir.len && script.len && body.len && platform_create_directory(scratch, dir) &&
+                 platform_file_create(scratch, script, &file);
+        if (ok) {
+            ok = platform_file_write(&file, body.data, body.len);
+            platform_file_close(&file);
+        }
+        u32 length = 0;
+        ok = ok && build_script_command(script, r->command, &length, BUILD_COMMAND_CAPACITY) &&
+             runner_run(r, str_make(r->command, length), project_dir, 1, 0, code);
+        if (script.len) platform_delete_file(scratch, script);
+        arena_restore(mark);
+        if (!ok) return 0;
+    }
+    return 1;
+}
+
 static void runner_execute(BuildRunner* r) {
     const BuildRequest* q = &r->request;
     Arena* scratch = &r->scratch;
@@ -893,30 +967,55 @@ static void runner_execute(BuildRunner* r) {
                      q->project_name, q->configuration, q->platform);
     if (n > 0) runner_print(r, str_make(text, (u32)MIN((u32)n, (u32)sizeof(text) - 1)));
 
-    runner_set_phase(r, BUILD_PHASE_LOCATING);
-    if (!runner_find_msbuild(r)) {
-        String error = STR("MSBuild was not found. Install Visual Studio 2026 or its Build Tools, or set "
-                           "JOOBALLIN_MSBUILD to the MSBuild command.");
-        runner_print(r, str_concat(scratch, error, STR("\n")));
-        runner_message(r, error);
-        runner_finish(r, BUILD_RESULT_ERROR, start);
-        return;
+    // A Makefile project runs its NMake command lines, as Visual Studio's
+    // makefile targets do; MSBuild builds everything else, and what refers
+    // to properties only MSBuild can evaluate.
+    BuildNmake nmake;
+    memset(&nmake, 0, sizeof(nmake));
+    r->nmake = 0;
+    if (q->kind == PROJECT_KIND_CPP && build_evaluate(&r->evaluation, &r->project, scratch, q)) {
+        build_nmake_commands(&r->evaluation, q->action, &nmake);
+        if (nmake.makefile && nmake.unresolved.len) {
+            String note = str_concat3(scratch, nmake.unresolved_in, STR(" refers to "), nmake.unresolved);
+            runner_print(r, str_concat(scratch, note, STR(", which only MSBuild can evaluate; building with MSBuild.\n")));
+        }
+        r->nmake = nmake.makefile && nmake.unresolved.len == 0;
     }
-    runner_set_phase(r, BUILD_PHASE_BUILDING);
-    u32 length = 0;
-    b32 ok = runner_msbuild_command(r, q, 0, &length);
+    b32 ok = 0;
     s32 code = 1;
-    if (ok) {
-        runner_print(r, str_concat(scratch, str_make(r->command, length), STR("\n")));
-        ok = runner_run(r, str_make(r->command, length), path_directory(str_cstr(q->project_path)), 1, 0, &code);
+    if (r->nmake) {
+        runner_set_phase(r, BUILD_PHASE_BUILDING);
+        ok = runner_nmake(r, q, &nmake, &code);
+    } else {
+        runner_set_phase(r, BUILD_PHASE_LOCATING);
+        if (!runner_find_msbuild(r)) {
+            String error = STR("MSBuild was not found. Install Visual Studio 2026 or its Build Tools, or set "
+                               "JOOBALLIN_MSBUILD to the MSBuild command.");
+            runner_print(r, str_concat(scratch, error, STR("\n")));
+            runner_message(r, error);
+            runner_finish(r, BUILD_RESULT_ERROR, start);
+            return;
+        }
+        runner_set_phase(r, BUILD_PHASE_BUILDING);
+        u32 length = 0;
+        ok = runner_msbuild_command(r, q, 0, &length);
+        if (ok) {
+            runner_print(r, str_concat(scratch, str_make(r->command, length), STR("\n")));
+            ok = runner_run(r, str_make(r->command, length), path_directory(str_cstr(q->project_path)), 1, 0, &code);
+        }
     }
     b32 cancelled = atomic_load_u32(&r->cancel) != 0;
     f64 seconds = platform_ticks_to_ms(platform_ticks() - start) / 1000.0;
     u32 errors = atomic_load_u32(&r->errors), warnings = atomic_load_u32(&r->warnings);
+    // Like MSBuild's Exec task, errors printed fail an NMake command line.
+    if (r->nmake && ok && code == 0 && errors) code = 1;
     u32 result;
     if (cancelled) {
         result = BUILD_RESULT_CANCELLED;
         n = snprintf(text, sizeof(text), "%s cancelled", verb);
+    } else if (!ok && r->nmake) {
+        result = BUILD_RESULT_ERROR;
+        n = snprintf(text, sizeof(text), "Unable to run the NMake command line of %s", q->project_name);
     } else if (!ok) {
         result = BUILD_RESULT_ERROR;
         n = snprintf(text, sizeof(text), "Unable to start MSBuild: %s", r->msbuild);
@@ -945,12 +1044,14 @@ static void runner_thread(void* data) {
         platform_semaphore_wait(&r->wake);
         if (atomic_load_u32(&r->quit)) break;
         arena_reset(&r->scratch);
+        arena_reset(&r->project);
         runner_execute(r);
     }
 }
 
 u64 build_runner_memory_required(void) {
-    return BUILD_RING_CAPACITY + BUILD_QUERY_CAPACITY + BUILD_SCRATCH_CAPACITY + BUILD_COMMAND_CAPACITY + 4 * 64;
+    return BUILD_RING_CAPACITY + BUILD_QUERY_CAPACITY + BUILD_SCRATCH_CAPACITY + BUILD_COMMAND_CAPACITY +
+           BUILD_EVAL_CAPACITY + 5 * 64;
 }
 
 b32 build_runner_init(BuildRunner* r, Arena* arena, String msbuild_override, BuildNotifyFn notify, void* user) {
@@ -961,8 +1062,10 @@ b32 build_runner_init(BuildRunner* r, Arena* arena, String msbuild_override, Bui
     r->query = (char*)arena_push(arena, BUILD_QUERY_CAPACITY, 64);
     r->command = (char*)arena_push(arena, BUILD_COMMAND_CAPACITY, 64);
     void* scratch = arena_push(arena, BUILD_SCRATCH_CAPACITY, 64);
-    if (!r->ring || !r->query || !r->command || !scratch) return 0;
+    void* project = arena_push(arena, BUILD_EVAL_CAPACITY, 64);
+    if (!r->ring || !r->query || !r->command || !scratch || !project) return 0;
     arena_init(&r->scratch, scratch, BUILD_SCRATCH_CAPACITY, "build");
+    arena_init(&r->project, project, BUILD_EVAL_CAPACITY, "build project");
     if (msbuild_override.len) {
         if (msbuild_override.len >= sizeof(r->msbuild)) return 0;
         memcpy(r->msbuild, msbuild_override.data, msbuild_override.len);
@@ -1003,7 +1106,7 @@ b32 build_runner_start(BuildRunner* r, const BuildRequest* request) {
     atomic_store_u32(&r->result, BUILD_RESULT_NONE);
     atomic_add_u32(&r->generation, 1);
     // Busy from now on, so a second request cannot slip in.
-    atomic_store_u32(&r->phase, BUILD_PHASE_LOCATING);
+    atomic_store_u32(&r->phase, BUILD_PHASE_PREPARING);
     platform_semaphore_signal(&r->wake, 1);
     return 1;
 }

@@ -7,11 +7,15 @@
 // (solution.h), and for a .slnx by its defaults where it says nothing.
 // Building runs MSBuild on the startup project with that configuration and
 // with the Solution* properties Visual Studio passes, so projects that use
-// $(SolutionDir) (Unreal Engine's NMake projects do) build as they do there.
-// Starting asks MSBuild for the project's debugger settings
-// (LocalDebuggerCommand, RunCommand, StartProgram, ...; the .user file is
-// evaluated too) and starts the program they name, like Visual Studio's
-// Start Without Debugging.
+// $(SolutionDir) build as they do there. Starting asks MSBuild for the
+// project's debugger settings (LocalDebuggerCommand, RunCommand,
+// StartProgram, ...; the .user file is evaluated too) and starts the program
+// they name, like Visual Studio's Start Without Debugging.
+//
+// NMake projects (ConfigurationType Makefile, as Unreal Engine generates)
+// do not need MSBuild: the IDE evaluates their properties itself and runs
+// the NMake command line of the action, as Visual Studio's makefile targets
+// do (build_eval.cpp).
 //
 // A BuildRunner owns one thread created at init; requests run on it one at a
 // time. Its output goes to a fixed ring buffer the UI drains.
@@ -157,10 +161,75 @@ b32 build_is_console_program(String header);
 void build_count_line(String line, u32* errors, u32* warnings);
 
 // ---------------------------------------------------------------------------
+// NMake projects.
+//
+// The project's properties are evaluated the way MSBuild evaluates them, in
+// document order: the project file and the files it imports that exist,
+// then its .user file; PropertyGroup, Choose and Import conditions for the
+// request's configuration; the Solution* properties Visual Studio passes,
+// the MSBuildProject* and MSBuildThisFile* properties, ProjectDir,
+// ProjectName, ... and environment variables. What only MSBuild knows (the
+// SDK's own .props, property functions, item lists) stays as written, so a
+// value that refers to it is known to be incomplete.
+
+struct BuildProperty {
+    String name;
+    String value;   // expanded, escaped (%XX) as MSBuild keeps values
+    b32    fixed;   // global and reserved properties cannot be changed
+};
+
+#define BUILD_EVAL_PROPERTIES 4096
+#define BUILD_EVAL_IMPORTS 16      // nested imports followed
+#define BUILD_EVAL_CAPACITY MB(32) // the runner's arena: project files and values
+
+struct BuildEvaluation {
+    Arena*         arena;     // file contents, values
+    Arena*         scratch;   // path conversions
+    BuildProperty* properties;
+    u32            count;
+    u32            files;     // files read
+    b32            truncated; // a property or value did not fit
+};
+
+// Evaluates the request's project for its configuration. Returns 0 when the
+// project file cannot be read, is not an MSBuild project or does not fit.
+b32    build_evaluate(BuildEvaluation* e, Arena* arena, Arena* scratch, const BuildRequest* request);
+// A property's value, unescaped ("" when it is not defined). *unresolved
+// (may be null) is set to the first reference the value still holds
+// ("$(VCTargetsPath)", "$([MSBuild]::...)", "@(Items)"), "" when none.
+String build_evaluation_value(BuildEvaluation* e, String name, String* unresolved);
+
+struct BuildNmake {
+    b32    makefile;      // ConfigurationType is Makefile
+    u32    count;         // command lines the action runs, in order
+    String names[2];      // their properties ("NMakeBuildCommandLine")
+    String commands[2];   // unescaped; "" when the property is not set
+    String unresolved;    // the first reference only MSBuild can evaluate, "" when none
+    String unresolved_in; // the property that holds it
+};
+
+// The command lines of an action: NMakeBuildCommandLine (Build, Start),
+// NMakeReBuildCommandLine (or, without one, Clean then Build) and
+// NMakeCleanCommandLine.
+void build_nmake_commands(BuildEvaluation* e, u32 action, BuildNmake* out);
+// The properties Start chooses from (build_choose_launch). Returns 0 with
+// *unresolved set when one refers to what only MSBuild can evaluate (a
+// debugger command of $(TargetPath) is the NMake output and is fine).
+b32    build_evaluation_run_properties(BuildEvaluation* e, BuildRunProperties* out, String* unresolved);
+// The script a command line runs from, as MSBuild's Exec task runs it: a
+// UTF-8 batch file on Windows (one command per line), a shell script
+// elsewhere.
+String build_script_text(Arena* arena, String command);
+// The command line that runs a script: cmd.exe /Q /D /S /C ""script""
+// (Windows) or /bin/sh 'script'. Returns 0 when it does not fit.
+b32    build_script_command(String script, char* line, u32* length, u32 capacity);
+
+// ---------------------------------------------------------------------------
 // The runner.
 
 enum BuildPhase {
     BUILD_PHASE_IDLE = 0,
+    BUILD_PHASE_PREPARING,  // reading the project
     BUILD_PHASE_LOCATING,   // finding MSBuild
     BUILD_PHASE_BUILDING,
     BUILD_PHASE_QUERYING,   // asking MSBuild what to run
@@ -170,9 +239,9 @@ enum BuildPhase {
 enum BuildResult {
     BUILD_RESULT_NONE = 0,
     BUILD_RESULT_SUCCEEDED,   // built (and, for Start, started the program)
-    BUILD_RESULT_FAILED,      // MSBuild reported failure
+    BUILD_RESULT_FAILED,      // MSBuild (or the NMake command line) reported failure
     BUILD_RESULT_CANCELLED,
-    BUILD_RESULT_ERROR,       // MSBuild was not found, or the program could not start
+    BUILD_RESULT_ERROR,       // MSBuild was not found, or a program could not start
 };
 
 #define BUILD_RING_CAPACITY MB(1)
@@ -219,6 +288,10 @@ struct BuildRunner {
     volatile u64 ring_tail;    // bytes read
     char*        query;        // -getProperty output
     char*        command;      // command line being built
+    // The project's evaluation (NMake projects), valid during a request.
+    Arena           project;
+    BuildEvaluation evaluation;
+    b32             nmake;     // the request runs NMake command lines
     char         line[1024];   // partial output line, for counting errors
     u32          line_length;
     Arena        scratch;

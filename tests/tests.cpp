@@ -4576,6 +4576,18 @@ static int fake_msbuild(int argc, char** argv) {
     return 0;
 }
 
+// An NMake command line: "--fake-nmake ACTION CONFIGURATION".
+static int fake_nmake(int argc, char** argv) {
+    if (argc < 4) return 2;
+    printf("nmake: %s %s\n", argv[2], argv[3]);
+    if (strcmp(argv[3], "Broken") == 0) {
+        // An error fails the build even when the exit code says success.
+        printf("Game.cpp(3): error C2065: 'y': undeclared identifier\n");
+        return 0;
+    }
+    return strcmp(argv[3], "Exit") == 0 ? 3 : 0;
+}
+
 static int fake_program(int argc, char** argv) {
     if (argc < 3) return 2;
     FILE* file = fopen(argv[2], "wb");
@@ -4627,7 +4639,7 @@ static void test_build_runner(void) {
     String solution_path = platform_absolute_path(&memory.permanent, &memory.scratch, str_cstr(path));
 
     static BuildRunner runner;
-    static u8 block[MB(3)];
+    static u8 block[MB(36)];
     Arena arena;
     arena_init(&arena, block, sizeof(block), "runner");
     CHECK(build_runner_memory_required() <= sizeof(block));
@@ -4724,7 +4736,7 @@ static void test_build_runner(void) {
 // A missing MSBuild is an error the user can act on, not a hang.
 static void test_build_runner_without_msbuild(void) {
     static BuildRunner runner;
-    static u8 block[MB(3)];
+    static u8 block[MB(36)];
     Arena arena;
     arena_init(&arena, block, sizeof(block), "runner");
     if (!build_runner_init(&runner, &arena, STR(""), 0, 0)) {
@@ -4749,9 +4761,380 @@ static void test_build_runner_without_msbuild(void) {
     build_runner_shutdown(&runner);
 }
 
+static b32 test_write_text(const char* path, const char* text) {
+    FILE* file = fopen(path, "wb");
+    if (!file) return 0;
+    b32 ok = fputs(text, file) >= 0;
+    return fclose(file) == 0 && ok;
+}
+
+static void test_nmake_request(BuildRequest* request, String project, String solution, const char* configuration) {
+    memset(request, 0, sizeof(*request));
+    request->action = BUILD_ACTION_BUILD;
+    request->kind = PROJECT_KIND_CPP;
+    strcpy(request->project_name, "Game");
+    memcpy(request->project_path, project.data, project.len);
+    memcpy(request->solution_path, solution.data, solution.len);
+    strcpy(request->configuration, configuration);
+    strcpy(request->platform, "x64");
+}
+
+// Unreal Engine's projects are Makefile projects: what Build runs is the
+// NMake command line of the configuration, found without MSBuild.
+static void test_build_nmake_evaluation(void) {
+    char dir[160], path[512];
+    snprintf(dir, sizeof(dir), "jooballin nmake test %llu", (unsigned long long)platform_ticks());
+    CHECK(test_make_directory(dir));
+    snprintf(path, sizeof(path), "%s/Engine", dir);
+    CHECK(test_make_directory(path));
+    snprintf(path, sizeof(path), "%s/Intermediate", dir);
+    CHECK(test_make_directory(path));
+    snprintf(path, sizeof(path), "%s/Intermediate/ProjectFiles", dir);
+    CHECK(test_make_directory(path));
+    snprintf(path, sizeof(path), "%s/Intermediate/ProjectFiles/Game.vcxproj", dir);
+    CHECK(test_write_text(path,
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+        "<Project DefaultTargets=\"Build\" ToolsVersion=\"17.0\" xmlns=\"http://schemas.microsoft.com/developer/msbuild/2003\">\n"
+        "  <ItemGroup Label=\"ProjectConfigurations\">\n"
+        "    <ProjectConfiguration Include=\"Development_Editor|x64\"><Configuration>Development_Editor</Configuration>"
+        "<Platform>x64</Platform></ProjectConfiguration>\n"
+        "  </ItemGroup>\n"
+        "  <PropertyGroup Label=\"Globals\">\n"
+        "    <Configuration>Ignored</Configuration>\n"
+        "    <Flags>-a</Flags>\n"
+        "    <Flags>$(Flags) -b</Flags>\n"
+        "  </PropertyGroup>\n"
+        "  <Import Project=\"$(VCTargetsPath)\\Microsoft.Cpp.Default.props\" />\n"
+        "  <PropertyGroup Condition=\"'$(Configuration)'=='Development_Editor' or '$(Configuration)'=='Unknown'\" "
+        "Label=\"Configuration\">\n"
+        "    <ConfigurationType>Makefile</ConfigurationType>\n"
+        "  </PropertyGroup>\n"
+        "  <PropertyGroup Condition=\"'$(Configuration)|$(Platform)'=='Debug|x64'\" Label=\"Configuration\">\n"
+        "    <ConfigurationType>Application</ConfigurationType>\n"
+        "  </PropertyGroup>\n"
+        "  <ImportGroup Label=\"PropertySheets\">\n"
+        "    <Import Project=\"..\\..\\Engine\\Build.props\" Condition=\"Exists('..\\..\\Engine\\Build.props') and "
+        "!Exists('Missing.props') And Exists('$(MSBuildThisFileDirectory)..')\" />\n"
+        "    <Import Project=\"Missing.props\" />\n"
+        "  </ImportGroup>\n"
+        "  <Choose>\n"
+        "    <When Condition=\"'$(Platform)'=='Win32'\"><PropertyGroup><Arch>x86</Arch></PropertyGroup></When>\n"
+        "    <When Condition=\" '$(Platform)' == 'X64' \"><PropertyGroup><Arch>x64</Arch></PropertyGroup></When>\n"
+        "    <When Condition=\"true\"><PropertyGroup><Arch>second</Arch></PropertyGroup></When>\n"
+        "    <Otherwise><PropertyGroup><Arch>other</Arch></PropertyGroup></Otherwise>\n"
+        "  </Choose>\n"
+        "  <PropertyGroup Condition=\"'$(Undefined)'=='' and ('$(Tools)' &gt;= '17.0' or false)\"><Recent>yes</Recent>"
+        "</PropertyGroup>\n"
+        "  <PropertyGroup Condition=\"'$(Tools)' &lt; '17.2'\"><Recent>no</Recent></PropertyGroup>\n"
+        "  <PropertyGroup Condition=\"'$(Configuration)|$(Platform)'=='Development_Editor|x64'\">\n"
+        "    <IncludePath />\n"
+        "    <OutDir>$(ProjectDir)..\\..\\Binaries\\</OutDir>\n"
+        "    <NMakeBuildCommandLine>$(BuildBatchScript) GameEditor Win64 Development "
+        "-Project=&quot;$(SolutionDir)Game.uproject&quot; -architecture=$(Arch) $(Flags)</NMakeBuildCommandLine>\n"
+        "    <NMakeCleanCommandLine>$(CleanBatchScript) GameEditor%3B100%25</NMakeCleanCommandLine>\n"
+        "    <NMakeOutput>$(OutDir)GameEditor.exe</NMakeOutput>\n"
+        "  </PropertyGroup>\n"
+        "  <PropertyGroup Condition=\"'$(Configuration)|$(Platform)'=='Debug|x64'\">\n"
+        "    <NMakeBuildCommandLine>wrong</NMakeBuildCommandLine>\n"
+        "  </PropertyGroup>\n"
+        "  <PropertyGroup Condition=\"'$(Configuration)'=='Unknown'\">\n"
+        "    <NMakeBuildCommandLine>$(JooballinNotDefined)\\Build.bat</NMakeBuildCommandLine>\n"
+        "  </PropertyGroup>\n"
+        "  <PropertyGroup>\n"
+        "    <Unknown>$(JooballinNotDefined)\\x</Unknown>\n"
+        "    <Function>$([System.IO.Path]::Combine('a', 'b'))</Function>\n"
+        "    <FromEnvironment>$(PATH)</FromEnvironment>\n"
+        "    <Unsupported Condition=\"$(Tools.StartsWith('17'))\">yes</Unsupported>\n"
+        "    <Multiline>\n      first\n      second\n    </Multiline>\n"
+        "  </PropertyGroup>\n"
+        "  <ItemGroup><ClCompile Include=\"..\\..\\Source\\Game.cpp\" /></ItemGroup>\n"
+        "  <Target Name=\"Build\"><PropertyGroup><NMakeBuildCommandLine>target</NMakeBuildCommandLine></PropertyGroup>"
+        "</Target>\n"
+        "</Project>\n"));
+    snprintf(path, sizeof(path), "%s/Engine/Build.props", dir);
+    CHECK(test_write_text(path,
+        "<Project>\n  <PropertyGroup>\n    <Tools>17.10</Tools>\n"
+        "    <BuildBatchScript>&quot;$(MSBuildThisFileDirectory)Build Scripts\\Build.bat&quot;</BuildBatchScript>\n"
+        "    <CleanBatchScript>Clean.bat</CleanBatchScript>\n  </PropertyGroup>\n</Project>\n"));
+    snprintf(path, sizeof(path), "%s/Intermediate/ProjectFiles/Game.vcxproj.user", dir);
+    CHECK(test_write_text(path,
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<Project ToolsVersion=\"Current\">\n"
+        "  <PropertyGroup Condition=\"'$(Configuration)|$(Platform)'=='Development_Editor|x64'\">\n"
+        "    <LocalDebuggerCommand>$(TargetPath)</LocalDebuggerCommand>\n"
+        "    <LocalDebuggerCommandArguments>&quot;$(SolutionDir)Game.uproject&quot; -skipcompile"
+        "</LocalDebuggerCommandArguments>\n"
+        "  </PropertyGroup>\n</Project>\n"));
+
+    Memory memory;
+    CHECK(memory_init(&memory, test_budget()));
+    Arena* arena = &memory.files;
+    snprintf(path, sizeof(path), "%s", dir);
+    String base = platform_absolute_path(&memory.permanent, &memory.scratch, str_cstr(path));
+    snprintf(path, sizeof(path), "%s/Intermediate/ProjectFiles/Game.vcxproj", dir);
+    String project = platform_absolute_path(&memory.permanent, &memory.scratch, str_cstr(path));
+    snprintf(path, sizeof(path), "%s/Game.sln", dir);
+    String solution = platform_absolute_path(&memory.permanent, &memory.scratch, str_cstr(path));
+    static BuildRequest request;
+    test_nmake_request(&request, project, solution, "Development_Editor");
+
+    static BuildEvaluation e;
+    CHECK(build_evaluate(&e, arena, &memory.scratch, &request));
+    CHECK(e.files == 3 && !e.truncated);   // the project, the import that exists and the .user file
+    String unresolved;
+    CHECK(build_evaluation_value(&e, STR("ConfigurationType"), &unresolved) == STR("Makefile") && unresolved.len == 0);
+    // Global properties win; values build on earlier ones; the first When that holds is taken.
+    CHECK(build_evaluation_value(&e, STR("configuration"), 0) == STR("Development_Editor"));
+    CHECK(build_evaluation_value(&e, STR("Flags"), 0) == STR("-a -b"));
+    CHECK(build_evaluation_value(&e, STR("Arch"), 0) == STR("x64"));
+    CHECK(build_evaluation_value(&e, STR("Recent"), 0) == STR("yes"));   // versions compare by part
+    CHECK(build_evaluation_value(&e, STR("IncludePath"), &unresolved).len == 0 && unresolved.len == 0);
+    CHECK(build_evaluation_value(&e, STR("Multiline"), 0) == STR("first\n      second"));
+    CHECK(build_evaluation_value(&e, STR("FromEnvironment"), &unresolved).len > 0 && unresolved.len == 0);
+    // What only MSBuild knows stays, and is reported.
+    CHECK(build_evaluation_value(&e, STR("Unknown"), &unresolved) == STR("$(JooballinNotDefined)\\x"));
+    CHECK(unresolved == STR("$(JooballinNotDefined)"));
+    build_evaluation_value(&e, STR("Function"), &unresolved);
+    CHECK(unresolved == STR("$([System.IO.Path]::Combine('a', 'b'))"));
+    CHECK(build_evaluation_value(&e, STR("Unsupported"), 0).len == 0);   // a condition not understood is false
+    CHECK(build_evaluation_value(&e, STR("Missing"), &unresolved).len == 0 && unresolved.len == 0);
+
+    char expected[2048];
+    snprintf(expected, sizeof(expected),
+             "\"%.*s" PATH_SEP_STR "Engine" PATH_SEP_STR "Build Scripts\\Build.bat\" GameEditor Win64 Development "
+             "-Project=\"%.*s" PATH_SEP_STR "Game.uproject\" -architecture=x64 -a -b",
+             (int)base.len, base.data, (int)base.len, base.data);
+    BuildNmake nmake;
+    build_nmake_commands(&e, BUILD_ACTION_BUILD, &nmake);
+    CHECK(nmake.makefile && nmake.count == 1 && nmake.names[0] == STR("NMakeBuildCommandLine"));
+    CHECK(nmake.commands[0] == str_cstr(expected) && nmake.unresolved.len == 0);
+    if (nmake.commands[0] != str_cstr(expected)) printf("%.*s\n", (int)nmake.commands[0].len, nmake.commands[0].data);
+    build_nmake_commands(&e, BUILD_ACTION_RUN, &nmake);
+    CHECK(nmake.count == 1 && nmake.commands[0] == str_cstr(expected));
+    build_nmake_commands(&e, BUILD_ACTION_CLEAN, &nmake);
+    CHECK(nmake.count == 1 && nmake.commands[0] == STR("Clean.bat GameEditor;100%"));
+    // Without its own command line, Rebuild is Clean then Build.
+    build_nmake_commands(&e, BUILD_ACTION_REBUILD, &nmake);
+    CHECK(nmake.count == 2 && nmake.names[0] == STR("NMakeCleanCommandLine") && nmake.names[1] == STR("NMakeBuildCommandLine"));
+
+    // Start: the NMake output with the .user file's arguments, from the project directory.
+    BuildRunProperties properties;
+    CHECK(build_evaluation_run_properties(&e, &properties, &unresolved) && unresolved.len == 0);
+    BuildLaunch launch;
+    String error;
+    CHECK(build_choose_launch(arena, &request, &properties, &launch, &error));
+    snprintf(expected, sizeof(expected), "%.*s" PATH_SEP_STR "Binaries" PATH_SEP_STR "GameEditor.exe", (int)base.len, base.data);
+    CHECK(launch.program == str_cstr(expected));
+    snprintf(expected, sizeof(expected), "\"%.*s" PATH_SEP_STR "Game.uproject\" -skipcompile", (int)base.len, base.data);
+    CHECK(launch.arguments == str_cstr(expected));
+    CHECK(launch.working_dir == path_directory(project));
+
+    // Another configuration of the same project is not a Makefile project.
+    arena_reset(arena);
+    test_nmake_request(&request, project, solution, "Debug");
+    CHECK(build_evaluate(&e, arena, &memory.scratch, &request));
+    build_nmake_commands(&e, BUILD_ACTION_BUILD, &nmake);
+    CHECK(!nmake.makefile && nmake.count == 0);
+    // A command line referring to what only MSBuild knows is reported.
+    arena_reset(arena);
+    test_nmake_request(&request, project, solution, "Unknown");
+    CHECK(build_evaluate(&e, arena, &memory.scratch, &request));
+    build_nmake_commands(&e, BUILD_ACTION_BUILD, &nmake);
+    CHECK(nmake.makefile && nmake.unresolved == STR("$(JooballinNotDefined)"));
+    CHECK(nmake.unresolved_in == STR("NMakeBuildCommandLine"));
+    // A missing or broken project file cannot be evaluated.
+    arena_reset(arena);
+    snprintf(path, sizeof(path), "%s/Engine/Build.props", dir);
+    String props = platform_absolute_path(&memory.permanent, &memory.scratch, str_cstr(path));
+    test_nmake_request(&request, props, solution, "Debug");
+    CHECK(build_evaluate(&e, arena, &memory.scratch, &request));   // any MSBuild file is a project
+    test_nmake_request(&request, solution, solution, "Debug");
+    CHECK(!build_evaluate(&e, arena, &memory.scratch, &request));
+
+    memory_shutdown(&memory);
+    const char* files[] = { "Intermediate/ProjectFiles/Game.vcxproj", "Intermediate/ProjectFiles/Game.vcxproj.user",
+                            "Engine/Build.props" };
+    for (u32 i = 0; i < ARRAY_COUNT(files); ++i) {
+        snprintf(path, sizeof(path), "%s/%s", dir, files[i]);
+        CHECK(remove(path) == 0);
+    }
+    const char* dirs[] = { "Intermediate/ProjectFiles", "Intermediate", "Engine", "" };
+    for (u32 i = 0; i < ARRAY_COUNT(dirs); ++i) {
+        snprintf(path, sizeof(path), "%s/%s", dir, dirs[i]);
+        test_remove_directory(path);
+    }
+}
+
+static void test_build_nmake_scripts(void) {
+    static u8 block[KB(16)];
+    Arena arena;
+    arena_init(&arena, block, sizeof(block), "scripts");
+    char line[256];
+    u32 length = 0;
+#if defined(_WIN32)
+    CHECK(build_script_text(&arena, STR("first\nsecond\r\nthird")) == STR("chcp 65001>nul\r\nfirst\r\nsecond\r\nthird\r\n"));
+    CHECK(build_script_command(STR("C:\\Program Files (x86)\\a b\\s.cmd"), line, &length, sizeof(line)));
+    CHECK(strcmp(line, "cmd.exe /Q /D /S /C \"\"C:\\Program Files (x86)\\a b\\s.cmd\"\"") == 0);
+#else
+    CHECK(build_script_text(&arena, STR("first\nsecond\r\nthird")) == STR("first\nsecond\nthird\n"));
+    CHECK(build_script_command(STR("/a b/s.sh"), line, &length, sizeof(line)));
+    CHECK(strcmp(line, "'/bin/sh' '/a b/s.sh'") == 0);
+#endif
+    // Too small a buffer leaves the line as it was.
+    u32 before = length;
+    CHECK(!build_script_command(STR("/a b/s.sh"), line, &length, 12) && length == before);
+}
+
+static void test_count_entry(void* user, String name, b32 is_directory) {
+    (void)name;
+    (void)is_directory;
+    ++*(u32*)user;
+}
+
+// Building and starting an NMake project runs its command lines, not MSBuild.
+static void test_build_runner_nmake(void) {
+    if (g_self.len == 0) return;
+    char dir[160], path[256];
+    snprintf(dir, sizeof(dir), "jooballin nmake runner %llu", (unsigned long long)platform_ticks());
+    CHECK(test_make_directory(dir));
+    Memory memory;
+    CHECK(memory_init(&memory, test_budget()));
+    snprintf(path, sizeof(path), "%s/Game.vcxproj", dir);
+    String project = platform_absolute_path(&memory.permanent, &memory.scratch, str_cstr(path));
+    snprintf(path, sizeof(path), "%s/Game.sln", dir);
+    String solution = platform_absolute_path(&memory.permanent, &memory.scratch, str_cstr(path));
+    static char xml[8192];
+    snprintf(xml, sizeof(xml),
+             "<Project>\n  <PropertyGroup>\n    <ConfigurationType>Makefile</ConfigurationType>\n"
+             "    <Self>%.*s</Self>\n"
+             "    <NMakeBuildCommandLine>&quot;$(Self)&quot; --fake-nmake build $(Configuration)</NMakeBuildCommandLine>\n"
+             "    <NMakeCleanCommandLine>&quot;$(Self)&quot; --fake-nmake clean $(Configuration)</NMakeCleanCommandLine>\n"
+             "    <NMakeOutput>$(Self)</NMakeOutput>\n"
+             "    <LocalDebuggerCommandArguments>--fake-program &quot;$(MSBuildProjectFullPath).ran&quot;"
+             "</LocalDebuggerCommandArguments>\n  </PropertyGroup>\n"
+             "  <PropertyGroup Condition=\"'$(Configuration)'=='NoClean'\"><NMakeCleanCommandLine /></PropertyGroup>\n"
+             "  <PropertyGroup Condition=\"'$(Configuration)'=='Unknown'\">\n"
+             "    <NMakeBuildCommandLine>$(JooballinNotDefined)</NMakeBuildCommandLine>\n  </PropertyGroup>\n"
+             "</Project>\n",
+             (int)g_self.len, g_self.data);
+    snprintf(path, sizeof(path), "%s/Game.vcxproj", dir);
+    CHECK(test_write_text(path, xml));
+
+    static BuildRunner runner;
+    static u8 block[MB(36)];
+    Arena arena;
+    arena_init(&arena, block, sizeof(block), "runner");
+    // On Windows a stand-in MSBuild shows whether MSBuild ran; elsewhere there is none.
+    char override_command[1024];
+    u32 length = 0;
+#if defined(_WIN32)
+    CHECK(platform_append_argument(override_command, &length, sizeof(override_command), g_self));
+    CHECK(platform_append_argument(override_command, &length, sizeof(override_command), STR("--fake-msbuild")));
+#endif
+    if (!build_runner_init(&runner, &arena, str_make(override_command, length), 0, 0)) {
+        CHECK(!"runner init");
+        memory_shutdown(&memory);
+        return;
+    }
+    static BuildRequest request;
+    static RunnerOutput out;
+    test_nmake_request(&request, project, solution, "Debug");
+    out.length = 0;
+    CHECK(build_runner_start(&runner, &request));
+    CHECK(runner_wait(&runner, &out));
+    String text = str_make(out.text, out.length);
+    CHECK(runner.result == BUILD_RESULT_SUCCEEDED && runner.errors == 0);
+    if (runner.result != BUILD_RESULT_SUCCEEDED) printf("%s\n", out.text);
+    CHECK(str_find(text, STR("--fake-nmake build Debug\n"), 0) != INVALID_INDEX);   // the command line is shown
+    CHECK(str_find(text, STR("nmake: build Debug"), 0) != INVALID_INDEX);
+    CHECK(str_find(text, STR("arg: "), 0) == INVALID_INDEX);   // MSBuild did not run
+    CHECK(str_starts_with(str_cstr(runner.message), STR("Build succeeded")));
+
+    // Rebuild without its own command line: Clean, then Build.
+    request.action = BUILD_ACTION_REBUILD;
+    out.length = 0;
+    CHECK(build_runner_start(&runner, &request));
+    CHECK(runner_wait(&runner, &out));
+    text = str_make(out.text, out.length);
+    u32 clean = str_find(text, STR("nmake: clean Debug"), 0);
+    CHECK(runner.result == BUILD_RESULT_SUCCEEDED && clean != INVALID_INDEX);
+    CHECK(str_find(text, STR("nmake: build Debug"), 0) != INVALID_INDEX && str_find(text, STR("nmake: build Debug"), 0) > clean);
+    // An action without a command line is skipped with a warning.
+    request.action = BUILD_ACTION_CLEAN;
+    strcpy(request.configuration, "NoClean");
+    out.length = 0;
+    CHECK(build_runner_start(&runner, &request));
+    CHECK(runner_wait(&runner, &out));
+    CHECK(runner.result == BUILD_RESULT_SUCCEEDED && runner.warnings == 1);
+    CHECK(str_find(str_make(out.text, out.length), STR("NMakeCleanCommandLine is not set for NoClean|x64"), 0) != INVALID_INDEX);
+    // Errors fail the build even with a zero exit code; so does an exit code.
+    request.action = BUILD_ACTION_BUILD;
+    strcpy(request.configuration, "Broken");
+    out.length = 0;
+    CHECK(build_runner_start(&runner, &request));
+    CHECK(runner_wait(&runner, &out));
+    CHECK(runner.result == BUILD_RESULT_FAILED && runner.errors == 1);
+    strcpy(request.configuration, "Exit");
+    out.length = 0;
+    CHECK(build_runner_start(&runner, &request));
+    CHECK(runner_wait(&runner, &out));
+    CHECK(runner.result == BUILD_RESULT_FAILED && runner.errors == 0);
+    CHECK(str_starts_with(str_cstr(runner.message), STR("Build failed: 0 errors")));
+
+    // Start runs the NMake output with the debugger arguments.
+    request.action = BUILD_ACTION_RUN;
+    strcpy(request.configuration, "Debug");
+    char marker[BUILD_PATH_CAPACITY + 8];
+    snprintf(marker, sizeof(marker), "%s.ran", request.project_path);
+    platform_delete_file(&memory.scratch, str_cstr(marker));
+    out.length = 0;
+    CHECK(build_runner_start(&runner, &request));
+    CHECK(runner_wait(&runner, &out));
+    CHECK(runner.result == BUILD_RESULT_SUCCEEDED);
+    if (runner.result != BUILD_RESULT_SUCCEEDED) printf("%s\n", out.text);
+    CHECK(str_find(str_make(out.text, out.length), STR("arg: "), 0) == INVALID_INDEX);
+    b32 ran = 0;
+    for (u32 i = 0; i < 1000 && !ran; ++i) {
+        ran = platform_file_exists(&memory.scratch, str_cstr(marker));
+        if (!ran) platform_sleep_ms(10);
+    }
+    CHECK(ran);
+    build_runner_stop_program(&runner);
+    for (u32 i = 0; i < 500 && build_runner_program_running(&runner); ++i) platform_sleep_ms(10);
+    CHECK(!build_runner_program_running(&runner));
+    platform_delete_file(&memory.scratch, str_cstr(marker));
+
+    // A command line that refers to what only MSBuild knows is built with MSBuild.
+    request.action = BUILD_ACTION_BUILD;
+    strcpy(request.configuration, "Unknown");
+    out.length = 0;
+    CHECK(build_runner_start(&runner, &request));
+    CHECK(runner_wait(&runner, &out));
+    text = str_make(out.text, out.length);
+    CHECK(str_find(text, STR("NMakeBuildCommandLine refers to $(JooballinNotDefined), which only MSBuild can evaluate"), 0) !=
+          INVALID_INDEX);
+#if defined(_WIN32)
+    CHECK(runner.result == BUILD_RESULT_SUCCEEDED && str_find(text, STR("arg: -t:Build"), 0) != INVALID_INDEX);
+#else
+    CHECK(runner.result == BUILD_RESULT_ERROR && str_find(str_cstr(runner.message), STR("MSBuild was not found"), 0) == 0);
+#endif
+
+    build_runner_shutdown(&runner);
+    // The scripts are gone.
+    snprintf(path, sizeof(path), "%s/.jooballin", dir);
+    String scripts = platform_absolute_path(&memory.permanent, &memory.scratch, str_cstr(path));
+    u32 entries = 0;
+    CHECK(platform_list_directory(&memory.scratch, scripts, test_count_entry, &entries) && entries == 0);
+    memory_shutdown(&memory);
+    test_remove_directory(path);
+    snprintf(path, sizeof(path), "%s/Game.vcxproj", dir);
+    CHECK(remove(path) == 0);
+    test_remove_directory(dir);
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && strcmp(argv[1], "--fake-msbuild") == 0) return fake_msbuild(argc, argv);
     if (argc > 1 && strcmp(argv[1], "--fake-program") == 0) return fake_program(argc, argv);
+    if (argc > 1 && strcmp(argv[1], "--fake-nmake") == 0) return fake_nmake(argc, argv);
     test_syntax_large_identifier_buffer();
     test_syntax_editable_file_languages();
     test_syntax_json();
@@ -4835,6 +5218,9 @@ int main(int argc, char** argv) {
     }
     test_build_runner();
     test_build_runner_without_msbuild();
+    test_build_nmake_evaluation();
+    test_build_nmake_scripts();
+    test_build_runner_nmake();
 
     // Loading with worker threads must produce exactly the same solutions.
     Memory jobs_memory;
