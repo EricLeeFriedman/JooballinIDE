@@ -3897,35 +3897,118 @@ static void test_syntax_utf8(void) {
     syntax_classify_utf8(text, 0, SYNTAX_LANG_C, wide, wide_kinds, kinds);
 }
 
+static u8 kind_of(const char* text, const u8* kinds, const char* word) {
+    const char* at = strstr(text, word);
+    return at ? kinds[at - text] : 0xFF;
+}
+
 static void test_symbol_colors(void) {
     SearchFixture fx;
     CHECK(search_fixture_create(&fx));
     SearchSession s;
     search_session_open(&s, &fx);
     if (s.ok) {
-        SymbolColors colors;
-        CHECK(symbol_colors_init(&colors, &s.memory.permanent));
-        symbol_colors_reset(&colors, &s.index);
+        // Names are entered by the index threads as they publish symbols:
+        // they are all there as soon as indexing is.
+        u32 names = atomic_load_u32(&s.index.names_version);
         search_index_begin(&s.index, &s.tree, &s.sol, str_cstr(fx.cache));
         search_index_wait(&s.index);
-        // Slices take a bounded number of symbols at a time.
-        CHECK(symbol_colors_update(&colors, &s.index, 1) && colors.cursor == 1);
-        while (symbol_colors_update(&colors, &s.index, 1)) {}
-        CHECK(!symbol_colors_update(&colors, &s.index, 1000));
+        CHECK(atomic_load_u32(&s.index.names_version) != names);
         const char text[] = "Widget w; w.update(1); WidgetManager* m; int Widgets; // Widget";
         u32 length = (u32)sizeof(text) - 1;
         wchar_t wide[128];
         u8 wide_kinds[128];
         u8 kinds[128];
         syntax_classify_utf8(text, length, SYNTAX_LANG_C, wide, wide_kinds, kinds);
-        symbol_colors_apply(&colors, &s.index, text, length, kinds);
+        symbol_colors_apply(&s.index, text, length, kinds);
         CHECK(kinds[0] == SYNTAX_TYPE && kinds[5] == SYNTAX_TYPE && kinds[7] == SYNTAX_TEXT);
         CHECK(kinds[12] == SYNTAX_FUNCTION);                        // update
         CHECK(kinds[23] == SYNTAX_TYPE && kinds[35] == SYNTAX_TYPE);  // WidgetManager
         CHECK(kinds[45] == SYNTAX_TEXT);                            // Widgets is not Widget
         CHECK(kinds[length - 1] == SYNTAX_COMMENT);                  // comments stay comments
+
+        // A file changed since the cache was written is scanned again: the
+        // names it still declares stay, new ones come and removed ones go.
+        CHECK(write_test_file(fx.dir, "WidgetManager.h", "class WidgetHub {\n};\nclass WidgetManager {\n};\n"));
+        search_index_begin(&s.index, &s.tree, &s.sol, str_cstr(fx.cache));
+        search_index_wait(&s.index);
+        const char renamed[] = "WidgetHub h; WidgetManager m; Widget w; add_widget;";
+        length = (u32)sizeof(renamed) - 1;
+        syntax_classify_utf8(renamed, length, SYNTAX_LANG_C, wide, wide_kinds, kinds);
+        symbol_colors_apply(&s.index, renamed, length, kinds);
+        CHECK(kind_of(renamed, kinds, "WidgetHub") == SYNTAX_TYPE);
+        CHECK(kind_of(renamed, kinds, "WidgetManager") == SYNTAX_TYPE);
+        CHECK(kind_of(renamed, kinds, "Widget w") == SYNTAX_TYPE);
+        CHECK(kind_of(renamed, kinds, "add_widget") == SYNTAX_TEXT);
     }
     search_session_close(&s);
+    search_fixture_destroy(&fx);
+}
+
+// However many names a solution declares, each is colored; a name declared
+// both as a type and a function (a constructor) is a type, and enumerators
+// have a color of their own.
+static void test_symbol_colors_large_solution(void) {
+    SearchFixture fx;
+    CHECK(search_fixture_create(&fx));
+    const u32 types = 80000; // more than a 65536-slot table holds
+    u64 cap = (u64)types * 24 + 256;
+    char* source = (char*)malloc(cap);
+    CHECK(source != 0);
+    if (!source) return;
+    u64 used = (u64)snprintf(source, cap, "Gadget::Gadget() {}\nstruct Gadget {};\nenum Mode { MODE_FAST, MODE_SLOW };\n");
+    for (u32 i = 0; i < types; ++i) used += (u64)snprintf(source + used, cap - used, "struct Type%05u {};\n", i);
+    CHECK(write_test_file(fx.dir, "Many.h", source));
+    free(source);
+    CHECK(write_test_file(fx.dir, "Game.vcxproj", "<Project><ItemGroup><ClInclude Include=\"Many.h\" /></ItemGroup></Project>"));
+    SearchConfig config = test_search_config();
+    config.threads = 1;
+    config.max_symbols = 128 * 1024;
+    config.max_references = 512 * 1024;
+    config.name_chars = MB(2);
+    config.worker_memory = MB(32);
+    SearchSession s;
+    search_session_open_with(&s, &fx, config);
+    if (s.ok) {
+        search_index_begin(&s.index, &s.tree, &s.sol, str_cstr(fx.cache));
+        search_index_wait(&s.index);
+        CHECK(!s.index.truncated);
+        const char text[] = "Type00000 a; Type79999 b; Gadget g; Mode m = MODE_SLOW; Type80000 c;";
+        u32 length = (u32)sizeof(text) - 1;
+        wchar_t wide[128];
+        u8 wide_kinds[128];
+        u8 kinds[128];
+        syntax_classify_utf8(text, length, SYNTAX_LANG_C, wide, wide_kinds, kinds);
+        symbol_colors_apply(&s.index, text, length, kinds);
+        u32 colored = 0;
+        for (u32 i = 0; i < types; ++i) {
+            char name[16];
+            u32 n = (u32)snprintf(name, sizeof(name), "Type%05u", i);
+            u8 name_kinds[16];
+            memset(name_kinds, SYNTAX_TEXT, n);
+            symbol_colors_apply(&s.index, name, n, name_kinds);
+            if (name_kinds[0] == SYNTAX_TYPE) ++colored;
+        }
+        CHECK(colored == types);
+        CHECK(kind_of(text, kinds, "Type00000") == SYNTAX_TYPE);
+        CHECK(kind_of(text, kinds, "Type79999") == SYNTAX_TYPE);
+        CHECK(kind_of(text, kinds, "Gadget") == SYNTAX_TYPE);
+        CHECK(kind_of(text, kinds, "Mode") == SYNTAX_TYPE);
+        CHECK(kind_of(text, kinds, "MODE_SLOW") == SYNTAX_ENUMERATOR);
+        CHECK(kind_of(text, kinds, "Type80000") == SYNTAX_TEXT); // not declared
+        CHECK(kind_of(text, kinds, " a;") == SYNTAX_TEXT);
+
+        // Loaded from the cache, the names are all there again.
+        search_index_begin(&s.index, &s.tree, &s.sol, str_cstr(fx.cache));
+        search_index_wait(&s.index);
+        CHECK(s.index.cache_loaded);
+        syntax_classify_utf8(text, length, SYNTAX_LANG_C, wide, wide_kinds, kinds);
+        symbol_colors_apply(&s.index, text, length, kinds);
+        CHECK(kind_of(text, kinds, "Type79999") == SYNTAX_TYPE && kind_of(text, kinds, "Gadget") == SYNTAX_TYPE);
+        CHECK(kind_of(text, kinds, "MODE_SLOW") == SYNTAX_ENUMERATOR);
+    }
+    search_session_close(&s);
+    remove_test_file(fx.dir, "Many.h");
     search_fixture_destroy(&fx);
 }
 
@@ -5670,6 +5753,7 @@ int main(int argc, char** argv) {
     test_editor_append_log();
     test_syntax_utf8();
     test_symbol_colors();
+    test_symbol_colors_large_solution();
     test_dock_layout_and_moves();
     test_dock_hide_and_float();
     test_dock_save_load();

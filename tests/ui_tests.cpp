@@ -1522,6 +1522,21 @@ static void render_golden(Rig* rig, const char* name) {
     arena_restore(mark);
 }
 
+// Every syntax kind is drawn in a color of its own, in both themes.
+static void test_code_colors(void) {
+    ArenaMark mark = arena_mark(&g_arena);
+    Rig rig;
+    rig_init(&rig, 64.0f, 64.0f);
+    for (u32 light = 0; light < 2; ++light) {
+        ui_set_theme(&rig.ui, light);
+        const u32* code = rig.ui.colors.code;
+        for (u32 a = 0; a < UI_CODE_COLORS; ++a) {
+            for (u32 b = a + 1; b < UI_CODE_COLORS; ++b) CHECK(code[a] != code[b]);
+        }
+    }
+    arena_restore(mark);
+}
+
 static void test_goldens(void) {
     ArenaMark mark = arena_mark(&g_arena);
     for (u32 light = 0; light < 2; ++light) {
@@ -2128,6 +2143,7 @@ int main(void) {
     test_list_view();
     test_combo();
     test_editor_view();
+    test_code_colors();
     test_goldens();
     test_dock_view();
     test_dock_locate();

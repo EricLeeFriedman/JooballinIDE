@@ -58,8 +58,10 @@ software rasterizer.
   are marked on the tab and in the title; closing a changed tab, changing
   solutions or exiting asks to save first.
 * Syntax highlighting colors keywords, strings, comments, numbers and
-  directives in both themes, plus the types, functions and macros the
-  solution's symbol index knows as it fills in. Lexical highlighting covers
+  directives in both themes, plus the types, functions, macros and enum
+  values the solution's symbol index knows as it fills in (every declared
+  name, wherever it is used; a class's constructor does not turn its name
+  into a function). Lexical highlighting covers
   C/C++, C#, JS/TS/Java/Go/Rust, Python, JSON and XML/HTML/MSBuild markup;
   other files are plain text.
 * **Edit > Find...** (`Ctrl+F`) opens a find bar over the active document: it
@@ -242,8 +244,8 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
   which lives across solution loads). Nothing is freed individually;
   opening another solution simply resets the solution arenas.
   The editor's documents (16 tabs, each with room for 2 MiB of text, its line
-  index, undo log and carets), the syntax color buffers and the symbol color
-  table are carved from `permanent` at startup; editing, switching tabs,
+  index, undo log and carets) and the syntax color buffers are carved from
+  `permanent` at startup; editing, switching tabs,
   scrolling or changing themes never allocates. Edits that do not fit are
   refused whole.
 * **Fixed capacities, graceful degradation.** Arena pushes never crash when
@@ -329,6 +331,13 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
   thread only polls the results from its work timer. The cache is a single
   streamed file validated per file by size and modification time; a damaged
   or outdated cache is ignored and rebuilt.
+  For the editor's colors, index threads also enter each declared type,
+  function, macro and enumerator name into an open-addressing table of
+  symbol indices (a slot per symbol the index can hold, so every name fits)
+  as they publish it, from a scan or the cache. A name keeps its strongest
+  declaration, a type before a function (a constructor), macro or
+  enumerator. The UI thread only looks names up, lock-free, and colors
+  again when the table changes; it never builds anything.
   Content search has its own startup-created worker pool, separate from symbol
   indexing. Files are classified once into stable tier ranges. Workers claim
   files from those ranges and use disjoint fixed I/O, path and result buffers;
@@ -355,7 +364,7 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
   interrupted query is answered again afterwards, and queries that only
   wait for indexing take turns. The index holds up to 128 M identifier
   occurrences and 8 M symbols (about 1.3 GB and 0.3 GB of the 2 GB search
-  arena), sized for an Unreal Engine solution. A file whose symbols or
+  arena, plus 32 MB of declared-name slots), sized for an Unreal Engine solution. A file whose symbols or
   references no longer fit keeps the other, is counted, and is left out of
   the cache so the next run scans it again.
 * **Building** (`src/build.h`). One build thread is started with the
@@ -381,7 +390,7 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
 | `src/symbols.*` | lexical C/C++/C# symbol scanner |
 | `src/syntax.*` | allocation-free syntax classification for editor text |
 | `src/editor.*` | editor document model: gap buffer, line index, multiple carets, undo |
-| `src/symbol_colors.*` | index symbols (types, functions, macros) for editor highlighting |
+| `src/symbol_colors.*` | colors identifiers the index declares (types, functions, macros, enumerators) |
 | `src/search.*` | background file/symbol index, on-disk cache and search thread |
 | `src/platform_win32.cpp`, `src/platform_posix.cpp` | thin OS layer (POSIX is only for CI/tests) |
 | `src/font.*`, `src/glyph_atlas.*` | TrueType parser and rasterizer, glyph cache and atlas |

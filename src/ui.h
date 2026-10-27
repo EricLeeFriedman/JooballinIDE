@@ -155,6 +155,8 @@ enum UiFont {
 #define UI_ICON_PIN 0xE718      // docked: Auto Hide
 #define UI_ICON_UNPIN 0xE77A    // auto-hidden: dock again
 
+#define UI_CODE_COLORS 9         // one per SyntaxKind (syntax.h)
+
 struct UiColors {
     u32 background;
     u32 panel;
@@ -189,7 +191,7 @@ struct UiColors {
     u32 tab_active;           // the active tab of the focused tab bar
     u32 tab_active_inactive;  // the active tab of another tab bar
     u32 tab_text;             // text of tabs that are not active
-    u32 code[8];              // source text by SyntaxKind (syntax.h)
+    u32 code[UI_CODE_COLORS]; // source text by SyntaxKind (syntax.h)
     u32 caret;
     u32 match;                // background of find matches
     u32 line_number;

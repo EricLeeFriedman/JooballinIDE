@@ -186,6 +186,16 @@ struct SearchIndex {
     volatile u32 symbol_count;   // published
     volatile u32 publish_lock;
 
+    // Declared names, for the editor's colors: open addressing over symbol
+    // indices with a slot per symbol the index can hold, so every name fits.
+    // A name maps to its strongest declaration (a type, then a function,
+    // macro or enumerator); other kinds are not entered. Index threads enter
+    // names as they publish symbols (under publish_lock); lookups are
+    // lock-free.
+    volatile u32* name_slots;    // symbol index or INVALID_INDEX
+    u32           name_mask;     // slot count - 1 (a power of two)
+    volatile u32  names_version; // bumped whenever a name is entered or retired
+
     // References (append only, like symbols). Kept as separate columns so a
     // query only streams the keys.
     u16*  ref_key;          // reference_key(hash): the only column a query streams
@@ -342,6 +352,10 @@ String search_file_name(SearchIndex* index, u32 file);
 String search_file_project(SearchIndex* index, u32 file);
 String search_symbol_name(SearchIndex* index, u32 symbol);
 b32    search_symbol_alive(SearchIndex* index, u32 symbol);
+// The live symbol that declares `name` most strongly (a type, then a
+// function, macro or enumerator), or INVALID_INDEX. Lock-free: safe to call
+// while indexing; names appear as their files are published.
+u32    search_declared_name(SearchIndex* index, const char* name, u32 len);
 
 // Fuzzy match score of `candidate` for a lower-case query, or -1.
 s32 search_score(const char* query, u32 query_len, const char* candidate, u32 candidate_len);

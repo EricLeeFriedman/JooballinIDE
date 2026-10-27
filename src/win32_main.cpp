@@ -64,7 +64,6 @@
 #define GPU_EDITOR_UNDO_TEXT MB(1)
 #define GPU_DOCUMENT_PATH 4096
 #define GPU_FIND_BYTES 256
-#define GPU_SYMBOL_SLICE 4096                             // symbols taken into the coloring table per frame
 #define GPU_DETAILS_BYTES KB(64)
 #define GPU_STATUS_BYTES 1024
 #define GPU_WM_COMMAND (WM_APP + 1)
@@ -253,8 +252,8 @@ struct GpuApp {
     wchar_t*    kinds_wide;      // classifier scratch
     u8*         kinds_scratch;
     u64         kinds_clock;
-    SymbolColors symbol_colors;  // identifiers the solution declares
-    u32         symbols_epoch;   // changes when the coloring table does
+    u32         names_seen;      // the index's names_version last colored with
+    u32         symbols_epoch;   // changes when the solution's declared names do
     // Find in the active document (Ctrl+F).
     b32         find_open;
     UiTextField find_field;
@@ -955,7 +954,6 @@ static void gpu_workspace_loaded(void) {
         if (g_gpu.search_ready && g_gpu.refs_field.length) gpu_refs_post();
         recent_add(&g_gpu.recent, str_cstr(ws->path));
         gpu_recent_save();
-        if (g_gpu.search_ready) symbol_colors_reset(&g_gpu.symbol_colors, &g_gpu.search);
         ++g_gpu.symbols_epoch;
         for (u32 v = 0; v < GPU_EXPLORER_VIEWS; ++v) {
             ui_tree_view_init(&g_gpu.explorers[v].tree);
@@ -2247,6 +2245,8 @@ static const UiMenuItem g_document_context[] = {
     { STR("Select &All"), STR("Ctrl+A"), GPU_CMD_SELECT_ALL, 0, 0, 0 },
 };
 
+static_assert(UI_CODE_COLORS == SYNTAX_KIND_COUNT, "the editor palette needs a color per SyntaxKind");
+
 // Syntax colors of a document drawn this frame (made again only when its
 // text or the solution's declared names changed).
 static const GpuKinds* gpu_classify(GpuDocument* doc) {
@@ -2268,7 +2268,7 @@ static const GpuKinds* gpu_classify(GpuDocument* doc) {
                          entry->kinds);
     b32 code = doc->language == SYNTAX_LANG_C || doc->language == SYNTAX_LANG_CSHARP;
     if (code && g_gpu.search_ready && workspace_ready(&g_gpu.workspace)) {
-        symbol_colors_apply(&g_gpu.symbol_colors, &g_gpu.search, text.data, text.len, entry->kinds);
+        symbol_colors_apply(&g_gpu.search, text.data, text.len, entry->kinds);
     }
     entry->document = doc;
     entry->version = doc->editor.version;
@@ -3303,16 +3303,19 @@ static void gpu_frame(Win32Window* window, void* user) {
     if (!ui_begin_frame(ui, &window->viewport, &g_gpu.atlas, &g_gpu.ui_memory.scratch, frame, GPU_QUAD_CAPACITY)) {
         return;
     }
-    // The coloring table takes the solution's declared names a slice per frame.
-    b32 more_symbols = 0;
-    if (g_gpu.search_ready && workspace_ready(&g_gpu.workspace)) {
-        if (symbol_colors_update(&g_gpu.symbol_colors, &g_gpu.search, GPU_SYMBOL_SLICE)) ++g_gpu.symbols_epoch;
-        more_symbols = g_gpu.symbol_colors.cursor < atomic_load_u32(&g_gpu.search.symbol_count);
+    // Index threads enter declared names as they publish them (the index
+    // timer keeps frames coming while they do); documents color again when
+    // the names changed.
+    if (g_gpu.search_ready) {
+        u32 names = atomic_load_u32(&g_gpu.search.names_version);
+        if (names != g_gpu.names_seen) {
+            g_gpu.names_seen = names;
+            ++g_gpu.symbols_epoch;
+        }
     }
     UiRect screen = ui_rect(0.0f, 0.0f, window->viewport.width, window->viewport.height);
     u32 command = index == 0 ? gpu_build_ui(ui, screen) : gpu_build_float(ui, screen, index);
     gpu_debugger_follow();
-    if (more_symbols) window->viewport.needs_frame = 1;
     u32 quads = 0;
     b32 overflowed = 0;
     for (u32 i = 0; i < UI_LAYER_COUNT; ++i) {
@@ -3484,7 +3487,7 @@ static u64 gpu_document_memory(void) {
     u64 build = editor_memory_required(GPU_OUTPUT_TEXT, GPU_OUTPUT_LINES, 0, 0) + GPU_OUTPUT_CHUNK +
                 sizeof(BuildRequest) + build_runner_memory_required() +
                 ((u64)solution_default_capacity().projects + 2 * GPU_BUILD_CONFIGS) * sizeof(u32) + 8 * 64;
-    return editors + welcome + kinds + build + (u64)SYMBOL_COLORS_CAPACITY * sizeof(u32) + 64;
+    return editors + welcome + kinds + build + 64;
 }
 
 static b32 gpu_init_documents(void) {
@@ -3540,8 +3543,7 @@ static b32 gpu_init_documents(void) {
     ui_text_field_init(&g_gpu.find_field, g_gpu.find_text, sizeof(g_gpu.find_text));
     ui_list_view_init(&g_gpu.finder_list);
     return kinds_ok && g_gpu.layout_text && g_gpu.kinds_wide && g_gpu.kinds_scratch && g_gpu.details && g_gpu.wide && g_gpu.pending_path &&
-           g_gpu.defender_text && finder_init(&g_gpu.finder, arena) && finder_init(&g_gpu.refs, arena) &&
-           symbol_colors_init(&g_gpu.symbol_colors, arena);
+           g_gpu.defender_text && finder_init(&g_gpu.finder, arena) && finder_init(&g_gpu.refs, arena);
 }
 
 // Creates the window and everything it draws with. `path` may name a

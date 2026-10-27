@@ -480,7 +480,7 @@ void ui_editor(Ui* ui, UiId id, UiRect r, EditorBuffer* e, UiEditorView* view, c
             u32 j = i + 1;
             while (j < text.len && (kinds && start + j < kinds_length ? kinds[start + j] : 0u) == kind) ++j;
             pen = draw_text_at(list, font, origin, pen, baseline, str_make(text.data + i, j - i),
-                               c->code[kind < 8 ? kind : 0]);
+                               c->code[kind < UI_CODE_COLORS ? kind : 0]);
             i = j;
         }
         // Carets.

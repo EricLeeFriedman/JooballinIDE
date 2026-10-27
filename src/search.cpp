@@ -168,6 +168,13 @@ SearchConfig search_default_config(u32 logical_processors) {
     return c;
 }
 
+// The declared-name table has a slot per symbol (at least 1024).
+static u32 name_slot_count(u32 max_symbols) {
+    u32 count = 1024;
+    while (count < max_symbols && count < 0x80000000u) count <<= 1;
+    return count;
+}
+
 static u64 map_bytes(u32 entries) {
     u64 cap = 16;
     while (cap < (u64)entries * 2) cap <<= 1;
@@ -184,7 +191,8 @@ u64 search_memory_required(SearchConfig c) {
     u64 per_reference = 2 * sizeof(u32) + sizeof(u16);
     u64 per_result = sizeof(u64) + SEARCH_REFERENCE_PREVIEW + 2 * sizeof(u32);
     u64 fixed = (u64)c.max_files * per_file + map_bytes(c.max_files) + c.file_chars +
-                (u64)c.max_symbols * per_symbol + c.name_chars + 64 * 64 +
+                (u64)c.max_symbols * per_symbol + c.name_chars + (u64)name_slot_count(c.max_symbols) * sizeof(u32) +
+                64 * 64 + 64 +
                 (u64)c.max_references * per_reference + 64 * 8 +
                 (u64)SEARCH_MAX_REFERENCES * per_result + sizeof(u32) + 64 * 4 +
                 (u64)c.threads * (SEARCH_FIND_BUFFER + SEARCH_PATH_ARENA +
@@ -236,6 +244,10 @@ b32 search_init(SearchIndex* x, Arena* arena, SearchConfig config) {
     x->symbol_parent = ARENA_PUSH_ARRAY_NOZERO(arena, u32, ns);
     x->symbol_mask = ARENA_PUSH_ARRAY_NOZERO(arena, u32, ns);
     x->name_chars = (char*)arena_push(arena, config.name_chars, 1);
+    u32 slots = name_slot_count(ns);
+    x->name_slots = ARENA_PUSH_ARRAY_NOZERO(arena, u32, slots);
+    x->name_mask = slots - 1;
+    if (x->name_slots) memset((u32*)x->name_slots, 0xFF, (u64)slots * sizeof(u32));
     x->ref_check = ARENA_PUSH_ARRAY_NOZERO(arena, u32, nr);
     x->ref_pos = ARENA_PUSH_ARRAY_NOZERO(arena, u32, nr);
     x->ref_key = ARENA_PUSH_ARRAY_NOZERO(arena, u16, nr);
@@ -248,7 +260,7 @@ b32 search_init(SearchIndex* x, Arena* arena, SearchConfig config) {
              x->file_node && x->file_name_mask && x->file_path_mask && x->file_lang && x->file_state &&
              x->file_symbols && x->file_size && x->file_modified && x->file_chars && x->symbol_name &&
              x->symbol_name_len && x->symbol_kind && x->symbol_file && x->symbol_line && x->symbol_parent &&
-             x->symbol_mask && x->name_chars && x->file_tier && x->file_incomplete && x->find_order;
+             x->symbol_mask && x->name_chars && x->name_slots && x->file_tier && x->file_incomplete && x->find_order;
     for (u32 i = 0; ok && i < config.threads; ++i) {
         SearchWorker* w = &x->workers[i];
         w->index = x;
@@ -363,6 +375,85 @@ b32 search_symbol_alive(SearchIndex* x, u32 s) {
     return symbol_alive(x, s);
 }
 
+// ---------------------------------------------------------------------------
+// Declared names
+//
+// Slots are plain aligned u32 stores and loads: a reader that sees a symbol
+// index confirms it with search_symbol_alive, which only accepts published
+// symbols, and compares the name.
+
+#define SEARCH_NAME_PROBES 64 // a slot per symbol keeps chains short; this only bounds a pathological fill
+
+static u32 name_hash(const char* text, u32 len) {
+    u32 hash = 2166136261u;
+    for (u32 i = 0; i < len; ++i) hash = (hash ^ (u8)text[i]) * 16777619u;
+    return hash;
+}
+
+// How strongly a kind declares its name (0: not entered). A constructor is a
+// function named like its class, so types outrank functions.
+static u32 name_rank(u32 kind) {
+    switch (kind) {
+    case SYMBOL_CLASS: case SYMBOL_STRUCT: case SYMBOL_UNION: case SYMBOL_INTERFACE: case SYMBOL_ENUM:
+    case SYMBOL_TYPEDEF: return 4;
+    case SYMBOL_FUNCTION: return 3;
+    case SYMBOL_MACRO: return 2;
+    case SYMBOL_ENUMERATOR: return 1;
+    default: return 0;
+    }
+}
+
+// Enters published symbols [first, first + count) (publish_lock held). A
+// name keeps its strongest live declaration; a new name takes the first
+// empty or retired slot of its chain.
+static void enter_names(SearchIndex* x, u32 first, u32 count) {
+    b32 changed = 0;
+    for (u32 s = first; s < first + count; ++s) {
+        u32 rank = name_rank(x->symbol_kind[s]);
+        if (!rank || !symbol_alive(x, s)) continue;
+        String name = str_make(x->name_chars + x->symbol_name[s], x->symbol_name_len[s]);
+        u32 slot = name_hash(name.data, name.len) & x->name_mask;
+        u32 free_slot = INVALID_INDEX;
+        b32 found = 0;
+        for (u32 probe = 0; probe < SEARCH_NAME_PROBES; ++probe) {
+            u32 held = x->name_slots[slot];
+            if (held == INVALID_INDEX) {
+                if (free_slot == INVALID_INDEX) free_slot = slot;
+                break;
+            }
+            if (!symbol_alive(x, held)) {
+                if (free_slot == INVALID_INDEX) free_slot = slot;
+            } else if (name == str_make(x->name_chars + x->symbol_name[held], x->symbol_name_len[held])) {
+                if (rank > name_rank(x->symbol_kind[held])) {
+                    x->name_slots[slot] = s;
+                    changed = 1;
+                }
+                found = 1;
+                break;
+            }
+            slot = (slot + 1) & x->name_mask;
+        }
+        if (!found && free_slot != INVALID_INDEX) {
+            x->name_slots[free_slot] = s;
+            changed = 1;
+        }
+    }
+    if (changed) atomic_add_u32(&x->names_version, 1);
+}
+
+u32 search_declared_name(SearchIndex* x, const char* name, u32 len) {
+    if (!x->initialized || len == 0 || len > SEARCH_MAX_NAME) return INVALID_INDEX;
+    String key = str_make(name, len);
+    u32 slot = name_hash(name, len) & x->name_mask;
+    for (u32 probe = 0; probe < SEARCH_NAME_PROBES; ++probe) {
+        u32 s = x->name_slots[slot];
+        if (s == INVALID_INDEX) break;
+        if (search_symbol_alive(x, s) && search_symbol_name(x, s) == key) return s;
+        slot = (slot + 1) & x->name_mask;
+    }
+    return INVALID_INDEX;
+}
+
 void search_progress(SearchIndex* x, SearchProgress* out) {
     memset(out, 0, sizeof(*out));
     if (!x->initialized) return;
@@ -411,6 +502,7 @@ static void retire_file(SearchIndex* x, u32 f) {
     if ((u32)range) atomic_store_u64_(&x->file_symbols[f], 0);
     if ((u32)refs) atomic_store_u64_(&x->file_refs[f], 0);
     if ((u32)range || (u32)refs) atomic_add_u32(&x->version, 1);
+    if ((u32)range) atomic_add_u32(&x->names_version, 1);
 }
 
 // Scanned references of one file, as parallel columns in worker memory.
@@ -473,8 +565,11 @@ static void publish_scanned(SearchIndex* x, u32 f, const char* text, ScannedSymb
     atomic_store_u64_(&x->file_symbols[f], ((u64)base << 32) | n);
     atomic_store_u64_(&x->file_refs[f], ((u64)ref_base << 32) | ref_n);
     if ((u32)old || (u32)old_refs) atomic_add_u32(&x->version, 1);
+    if ((u32)old) atomic_add_u32(&x->names_version, 1);
     atomic_store_u32(&x->symbol_count, base + n);
     atomic_store_u32(&x->ref_count, ref_base + ref_n);
+    // After the old range is retired, so the file's new names replace it.
+    enter_names(x, base, n);
     spin_unlock(&x->publish_lock);
 }
 
@@ -629,6 +724,7 @@ static b32 load_cache(SearchIndex* x, SearchWorker* w, Arena* path_arena) {
             atomic_store_u32(&x->file_state[f], SEARCH_FILE_CACHED);
             atomic_store_u32(&x->symbol_count, base + count);
             atomic_store_u32(&x->ref_count, ref_base + ref_count);
+            enter_names(x, base, count);
             ++used_records;
         }
         spin_unlock(&x->publish_lock);
@@ -896,6 +992,8 @@ static void reset_index(SearchIndex* x, u32 state) {
     atomic_store_u32(&x->files_without_references, 0);
     atomic_store_u32(&x->cancel, 0);
     atomic_add_u32(&x->version, 1);
+    memset((u32*)x->name_slots, 0xFF, ((u64)x->name_mask + 1) * sizeof(u32));
+    atomic_add_u32(&x->names_version, 1);
     atomic_store_u32(&x->state, state);
     spin_lock(&x->results_lock);
     x->result_count = 0;

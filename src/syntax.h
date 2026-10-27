@@ -12,6 +12,7 @@ enum SyntaxKind {
     SYNTAX_PREPROCESSOR,
     SYNTAX_TYPE,
     SYNTAX_FUNCTION,
+    SYNTAX_ENUMERATOR, // only from symbol_colors.h: lexing alone never yields it
     SYNTAX_KIND_COUNT,
 };
 
