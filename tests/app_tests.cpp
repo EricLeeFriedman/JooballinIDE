@@ -732,6 +732,9 @@ static void test_shell_window(void) {
     CHECK(g_gpu.font_files[UI_FONT_UI][0] && g_gpu.font_files[UI_FONT_CODE][0]);
     CHECK(g_gpu.welcome.editor.line_count > 10 && w->frames > 0);
     CHECK(g_gpu.workspace.state == WORKSPACE_EMPTY && g_gpu.icons.slot_count > 0);
+    // Projects load in parallel on every core but one.
+    u32 cores = platform_logical_processor_count();
+    CHECK(jobs_worker_count() == MIN(MAX(cores, 1u), (u32)JOBS_MAX_WORKERS));
     // Keep the user's recent solutions out of the tests.
     wchar_t temp_dir[MAX_PATH];
     GetTempPathW(MAX_PATH, temp_dir);
