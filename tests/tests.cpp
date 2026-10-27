@@ -30,6 +30,7 @@
 #include "finder.h"
 #include "editor.h"
 #include "symbol_colors.h"
+#include "completion.h"
 #include "dock.h"
 #include "build.h"
 #include "debugger.h"
@@ -4012,6 +4013,624 @@ static void test_symbol_colors_large_solution(void) {
     search_fixture_destroy(&fx);
 }
 
+// ---------------------------------------------------------------------------
+// Completion
+
+static b32 decl_named(const CompletionContext* c, const char* text, const char* name, u32 kind, const char* type) {
+    for (u32 i = 0; i < c->decl_count; ++i) {
+        const CompletionDecl* d = &c->decls[i];
+        if (str_make(text + d->name_start, d->name_len) != str_cstr(name) || d->kind != kind) continue;
+        if (type && str_make(text + d->type_start, d->type_len) != str_cstr(type)) continue;
+        return 1;
+    }
+    return 0;
+}
+
+// The caret is where `|` is in `marked`, which is copied without it.
+static u32 caret_text(const char* marked, char* out, u32 capacity) {
+    const char* bar = strchr(marked, '|');
+    u32 len = (u32)strlen(marked);
+    if (!bar || len >= capacity) return 0;
+    u32 caret = (u32)(bar - marked);
+    memcpy(out, marked, caret);
+    memcpy(out + caret, bar + 1, len - caret - 1);
+    out[len - 1] = 0;
+    return caret;
+}
+
+static CompletionContext g_context;
+
+static const CompletionContext* analyze(const char* marked, SourceLanguage language, char* text, u32 capacity) {
+    u32 caret = caret_text(marked, text, capacity);
+    completion_analyze(str_cstr(text), caret, language, &g_context);
+    return &g_context;
+}
+
+static b32 chain_is(const CompletionChain* chain, const char* text, const char* names) {
+    char joined[256];
+    u32 n = 0;
+    for (u32 i = 0; i < chain->count && n + chain->len[i] + 4 < sizeof(joined); ++i) {
+        if (i) joined[n++] = ' ';
+        memcpy(joined + n, text + chain->start[i], chain->len[i]);
+        n += chain->len[i];
+        if (chain->flags[i] & COMPLETION_CHAIN_CALL) joined[n++] = '(';
+        if (chain->flags[i] & COMPLETION_CHAIN_INDEX) joined[n++] = '[';
+    }
+    joined[n] = 0;
+    return strcmp(joined, names) == 0;
+}
+
+static void test_completion_match(void) {
+    // Exact and prefix matches, case-sensitive first, then word starts,
+    // initials and substrings; scattered letters do not match.
+    CHECK(completion_match("wid", "wid", 3, "wid", 3) > completion_match("wid", "wid", 3, "width", 5));
+    CHECK(completion_match("wid", "wid", 3, "width", 5) > completion_match("wid", "wid", 3, "Widget", 6));
+    CHECK(completion_match("wid", "wid", 3, "Widget", 6) > completion_match("wid", "wid", 3, "g_widget_count", 14));
+    CHECK(completion_match("gad", "gad", 3, "gpu_active_document", 19) > 0);
+    CHECK(completion_match("gad", "gad", 3, "gpu_active_document", 19) <
+          completion_match("gad", "gad", 3, "g_widget_count", 14) || completion_match("gad", "gad", 3, "g_widget_count", 14) < 0);
+    CHECK(completion_match("wt", "wt", 2, "widget", 6) < 0);           // not a substring or initials
+    CHECK(completion_match("dge", "dge", 3, "widget", 6) > 0);         // a substring
+    CHECK(completion_match("", "", 0, "anything", 8) > 0);             // nothing typed matches all
+    CHECK(completion_match("toolong", "toolong", 7, "tool", 4) < 0);
+}
+
+static void test_completion_analyze(void) {
+    static char text[4096];
+    // An out-of-line member function: its class, parameters and the locals
+    // declared before the caret in open blocks; closed blocks are gone.
+    const CompletionContext* c = analyze(
+        "struct Widget { int width; void update(float dt); };\n"
+        "void Widget::update(float dt) {\n"
+        "    int local_count = 0, *more = 0;\n"
+        "    const Widget* other = 0;\n"
+        "    { int gone = 1; }\n"
+        "    for (int i = 0; i < 4; ++i) {\n"
+        "        if (Widget* found = find(i)) {\n"
+        "            lo|\n",
+        SOURCE_C_FAMILY, text, sizeof(text));
+    CHECK(c->in_code && c->in_function && c->access == COMPLETION_ACCESS_NONE);
+    CHECK(str_make(text + c->class_start, c->class_len) == STR("Widget"));
+    CHECK(str_make(text + c->function_start, c->function_len) == STR("update"));
+    CHECK(str_make(text + c->word_start, c->caret - c->word_start) == STR("lo"));
+    CHECK(decl_named(c, text, "dt", COMPLETION_KIND_PARAMETER, "float"));
+    CHECK(decl_named(c, text, "local_count", COMPLETION_KIND_LOCAL, "int"));
+    CHECK(decl_named(c, text, "more", COMPLETION_KIND_LOCAL, "int"));
+    CHECK(decl_named(c, text, "other", COMPLETION_KIND_LOCAL, "Widget"));
+    CHECK(decl_named(c, text, "i", COMPLETION_KIND_PARAMETER, "int"));
+    CHECK(decl_named(c, text, "found", COMPLETION_KIND_PARAMETER, "Widget"));
+    CHECK(!decl_named(c, text, "gone", COMPLETION_KIND_LOCAL, 0));
+    CHECK(!decl_named(c, text, "width", SYMBOL_VARIABLE, 0));     // the class body is closed
+    CHECK(!decl_named(c, text, "lo", COMPLETION_KIND_LOCAL, 0));  // being typed
+
+    // Inline in a class body: the class, its bases and the members so far.
+    c = analyze("class Button : public Widget, private Clickable {\n"
+                "    int clicks;\n"
+                "    std::vector<Item*> items;\n"
+                "    void press(int times) { cl| }\n"
+                "};\n",
+                SOURCE_C_FAMILY, text, sizeof(text));
+    CHECK(str_make(text + c->class_start, c->class_len) == STR("Button") && c->base_count == 2);
+    CHECK(str_make(text + c->base_start[0], c->base_len[0]) == STR("Widget"));
+    CHECK(str_make(text + c->base_start[1], c->base_len[1]) == STR("Clickable"));
+    CHECK(decl_named(c, text, "clicks", SYMBOL_VARIABLE, "int"));
+    CHECK(decl_named(c, text, "items", SYMBOL_VARIABLE, "vector"));
+    CHECK(decl_named(c, text, "times", COMPLETION_KIND_PARAMETER, "int"));
+    for (u32 i = 0; i < c->decl_count; ++i) {
+        if (str_make(text + c->decls[i].name_start, c->decls[i].name_len) == STR("items")) {
+            CHECK(str_make(text + c->decls[i].arg_start, c->decls[i].arg_len) == STR("Item"));
+        }
+    }
+
+    // Member access: the expression before '.', '->' or '::'.
+    c = analyze("void f() { a.b()->c[2].|", SOURCE_C_FAMILY, text, sizeof(text));
+    CHECK(c->access == COMPLETION_ACCESS_MEMBER && chain_is(&c->access_chain, text, "a b( c["));
+    c = analyze("void f() { this->wi|", SOURCE_C_FAMILY, text, sizeof(text));
+    CHECK(c->access == COMPLETION_ACCESS_MEMBER && chain_is(&c->access_chain, text, "this") &&
+          c->access_chain.arrow[0]);
+    c = analyze("void f() { ns::Type::|", SOURCE_C_FAMILY, text, sizeof(text));
+    CHECK(c->access == COMPLETION_ACCESS_SCOPE && chain_is(&c->access_chain, text, "ns Type"));
+    c = analyze("void f() { x = ::glob|", SOURCE_C_FAMILY, text, sizeof(text));
+    CHECK(c->access == COMPLETION_ACCESS_NONE);
+    c = analyze("void f() { float v = 1.|", SOURCE_C_FAMILY, text, sizeof(text));
+    CHECK(c->access == COMPLETION_ACCESS_NONE);                // a number, not a member access
+    c = analyze("void f() { auto p = new Foo(1); p->|", SOURCE_C_FAMILY, text, sizeof(text));
+    CHECK(decl_named(c, text, "p", COMPLETION_KIND_LOCAL, 0) && c->access == COMPLETION_ACCESS_MEMBER);
+
+    // Comments, strings and directives.
+    c = analyze("void f() { // wid|\n}", SOURCE_C_FAMILY, text, sizeof(text));
+    CHECK(!c->in_code);
+    c = analyze("void f() { /* wid|", SOURCE_C_FAMILY, text, sizeof(text));
+    CHECK(!c->in_code);
+    c = analyze("void f() { s = \"wid|", SOURCE_C_FAMILY, text, sizeof(text));
+    CHECK(!c->in_code);
+    c = analyze("void f() { s = R\"x(a \" wid|", SOURCE_C_FAMILY, text, sizeof(text));
+    CHECK(!c->in_code);
+    c = analyze("void f() { s = \"a\"; wid|", SOURCE_C_FAMILY, text, sizeof(text));
+    CHECK(c->in_code);
+    c = analyze("#inc|", SOURCE_C_FAMILY, text, sizeof(text));
+    CHECK(c->directive_name && !c->in_code && c->word_start == 1);
+    c = analyze("#include \"wid|", SOURCE_C_FAMILY, text, sizeof(text));
+    CHECK(!c->in_code && !c->directive_name);
+    c = analyze("#if defined(WID|", SOURCE_C_FAMILY, text, sizeof(text));
+    CHECK(c->in_code && c->in_directive);
+    c = analyze("#define A(x) \\\n  (x + 1)\nint b|", SOURCE_C_FAMILY, text, sizeof(text));
+    CHECK(c->in_code && !c->in_directive);
+
+    // The call around the caret, for parameter info.
+    c = analyze("void f() { g(1, h(2), obj.method(x, (y + 1), |", SOURCE_C_FAMILY, text, sizeof(text));
+    CHECK(str_make(text + c->call_name_start, c->call_name_len) == STR("method") && c->call_argument == 2);
+    CHECK(chain_is(&c->call_chain, text, "obj method"));
+    c = analyze("void f() { if (ready(a|", SOURCE_C_FAMILY, text, sizeof(text));
+    CHECK(str_make(text + c->call_name_start, c->call_name_len) == STR("ready") && c->call_argument == 0);
+    c = analyze("void f() { if (a|", SOURCE_C_FAMILY, text, sizeof(text));
+    CHECK(c->call_name_len == 0);
+
+    // A lambda's parameters and a for statement without braces.
+    c = analyze("void f() { each(items, [&](Item& it) { it.|", SOURCE_C_FAMILY, text, sizeof(text));
+    CHECK(decl_named(c, text, "it", COMPLETION_KIND_PARAMETER, "Item") && chain_is(&c->access_chain, text, "it"));
+    c = analyze("void f() { for (Item* it : items) it->|", SOURCE_C_FAMILY, text, sizeof(text));
+    CHECK(decl_named(c, text, "it", COMPLETION_KIND_PARAMETER, "Item"));
+
+    // C#: classes, properties, methods, var and foreach.
+    c = analyze("namespace Tools {\n"
+                "public class Runner : Base {\n"
+                "    public int Speed { get; set; }\n"
+                "    private List<Job> jobs = new();\n"
+                "    public void Run(int times) {\n"
+                "        var job = new Job();\n"
+                "        foreach (var j in jobs) {\n"
+                "            j.|\n",
+                SOURCE_CSHARP, text, sizeof(text));
+    CHECK(str_make(text + c->class_start, c->class_len) == STR("Runner") && c->in_function);
+    CHECK(decl_named(c, text, "Speed", SYMBOL_PROPERTY, "int"));
+    CHECK(decl_named(c, text, "jobs", SYMBOL_VARIABLE, "List"));
+    CHECK(decl_named(c, text, "times", COMPLETION_KIND_PARAMETER, "int"));
+    CHECK(decl_named(c, text, "job", COMPLETION_KIND_LOCAL, 0));
+    CHECK(decl_named(c, text, "j", COMPLETION_KIND_PARAMETER, 0));
+    CHECK(c->access == COMPLETION_ACCESS_MEMBER && chain_is(&c->access_chain, text, "j"));
+
+    // Garbage never crashes and stays in bounds.
+    static const char* const garbage[] = {
+        "}}}}{{{(((;;;", "struct { { ( [ < > ] ) } } ::: -> . .", "#", "\"", "'", "R\"(", "/*", "a::", "->",
+        "for (;;) { if ( } else { ) }", "template <class T> struct X<T>::Y : Z<int, (1 > 2)> {",
+    };
+    for (u32 i = 0; i < ARRAY_COUNT(garbage); ++i) {
+        u32 len = (u32)strlen(garbage[i]);
+        for (u32 caret = 0; caret <= len; ++caret) {
+            completion_analyze(str_cstr(garbage[i]), caret, SOURCE_C_FAMILY, &g_context);
+            CHECK(g_context.word_start <= caret && g_context.decl_count <= COMPLETION_MAX_DECLS);
+            completion_analyze(str_cstr(garbage[i]), caret, SOURCE_CSHARP, &g_context);
+        }
+    }
+    // Deep nesting and many declarations are bounded.
+    static char deep[64 * 1024];
+    u32 n = 0;
+    for (u32 i = 0; i < 200; ++i) n += (u32)snprintf(deep + n, sizeof(deep) - n, "void f%u() { ", i);
+    for (u32 i = 0; i < 2000; ++i) n += (u32)snprintf(deep + n, sizeof(deep) - n, "int v%u; ", i);
+    completion_analyze(str_make(deep, n), n, SOURCE_C_FAMILY, &g_context);
+    CHECK(g_context.in_code && g_context.decl_count == COMPLETION_MAX_DECLS && g_context.decls_truncated);
+}
+
+static const char* const k_completion_files[] = { "Game.vcxproj", "Game.slnx", "Shapes.h", "Shapes.cpp", "Tools.cs" };
+
+static const char g_shapes_h[] =
+    "#pragma once\n"
+    "#define SHAPE_MAX 16\n"
+    "namespace geo {\n"
+    "enum Color { COLOR_RED, COLOR_GREEN };\n"
+    "struct Point { float x; float y; float length() const; };\n"
+    "class Shape {\n"
+    "public:\n"
+    "    virtual float area() const;\n"
+    "    Point origin;\n"
+    "    Color color;\n"
+    "    int shape_id;\n"
+    "};\n"
+    "class Circle : public Shape {\n"
+    "public:\n"
+    "    Circle(float r);\n"
+    "    float radius;\n"
+    "    float area() const override;\n"
+    "    Point* center_point();\n"
+    "    void resize(float factor, bool keep_center);\n"
+    "    void resize(float factor);\n"
+    "};\n"
+    "typedef Circle Round;\n"
+    "}\n"
+    "extern geo::Circle g_circle;\n"
+    "float compute_total(int count, float scale);\n";
+
+static const char g_shapes_cpp[] =
+    "#include \"Shapes.h\"\n"
+    "geo::Circle g_circle(1.0f);\n"
+    "float compute_total(int count, float scale) { return count * scale; }\n"
+    "float geo::Circle::area() const { return radius * radius; }\n";
+
+struct CompletionFixture {
+    SearchFixture fx;
+    SearchSession s;
+    char file_text[8192];
+    u32  file_text_file;
+};
+
+static b32 completion_fixture_create(CompletionFixture* f) {
+    SearchFixture* fx = &f->fx;
+    snprintf(fx->dir, sizeof(fx->dir), "jooballin_completion_test_%llu", (unsigned long long)platform_ticks());
+    if (!test_make_directory(fx->dir)) return 0;
+    snprintf(fx->sln, sizeof(fx->sln), "%s/Game.slnx", fx->dir);
+    snprintf(fx->cache, sizeof(fx->cache), "%s/.jooballin/Game.slnx.index", fx->dir);
+    b32 ok = write_test_file(fx->dir, "Game.slnx", "<Solution><Project Path=\"Game.vcxproj\" /></Solution>");
+    ok &= write_test_file(fx->dir, "Game.vcxproj",
+                          "<Project><ItemGroup><ClInclude Include=\"Shapes.h\" /><ClCompile Include=\"Shapes.cpp\" />"
+                          "<None Include=\"Tools.cs\" /></ItemGroup></Project>");
+    ok &= write_test_file(fx->dir, "Shapes.h", g_shapes_h);
+    ok &= write_test_file(fx->dir, "Shapes.cpp", g_shapes_cpp);
+    ok &= write_test_file(fx->dir, "Tools.cs",
+                          "namespace Tools {\n"
+                          "public class Job { public int Id { get; set; } public void Start(int delay) {} }\n"
+                          "public class Runner { public Job Current; public static Runner Make() { return null; } }\n"
+                          "}\n");
+    if (!ok) return 0;
+    f->file_text_file = INVALID_INDEX;
+    search_session_open(&f->s, fx);
+    if (!f->s.ok) return 0;
+    search_index_begin(&f->s.index, &f->s.tree, &f->s.sol, str_cstr(fx->cache));
+    search_index_wait(&f->s.index);
+    return 1;
+}
+
+static void completion_fixture_destroy(CompletionFixture* f) {
+    search_session_close(&f->s);
+    for (u32 i = 0; i < ARRAY_COUNT(k_completion_files); ++i) remove_test_file(f->fx.dir, k_completion_files[i]);
+    remove(f->fx.cache);
+    char path[512];
+    snprintf(path, sizeof(path), "%s/.jooballin", f->fx.dir);
+    test_remove_directory(path);
+    test_remove_directory(f->fx.dir);
+}
+
+// Files as they are on disk, the way the IDE reads files that are not open.
+static String completion_file_text(void* user, u32 file) {
+    CompletionFixture* f = (CompletionFixture*)user;
+    if (f->file_text_file == file) return str_cstr(f->file_text);
+    f->file_text[0] = 0;
+    f->file_text_file = INVALID_INDEX;
+    String path = search_file_path(&f->s.index, file);
+    char cpath[1024];
+    if (!path.len || path.len >= sizeof(cpath)) return str_make("", 0);
+    memcpy(cpath, path.data, path.len);
+    cpath[path.len] = 0;
+    FILE* in = fopen(cpath, "rb");
+    if (!in) return str_make("", 0);
+    size_t n = fread(f->file_text, 1, sizeof(f->file_text) - 1, in);
+    fclose(in);
+    f->file_text[n] = 0;
+    f->file_text_file = file;
+    return str_make(f->file_text, (u32)n);
+}
+
+static u32 completion_file(CompletionFixture* f, const char* name) {
+    for (u32 i = 0; i < f->s.index.file_count; ++i) {
+        if (search_file_name(&f->s.index, i) == str_cstr(name)) return i;
+    }
+    return INVALID_INDEX;
+}
+
+static CompletionSession g_completion;
+static char g_completion_text[8192];
+
+// Completes at `|` in `marked` (a document of the fixture's file `file`).
+static CompletionSession* complete(CompletionFixture* f, const char* file, const char* marked,
+                                   SourceLanguage language = SOURCE_C_FAMILY) {
+    CompletionSource src;
+    memset(&src, 0, sizeof(src));
+    src.caret = caret_text(marked, g_completion_text, sizeof(g_completion_text));
+    src.text = g_completion_text;
+    src.length = (u32)strlen(g_completion_text);
+    src.language = language;
+    src.file = file ? completion_file(f, file) : INVALID_INDEX;
+    src.file_text = completion_file_text;
+    src.user = f;
+    completion_begin(&g_completion, &f->s.index, &src);
+    while (!completion_step(&g_completion, 1 << 20)) {}
+    return &g_completion;
+}
+
+static u32 item_rank(CompletionSession* s, const char* name) {
+    for (u32 i = 0; i < s->count; ++i) {
+        if (str_make(completion_item(s, i)->name, completion_item(s, i)->name_len) == str_cstr(name)) return i;
+    }
+    return INVALID_INDEX;
+}
+
+static b32 has_item(CompletionSession* s, const char* name) {
+    return item_rank(s, name) != INVALID_INDEX;
+}
+
+static String first_item(CompletionSession* s) {
+    const CompletionItem* it = completion_item(s, 0);
+    return it ? str_make(it->name, it->name_len) : str_make("", 0);
+}
+
+static void test_completion_ranks_members_and_locals(void) {
+    CompletionFixture f;
+    CHECK(completion_fixture_create(&f));
+    if (f.s.ok) {
+        // In a member function the class's members (and then its bases')
+        // come before keywords and every other symbol.
+        CompletionSession* s = complete(&f, "Shapes.cpp", "void geo::Circle::resize(float factor) {\n    r|");
+        CHECK(first_item(s) == STR("radius"));
+        CHECK(item_rank(s, "resize") < item_rank(s, "return") && item_rank(s, "return") != INVALID_INDEX);
+        s = complete(&f, "Shapes.cpp", "void geo::Circle::resize(float factor) {\n    c|");
+        CHECK(first_item(s) == STR("center_point"));           // its own member
+        CHECK(item_rank(s, "color") == 1);                      // then the base's
+        CHECK(item_rank(s, "compute_total") > item_rank(s, "color"));
+        CHECK(has_item(s, "COLOR_RED") && has_item(s, "Circle"));
+        CHECK(!has_item(s, "Circle") || item_rank(s, "Circle") > 1);
+        // Parameters and locals come first of all.
+        s = complete(&f, "Shapes.cpp", "void geo::Circle::resize(float factor) {\n    int count_local = 0;\n    c|");
+        CHECK(first_item(s) == STR("count_local"));
+        s = complete(&f, "Shapes.cpp", "void geo::Circle::resize(float factor) {\n    f|");
+        CHECK(first_item(s) == STR("factor"));
+        // Outside the class, other classes' members are not offered.
+        s = complete(&f, "Shapes.cpp", "void free_function() {\n    ra|");
+        CHECK(!has_item(s, "radius"));
+        s = complete(&f, "Shapes.cpp", "void free_function() {\n    comp|");
+        CHECK(first_item(s) == STR("compute_total"));
+        // Word-start and initials matches.
+        s = complete(&f, "Shapes.cpp", "void free_function() {\n    ct|");
+        CHECK(has_item(s, "compute_total"));
+        // Nothing to complete in comments.
+        s = complete(&f, "Shapes.cpp", "void free_function() {\n    // ra|");
+        CHECK(!s->active && s->count == 0);
+        // Directives and macros.
+        s = complete(&f, "Shapes.cpp", "#inc|");
+        CHECK(first_item(s) == STR("include"));
+        s = complete(&f, "Shapes.cpp", "#if SH|");
+        CHECK(first_item(s) == STR("SHAPE_MAX"));
+        // Other words of the document's code complete too (not those of comments).
+        s = complete(&f, "Shapes.cpp", "void g() { call(zebra_crossing); }\n// zebu\nvoid f() { zeb|");
+        CHECK(first_item(s) == STR("zebra_crossing") && !has_item(s, "zebu"));
+        // Without a solution: the document's own declarations and keywords.
+        CompletionSource src = g_completion.source;
+        u32 caret = caret_text("struct Local { int member_a; };\nvoid f(int param_b) { int local_c; |", g_completion_text,
+                               sizeof(g_completion_text));
+        src.text = g_completion_text;
+        src.length = (u32)strlen(g_completion_text);
+        src.caret = caret;
+        src.file = INVALID_INDEX;
+        completion_begin(&g_completion, 0, &src);
+        CHECK(completion_step(&g_completion, 1) && first_item(&g_completion) == STR("local_c"));
+        CHECK(item_rank(&g_completion, "param_b") == 1 && has_item(&g_completion, "while"));
+    }
+    completion_fixture_destroy(&f);
+}
+
+static void test_completion_member_lists(void) {
+    CompletionFixture f;
+    CHECK(completion_fixture_create(&f));
+    if (f.s.ok) {
+        // A local's members, and its bases' members; not its constructor.
+        CompletionSession* s = complete(&f, "Shapes.cpp", "void f() {\n    geo::Circle c(1);\n    c.|");
+        CHECK(s->resolved && has_item(s, "radius") && has_item(s, "center_point") && has_item(s, "resize"));
+        CHECK(has_item(s, "shape_id") && has_item(s, "origin") && has_item(s, "area"));
+        CHECK(!has_item(s, "Circle") && !has_item(s, "compute_total") && !has_item(s, "x") && !has_item(s, "return"));
+        CHECK(first_item(s) == STR("area"));                     // alphabetical without a prefix
+        s = complete(&f, "Shapes.cpp", "void f() {\n    geo::Circle c(1);\n    c.sh|");
+        CHECK(first_item(s) == STR("shape_id") && s->count == 1);
+        // Through return types, member types and pointers.
+        s = complete(&f, "Shapes.cpp", "void f() {\n    geo::Circle* c = 0;\n    c->center_point()->|");
+        CHECK(has_item(s, "x") && has_item(s, "y") && has_item(s, "length") && !has_item(s, "radius"));
+        s = complete(&f, "Shapes.cpp", "void f(geo::Circle& c) {\n    c.origin.|");
+        CHECK(has_item(s, "x") && has_item(s, "length"));
+        s = complete(&f, "Shapes.cpp", "void f(geo::Circle& c) {\n    auto p = c.center_point();\n    p->|");
+        CHECK(has_item(s, "x"));
+        s = complete(&f, "Shapes.cpp", "void f() {\n    auto* c = new geo::Circle(1);\n    c->|");
+        CHECK(has_item(s, "radius"));
+        // A global declared in another file; an alias.
+        s = complete(&f, "Shapes.cpp", "void f() {\n    g_circle.ra|");
+        CHECK(first_item(s) == STR("radius"));
+        s = complete(&f, "Shapes.cpp", "void f(geo::Round& r) {\n    r.|");
+        CHECK(has_item(s, "radius"));
+        // this-> in a member function.
+        s = complete(&f, "Shapes.cpp", "void geo::Circle::resize(float factor) {\n    this->|");
+        CHECK(has_item(s, "radius") && has_item(s, "shape_id") && !has_item(s, "factor"));
+        // Scopes: namespaces, enums and static access.
+        s = complete(&f, "Shapes.cpp", "void f() {\n    geo::|");
+        CHECK(has_item(s, "Circle") && has_item(s, "Point") && has_item(s, "Color") && !has_item(s, "radius"));
+        s = complete(&f, "Shapes.cpp", "void f() {\n    geo::Color::|");
+        CHECK(has_item(s, "COLOR_RED") && has_item(s, "COLOR_GREEN") && s->count == 2);
+        // An unknown type lists nothing it cannot know.
+        s = complete(&f, "Shapes.cpp", "void f(Unknown u) {\n    u.|");
+        CHECK(!s->resolved);
+        // C#.
+        s = complete(&f, "Tools.cs", "class T { void M() { var r = Runner.Make(); r.Current.|", SOURCE_CSHARP);
+        CHECK(has_item(s, "Id") && has_item(s, "Start") && !has_item(s, "Current"));
+        s = complete(&f, "Tools.cs", "class T { void M() { Runner.|", SOURCE_CSHARP);
+        CHECK(has_item(s, "Make") && has_item(s, "Current"));
+
+        // Declarations of items: a member's line, a local's statement.
+        s = complete(&f, "Shapes.cpp", "void f() {\n    geo::Circle c(1);\n    c.res|");
+        const CompletionItem* it = completion_item(s, 0);
+        char decl[256];
+        CHECK(it && completion_declaration(s, it, &s->source, decl, sizeof(decl)) &&
+              (strcmp(decl, "void resize(float factor, bool keep_center)") == 0 ||
+               strcmp(decl, "void resize(float factor)") == 0));
+        s = complete(&f, "Shapes.cpp", "void f() {\n    const geo::Point*  /* where */ spot = 0;\n    sp|");
+        it = completion_item(s, 0);
+        CHECK(it && completion_declaration(s, it, &s->source, decl, sizeof(decl)) &&
+              strcmp(decl, "const geo::Point* spot") == 0);
+
+        // A small budget finds the same items as a large one.
+        CompletionSource src = s->source;
+        u32 caret = caret_text("void geo::Circle::resize(float factor) {\n    c|", g_completion_text,
+                               sizeof(g_completion_text));
+        src.text = g_completion_text;
+        src.length = (u32)strlen(g_completion_text);
+        src.caret = caret;
+        completion_begin(&g_completion, &f.s.index, &src);
+        u32 steps = 0;
+        while (!completion_step(&g_completion, 1)) ++steps;
+        CHECK(steps > 10 && first_item(&g_completion) == STR("center_point") &&
+              item_rank(&g_completion, "color") == 1);
+    }
+    completion_fixture_destroy(&f);
+}
+
+// Without an index (or before a file is saved and indexed again), the class
+// bodies the document itself declares still give members, bases and types.
+static void test_completion_document_classes(void) {
+    static const char classes[] =
+        "struct Base { int base_count; };\n"
+        "struct Thing : Base {\n"
+        "    Thing();\n"
+        "    int field_a;\n"
+        "    float field_b;\n"
+        "    Base* parent();\n"
+        "    void run();\n"
+        "};\n"
+        "struct Holder { Thing inner; };\n";
+    static char marked[4096];
+    CompletionSource src;
+    memset(&src, 0, sizeof(src));
+    src.language = SOURCE_C_FAMILY;
+    src.file = INVALID_INDEX;
+    src.text = g_completion_text;
+    CompletionSession* s = &g_completion;
+#define COMPLETE_DOC(body)                                                                      \
+    snprintf(marked, sizeof(marked), "%s%s", classes, body);                                  \
+    src.caret = caret_text(marked, g_completion_text, sizeof(g_completion_text));             \
+    src.length = (u32)strlen(g_completion_text);                                              \
+    completion_begin(s, 0, &src);                                                             \
+    completion_step(s, 1)
+
+    COMPLETE_DOC("void Thing::run() {\n    fi|");
+    CHECK(first_item(s) == STR("field_a") && item_rank(s, "field_b") == 1);
+    COMPLETE_DOC("void Thing::run() {\n    b|");
+    CHECK(first_item(s) == STR("base_count"));                 // a base's member, before keywords
+    COMPLETE_DOC("void Thing::run() {\n    this->|");
+    CHECK(s->resolved && has_item(s, "field_a") && has_item(s, "run") && has_item(s, "base_count"));
+    CHECK(!has_item(s, "Thing") && !has_item(s, "inner"));
+    COMPLETE_DOC("void f() {\n    Thing t;\n    t.|");
+    CHECK(s->resolved && s->count == 5 && first_item(s) == STR("base_count"));
+    COMPLETE_DOC("void f(Holder& h) {\n    h.inner.parent()->|");
+    CHECK(s->resolved && first_item(s) == STR("base_count") && s->count == 1);
+    COMPLETE_DOC("void f() {\n    Thing t;\n    t.fie|");
+    const CompletionItem* it = completion_item(s, 0);
+    char decl[128];
+    CHECK(it && completion_declaration(s, it, &s->source, decl, sizeof(decl)) && strcmp(decl, "int field_a") == 0);
+
+    // Typing on in the word filters the same analysis again; leaving the
+    // word analyzes anew.
+    COMPLETE_DOC("void Thing::run() {\n    int fizz = 0;\n    fi|");
+    u32 before = s->count;
+    CHECK(first_item(s) == STR("fizz") && before >= 3);
+    u32 caret = src.caret;
+    memmove(g_completion_text + caret + 1, g_completion_text + caret, src.length - caret + 1);
+    g_completion_text[caret] = 'e';
+    src.length += 1;
+    src.caret += 1;
+    CHECK(completion_refine(s, 0, &src) && first_item(s) == STR("field_a") && s->count == 2);
+    src.caret -= 2;                                             // back before the word: "f"
+    CHECK(completion_refine(s, 0, &src) && s->prefix_len == 1 && first_item(s) == STR("fizz"));
+    src.caret = 5;                                              // elsewhere entirely
+    completion_refine(s, 0, &src);
+    CHECK(s->context.caret == 5 && s->context.class_len == 0);
+#undef COMPLETE_DOC
+}
+
+// Completion, its declarations and parameter info stay in bounds at every
+// caret position of tricky sources.
+static void test_completion_survives_every_caret(void) {
+    CompletionFixture f;
+    CHECK(completion_fixture_create(&f));
+    if (f.s.ok) {
+        static const char* const sources[] = {
+            g_shapes_h,
+            g_shapes_cpp,
+            "template <class T, int N = (1 > 2)> struct Box : Base<T>, Other { T items[N]; auto get() -> T&; };\n"
+            "#define CALL(x, ...) f(x, __VA_ARGS__) \\\n  + 1\n"
+            "void g() { auto l = [&](geo::Circle* c) { return c->center_point()->x; }; R\"d(raw \" ( ) )d\"; }\n"
+            "int h(int a, ...) { for (auto& [k, v] : map) { k.f(v[a].g()->h, 'c', L\"s\"); } /* unterminated",
+            "namespace A.B { [Attr] public sealed class C<T> : D where T : class { public T this[int i] => default;\n"
+            "  public event Action E; public int P { get => _p; init { _p = value; } } void M() { var s = $@\"{P}\"; \n"
+            "  foreach (var (x, y) in pairs) x.ToString(); } }",
+        };
+        static CompletionSignature sig;
+        for (u32 i = 0; i < ARRAY_COUNT(sources); ++i) {
+            u32 len = (u32)strlen(sources[i]);
+            memcpy(g_completion_text, sources[i], len + 1);
+            CompletionSource src;
+            memset(&src, 0, sizeof(src));
+            src.text = g_completion_text;
+            src.length = len;
+            src.language = i == 3 ? SOURCE_CSHARP : SOURCE_C_FAMILY;
+            src.file = i == 0 ? completion_file(&f, "Shapes.h") : i == 1 ? completion_file(&f, "Shapes.cpp") : INVALID_INDEX;
+            src.file_text = completion_file_text;
+            src.user = &f;
+            for (u32 caret = 0; caret <= len; ++caret) {
+                src.caret = caret;
+                if (caret % 3 == 1) completion_refine(&g_completion, &f.s.index, &src);
+                else completion_begin(&g_completion, &f.s.index, &src);
+                completion_step(&g_completion, 64);
+                const CompletionItem* it = completion_item(&g_completion, 0);
+                char decl[COMPLETION_SIGNATURE_CAP];
+                if (it) completion_declaration(&g_completion, it, &src, decl, sizeof(decl));
+                CHECK(g_completion.count <= COMPLETION_MAX_ITEMS && g_completion.context.word_start <= caret);
+                if (completion_signature(&f.s.index, &src, &g_context, &sig)) {
+                    CHECK(sig.length < sizeof(sig.text) && sig.param_start <= sig.param_end && sig.param_end <= sig.length);
+                    completion_signature_select(&f.s.index, &src, &sig, -1);
+                }
+            }
+        }
+    }
+    completion_fixture_destroy(&f);
+}
+
+static void test_completion_parameter_info(void) {
+    CompletionFixture f;
+    CHECK(completion_fixture_create(&f));
+    if (f.s.ok) {
+        static CompletionSignature sig;
+        CompletionSource src;
+        memset(&src, 0, sizeof(src));
+        src.language = SOURCE_C_FAMILY;
+        src.file = completion_file(&f, "Shapes.cpp");
+        src.file_text = completion_file_text;
+        src.user = &f;
+        src.text = g_completion_text;
+        // A member function's overloads: the first that takes the argument.
+        src.caret = caret_text("void f() {\n    geo::Circle c(1);\n    c.resize(2.0f, |", g_completion_text,
+                               sizeof(g_completion_text));
+        src.length = (u32)strlen(g_completion_text);
+        CHECK(completion_signature(&f.s.index, &src, &g_context, &sig));
+        CHECK(sig.overloads == 2 && sig.argument == 1);
+        CHECK(strcmp(sig.text, "void resize(float factor, bool keep_center)") == 0);
+        CHECK(str_make(sig.text + sig.param_start, sig.param_end - sig.param_start) == STR("bool keep_center"));
+        completion_signature_select(&f.s.index, &src, &sig, 1);
+        CHECK(strcmp(sig.text, "void resize(float factor)") == 0 && sig.param_start == sig.param_end);
+        // A free function.
+        src.caret = caret_text("void f() {\n    compute_total(|", g_completion_text, sizeof(g_completion_text));
+        src.length = (u32)strlen(g_completion_text);
+        CHECK(completion_signature(&f.s.index, &src, &g_context, &sig));
+        CHECK(strcmp(sig.text, "float compute_total(int count, float scale)") == 0);
+        CHECK(str_make(sig.text + sig.param_start, sig.param_end - sig.param_start) == STR("int count"));
+        // A constructor.
+        src.caret = caret_text("void f() {\n    geo::Circle c(|", g_completion_text, sizeof(g_completion_text));
+        src.length = (u32)strlen(g_completion_text);
+        CHECK(completion_signature(&f.s.index, &src, &g_context, &sig) && strcmp(sig.text, "Circle(float r)") == 0);
+        src.caret = caret_text("void f() {\n    auto c = new geo::Circle(|", g_completion_text, sizeof(g_completion_text));
+        src.length = (u32)strlen(g_completion_text);
+        CHECK(completion_signature(&f.s.index, &src, &g_context, &sig) && strcmp(sig.text, "Circle(float r)") == 0);
+        // Outside a call there is none.
+        src.caret = caret_text("void f() {\n    compute_total(1, 2); |", g_completion_text, sizeof(g_completion_text));
+        src.length = (u32)strlen(g_completion_text);
+        CHECK(!completion_signature(&f.s.index, &src, &g_context, &sig));
+    }
+    completion_fixture_destroy(&f);
+}
+
 static void test_recent_list(void) {
     u8* block = (u8*)malloc(MB(1));
     Arena arena;
@@ -5754,6 +6373,13 @@ int main(int argc, char** argv) {
     test_syntax_utf8();
     test_symbol_colors();
     test_symbol_colors_large_solution();
+    test_completion_match();
+    test_completion_analyze();
+    test_completion_ranks_members_and_locals();
+    test_completion_member_lists();
+    test_completion_parameter_info();
+    test_completion_document_classes();
+    test_completion_survives_every_caret();
     test_dock_layout_and_moves();
     test_dock_hide_and_float();
     test_dock_save_load();

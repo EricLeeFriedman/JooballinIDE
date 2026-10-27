@@ -77,7 +77,9 @@ set(JOOBALLIN_CORE_SOURCES
     src/dock.cpp
     src/ui_dock.cpp
     src/ui_editor.cpp
+    src/ui_completion.cpp
     src/symbol_colors.cpp
+    src/completion.cpp
     src/build.cpp
     src/build_eval.cpp
     src/debugger.cpp

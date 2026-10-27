@@ -12,11 +12,22 @@
 //   Ctrl+Alt+Up/Down (a caret above or below), Escape (one caret).
 // The mouse places carets, drags selections (Alt drags a column), selects
 // words on double click and adds carets with Ctrl+Alt+click. The wheel
-// scrolls (Shift+wheel sideways).
+// scrolls (Shift+wheel sideways). Ctrl+Space never types a space.
+//
+// Hooks let an assistant such as code completion (ui_completion.h) see the
+// keys first and follow the typing, in typing order.
 #pragma once
 
 #include "editor.h"
 #include "ui.h"
+
+struct UiEditorHooks {
+    void* user;
+    // A key before the view handles it; returns 1 when it was used.
+    b32 (*key)(void* user, Ui* ui, EditorBuffer* e, const UiKeyEvent* key);
+    // After the view handled `key`, or inserted the typed `codepoint` (key 0).
+    void (*after)(void* user, Ui* ui, EditorBuffer* e, u16 key, u32 codepoint);
+};
 
 struct UiEditorView {
     f32 scroll_x;          // pixels
@@ -36,6 +47,7 @@ struct UiEditorView {
     u32 visible_lines;     // from the last frame
     String find;           // matches of this text are highlighted
     b32 read_only;         // carets move and copy, nothing edits
+    UiEditorHooks hooks;   // optional (zeroed by ui_editor_view_init)
 };
 
 struct UiEditorResult {
@@ -43,6 +55,11 @@ struct UiEditorResult {
     b32 context;           // the context menu was asked for, at (context_x, context_y)
     f32 context_x;
     f32 context_y;
+    b32 pressed;           // the mouse was pressed in the text
+    b32 caret_visible;     // the primary caret's line is on screen ...
+    f32 caret_x;           // ... with the caret drawn here
+    f32 caret_y;           // top of its line
+    f32 line_height;
 };
 
 void ui_editor_view_init(UiEditorView* view);

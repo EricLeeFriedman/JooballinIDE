@@ -304,6 +304,7 @@ void ui_editor(Ui* ui, UiId id, UiRect r, EditorBuffer* e, UiEditorView* view, c
     b32 over_text = resp.hovered && input->mouse_x >= g.text_left;
     if (over_text || (resp.held && view->dragging)) ui->vp->cursor = UI_CURSOR_TEXT;
     if (resp.pressed || resp.right_clicked) ui_set_focus(ui, id);
+    out->pressed = resp.pressed || resp.right_clicked;
     if (resp.pressed) {
         u32 at = ued_position_at(e, view, &g, &layout, input->mouse_x, input->mouse_y);
         u8 mods = input->modifiers;
@@ -365,25 +366,37 @@ void ui_editor(Ui* ui, UiId id, UiRect r, EditorBuffer* e, UiEditorView* view, c
     // Keys and typed text, in typing order.
     b32 focused = ui_has_focus(ui, id);
     if (focused && ui_keys_available(ui)) {
+        const UiEditorHooks* hooks = &view->hooks;
         u32 next_text = 0;
         b32 acted = 0;
+        u32 ctrl_space = INVALID_INDEX; // Windows types a space after Ctrl+Space
         for (u32 k = 0; k <= input->key_count; ++k) {
             while (next_text < input->text_count && input->text_keys[next_text] <= k) {
+                u32 at = next_text;
                 u32 cp = input->text[next_text++];
                 if (cp < 32 || cp == 127 || view->read_only) continue;
+                if (cp == ' ' && input->text_keys[at] == ctrl_space) continue;
                 char utf8[4];
                 u32 n;
                 ued_utf8(cp, utf8, &n);
                 view->column_keys = 0;
                 editor_insert(e, str_make(utf8, n));
+                if (hooks->after) hooks->after(hooks->user, ui, e, 0, cp);
                 acted = 1;
             }
             if (k == input->key_count) break;
             UiKeyEvent* key = &input->keys[k];
+            if (key->key == UI_KEY_SPACE && (key->modifiers & UI_MOD_CTRL)) ctrl_space = k + 1;
             if (key->consumed) continue;
+            if (hooks->key && !view->read_only && hooks->key(hooks->user, ui, e, key)) {
+                key->consumed = 1;
+                acted = 1;
+                continue;
+            }
             if (ued_key(ui, e, view, &layout, key)) {
                 key->consumed = 1;
                 acted = 1;
+                if (hooks->after) hooks->after(hooks->user, ui, e, key->key, 0);
             }
         }
         input->text_count = 0;
@@ -494,6 +507,18 @@ void ui_editor(Ui* ui, UiId id, UiRect r, EditorBuffer* e, UiEditorView* view, c
         }
     }
     ui_reset_clip(ui);
+    // Where the primary caret is, for popups beside it.
+    {
+        u32 head = e->carets[e->primary].head;
+        u32 line = editor_line_of(e, head);
+        f32 y = g.top + (f32)line * g.line_h - scroll_y;
+        String text = editor_line(e, line);
+        out->caret_x = ued_round(origin + ued_width(font, text, head - editor_line_start(e, line)));
+        out->caret_y = y;
+        out->line_height = g.line_h;
+        out->caret_visible = y + g.line_h > g.area.y0 && y < g.area.y1 && out->caret_x >= g.text_left &&
+                             out->caret_x <= g.area.x1;
+    }
     out->changed = e->version != version;
     if (out->changed) ui->vp->needs_frame = 1;
 }

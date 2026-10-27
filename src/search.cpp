@@ -391,14 +391,17 @@ static u32 name_hash(const char* text, u32 len) {
 }
 
 // How strongly a kind declares its name (0: not entered). A constructor is a
-// function named like its class, so types outrank functions.
+// function named like its class, so types outrank functions. Namespaces and
+// variables rank lowest: completion looks them up, colors leave them alone.
 static u32 name_rank(u32 kind) {
     switch (kind) {
     case SYMBOL_CLASS: case SYMBOL_STRUCT: case SYMBOL_UNION: case SYMBOL_INTERFACE: case SYMBOL_ENUM:
-    case SYMBOL_TYPEDEF: return 4;
-    case SYMBOL_FUNCTION: return 3;
-    case SYMBOL_MACRO: return 2;
-    case SYMBOL_ENUMERATOR: return 1;
+    case SYMBOL_TYPEDEF: return 6;
+    case SYMBOL_FUNCTION: return 5;
+    case SYMBOL_MACRO: return 4;
+    case SYMBOL_ENUMERATOR: return 3;
+    case SYMBOL_NAMESPACE: return 2;
+    case SYMBOL_VARIABLE: case SYMBOL_PROPERTY: return 1;
     default: return 0;
     }
 }
@@ -452,6 +455,11 @@ u32 search_declared_name(SearchIndex* x, const char* name, u32 len) {
         slot = (slot + 1) & x->name_mask;
     }
     return INVALID_INDEX;
+}
+
+u32 search_file_index(SearchIndex* x, String path) {
+    if (!x->initialized || !path.len) return INVALID_INDEX;
+    return strmap_get(&x->file_map, path);
 }
 
 void search_progress(SearchIndex* x, SearchProgress* out) {
