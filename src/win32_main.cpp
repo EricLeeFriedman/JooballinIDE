@@ -29,6 +29,7 @@
 #include <stdio.h>
 
 #include "build.h"
+#include "debugger.h"
 #include "dock.h"
 #include "draw.h"
 #include "editor.h"
@@ -140,6 +141,7 @@ enum GpuCommand {
     GPU_CMD_PANEL_GROUP_RIGHT,    // New Vertical Document Group
     GPU_CMD_PANEL_GROUP_BELOW,    // New Horizontal Document Group
     GPU_CMD_BUILD_START,          // build the startup project, then start it (Ctrl+F5)
+    GPU_CMD_BUILD_DEBUG,          // build it, then start it under raddbg (Alt+F5)
     GPU_CMD_BUILD,                // Ctrl+Shift+B
     GPU_CMD_BUILD_REBUILD,
     GPU_CMD_BUILD_CLEAN,
@@ -303,6 +305,13 @@ struct GpuApp {
     GpuDocument output;
     char*       output_chunk;        // GPU_OUTPUT_CHUNK
     b32         output_cr;           // the last chunk ended with a carriage return
+
+    // Debugging with raddbg: its command line prefix (empty when it was not
+    // found) and the thread that makes it follow the active document.
+    char        debugger[BUILD_PATH_CAPACITY];
+    DebuggerSync debugger_sync;
+    b32         debugger_sync_ready;
+    b32         debugger_following;  // the sync is enabled (the debugger Start Debugging ran runs)
 
     // Microsoft Defender exclusion offer.
     char*       defender_text;   // GPU_DEFENDER_BYTES
@@ -920,6 +929,7 @@ static void gpu_tree_row(void* user, u32 row, UiTreeRow* out) {
 }
 
 static void gpu_build_targets_reset(void);
+static b32 gpu_debugger_find(void);
 
 static void gpu_workspace_loaded(void) {
     Workspace* ws = &g_gpu.workspace;
@@ -1436,6 +1446,7 @@ static void gpu_build_targets_reset(void) {
     g_gpu.build_selection.config = INVALID_INDEX;
     Solution* sol = gpu_build_solution();
     if (!sol) return;
+    gpu_debugger_find();
     g_gpu.build_project_count = build_projects(sol, g_gpu.build_projects, solution_default_capacity().projects);
     g_gpu.build_name_count = build_configuration_names(sol, g_gpu.build_names, GPU_BUILD_CONFIGS);
     g_gpu.build_platform_count = build_platform_names(sol, g_gpu.build_platforms, GPU_BUILD_CONFIGS);
@@ -1535,6 +1546,33 @@ static void gpu_build_notify(void* user) {
     if (hwnd) PostMessageW(hwnd, GPU_WM_BUILD, 0, 0);
 }
 
+// Finds raddbg (JOOBALLIN_RADDBG, a command line prefix, comes first; then
+// raddbg.exe next to the IDE, then on PATH) and keeps its command line
+// prefix in g_gpu.debugger. Looked for again until it is found, so one
+// installed while the IDE runs is picked up.
+static b32 gpu_debugger_find(void) {
+    if (g_gpu.debugger[0]) return 1;
+    Arena* temp = &g_gpu.ui_memory.temp;
+    Arena* scratch = &g_gpu.ui_memory.scratch;
+    ArenaMark mark = arena_mark(temp);
+    String command = str_make("", 0);
+    b32 found = platform_environment(temp, scratch, "JOOBALLIN_RADDBG", &command) && command.len;
+    if (found) {
+        found = command.len < sizeof(g_gpu.debugger);
+        if (found) memcpy(g_gpu.debugger, command.data, command.len);
+    } else {
+        String exe_dir = str_make("", 0), path_list = str_make("", 0), path = str_make("", 0);
+        platform_executable_directory(temp, scratch, &exe_dir);
+        platform_environment(temp, scratch, "PATH", &path_list);
+        found = debugger_find(temp, scratch, exe_dir, path_list, &path);
+        u32 length = 0;
+        if (found) found = platform_append_argument(g_gpu.debugger, &length, sizeof(g_gpu.debugger), path);
+    }
+    if (!found) g_gpu.debugger[0] = 0;
+    arena_restore(mark);
+    return found;
+}
+
 static void gpu_build_run(u32 action) {
     Solution* sol = gpu_build_solution();
     BuildRunner* r = &g_gpu.build;
@@ -1548,12 +1586,20 @@ static void gpu_build_run(u32 action) {
         gpu_show_error("The solution has no configurations to build.", STR(""));
         return;
     }
+    if (action == BUILD_ACTION_DEBUG && !gpu_debugger_find()) {
+        gpu_show_error("The RAD Debugger was not found. Put raddbg.exe next to JooballinIDE.exe or in a folder "
+                       "on PATH (or set JOOBALLIN_RADDBG to its command).", STR(""));
+        return;
+    }
     // Like Visual Studio, building saves the changed documents first.
     if (!gpu_save_all()) return;
     if (!build_request_init(g_gpu.build_request, sol, selection->project, selection->config, action)) {
         gpu_show_error("The project's path or configuration name is too long to build:\n",
                        sol->projects[selection->project].abs_path);
         return;
+    }
+    if (action == BUILD_ACTION_DEBUG) {
+        memcpy(g_gpu.build_request->debugger, g_gpu.debugger, sizeof(g_gpu.debugger));
     }
     gpu_build_poll();   // what is left of the last run
     editor_set_text(&g_gpu.output.editor, STR(""));
@@ -1563,6 +1609,34 @@ static void gpu_build_run(u32 action) {
     gpu_show_output(0);
     if (build_runner_start(r, g_gpu.build_request)) gpu_build_timer(GPU_BUILD_TIMER_MS);
     gpu_dirty();
+}
+
+// While the raddbg Start Debugging ran runs, it shows what the active
+// document shows: the file, at the primary caret when the caret is on
+// screen, else at the line in the middle of the view (so scrolling moves
+// raddbg too). Called after every frame; only changes are sent.
+static void gpu_debugger_follow(void) {
+    if (!g_gpu.debugger_sync_ready || !g_gpu.build_ready) return;
+    b32 debugging = build_runner_debugger_running(&g_gpu.build);
+    if (debugging != g_gpu.debugger_following) {
+        debugger_sync_enable(&g_gpu.debugger_sync, debugging);
+        g_gpu.debugger_following = debugging;
+    }
+    if (!debugging) return;
+    GpuDocument* doc = gpu_active_document();
+    if (!doc || !doc->used || !doc->path[0]) return;
+    EditorBuffer* e = &doc->editor;
+    f32 line_h = MAX(ceilf(g_gpu.ui.font[UI_FONT_CODE].line_height), 1.0f);
+    u32 top = (u32)MAX(doc->view.scroll_y / line_h, 0.0f);
+    u32 visible = MAX(doc->view.visible_lines, 1u);
+    u32 head = e->carets[e->primary].head;
+    u32 line = editor_line_of(e, head);
+    u32 column = head - editor_line_start(e, line) + 1;
+    if (line < top || line >= top + visible) {
+        line = MIN(top + visible / 2, e->line_count ? e->line_count - 1 : 0);
+        column = 1;
+    }
+    debugger_sync_post(&g_gpu.debugger_sync, str_cstr(doc->path), line + 1, column);
 }
 
 // Cancels the build, or else stops the program Start ran.
@@ -1886,6 +1960,7 @@ static void gpu_execute(u32 command) {
         break;
     }
     case GPU_CMD_BUILD_START: gpu_build_run(BUILD_ACTION_RUN); break;
+    case GPU_CMD_BUILD_DEBUG: gpu_build_run(BUILD_ACTION_DEBUG); break;
     case GPU_CMD_BUILD: gpu_build_run(BUILD_ACTION_BUILD); break;
     case GPU_CMD_BUILD_REBUILD: gpu_build_run(BUILD_ACTION_REBUILD); break;
     case GPU_CMD_BUILD_CLEAN: gpu_build_run(BUILD_ACTION_CLEAN); break;
@@ -2727,6 +2802,11 @@ static u32 gpu_toolbar(Ui* ui, UiRect r) {
     }
     ui_cut_left(&row, gap);
     b32 possible = gpu_build_possible();
+    if (gpu_tool_button(ui, &row, ui_id(ui, STR("build debug")), GPU_TOOL_PLAY, STR("Debug"),
+                        possible && g_gpu.debugger[0])) {
+        command = GPU_CMD_BUILD_DEBUG;
+    }
+    ui_cut_left(&row, gap);
     if (gpu_tool_button(ui, &row, ui_id(ui, STR("build start")), GPU_TOOL_PLAY, STR("Start"), possible)) {
         command = GPU_CMD_BUILD_START;
     }
@@ -2760,7 +2840,9 @@ static u32 gpu_toolbar(Ui* ui, UiRect r) {
             n = snprintf(text, sizeof(text), "Starting %s...", q->project_name);
         } else if (phase == BUILD_PHASE_DONE) {
             u32 result = atomic_load_u32(&runner->result);
-            n = running ? snprintf(text, sizeof(text), "Running %s", runner->program_name)
+            n = running ? snprintf(text, sizeof(text), atomic_load_u32(&runner->debugging) ? "Debugging %s in raddbg"
+                                                                                            : "Running %s",
+                                   runner->program_name)
                         : snprintf(text, sizeof(text), "%s", runner->message);
             if (!running && (result == BUILD_RESULT_FAILED || result == BUILD_RESULT_ERROR)) {
                 color = ui->light ? DRAW_RGB(0xC5, 0x0F, 0x1F) : DRAW_RGB(0xF4, 0x87, 0x71);
@@ -2909,6 +2991,8 @@ static u32 gpu_build_ui(Ui* ui, UiRect screen) {
     b32 program_running = g_gpu.build_ready && build_runner_program_running(&g_gpu.build);
     u32 unless_build = gpu_build_possible() ? 0u : (u32)UI_MENU_DISABLED;
     const UiMenuItem build_items[] = {
+        { STR("Start &Debugging (raddbg)"), STR("Alt+F5"), GPU_CMD_BUILD_DEBUG,
+          g_gpu.debugger[0] ? unless_build : (u32)UI_MENU_DISABLED, 0, 0 },
         { STR("&Start Without Debugging"), STR("Ctrl+F5"), GPU_CMD_BUILD_START, unless_build, 0, 0 },
         { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
         { str_make(build_label, (u32)MAX(build_n, 0)), STR("Ctrl+Shift+B"), GPU_CMD_BUILD, unless_build, 0, 0 },
@@ -3014,6 +3098,7 @@ static u32 gpu_shortcuts(Ui* ui) {
     if (ui_key(ui, '0', UI_MOD_CTRL)) command = GPU_CMD_ZOOM_RESET;
     if (ui_key(ui, 'L', UI_MOD_CTRL | UI_MOD_ALT)) command = GPU_CMD_SHOW_EXPLORER;
     if (ui_key(ui, UI_KEY_F1 + 4, UI_MOD_CTRL)) command = GPU_CMD_BUILD_START;
+    if (ui_key(ui, UI_KEY_F1 + 4, UI_MOD_ALT)) command = GPU_CMD_BUILD_DEBUG;
     if (ui_key(ui, UI_KEY_F1 + 4, UI_MOD_SHIFT)) command = GPU_CMD_BUILD_STOP;
     if (ui_key(ui, 'B', UI_MOD_CTRL | UI_MOD_SHIFT)) command = GPU_CMD_BUILD;
     if (ui_key(ui, 'O', UI_MOD_CTRL | UI_MOD_ALT)) command = GPU_CMD_SHOW_OUTPUT;
@@ -3037,6 +3122,7 @@ static void gpu_frame(Win32Window* window, void* user) {
     }
     UiRect screen = ui_rect(0.0f, 0.0f, window->viewport.width, window->viewport.height);
     u32 command = index == 0 ? gpu_build_ui(ui, screen) : gpu_build_float(ui, screen, index);
+    gpu_debugger_follow();
     if (more_symbols) window->viewport.needs_frame = 1;
     u32 quads = 0;
     b32 overflowed = 0;
@@ -3312,6 +3398,8 @@ static b32 gpu_init(HINSTANCE instance, b32 force_software, const wchar_t* path,
     platform_environment(&g_gpu.ui_memory.temp, &g_gpu.ui_memory.scratch, "JOOBALLIN_MSBUILD", &msbuild);
     g_gpu.build_ready = build_runner_init(&g_gpu.build, &g_gpu.memory.permanent, msbuild, gpu_build_notify, 0);
     arena_restore(temp_mark);
+    g_gpu.debugger_sync_ready = debugger_sync_init(&g_gpu.debugger_sync, DEBUGGER_IPC_PORT);
+    gpu_debugger_find();
     gpu_recent_load();
     gpu_layout_load();
     gpu_show_welcome();

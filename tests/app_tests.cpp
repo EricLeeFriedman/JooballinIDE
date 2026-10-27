@@ -772,6 +772,16 @@ static int fake_program(int argc, char** argv) {
     return 0;
 }
 
+// Stands in for raddbg: `--auto_run program arguments...` runs the
+// program's fake_program in-process, then stays up like a debugger would.
+static int fake_raddbg(int argc, char** argv) {
+    if (argc < 4 || strcmp(argv[2], "--auto_run") != 0) return 4;
+    int code = fake_program(argc - 3, argv + 3);
+    if (code != 0) return code;
+    Sleep(30000);
+    return 0;
+}
+
 // Center of the hit rectangle `label` registered in the last frame.
 static b32 shell_hit(const char* label, s32* x, s32* y) {
     UiId id = ui_id(&g_gpu.ui, str_cstr(label));
@@ -895,6 +905,44 @@ static void test_shell_build(void) {
     CHECK(!build_runner_program_running(&g_gpu.build));
     DeleteFileW(marker);
 
+    printf("shell: debug\n");
+    // Debug builds and starts the program under raddbg, which then follows
+    // the active document.
+    CHECK(g_gpu.debugger[0] != 0);
+    require(shell_hit("build debug", &x, &y), "debug button");
+    shell_click(x, y);
+    require(shell_wait_build(), "build and debug");
+    CHECK(g_gpu.build.result == BUILD_RESULT_SUCCEEDED);
+    CHECK(shell_output_has("--fake-raddbg --auto_run "));
+    ran = 0;
+    for (u32 i = 0; i < 1000 && !ran; ++i) {
+        ran = GetFileAttributesW(marker) != INVALID_FILE_ATTRIBUTES;
+        if (!ran) Sleep(10);
+    }
+    CHECK(ran);
+    CHECK(build_runner_debugger_running(&g_gpu.build));
+    char game_cpp[MAX_PATH * 3];
+    wchar_t game_wide[MAX_PATH];
+    swprintf(game_wide, MAX_PATH, L"%ls\\Game.cpp", dir);
+    int game_len = WideCharToMultiByte(CP_UTF8, 0, game_wide, -1, game_cpp, (int)sizeof(game_cpp), 0, 0);
+    require(game_len > 0, "Game.cpp path");
+    u32 posted = atomic_load_u32(&g_gpu.debugger_sync.posted);
+    gpu_open_file_path(str_cstr(game_cpp));
+    settle_shell();
+    CHECK(g_gpu.debugger_following);
+    CHECK(atomic_load_u32(&g_gpu.debugger_sync.posted) != posted);
+    CHECK(str_ends_with_nocase(str_make(g_gpu.debugger_sync.path, g_gpu.debugger_sync.path_length), STR("Game.cpp")));
+    CHECK(g_gpu.debugger_sync.line == 1 && g_gpu.debugger_sync.column == 1);
+    // Stop ends the debugger; nothing is followed any more.
+    gpu_execute(GPU_CMD_BUILD_STOP);
+    for (u32 i = 0; i < 500 && build_runner_program_running(&g_gpu.build); ++i) Sleep(10);
+    CHECK(!build_runner_debugger_running(&g_gpu.build));
+    settle_shell();
+    CHECK(!g_gpu.debugger_following);
+    gpu_execute(GPU_CMD_CLOSE_TAB);
+    settle_shell();
+    DeleteFileW(marker);
+
     printf("shell: failed build\n");
     // Ctrl+Shift+B builds; errors are counted and the result is shown.
     selection->config = build_find_config(sol, STR("Broken"), STR("x64"));
@@ -939,6 +987,9 @@ static void test_shell_window(void) {
     DWORD self_length = GetModuleFileNameW(0, msbuild + 1, MAX_PATH);
     swprintf(msbuild + 1 + self_length, 32, L"\" --fake-msbuild");
     SetEnvironmentVariableW(L"JOOBALLIN_MSBUILD", msbuild);
+    // And raddbg too (see fake_raddbg).
+    swprintf(msbuild + 1 + self_length, 32, L"\" --fake-raddbg");
+    SetEnvironmentVariableW(L"JOOBALLIN_RADDBG", msbuild);
     // A visible window: hidden windows may never retire presented frames.
     require(gpu_init(GetModuleHandleW(0), 1, 0, SW_SHOWNOACTIVATE), "application");
     printf("shell: created\n");
@@ -1431,6 +1482,7 @@ static void benchmark_solution(const char* path, u32 runs) {
 int main(int argc, char** argv) {
     if (argc > 1 && strcmp(argv[1], "--fake-msbuild") == 0) return fake_msbuild(argc, argv);
     if (argc > 1 && strcmp(argv[1], "--fake-program") == 0) return fake_program(argc, argv);
+    if (argc > 1 && strcmp(argv[1], "--fake-raddbg") == 0) return fake_raddbg(argc, argv);
     // Unbuffered, so a test that hangs still shows how far it got.
     setvbuf(stdout, 0, _IONBF, 0);
     const u64 size = MB(96);

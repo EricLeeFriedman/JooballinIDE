@@ -146,3 +146,28 @@ b32  platform_process_wait(PlatformProcess* p, u32 timeout_ms, s32* exit_code);
 void platform_process_kill(PlatformProcess* p);
 // Releases the handles (a captured group is ended).
 void platform_process_close(PlatformProcess* p);
+
+// The directory holding the running executable (copied into `arena`).
+b32 platform_executable_directory(Arena* arena, Arena* scratch, String* out);
+
+// TCP sockets on the loopback interface (127.0.0.1), used to drive another
+// program (the RAD Debugger's IPC port). Calls block for at most their
+// timeout.
+struct PlatformSocket {
+    u64 handle;
+    b32 open;
+};
+// Connects to 127.0.0.1:`port`. Returns 0 when nothing listens there or the
+// connection is not made within `timeout_ms`.
+b32  platform_socket_connect_local(PlatformSocket* s, u16 port, u32 timeout_ms);
+// Listens on 127.0.0.1:`port` (port 0 picks a free one, reported in *bound).
+b32  platform_socket_listen_local(PlatformSocket* s, u16 port, u16* bound);
+// Waits up to `timeout_ms` for a connection to a listening socket.
+b32  platform_socket_accept(PlatformSocket* listener, PlatformSocket* out, u32 timeout_ms);
+// Sends all of `data`. Returns 0 when the connection fails.
+b32  platform_socket_send(PlatformSocket* s, const void* data, u32 size);
+// Waits up to `timeout_ms` for data and reads what is there (at most
+// `capacity` bytes). Returns the bytes read; *closed is set when the peer
+// closed the connection or it failed.
+u32  platform_socket_receive(PlatformSocket* s, void* buffer, u32 capacity, u32 timeout_ms, b32* closed);
+void platform_socket_close(PlatformSocket* s);

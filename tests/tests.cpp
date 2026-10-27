@@ -32,6 +32,7 @@
 #include "symbol_colors.h"
 #include "dock.h"
 #include "build.h"
+#include "debugger.h"
 
 static int g_checks = 0;
 static int g_failures = 0;
@@ -4588,6 +4589,17 @@ static int fake_nmake(int argc, char** argv) {
     return strcmp(argv[3], "Exit") == 0 ? 3 : 0;
 }
 
+// Stands in for raddbg: `--auto_run program arguments...` runs the
+// program's fake_program in-process, then stays up like a debugger would.
+static int fake_program(int argc, char** argv);
+static int fake_raddbg(int argc, char** argv) {
+    if (argc < 4 || strcmp(argv[2], "--auto_run") != 0) return 4;
+    int code = fake_program(argc - 3, argv + 3);
+    if (code != 0) return code;
+    for (u32 i = 0; i < 300; ++i) platform_sleep_ms(100);
+    return 0;
+}
+
 static int fake_program(int argc, char** argv) {
     if (argc < 3) return 2;
     FILE* file = fopen(argv[2], "wb");
@@ -4726,11 +4738,218 @@ static void test_build_runner(void) {
     build_runner_stop_program(&runner);
     for (u32 i = 0; i < 500 && build_runner_program_running(&runner); ++i) platform_sleep_ms(10);
     CHECK(!build_runner_program_running(&runner));
+    CHECK(!build_runner_debugger_running(&runner));   // Start runs the program itself
+    platform_delete_file(&memory.scratch, str_cstr(marker));
+
+    // Start Debugging: the debugger runs the program (see fake_raddbg).
+    request.action = BUILD_ACTION_DEBUG;
+    length = 0;
+    CHECK(platform_append_argument(request.debugger, &length, sizeof(request.debugger), g_self));
+    CHECK(platform_append_argument(request.debugger, &length, sizeof(request.debugger), STR("--fake-raddbg")));
+    out.length = 0;
+    CHECK(build_runner_start(&runner, &request));
+    CHECK(runner_wait(&runner, &out));
+    CHECK(runner.result == BUILD_RESULT_SUCCEEDED);
+    if (runner.result != BUILD_RESULT_SUCCEEDED) printf("%s\n", out.text);
+    CHECK(str_find(str_make(out.text, out.length), STR("--fake-raddbg"), 0) != INVALID_INDEX);
+    CHECK(str_find(str_make(out.text, out.length), STR("--auto_run"), 0) != INVALID_INDEX);
+    CHECK(str_find(str_cstr(runner.message), STR(" in raddbg"), 0) != INVALID_INDEX);
+    ran = 0;
+    for (u32 i = 0; i < 1000 && !ran; ++i) {
+        ran = platform_file_exists(&memory.scratch, str_cstr(marker));
+        if (!ran) platform_sleep_ms(10);
+    }
+    CHECK(ran);
+    CHECK(build_runner_debugger_running(&runner));
+    // Stop ends the debugger and the program with it.
+    build_runner_stop_program(&runner);
+    for (u32 i = 0; i < 500 && build_runner_program_running(&runner); ++i) platform_sleep_ms(10);
+    CHECK(!build_runner_debugger_running(&runner));
     platform_delete_file(&memory.scratch, str_cstr(marker));
 
     build_runner_shutdown(&runner);
     memory_shutdown(&memory);
     test_remove_directory(dir);
+}
+
+// The packets raddbg's --ipc mode sends: magic, size, text command.
+static void test_debugger_packets(void) {
+    char packet[DEBUGGER_MESSAGE_CAPACITY];
+    u32 size = debugger_location_packet(packet, sizeof(packet), STR("C:\\Game Dir\\Source\\Main.cpp"), 42, 7);
+    String text = STR("find_code_location C:\\Game Dir\\Source\\Main.cpp:42:7");
+    CHECK(size == DEBUGGER_IPC_HEADER + text.len);
+    static const u8 header[] = { 0x00, 0x63, 0x72, 0x72 };   // 0x72726300, little endian
+    CHECK(memcmp(packet, header, 4) == 0);
+    u64 length = 0;
+    CHECK(debugger_packet_header(packet, size, &length) && length == text.len);
+    CHECK(str_make(packet + DEBUGGER_IPC_HEADER, size - DEBUGGER_IPC_HEADER) == text);
+    // Lines and columns are 1-based.
+    size = debugger_location_packet(packet, sizeof(packet), STR("/src/a.c"), 0, 0);
+    CHECK(str_make(packet + DEBUGGER_IPC_HEADER, size - DEBUGGER_IPC_HEADER) == STR("find_code_location /src/a.c:1:1"));
+    // raddbg splits commands at ';' and words at spaces: such paths are not sent.
+    CHECK(debugger_location_packet(packet, sizeof(packet), STR("C:\\a;b\\c.cpp"), 1, 1) == 0);
+    CHECK(debugger_location_packet(packet, sizeof(packet), STR("C:\\a  b\\c.cpp"), 1, 1) == 0);
+    CHECK(debugger_location_packet(packet, sizeof(packet), STR("C:\\a\nb.cpp"), 1, 1) == 0);
+    CHECK(debugger_location_packet(packet, sizeof(packet), STR(""), 1, 1) == 0);
+    CHECK(debugger_location_packet(packet, 24, STR("C:\\a.cpp"), 1, 1) == 0);   // does not fit
+    CHECK(!debugger_packet_header("\x01\x02\x03\x04\0\0\0\0\0\0\0\0", 12, &length));
+    CHECK(!debugger_packet_header(packet, 11, &length));
+
+    // The debugger's command line: the prefix as given, --auto_run, the
+    // program (quoted as the platform quotes) and its arguments as given.
+    char line[512], expected[512];
+    u32 n = 0, e = 0;
+    CHECK(debugger_command_line(line, &n, sizeof(line), STR("\"C:\\Tools\\raddbg.exe\""), STR("C:\\Game Dir\\Game.exe"),
+                                STR("-log \"a b\"")));
+    strcpy(expected, "\"C:\\Tools\\raddbg.exe\"");
+    e = (u32)strlen(expected);
+    CHECK(platform_append_argument(expected, &e, sizeof(expected), STR("--auto_run")));
+    CHECK(platform_append_argument(expected, &e, sizeof(expected), STR("C:\\Game Dir\\Game.exe")));
+    CHECK(str_starts_with(str_make(line, n), str_make(expected, e)) &&
+          str_make(line + e, n - e) == STR(" -log \"a b\""));
+    n = 0;
+    CHECK(debugger_command_line(line, &n, sizeof(line), STR("raddbg"), STR("Game.exe"), STR("")));
+    strcpy(expected, "raddbg");
+    e = (u32)strlen(expected);
+    CHECK(platform_append_argument(expected, &e, sizeof(expected), STR("--auto_run")));
+    CHECK(platform_append_argument(expected, &e, sizeof(expected), STR("Game.exe")));
+    CHECK(str_make(line, n) == str_make(expected, e));   // no arguments, nothing after the program
+    CHECK(!debugger_command_line(line, &n, 24, STR("raddbg"), STR("Game.exe"), STR("arguments")));
+}
+
+static b32 test_write_file(const char* path, const char* text) {
+    FILE* f = fopen(path, "wb");
+    if (!f) return 0;
+    fputs(text, f);
+    fclose(f);
+    return 1;
+}
+
+// raddbg is looked for next to the IDE, then on PATH.
+static void test_debugger_find(void) {
+    char root[160], a[200], b[200], exe_a[260], exe_b[260];
+    snprintf(root, sizeof(root), "jooballin debugger test %llu", (unsigned long long)platform_ticks());
+    snprintf(a, sizeof(a), "%s/ide", root);
+    snprintf(b, sizeof(b), "%s/tools dir", root);
+    CHECK(test_make_directory(root) && test_make_directory(a) && test_make_directory(b));
+    String name = debugger_executable_name();
+    snprintf(exe_a, sizeof(exe_a), "%s/%.*s", a, (int)name.len, name.data);
+    snprintf(exe_b, sizeof(exe_b), "%s/%.*s", b, (int)name.len, name.data);
+    static u8 block[KB(64)], scratch_block[KB(64)];
+    Arena arena, scratch;
+    arena_init(&arena, block, sizeof(block), "find");
+    arena_init(&scratch, scratch_block, sizeof(scratch_block), "scratch");
+    String abs_a = platform_absolute_path(&arena, &scratch, str_cstr(a));
+    String abs_b = platform_absolute_path(&arena, &scratch, str_cstr(b));
+#if defined(_WIN32)
+    const char* sep = ";";
+#else
+    const char* sep = ":";
+#endif
+    // A PATH with an empty entry, a missing directory and a quoted one.
+    char path_list[1200];
+    snprintf(path_list, sizeof(path_list), "%s%snowhere%s\"%.*s\"", sep, sep, sep, (int)abs_b.len, abs_b.data);
+    String found = str_make("", 0);
+    CHECK(!debugger_find(&arena, &scratch, abs_a, str_cstr(path_list), &found));
+    CHECK(test_write_file(exe_b, "x"));
+    CHECK(debugger_find(&arena, &scratch, abs_a, str_cstr(path_list), &found));
+    CHECK(str_starts_with(found, abs_b) && str_ends_with_nocase(found, name));
+    // Next to the IDE wins over PATH.
+    CHECK(test_write_file(exe_a, "x"));
+    CHECK(debugger_find(&arena, &scratch, abs_a, str_cstr(path_list), &found));
+    CHECK(str_starts_with(found, abs_a) && str_ends_with_nocase(found, name));
+    CHECK(remove(exe_a) == 0 && remove(exe_b) == 0);
+    test_remove_directory(a);
+    test_remove_directory(b);
+    test_remove_directory(root);
+}
+
+// Reads one IPC packet from a connection (a stand-in raddbg) and answers it
+// the way raddbg does.
+static b32 test_ipc_receive(PlatformSocket* listener, char* text, u32 capacity, u32* length) {
+    PlatformSocket c;
+    if (!platform_socket_accept(listener, &c, 5000)) return 0;
+    char packet[DEBUGGER_MESSAGE_CAPACITY];
+    u32 got = 0;
+    u64 size = 0;
+    b32 ok = 0;
+    for (u32 i = 0; i < 100 && got < sizeof(packet); ++i) {
+        b32 closed = 0;
+        got += platform_socket_receive(&c, packet + got, (u32)sizeof(packet) - got, 50, &closed);
+        if (debugger_packet_header(packet, got, &size) && got >= DEBUGGER_IPC_HEADER + size) {
+            ok = 1;
+            break;
+        }
+        if (closed) break;
+    }
+    if (ok) {
+        *length = (u32)MIN(size, (u64)capacity - 1);
+        memcpy(text, packet + DEBUGGER_IPC_HEADER, *length);
+        text[*length] = 0;
+        static const char reply[] = { 0x00, 0x63, 0x72, 0x72, 0, 0, 0, 0, 0, 0, 0, 0 };
+        platform_socket_send(&c, reply, sizeof(reply));
+    }
+    platform_socket_close(&c);
+    return ok;
+}
+
+// The sync thread delivers the newest location, once, while enabled.
+static void test_debugger_sync(void) {
+    PlatformSocket listener;
+    u16 port = 0;
+    if (!platform_socket_listen_local(&listener, 0, &port)) {
+        CHECK(!"listen");
+        return;
+    }
+    static DebuggerSync sync;
+    if (!debugger_sync_init(&sync, port)) {
+        CHECK(!"sync init");
+        platform_socket_close(&listener);
+        return;
+    }
+    // Nothing is sent before a debugger runs.
+    CHECK(!debugger_sync_post(&sync, STR("C:\\src\\a.cpp"), 3, 1));
+    debugger_sync_enable(&sync, 1);
+    CHECK(debugger_sync_post(&sync, STR("C:\\src\\a.cpp"), 3, 1));
+    char text[DEBUGGER_MESSAGE_CAPACITY];
+    u32 length = 0;
+    CHECK(test_ipc_receive(&listener, text, sizeof(text), &length));
+    CHECK(str_make(text, length) == STR("find_code_location C:\\src\\a.cpp:3:1"));
+    for (u32 i = 0; i < 500 && atomic_load_u32(&sync.delivered) != atomic_load_u32(&sync.posted); ++i) platform_sleep_ms(10);
+    CHECK(atomic_load_u32(&sync.delivered) == atomic_load_u32(&sync.posted));
+    // The same location again is not sent; a new line is.
+    CHECK(!debugger_sync_post(&sync, STR("C:\\src\\a.cpp"), 3, 1));
+    CHECK(debugger_sync_post(&sync, STR("C:\\src\\a.cpp"), 90, 1));
+    CHECK(test_ipc_receive(&listener, text, sizeof(text), &length));
+    CHECK(str_make(text, length) == STR("find_code_location C:\\src\\a.cpp:90:1"));
+    for (u32 i = 0; i < 500 && atomic_load_u32(&sync.delivered) != atomic_load_u32(&sync.posted); ++i) platform_sleep_ms(10);
+    // A new debugging session shows the current location again.
+    debugger_sync_enable(&sync, 0);
+    CHECK(!debugger_sync_post(&sync, STR("C:\\src\\b.cpp"), 1, 1));
+    debugger_sync_enable(&sync, 1);
+    CHECK(debugger_sync_post(&sync, STR("C:\\src\\a.cpp"), 90, 1));
+    CHECK(test_ipc_receive(&listener, text, sizeof(text), &length));
+    CHECK(str_make(text, length) == STR("find_code_location C:\\src\\a.cpp:90:1"));
+    for (u32 i = 0; i < 500 && atomic_load_u32(&sync.delivered) != atomic_load_u32(&sync.posted); ++i) platform_sleep_ms(10);
+    CHECK(atomic_load_u32(&sync.delivered) == atomic_load_u32(&sync.posted));
+    debugger_sync_shutdown(&sync);
+    platform_socket_close(&listener);
+
+    // Without a debugger listening the location is retried, not lost.
+    PlatformSocket probe;
+    CHECK(platform_socket_listen_local(&probe, 0, &port));
+    platform_socket_close(&probe);   // a free port nothing listens on
+    CHECK(debugger_sync_init(&sync, port));
+    debugger_sync_enable(&sync, 1);
+    CHECK(debugger_sync_post(&sync, STR("C:\\src\\c.cpp"), 5, 2));
+    for (u32 i = 0; i < 500 && atomic_load_u32(&sync.failures) == 0; ++i) platform_sleep_ms(10);
+    CHECK(atomic_load_u32(&sync.failures) > 0 && atomic_load_u32(&sync.delivered) == 0);
+    // raddbg starts listening: the pending location reaches it.
+    CHECK(platform_socket_listen_local(&listener, port, 0));
+    CHECK(test_ipc_receive(&listener, text, sizeof(text), &length));
+    CHECK(str_make(text, length) == STR("find_code_location C:\\src\\c.cpp:5:2"));
+    debugger_sync_shutdown(&sync);
+    platform_socket_close(&listener);
 }
 
 // A missing MSBuild is an error the user can act on, not a hang.
@@ -5134,6 +5353,7 @@ static void test_build_runner_nmake(void) {
 int main(int argc, char** argv) {
     if (argc > 1 && strcmp(argv[1], "--fake-msbuild") == 0) return fake_msbuild(argc, argv);
     if (argc > 1 && strcmp(argv[1], "--fake-program") == 0) return fake_program(argc, argv);
+    if (argc > 1 && strcmp(argv[1], "--fake-raddbg") == 0) return fake_raddbg(argc, argv);
     if (argc > 1 && strcmp(argv[1], "--fake-nmake") == 0) return fake_nmake(argc, argv);
     test_syntax_large_identifier_buffer();
     test_syntax_editable_file_languages();
@@ -5218,6 +5438,9 @@ int main(int argc, char** argv) {
     }
     test_build_runner();
     test_build_runner_without_msbuild();
+    test_debugger_packets();
+    test_debugger_find();
+    test_debugger_sync();
     test_build_nmake_evaluation();
     test_build_nmake_scripts();
     test_build_runner_nmake();

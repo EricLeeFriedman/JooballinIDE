@@ -152,6 +152,23 @@ software rasterizer.
     also from the `.vcxproj.user` file) or, for .NET, `StartProgram` /
     `RunCommand` / the target. Console programs get a window that stays open
     until a key is pressed.
+  * **Debug** (`Alt+F5`, **Build > Start Debugging**) does the same but
+    starts the program under the [RAD Debugger](https://github.com/EpicGamesExt/raddebugger)
+    (`raddbg --auto_run program arguments`, in the program's working
+    directory), so it runs with the debugger attached at once. raddbg is
+    found next to `JooballinIDE.exe`, else on `PATH` (looked for again on each
+    solution load); set `JOOBALLIN_RADDBG` to use another command. Without
+    it the button and the menu item are disabled. The red square ends raddbg
+    and the program.
+  * While that raddbg runs it follows the editor: opening or switching to a
+    file, moving the caret or scrolling makes raddbg show the same file and
+    line (the caret's when it is on screen, else the line in the middle of
+    the view). The IDE sends raddbg's `find_code_location` command to its
+    IPC port (`127.0.0.1:7423`, as `raddbg --ipc` does) from a background
+    thread; only the newest location is sent, and a location raddbg was not
+    ready for yet (it starts listening a moment after it starts) is retried
+    for a few seconds. Paths containing `;` or two spaces in a row are not
+    sent, because raddbg's command parser would change them.
   * The first time, the startup project is the one named like the solution
     (Unreal Engine names the game's project that way), else the first one;
     the configuration is "Development Editor" or "Debug" on x64 when there is
@@ -351,6 +368,7 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
 | `src/ui_dock.*` | docking UI: tab groups, splitters, auto-hide strips and flyouts, drag and drop guides |
 | `src/finder.*` | search queries, streaming results and result text for the finder |
 | `src/build.*` | configuration mapping, startup project, MSBuild command lines, what Start runs, the build runner thread |
+| `src/debugger.*` | finding raddbg, its command line, the IPC packets and the thread that makes raddbg follow the editor |
 | `src/explorer.*`, `src/workspace.*` | Solution Explorer rows, background solution loading, details, text files, recent list |
 | `src/win32_window.*` | GPU-drawn Win32 windows (main and floating): input, custom caption, DPI, message loop |
 | `src/win32_icons.*` | shell file icons for the UI |
