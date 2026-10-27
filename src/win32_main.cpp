@@ -142,6 +142,7 @@ enum GpuCommand {
     GPU_CMD_PANEL_GROUP_BELOW,    // New Horizontal Document Group
     GPU_CMD_BUILD_START,          // build the startup project, then start it (Ctrl+F5)
     GPU_CMD_BUILD_DEBUG,          // build it, then start it under raddbg (Alt+F5)
+    GPU_CMD_TOGGLE_BREAKPOINT,    // in raddbg, on the caret's line (F9)
     GPU_CMD_BUILD,                // Ctrl+Shift+B
     GPU_CMD_BUILD_REBUILD,
     GPU_CMD_BUILD_CLEAN,
@@ -1619,7 +1620,7 @@ static void gpu_debugger_follow(void) {
     if (!g_gpu.debugger_sync_ready || !g_gpu.build_ready) return;
     b32 debugging = build_runner_debugger_running(&g_gpu.build);
     if (debugging != g_gpu.debugger_following) {
-        debugger_sync_enable(&g_gpu.debugger_sync, debugging);
+        debugger_sync_enable(&g_gpu.debugger_sync, debugging, str_cstr(g_gpu.build.request.debugger));
         g_gpu.debugger_following = debugging;
     }
     if (!debugging) return;
@@ -1637,6 +1638,36 @@ static void gpu_debugger_follow(void) {
         column = 1;
     }
     debugger_sync_post(&g_gpu.debugger_sync, str_cstr(doc->path), line + 1, column);
+}
+
+// F9: places or removes a breakpoint in the raddbg Start Debugging ran, on
+// the line of the active document's primary caret. The Output panel says
+// what was sent (raddbg shows the breakpoint).
+static void gpu_toggle_breakpoint(void) {
+    GpuDocument* doc = gpu_active_document();
+    if (!doc || !doc->path[0] || !g_gpu.debugger_following) return;
+    EditorBuffer* e = &doc->editor;
+    u32 line = editor_line_of(e, e->carets[e->primary].head) + 1;
+    String path = str_cstr(doc->path);
+    char text[BUILD_PATH_CAPACITY + 96];
+    int n;
+    if (debugger_sync_toggle_breakpoint(&g_gpu.debugger_sync, path, line)) {
+        n = snprintf(text, sizeof(text), "raddbg: toggle breakpoint at %.*s(%u)\n", (int)MIN(path.len, 4000u), path.data, line);
+    } else {
+        n = snprintf(text, sizeof(text), "raddbg: unable to toggle a breakpoint at %.*s(%u)\n", (int)MIN(path.len, 4000u),
+                     path.data, line);
+    }
+    if (n <= 0) return;
+    EditorBuffer* out = &g_gpu.output.editor;
+    u32 length = editor_length(out);
+    b32 follow = out->caret_count == 1 && out->carets[0].head == length && out->carets[0].anchor == length;
+    editor_append(out, str_make(text, MIN((u32)n, (u32)sizeof(text) - 1)));
+    if (follow) {
+        u32 end = editor_length(out);
+        editor_set_caret(out, end, end);
+        g_gpu.output.view.reveal = 1;
+    }
+    gpu_dirty();
 }
 
 // Cancels the build, or else stops the program Start ran.
@@ -1961,6 +1992,7 @@ static void gpu_execute(u32 command) {
     }
     case GPU_CMD_BUILD_START: gpu_build_run(BUILD_ACTION_RUN); break;
     case GPU_CMD_BUILD_DEBUG: gpu_build_run(BUILD_ACTION_DEBUG); break;
+    case GPU_CMD_TOGGLE_BREAKPOINT: gpu_toggle_breakpoint(); break;
     case GPU_CMD_BUILD: gpu_build_run(BUILD_ACTION_BUILD); break;
     case GPU_CMD_BUILD_REBUILD: gpu_build_run(BUILD_ACTION_REBUILD); break;
     case GPU_CMD_BUILD_CLEAN: gpu_build_run(BUILD_ACTION_CLEAN); break;
@@ -2994,6 +3026,8 @@ static u32 gpu_build_ui(Ui* ui, UiRect screen) {
         { STR("Start &Debugging (raddbg)"), STR("Alt+F5"), GPU_CMD_BUILD_DEBUG,
           g_gpu.debugger[0] ? unless_build : (u32)UI_MENU_DISABLED, 0, 0 },
         { STR("&Start Without Debugging"), STR("Ctrl+F5"), GPU_CMD_BUILD_START, unless_build, 0, 0 },
+        { STR("Toggle Brea&kpoint (raddbg)"), STR("F9"), GPU_CMD_TOGGLE_BREAKPOINT,
+          g_gpu.debugger_following && gpu_active_document() ? 0u : (u32)UI_MENU_DISABLED, 0, 0 },
         { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
         { str_make(build_label, (u32)MAX(build_n, 0)), STR("Ctrl+Shift+B"), GPU_CMD_BUILD, unless_build, 0, 0 },
         { str_make(rebuild_label, (u32)MAX(rebuild_n, 0)), STR(""), GPU_CMD_BUILD_REBUILD, unless_build, 0, 0 },
@@ -3099,6 +3133,7 @@ static u32 gpu_shortcuts(Ui* ui) {
     if (ui_key(ui, 'L', UI_MOD_CTRL | UI_MOD_ALT)) command = GPU_CMD_SHOW_EXPLORER;
     if (ui_key(ui, UI_KEY_F1 + 4, UI_MOD_CTRL)) command = GPU_CMD_BUILD_START;
     if (ui_key(ui, UI_KEY_F1 + 4, UI_MOD_ALT)) command = GPU_CMD_BUILD_DEBUG;
+    if (ui_key(ui, UI_KEY_F1 + 8, 0)) command = GPU_CMD_TOGGLE_BREAKPOINT;
     if (ui_key(ui, UI_KEY_F1 + 4, UI_MOD_SHIFT)) command = GPU_CMD_BUILD_STOP;
     if (ui_key(ui, 'B', UI_MOD_CTRL | UI_MOD_SHIFT)) command = GPU_CMD_BUILD;
     if (ui_key(ui, 'O', UI_MOD_CTRL | UI_MOD_ALT)) command = GPU_CMD_SHOW_OUTPUT;

@@ -5,18 +5,27 @@
 // startup project and runs raddbg with the program as its target and
 // --auto_run, so the program starts under the debugger at once.
 //
-// While that raddbg runs the IDE drives it the way raddbg's own `--ipc`
-// mode does: it connects to raddbg's IPC port (TCP, 127.0.0.1:7423) and
-// sends a packet of
+// While that raddbg runs the IDE drives it with raddbg's text commands
+// ("find_code_location <path>:<line>:<column>" shows a file and line,
+// "toggle_breakpoint <path>:<line>" places or removes a line breakpoint),
+// the way `raddbg --ipc <command>` does. raddbg versions differ in how such
+// a command travels:
 //
-//   u32 magic (0x72726300) | u64 size | text command
+//   * up to v0.9.28: named shared memory of the raddbg process; only
+//     `raddbg --ipc` itself can send there.
+//   * v0.9.29: the bare text over TCP to 127.0.0.1:7423; raddbg answers
+//     with the command's output ("done" when there is none).
+//   * later builds: TCP, framed as u32 magic (0x72726300) | u64 size | text,
+//     and answered with the same framing.
 //
-// with the text "find_code_location <path>:<line>:<column>", which opens the
-// file in raddbg's source view and moves its cursor there. raddbg answers
-// each packet on the same connection (the same header, then the command's
-// output). A DebuggerSync owns one thread created at init that sends the
-// newest location the UI posted; locations posted while it sends replace
-// each other, so scrolling never queues up work.
+// So the IDE sends the bare text first. A framed raddbg drops it (it does
+// not start with the magic) and answers with a framed packet, and from then
+// on the session sends framed packets. When nothing ever listens on the
+// port, the session falls back to running `raddbg --ipc <command>`.
+//
+// A DebuggerSync owns one thread created at init. Locations the UI posts
+// replace each other (scrolling never queues up work); breakpoint toggles
+// are queued and sent in order, before the location.
 #pragma once
 
 #include "platform.h"
@@ -24,8 +33,11 @@
 #define DEBUGGER_IPC_PORT 7423
 #define DEBUGGER_IPC_MAGIC 0x72726300u
 #define DEBUGGER_IPC_HEADER 12u   // the magic and the size
-#define DEBUGGER_PATH_CAPACITY 4096
-#define DEBUGGER_MESSAGE_CAPACITY (DEBUGGER_PATH_CAPACITY + 64)
+#define DEBUGGER_PATH_CAPACITY 2048
+#define DEBUGGER_TEXT_CAPACITY (DEBUGGER_PATH_CAPACITY + 64)
+#define DEBUGGER_PACKET_CAPACITY (DEBUGGER_TEXT_CAPACITY + DEBUGGER_IPC_HEADER)
+#define DEBUGGER_COMMAND_CAPACITY 8192   // a command line
+#define DEBUGGER_QUEUE_CAPACITY 8        // breakpoint toggles waiting to be sent
 
 // The executable's file name: raddbg.exe on Windows, raddbg elsewhere.
 String debugger_executable_name(void);
@@ -41,18 +53,38 @@ b32 debugger_find(Arena* arena, Arena* scratch, String exe_dir, String path_list
 // does not fit `capacity` bytes including the terminator.
 b32 debugger_command_line(char* line, u32* length, u32 capacity, String debugger, String program, String arguments);
 
-// Writes the IPC packet that shows `path` at `line` and `column` (1-based)
-// in raddbg. Returns its size, or 0 when it does not fit or the path cannot
-// be sent: raddbg splits commands at ';' and words at spaces, so a path with
-// ';', a line break or two spaces in a row would arrive changed.
-u32 debugger_location_packet(char* out, u32 capacity, String path, u32 line, u32 column);
+// A text command about a source location: "<verb> <path>:<line>[:<column>]"
+// (the column only when it is not 0; a line of 0 is 1). Returns its length,
+// or 0 when it does not fit or the path cannot be sent: raddbg splits
+// commands at ';' and words at spaces, so a path with ';', a line break or
+// two spaces in a row would arrive changed.
+u32 debugger_location_text(char* out, u32 capacity, String verb, String path, u32 line, u32 column);
 
-// Reads the header of an IPC packet (raddbg's answer). Returns 1 with the
-// size of the text that follows when the magic matches.
+// A framed packet (magic, size, text). Returns its size, or 0 when it does
+// not fit.
+u32 debugger_packet(char* out, u32 capacity, String text);
+// Reads the header of a framed packet. Returns 1 with the size of the text
+// that follows when the magic matches.
 b32 debugger_packet_header(const char* data, u32 length, u64* size);
 
+// `debugger --ipc <text>`: the command line of raddbg's own sender.
+b32 debugger_ipc_command_line(char* line, u32* length, u32 capacity, String debugger, String text);
+
 // ---------------------------------------------------------------------------
-// Following the editor in raddbg.
+// Driving the running raddbg.
+
+enum DebuggerTransport {
+    DEBUGGER_TRANSPORT_UNKNOWN = 0,
+    DEBUGGER_TRANSPORT_TEXT,      // bare text over TCP (v0.9.29)
+    DEBUGGER_TRANSPORT_FRAMED,    // framed packets over TCP
+    DEBUGGER_TRANSPORT_SENDER,    // `raddbg --ipc` (shared memory versions)
+};
+
+struct DebuggerBreakpoint {
+    u32  line;
+    u32  path_length;
+    char path[DEBUGGER_PATH_CAPACITY];
+};
 
 struct DebuggerSync {
     PlatformThread    thread;
@@ -60,27 +92,46 @@ struct DebuggerSync {
     volatile u32      quit;
     volatile u32      lock;
     volatile u32      enabled;     // sends (and retries) only while the debugger runs
+    volatile u32      session;     // counts enables
     volatile u32      posted;      // counts the locations posted
     volatile u32      delivered;   // `posted` when the location raddbg took last was posted
+    volatile u32      toggles_posted;
+    volatile u32      toggles_delivered;
     volatile u32      failures;    // deliveries that found no debugger
+    volatile u32      transport;   // DebuggerTransport of this session
     u16               port;
-    // The newest location, under `lock`.
+    u32               sender_after_ms;   // how long the port may stay closed before `raddbg --ipc` is used
+    // Under `lock`: the debugger's command line prefix, the newest location
+    // and the queued toggles.
+    char  debugger[DEBUGGER_COMMAND_CAPACITY];
     char  path[DEBUGGER_PATH_CAPACITY];
     u32   path_length;
     u32   line;
     u32   column;
+    DebuggerBreakpoint toggles[DEBUGGER_QUEUE_CAPACITY];
+    u32   toggle_head;   // toggles queued
+    u32   toggle_tail;   // toggles taken
     // The sending thread's.
-    char  packet[DEBUGGER_MESSAGE_CAPACITY];
+    char  text[DEBUGGER_TEXT_CAPACITY];
+    char  packet[DEBUGGER_PACKET_CAPACITY];
     char  reply[1024];
+    char  sender_debugger[DEBUGGER_COMMAND_CAPACITY];
+    char  command[DEBUGGER_COMMAND_CAPACITY + DEBUGGER_TEXT_CAPACITY * 2];
+    u8    scratch_block[KB(32)];
+    Arena scratch;
     b32   started;
 };
 
 // Starts the thread; `port` is raddbg's IPC port (DEBUGGER_IPC_PORT).
 b32  debugger_sync_init(DebuggerSync* s, u16 port);
 void debugger_sync_shutdown(DebuggerSync* s);
-// Enabling starts a new session: what is posted after it is sent even when
-// it equals what an earlier session sent. Disabling drops what is pending.
-void debugger_sync_enable(DebuggerSync* s, b32 enabled);
+// Enabling starts a session with the raddbg that `debugger` (its command
+// line prefix) runs: what is posted after it is sent even when it equals
+// what an earlier session sent. Disabling drops what is pending.
+void debugger_sync_enable(DebuggerSync* s, b32 enabled, String debugger);
 // Posts the location raddbg should show; the newest one wins. A location
 // equal to the one posted last is ignored. Returns 1 when it was posted.
 b32  debugger_sync_post(DebuggerSync* s, String path, u32 line, u32 column);
+// Queues placing or removing a breakpoint on a line. Returns 0 when no
+// session runs, the queue is full or the path cannot be sent.
+b32  debugger_sync_toggle_breakpoint(DebuggerSync* s, String path, u32 line);

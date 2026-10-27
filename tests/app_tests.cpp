@@ -933,6 +933,12 @@ static void test_shell_build(void) {
     CHECK(atomic_load_u32(&g_gpu.debugger_sync.posted) != posted);
     CHECK(str_ends_with_nocase(str_make(g_gpu.debugger_sync.path, g_gpu.debugger_sync.path_length), STR("Game.cpp")));
     CHECK(g_gpu.debugger_sync.line == 1 && g_gpu.debugger_sync.column == 1);
+    // F9 toggles a breakpoint on the caret's line in raddbg.
+    u32 toggles = atomic_load_u32(&g_gpu.debugger_sync.toggles_posted);
+    SendMessageW(g_gpu.window.hwnd, WM_KEYDOWN, VK_F9, 0);
+    settle_shell();
+    CHECK(atomic_load_u32(&g_gpu.debugger_sync.toggles_posted) == toggles + 1);
+    CHECK(shell_output_has("raddbg: toggle breakpoint at ") && shell_output_has("Game.cpp(1)"));
     // Stop ends the debugger; nothing is followed any more.
     gpu_execute(GPU_CMD_BUILD_STOP);
     for (u32 i = 0; i < 500 && build_runner_program_running(&g_gpu.build); ++i) Sleep(10);
