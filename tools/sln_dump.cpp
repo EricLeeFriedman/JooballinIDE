@@ -331,15 +331,11 @@ int main(int argc, char** argv) {
         memory_reset_solution(&memory);
         if (!solution_load(&memory, str_cstr(path), solution_default_capacity(), &sol)) {
             fprintf(stderr, "error: unable to load '%s'\n", path);
-            jobs_shutdown();
-            memory_shutdown(&memory);
             return 1;
         }
         u64 start = platform_ticks();
         if (!tree_build(&tree, &sol, &memory)) {
             fprintf(stderr, "error: unable to build tree\n");
-            jobs_shutdown();
-            memory_shutdown(&memory);
             return 1;
         }
         f64 tree_ms = platform_ticks_to_ms(platform_ticks() - start);
@@ -399,8 +395,6 @@ int main(int argc, char** argv) {
         if (search_threads) config.threads = MIN(search_threads, (u32)SEARCH_MAX_THREADS);
         if (!search_init(&index, &memory.search, config)) {
             fprintf(stderr, "error: unable to start the search index\n");
-            jobs_shutdown();
-            memory_shutdown(&memory);
             return 1;
         }
         char cache[4096];
@@ -437,7 +431,6 @@ int main(int argc, char** argv) {
                     private_delta, heap_delta,
                     (private_delta > 0 || heap_delta > 0) ? "  <-- indexing allocated outside the arenas" : "");
         }
-        search_shutdown(&index);
     }
     Arena* arenas[] = { &memory.permanent, &memory.files, &memory.strings, &memory.model, &memory.tree, &memory.scratch,
                         &memory.search };
@@ -459,7 +452,5 @@ int main(int argc, char** argv) {
                     heap_delta, (private_delta > 0 || heap_delta > 0) ? "  <-- loading allocated outside the arenas" : "");
         }
     }
-    jobs_shutdown();
-    memory_shutdown(&memory);
     return 0;
 }
