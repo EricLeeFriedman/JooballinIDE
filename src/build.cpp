@@ -2,6 +2,7 @@
 // the build runner (see build.h; NMake projects are evaluated in
 // build_eval.cpp).
 #include "build.h"
+#include "debugger.h"
 #include "hash.h"
 #include "tree.h"
 
@@ -389,7 +390,7 @@ b32 build_msbuild_arguments(const BuildRequest* request, b32 query, char* line, 
     ok = ok && platform_append_argument(line, length, capacity, str_cstr(request->project_path)) &&
          build_switch(line, length, capacity, "-nologo") && build_switch(line, length, capacity, "-nodeReuse:false");
     if (ok && !query) {
-        static const char* const targets[] = { "-t:Build", "-t:Rebuild", "-t:Clean", "-t:Build" };
+        static const char* const targets[] = { "-t:Build", "-t:Rebuild", "-t:Clean", "-t:Build", "-t:Build" };
         ok = build_switch(line, length, capacity, "-maxCpuCount") &&
              build_switch(line, length, capacity, "-verbosity:minimal") &&
              build_switch(line, length, capacity, "-consoleLoggerParameters:ForceNoAlign;DisableConsoleColor") &&
@@ -842,6 +843,7 @@ static b32 runner_launch(BuildRunner* r, const BuildRequest* q) {
     ArenaMark mark = arena_mark(scratch);
     u32 length = 0;
     String error = str_make("", 0);
+    b32 debug = q->action == BUILD_ACTION_DEBUG;
     BuildRunProperties properties;
     BuildLaunch launch;
     memset(&properties, 0, sizeof(properties));
@@ -876,30 +878,41 @@ static b32 runner_launch(BuildRunner* r, const BuildRequest* q) {
             platform_file_close(&file);
         }
         length = 0;
-        ok = platform_append_argument(r->command, &length, BUILD_COMMAND_CAPACITY, launch.program);
-        if (ok && launch.arguments.len) {
-            ok = length + 1 + launch.arguments.len < BUILD_COMMAND_CAPACITY;
-            if (ok) {
-                r->command[length++] = ' ';
-                memcpy(r->command + length, launch.arguments.data, launch.arguments.len);
-                length += launch.arguments.len;
-                r->command[length] = 0;
+        if (debug) {
+            ok = debugger_command_line(r->command, &length, BUILD_COMMAND_CAPACITY, str_cstr(q->debugger),
+                                       launch.program, launch.arguments);
+        } else {
+            ok = platform_append_argument(r->command, &length, BUILD_COMMAND_CAPACITY, launch.program);
+            if (ok && launch.arguments.len) {
+                ok = length + 1 + launch.arguments.len < BUILD_COMMAND_CAPACITY;
+                if (ok) {
+                    r->command[length++] = ' ';
+                    memcpy(r->command + length, launch.arguments.data, launch.arguments.len);
+                    length += launch.arguments.len;
+                    r->command[length] = 0;
+                }
             }
         }
         String shown = str_concat3(scratch, STR("Starting "), str_make(r->command, length), STR("\n"));
         runner_print(r, shown);
+        // The debugger gives a console program its own console; raddbg
+        // takes its working directory from its own.
         if (ok) {
             ok = platform_process_start(&r->program, scratch, str_make(r->command, length), launch.working_dir,
-                                        console ? PLATFORM_PROCESS_PAUSE : 0);
+                                        console && !debug ? PLATFORM_PROCESS_PAUSE : 0);
         }
-        if (!ok) error = str_concat(scratch, STR("Unable to start "), launch.program);
+        if (!ok) {
+            error = debug ? str_concat(scratch, STR("Unable to start the debugger: "), str_cstr(q->debugger))
+                          : str_concat(scratch, STR("Unable to start "), launch.program);
+        }
     }
     if (ok) {
         String name = path_file_name(launch.program);
         u32 n = MIN(name.len, (u32)sizeof(r->program_name) - 1);
         memcpy(r->program_name, name.data, n);
         r->program_name[n] = 0;
-        runner_message(r, str_concat(scratch, STR("Started "), name));
+        atomic_store_u32(&r->debugging, debug ? 1u : 0u);
+        runner_message(r, str_concat3(scratch, STR("Started "), name, debug ? STR(" in raddbg") : STR("")));
     } else {
         runner_print(r, str_concat(scratch, error, STR("\n")));
         runner_message(r, error);
@@ -961,7 +974,7 @@ static void runner_execute(BuildRunner* r) {
     Arena* scratch = &r->scratch;
     u64 start = platform_ticks();
     char text[2048];
-    static const char* const verbs[] = { "Build", "Rebuild", "Clean", "Build" };
+    static const char* const verbs[] = { "Build", "Rebuild", "Clean", "Build", "Build" };
     const char* verb = verbs[q->action < ARRAY_COUNT(verbs) ? q->action : 0];
     int n = snprintf(text, sizeof(text), "------ %s started: Project: %s, Configuration: %s %s ------\n", verb,
                      q->project_name, q->configuration, q->platform);
@@ -1031,7 +1044,7 @@ static void runner_execute(BuildRunner* r) {
     String summary = str_make(text, n > 0 ? (u32)MIN((u32)n, (u32)sizeof(text) - 1) : 0);
     runner_message(r, summary);
     runner_print(r, str_concat3(scratch, STR("========== "), summary, STR(" ==========\n")));
-    if (result == BUILD_RESULT_SUCCEEDED && q->action == BUILD_ACTION_RUN) {
+    if (result == BUILD_RESULT_SUCCEEDED && (q->action == BUILD_ACTION_RUN || q->action == BUILD_ACTION_DEBUG)) {
         runner_set_phase(r, BUILD_PHASE_QUERYING);
         if (!runner_launch(r, q)) result = atomic_load_u32(&r->cancel) ? BUILD_RESULT_CANCELLED : BUILD_RESULT_ERROR;
     }
@@ -1096,6 +1109,7 @@ void build_runner_shutdown(BuildRunner* r) {
 b32 build_runner_start(BuildRunner* r, const BuildRequest* request) {
     if (!r->started || build_runner_busy(r)) return 0;
     if (r->program.process) platform_process_close(&r->program);
+    atomic_store_u32(&r->debugging, 0);
     r->request = *request;
     r->program_name[0] = 0;
     r->message[0] = 0;
@@ -1138,4 +1152,8 @@ b32 build_runner_program_running(BuildRunner* r) {
 void build_runner_stop_program(BuildRunner* r) {
     if (build_runner_busy(r) || !r->program.process) return;
     platform_process_kill(&r->program);
+}
+
+b32 build_runner_debugger_running(BuildRunner* r) {
+    return atomic_load_u32(&r->debugging) && build_runner_program_running(r);
 }

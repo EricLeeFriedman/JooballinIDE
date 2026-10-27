@@ -80,6 +80,7 @@ set(JOOBALLIN_CORE_SOURCES
     src/symbol_colors.cpp
     src/build.cpp
     src/build_eval.cpp
+    src/debugger.cpp
 )
 if(WIN32)
     list(APPEND JOOBALLIN_CORE_SOURCES src/platform_win32.cpp)
@@ -91,6 +92,7 @@ add_library(jooballin_core STATIC ${JOOBALLIN_CORE_SOURCES})
 target_include_directories(jooballin_core PUBLIC src)
 if(WIN32)
     target_compile_definitions(jooballin_core PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0601)
+    target_link_libraries(jooballin_core PUBLIC ws2_32)
 else()
     find_package(Threads REQUIRED)
     target_link_libraries(jooballin_core PUBLIC Threads::Threads)

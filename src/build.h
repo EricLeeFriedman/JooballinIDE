@@ -10,7 +10,8 @@
 // $(SolutionDir) build as they do there. Starting asks MSBuild for the
 // project's debugger settings (LocalDebuggerCommand, RunCommand,
 // StartProgram, ...; the .user file is evaluated too) and starts the program
-// they name, like Visual Studio's Start Without Debugging.
+// they name, like Visual Studio's Start Without Debugging; Start Debugging
+// starts it under raddbg instead (debugger.h).
 //
 // NMake projects (ConfigurationType Makefile, as Unreal Engine generates)
 // do not need MSBuild: the IDE evaluates their properties itself and runs
@@ -77,6 +78,7 @@ enum BuildAction {
     BUILD_ACTION_REBUILD,
     BUILD_ACTION_CLEAN,
     BUILD_ACTION_RUN,       // build, then start the program
+    BUILD_ACTION_DEBUG,     // build, then start the program under the debugger
 };
 
 #define BUILD_NAME_CAPACITY 256
@@ -94,6 +96,7 @@ struct BuildRequest {
     char platform[BUILD_NAME_CAPACITY];
     char solution_configuration[BUILD_NAME_CAPACITY];
     char solution_platform[BUILD_NAME_CAPACITY];
+    char debugger[BUILD_PATH_CAPACITY];         // BUILD_ACTION_DEBUG: the debugger's command line prefix
 };
 
 // Returns 0 when the project cannot be built or a name does not fit.
@@ -279,6 +282,7 @@ struct BuildRunner {
 
     // The program Start ran last (the UI's after BUILD_PHASE_DONE).
     PlatformProcess   program;
+    volatile u32      debugging;   // `program` is the debugger running the program
     char  program_name[BUILD_NAME_CAPACITY];
     char  message[BUILD_MESSAGE_CAPACITY];   // the result in a sentence, valid in BUILD_PHASE_DONE
 
@@ -318,3 +322,5 @@ u32  build_runner_read(BuildRunner* r, char* out, u32 capacity);
 // The program Start ran: whether it still runs, and stopping it.
 b32  build_runner_program_running(BuildRunner* r);
 void build_runner_stop_program(BuildRunner* r);
+// Whether the program Start Debugging ran (the debugger) still runs.
+b32  build_runner_debugger_running(BuildRunner* r);

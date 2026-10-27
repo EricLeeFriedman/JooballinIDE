@@ -8,6 +8,13 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <winsock2.h>
+#ifndef TCP_NODELAY
+#define TCP_NODELAY 0x0001
+#endif
+#ifndef INADDR_LOOPBACK
+#define INADDR_LOOPBACK 0x7f000001
+#endif
 #include <winternl.h>
 #include <psapi.h>
 
@@ -809,6 +816,169 @@ void platform_process_close(PlatformProcess* p) {
     if (p->process) CloseHandle((HANDLE)(uintptr_t)p->process);
     if (p->group) CloseHandle((HANDLE)(uintptr_t)p->group);
     memset(p, 0, sizeof(*p));
+}
+
+b32 platform_executable_directory(Arena* arena, Arena* scratch, String* out) {
+    ArenaMark mark = arena_mark(scratch);
+    const DWORD capacity = 32768;
+    WCHAR* wide = ARENA_PUSH_ARRAY_NOZERO(scratch, WCHAR, capacity);
+    DWORD got = wide ? GetModuleFileNameW(0, wide, capacity) : 0;
+    if (got && got < capacity) {
+        const WCHAR* w = wide;
+        if (got >= 4 && w[0] == L'\\' && w[1] == L'\\' && w[2] == L'?' && w[3] == L'\\') w += 4;
+        int len = WideCharToMultiByte(CP_UTF8, 0, w, -1, 0, 0, 0, 0);
+        char* utf8 = len > 0 ? (char*)arena_push(scratch, (u64)len, 1) : 0;
+        if (utf8 && WideCharToMultiByte(CP_UTF8, 0, w, -1, utf8, len, 0, 0) == len) {
+            String dir = path_directory(str_make(utf8, (u32)(len - 1)));
+            if (dir.len) {
+                String copy = str_copy(arena, dir);
+                arena_restore(mark);
+                *out = copy;
+                return copy.len == dir.len;
+            }
+        }
+    }
+    arena_restore(mark);
+    return 0;
+}
+
+// Winsock is started per socket (WSAStartup counts), so sockets need no
+// global setup.
+static b32 win32_socket_new(SOCKET* out) {
+    WSADATA data;
+    if (WSAStartup(MAKEWORD(2, 2), &data) != 0) return 0;
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) {
+        WSACleanup();
+        return 0;
+    }
+    *out = s;
+    return 1;
+}
+
+static void win32_socket_free(SOCKET s) {
+    closesocket(s);
+    WSACleanup();
+}
+
+static void win32_loopback(sockaddr_in* addr, u16 port) {
+    ZeroMemory(addr, sizeof(*addr));
+    addr->sin_family = AF_INET;
+    addr->sin_port = htons(port);
+    addr->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+}
+
+// Waits until a socket can be read (or written); returns 1 when it can.
+static b32 win32_socket_wait(SOCKET s, b32 write, u32 timeout_ms, b32* failed) {
+    // One socket per set; select leaves it in the sets whose condition holds.
+    fd_set ready, error;
+    ready.fd_count = 1;
+    ready.fd_array[0] = s;
+    error.fd_count = 1;
+    error.fd_array[0] = s;
+    timeval timeout;
+    timeout.tv_sec = (long)(timeout_ms / 1000);
+    timeout.tv_usec = (long)((timeout_ms % 1000) * 1000);
+    int r = select(0, write ? 0 : &ready, write ? &ready : 0, &error, &timeout);
+    if (failed) *failed = r < 0 || (r > 0 && error.fd_count != 0);
+    return r > 0 && ready.fd_count != 0;
+}
+
+b32 platform_socket_connect_local(PlatformSocket* s, u16 port, u32 timeout_ms) {
+    memset(s, 0, sizeof(*s));
+    SOCKET sock;
+    if (!win32_socket_new(&sock)) return 0;
+    // Connect without blocking: Windows retries a refused connection for
+    // about two seconds, the timeout bounds that.
+    u_long nonblocking = 1;
+    ioctlsocket(sock, FIONBIO, &nonblocking);
+    sockaddr_in addr;
+    win32_loopback(&addr, port);
+    b32 ok = connect(sock, (sockaddr*)&addr, (int)sizeof(addr)) == 0;
+    if (!ok && WSAGetLastError() == WSAEWOULDBLOCK) {
+        b32 failed = 0;
+        ok = win32_socket_wait(sock, 1, timeout_ms, &failed) && !failed;
+    }
+    if (!ok) {
+        win32_socket_free(sock);
+        return 0;
+    }
+    nonblocking = 0;
+    ioctlsocket(sock, FIONBIO, &nonblocking);
+    BOOL one = TRUE;
+    setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, (const char*)&one, (int)sizeof(one));
+    s->handle = (u64)sock;
+    s->open = 1;
+    return 1;
+}
+
+b32 platform_socket_listen_local(PlatformSocket* s, u16 port, u16* bound) {
+    memset(s, 0, sizeof(*s));
+    SOCKET sock;
+    if (!win32_socket_new(&sock)) return 0;
+    sockaddr_in addr;
+    win32_loopback(&addr, port);
+    int length = (int)sizeof(addr);
+    if (bind(sock, (sockaddr*)&addr, (int)sizeof(addr)) != 0 || listen(sock, 8) != 0 ||
+        getsockname(sock, (sockaddr*)&addr, &length) != 0) {
+        win32_socket_free(sock);
+        return 0;
+    }
+    if (bound) *bound = ntohs(addr.sin_port);
+    s->handle = (u64)sock;
+    s->open = 1;
+    return 1;
+}
+
+b32 platform_socket_accept(PlatformSocket* listener, PlatformSocket* out, u32 timeout_ms) {
+    memset(out, 0, sizeof(*out));
+    if (!listener->open || !win32_socket_wait((SOCKET)listener->handle, 0, timeout_ms, 0)) return 0;
+    WSADATA data;
+    if (WSAStartup(MAKEWORD(2, 2), &data) != 0) return 0;
+    SOCKET sock = accept((SOCKET)listener->handle, 0, 0);
+    if (sock == INVALID_SOCKET) {
+        WSACleanup();
+        return 0;
+    }
+    out->handle = (u64)sock;
+    out->open = 1;
+    return 1;
+}
+
+b32 platform_socket_send(PlatformSocket* s, const void* data, u32 size) {
+    if (!s->open) return 0;
+    const char* at = (const char*)data;
+    while (size) {
+        int n = send((SOCKET)s->handle, at, (int)MIN(size, 0x40000000u), 0);
+        if (n <= 0) return 0;
+        at += n;
+        size -= (u32)n;
+    }
+    return 1;
+}
+
+u32 platform_socket_receive(PlatformSocket* s, void* buffer, u32 capacity, u32 timeout_ms, b32* closed) {
+    *closed = 0;
+    if (!s->open) {
+        *closed = 1;
+        return 0;
+    }
+    b32 failed = 0;
+    if (capacity == 0 || !win32_socket_wait((SOCKET)s->handle, 0, timeout_ms, &failed)) {
+        *closed = failed;
+        return 0;
+    }
+    int n = recv((SOCKET)s->handle, (char*)buffer, (int)MIN(capacity, 0x40000000u), 0);
+    if (n <= 0) {
+        *closed = 1;
+        return 0;
+    }
+    return (u32)n;
+}
+
+void platform_socket_close(PlatformSocket* s) {
+    if (s->open) win32_socket_free((SOCKET)s->handle);
+    memset(s, 0, sizeof(*s));
 }
 
 #endif // _WIN32

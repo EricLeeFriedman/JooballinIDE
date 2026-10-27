@@ -19,6 +19,10 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <arpa/inet.h>
+#include <sys/socket.h>
 
 #include "platform.h"
 
@@ -498,6 +502,133 @@ void platform_process_close(PlatformProcess* p) {
     if (p->output) close((int)p->output - 1);
     if (p->process && !p->exited && (p->flags & PLATFORM_PROCESS_CAPTURE)) posix_reap(p, 1);
     memset(p, 0, sizeof(*p));
+}
+
+b32 platform_executable_directory(Arena* arena, Arena* scratch, String* out) {
+    (void)scratch;
+    char path[4096];
+    ssize_t n = readlink("/proc/self/exe", path, sizeof(path) - 1);
+    if (n <= 0) return 0;
+    String dir = path_directory(str_make(path, (u32)n));
+    if (dir.len == 0) return 0;
+    *out = str_copy(arena, dir);
+    return out->len == dir.len;
+}
+
+static void posix_loopback(struct sockaddr_in* addr, u16 port) {
+    memset(addr, 0, sizeof(*addr));
+    addr->sin_family = AF_INET;
+    addr->sin_port = htons(port);
+    addr->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+}
+
+// Waits for `events` on a socket; returns 1 when they came.
+static b32 posix_socket_wait(int fd, short events, u32 timeout_ms) {
+    struct pollfd p;
+    p.fd = fd;
+    p.events = events;
+    p.revents = 0;
+    int r;
+    do r = poll(&p, 1, (int)MIN(timeout_ms, 0x7FFFFFFFu));
+    while (r < 0 && errno == EINTR);
+    return r > 0;
+}
+
+b32 platform_socket_connect_local(PlatformSocket* s, u16 port, u32 timeout_ms) {
+    memset(s, 0, sizeof(*s));
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return 0;
+    // Connect without blocking so a dead peer costs at most the timeout.
+    int flags = fcntl(fd, F_GETFL, 0);
+    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    struct sockaddr_in addr;
+    posix_loopback(&addr, port);
+    b32 ok = connect(fd, (struct sockaddr*)&addr, sizeof(addr)) == 0;
+    if (!ok && errno == EINPROGRESS && posix_socket_wait(fd, POLLOUT, timeout_ms)) {
+        int error = 0;
+        socklen_t length = sizeof(error);
+        ok = getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) == 0 && error == 0;
+    }
+    if (!ok) {
+        close(fd);
+        return 0;
+    }
+    fcntl(fd, F_SETFL, flags);
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    s->handle = (u64)fd;
+    s->open = 1;
+    return 1;
+}
+
+b32 platform_socket_listen_local(PlatformSocket* s, u16 port, u16* bound) {
+    memset(s, 0, sizeof(*s));
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return 0;
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in addr;
+    posix_loopback(&addr, port);
+    socklen_t length = sizeof(addr);
+    if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0 || listen(fd, 8) != 0 ||
+        getsockname(fd, (struct sockaddr*)&addr, &length) != 0) {
+        close(fd);
+        return 0;
+    }
+    if (bound) *bound = ntohs(addr.sin_port);
+    s->handle = (u64)fd;
+    s->open = 1;
+    return 1;
+}
+
+b32 platform_socket_accept(PlatformSocket* listener, PlatformSocket* out, u32 timeout_ms) {
+    memset(out, 0, sizeof(*out));
+    if (!listener->open || !posix_socket_wait((int)listener->handle, POLLIN, timeout_ms)) return 0;
+    int fd = accept((int)listener->handle, 0, 0);
+    if (fd < 0) return 0;
+    out->handle = (u64)fd;
+    out->open = 1;
+    return 1;
+}
+
+b32 platform_socket_send(PlatformSocket* s, const void* data, u32 size) {
+    if (!s->open) return 0;
+    const char* at = (const char*)data;
+#if defined(MSG_NOSIGNAL)
+    const int flags = MSG_NOSIGNAL;
+#else
+    const int flags = 0;
+#endif
+    while (size) {
+        ssize_t n = send((int)s->handle, at, size, flags);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return 0;
+        at += n;
+        size -= (u32)n;
+    }
+    return 1;
+}
+
+u32 platform_socket_receive(PlatformSocket* s, void* buffer, u32 capacity, u32 timeout_ms, b32* closed) {
+    *closed = 0;
+    if (!s->open) {
+        *closed = 1;
+        return 0;
+    }
+    if (capacity == 0 || !posix_socket_wait((int)s->handle, POLLIN, timeout_ms)) return 0;
+    ssize_t n;
+    do n = recv((int)s->handle, buffer, capacity, 0);
+    while (n < 0 && errno == EINTR);
+    if (n <= 0) {
+        *closed = 1;
+        return 0;
+    }
+    return (u32)n;
+}
+
+void platform_socket_close(PlatformSocket* s) {
+    if (s->open) close((int)s->handle);
+    memset(s, 0, sizeof(*s));
 }
 
 #endif // !_WIN32
