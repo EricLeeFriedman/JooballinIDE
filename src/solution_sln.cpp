@@ -43,11 +43,63 @@ enum SlnSection {
     SLN_SECTION_NONE = 0,
     SLN_SECTION_SOLUTION_ITEMS,
     SLN_SECTION_CONFIGURATIONS,
+    SLN_SECTION_PROJECT_CONFIGURATIONS,
     SLN_SECTION_NESTED,
     SLN_SECTION_OTHER,
 };
 
+// Splits "Name|Platform" (either side trimmed; no bar: all of it is the name).
+static void sln_config_pair(String text, String* configuration, String* platform) {
+    u32 bar = str_find_char(text, '|', 0);
+    *configuration = str_trim(bar == INVALID_INDEX ? text : str_prefix(text, bar));
+    *platform = bar == INVALID_INDEX ? str_make("", 0) : str_trim(str_skip(text, bar + 1));
+}
+
+// One line of GlobalSection(ProjectConfigurationPlatforms):
+//   {GUID}.Development Editor|Win64.ActiveCfg = Development_Editor|x64
+//   {GUID}.Development Editor|Win64.Build.0 = Development_Editor|x64
+// Configuration names may contain dots, so the suffix is matched from the end.
+static void sln_project_config_line(Solution* sol, Memory* memory, StrMap* guids, b32* guids_ready, String key,
+                                    String value) {
+    static const char* const suffixes[] = { ".ActiveCfg", ".Build.0" };
+    u32 which = INVALID_INDEX;
+    for (u32 i = 0; i < ARRAY_COUNT(suffixes); ++i) {
+        if (str_ends_with_nocase(key, str_cstr(suffixes[i]))) which = i;
+    }
+    u32 close = str_find_char(key, '}', 0);
+    if (which == INVALID_INDEX || close == INVALID_INDEX || close + 1 >= key.len || key.data[close + 1] != '.') return;
+    if (!*guids_ready) {
+        // Projects come before the Global section: map their GUIDs once.
+        if (!strmap_init(guids, &memory->scratch, sol->project_count + 1)) return;
+        for (u32 i = 0; i < sol->project_count; ++i) strmap_insert(guids, sol->projects[i].guid, i);
+        *guids_ready = 1;
+    }
+    u32 project = strmap_get(guids, str_prefix(key, close + 1));
+    if (project == INVALID_INDEX) return;
+    String middle = str_make(key.data + close + 2, key.len - (close + 2) - str_cstr(suffixes[which]).len);
+    String solution_configuration, solution_platform;
+    sln_config_pair(middle, &solution_configuration, &solution_platform);
+    // Build.0 normally follows the ActiveCfg line of the same configuration.
+    SolutionConfigRule* rule = 0;
+    if (sol->config_rule_count) {
+        SolutionConfigRule* last = &sol->config_rules[sol->config_rule_count - 1];
+        if (last->project == project && str_eq_nocase(last->solution_configuration, solution_configuration) &&
+            str_eq_nocase(last->solution_platform, solution_platform)) {
+            rule = last;
+        }
+    }
+    if (!rule) rule = solution_add_config_rule(sol, project, solution_configuration, solution_platform);
+    if (!rule) return;
+    if (which == 0) {
+        sln_config_pair(value, &rule->configuration, &rule->platform);
+        if (rule->build < 0) rule->build = 0;
+    } else {
+        rule->build = 1;
+    }
+}
+
 void solution_parse_sln(Solution* sol, Memory* memory, String text) {
+    sol->format = SOLUTION_FORMAT_SLN;
     // Nesting pairs are resolved after all projects/folders are known.
     u32 nested_cap = 0;
     String rest = text;
@@ -70,6 +122,8 @@ void solution_parse_sln(Solution* sol, Memory* memory, String text) {
     b32 in_project = 0;
     u32 current_folder = INVALID_INDEX; // folder declared by the current Project(...) block
     SlnSection section = SLN_SECTION_NONE;
+    StrMap config_guids;
+    b32 config_guids_ready = 0;
 
     rest = text;
     while (str_next_token(&rest, '\n', &line)) {
@@ -114,7 +168,9 @@ void solution_parse_sln(Solution* sol, Memory* memory, String text) {
         }
         if (str_starts_with(line, STR("GlobalSection("))) {
             if (str_starts_with(line, STR("GlobalSection(SolutionConfigurationPlatforms)"))) section = SLN_SECTION_CONFIGURATIONS;
-            else if (str_starts_with(line, STR("GlobalSection(NestedProjects)"))) section = SLN_SECTION_NESTED;
+            else if (str_starts_with(line, STR("GlobalSection(ProjectConfigurationPlatforms)"))) {
+                section = SLN_SECTION_PROJECT_CONFIGURATIONS;
+            } else if (str_starts_with(line, STR("GlobalSection(NestedProjects)"))) section = SLN_SECTION_NESTED;
             else section = SLN_SECTION_OTHER;
             continue;
         }
@@ -131,11 +187,14 @@ void solution_parse_sln(Solution* sol, Memory* memory, String text) {
             }
             break;
         case SLN_SECTION_CONFIGURATIONS:
-            if (sln_key_value(line, &key, &value)) {
-                u32 bar = str_find_char(key, '|', 0);
-                if (bar != INVALID_INDEX) solution_add_config(sol, str_trim(str_prefix(key, bar)), str_trim(str_skip(key, bar + 1)));
-                else if (key.len) solution_add_config(sol, key, STR(""));
+            if (sln_key_value(line, &key, &value) && key.len) {
+                String configuration, platform;
+                sln_config_pair(key, &configuration, &platform);
+                solution_add_config(sol, configuration, platform);
             }
+            break;
+        case SLN_SECTION_PROJECT_CONFIGURATIONS:
+            if (sln_key_value(line, &key, &value)) sln_project_config_line(sol, memory, &config_guids, &config_guids_ready, key, value);
             break;
         case SLN_SECTION_NESTED:
             if (nested && sln_key_value(line, &key, &value) && nested_count < nested_cap) {

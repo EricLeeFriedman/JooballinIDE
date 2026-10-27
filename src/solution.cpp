@@ -18,6 +18,7 @@ SolutionCapacity solution_default_capacity(void) {
     c.project_configs = 128 * 1024;
     c.properties      = 128 * 1024;
     c.diagnostics     = 16 * 1024;
+    c.config_rules    = 128 * 1024;
     return c;
 }
 
@@ -34,8 +35,9 @@ b32 solution_init(Solution* sol, Arena* model, SolutionCapacity capacity) {
     sol->project_configs = ARENA_PUSH_ARRAY_NOZERO(model, ProjectConfig, capacity.project_configs);
     sol->properties      = ARENA_PUSH_ARRAY_NOZERO(model, ProjectProperty, capacity.properties);
     sol->diagnostics     = ARENA_PUSH_ARRAY_NOZERO(model, String, capacity.diagnostics);
+    sol->config_rules    = ARENA_PUSH_ARRAY_NOZERO(model, SolutionConfigRule, capacity.config_rules);
     if (!sol->folders || !sol->files || !sol->configs || !sol->projects || !sol->items || !sol->references ||
-        !sol->targets || !sol->project_configs || !sol->properties || !sol->diagnostics) {
+        !sol->targets || !sol->project_configs || !sol->properties || !sol->diagnostics || !sol->config_rules) {
         return 0;
     }
     return 1;
@@ -129,6 +131,22 @@ void solution_add_config(Solution* sol, String configuration, String platform) {
     SolutionConfig* config = &sol->configs[sol->config_count++];
     config->configuration = configuration;
     config->platform = platform;
+}
+
+SolutionConfigRule* solution_add_config_rule(Solution* sol, u32 project, String solution_configuration,
+                                             String solution_platform) {
+    if (sol->config_rule_count >= sol->capacity.config_rules) {
+        sol->truncated = 1;
+        return 0;
+    }
+    SolutionConfigRule* rule = &sol->config_rules[sol->config_rule_count++];
+    rule->solution_configuration = solution_configuration;
+    rule->solution_platform = solution_platform;
+    rule->configuration = str_make("", 0);
+    rule->platform = str_make("", 0);
+    rule->project = project;
+    rule->build = -1;
+    return rule;
 }
 
 static b32 looks_like_xml(String text) {

@@ -4,8 +4,13 @@
 // usage: jooballin_dump [--kinds] [--quiet] [--profile] [--repeat N] [--threads N]
 //                       [--search-threads N] [--index] [--reindex] [--find-file TEXT]
 //                       [--find-symbol TEXT] [--find-text TEXT] [--find-refs NAME]
-//                       <file.sln|file.slnx>
+//                       [--targets] [--config "NAME|PLATFORM"] <file.sln|file.slnx>
 //
+//   --targets    print what the toolbar offers (configurations, platforms,
+//                startup projects) and, for the chosen solution configuration
+//                (--config, else the saved or default one), the configuration
+//                every project builds in and the MSBuild command of the
+//                startup project
 //   --profile    print where load time goes (phases, workers, slowest
 //                projects), arena usage and whether the process asked the OS
 //                for memory while loading
@@ -34,6 +39,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include "../src/build.h"
 #include "../src/jobs.h"
 #include "../src/memory.h"
 #include "../src/platform.h"
@@ -271,6 +277,64 @@ static void find_refs(SearchIndex* index, const char* name, b32 print) {
     }
 }
 
+// The toolbar's view of a solution.
+static void print_targets(Solution* sol, Memory* memory, const char* config_text) {
+    BuildSelection selection;
+    build_selection_load(sol, &memory->scratch, &selection);
+    if (config_text) {
+        String text = str_cstr(config_text);
+        u32 bar = str_find_char(text, '|', 0);
+        String configuration = bar == INVALID_INDEX ? text : str_prefix(text, bar);
+        String platform = bar == INVALID_INDEX ? str_make("", 0) : str_skip(text, bar + 1);
+        u32 config = bar == INVALID_INDEX ? build_pick_configuration(sol, INVALID_INDEX, configuration)
+                                          : build_find_config(sol, configuration, platform);
+        if (config == INVALID_INDEX) {
+            printf("No solution configuration '%s'\n", config_text);
+            return;
+        }
+        selection.config = config;
+    }
+    ArenaMark mark = arena_mark(&memory->scratch);
+    u32 capacity = sol->config_count + sol->project_count + 1;
+    u32* list = ARENA_PUSH_ARRAY_NOZERO(&memory->scratch, u32, capacity);
+    if (!list) return;
+    u32 count = build_configuration_names(sol, list, capacity);
+    printf("Configurations (%u):", count);
+    for (u32 i = 0; i < count; ++i) printf("%s %.*s", i ? "," : "", (int)sol->configs[list[i]].configuration.len,
+                                           sol->configs[list[i]].configuration.data);
+    count = build_platform_names(sol, list, capacity);
+    printf("\nPlatforms (%u):", count);
+    for (u32 i = 0; i < count; ++i) printf("%s %.*s", i ? "," : "", (int)sol->configs[list[i]].platform.len,
+                                           sol->configs[list[i]].platform.data);
+    printf("\n");
+    if (selection.config == INVALID_INDEX) {
+        printf("The solution has no configurations.\n");
+        arena_restore(mark);
+        return;
+    }
+    const SolutionConfig* sc = &sol->configs[selection.config];
+    count = build_projects(sol, list, capacity);
+    printf("Startup projects (%u), building %.*s|%.*s:\n", count, (int)sc->configuration.len, sc->configuration.data,
+           (int)sc->platform.len, sc->platform.data);
+    for (u32 i = 0; i < count; ++i) {
+        const Project* p = &sol->projects[list[i]];
+        BuildProjectConfig pc;
+        build_project_config(sol, list[i], selection.config, &pc);
+        printf("  %c %.*s -> %.*s|%.*s%s%s\n", list[i] == selection.project ? '*' : ' ', (int)p->name.len, p->name.data,
+               (int)pc.configuration.len, pc.configuration.data, (int)pc.platform.len, pc.platform.data,
+               pc.build ? "" : " (not built in this configuration)",
+               pc.known ? "" : " (not declared by the project)");
+    }
+    BuildRequest* request = ARENA_PUSH_STRUCT(&memory->scratch, BuildRequest);
+    char* line = (char*)arena_push(&memory->scratch, BUILD_COMMAND_CAPACITY, 1);
+    u32 length = 0;
+    if (request && line && build_request_init(request, sol, selection.project, selection.config, BUILD_ACTION_BUILD) &&
+        build_msbuild_arguments(request, 0, line, &length, BUILD_COMMAND_CAPACITY)) {
+        printf("MSBuild arguments for %s:\n  %s\n", request->project_name, line);
+    }
+    arena_restore(mark);
+}
+
 int main(int argc, char** argv) {
     b32 show_kinds = 0;
     b32 quiet = 0;
@@ -285,6 +349,8 @@ int main(int argc, char** argv) {
     const char* find_text = 0;
     const char* find_references = 0;
     u32 search_threads = 0;
+    b32 targets = 0;
+    const char* config_text = 0;
     for (int i = 1; i < argc; ++i) {
         String arg = str_cstr(argv[i]);
         if (arg == STR("--kinds")) show_kinds = 1;
@@ -299,13 +365,16 @@ int main(int argc, char** argv) {
         else if (arg == STR("--find-symbol") && i + 1 < argc) find_symbol = argv[++i], index_wanted = 1;
         else if (arg == STR("--find-text") && i + 1 < argc) find_text = argv[++i], index_wanted = 1;
         else if (arg == STR("--find-refs") && i + 1 < argc) find_references = argv[++i], index_wanted = 1;
+        else if (arg == STR("--targets")) targets = 1;
+        else if (arg == STR("--config") && i + 1 < argc) config_text = argv[++i], targets = 1;
         else path = argv[i];
     }
     if (!path) {
         fprintf(stderr, "usage: jooballin_dump [--kinds] [--quiet] [--profile] [--repeat N] [--threads N]\n"
                         "                      [--search-threads N] [--index] [--reindex] [--find-file TEXT]\n"
                         "                      [--find-symbol TEXT]"
-                        "                      [--find-text TEXT] [--find-refs NAME] <file.sln|file.slnx>\n");
+                        "                      [--find-text TEXT] [--find-refs NAME] [--targets]\n"
+                        "                      [--config \"NAME|PLATFORM\"] <file.sln|file.slnx>\n");
         return 2;
     }
     if (repeat == 0) repeat = 1;
@@ -389,6 +458,7 @@ int main(int argc, char** argv) {
                 tree_sum / repeat, tree_max);
     }
     if (profile) print_profile(&sol, &memory);
+    if (targets) print_targets(&sol, &memory, config_text);
     if (index_wanted) {
         SearchIndex index;
         SearchConfig config = search_default_config(platform_logical_processor_count());

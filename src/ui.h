@@ -617,6 +617,21 @@ u32  ui_list_view_move(UiListView* view, s32 delta, u32 row_count);
 void ui_list_view(Ui* ui, UiId id, UiRect r, UiListView* view, u32 row_count, const UiListColumn* columns,
                   u32 column_count, UiListCellFn cell_fn, void* user, b32 keyboard, UiListResult* out);
 
+// The label of item `index` of a drop-down list.
+typedef String (*UiComboItemFn)(void* user, u32 index);
+
+// A drop-down list (combo box): a box showing the selected item and a
+// chevron. Pressing it opens the list under it (above when there is no room)
+// in the popup layer, as wide as the widest item: the mouse highlights and a
+// click (or a release after dragging from the box) chooses; the wheel and a
+// scroll bar scroll long lists; Up, Down, Page Up/Down, Home and End move
+// the highlight, Enter or Space chooses, Escape closes, and a letter
+// highlights the next item starting with it. Returns the item chosen this
+// frame (it may be the selected one), or -1. A disabled box draws dim and
+// does not open.
+s32 ui_combo(Ui* ui, UiId id, UiRect r, u32 count, s32 selected, UiComboItemFn item_fn, void* user, b32 enabled);
+b32 ui_combo_open(Ui* ui, UiId id);
+
 // ---------------------------------------------------------------------------
 // Menus.
 

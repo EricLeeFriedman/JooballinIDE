@@ -557,4 +557,250 @@ b32 platform_cpu_usage(Arena* scratch, PlatformCpuUsage* out) {
     return ok;
 }
 
+
+b32 platform_environment(Arena* arena, Arena* scratch, const char* name, String* out) {
+    ArenaMark mark = arena_mark(scratch);
+    WCHAR wname[128];
+    int name_len = MultiByteToWideChar(CP_UTF8, 0, name, -1, wname, (int)ARRAY_COUNT(wname));
+    b32 ok = 0;
+    if (name_len > 0) {
+        DWORD needed = GetEnvironmentVariableW(wname, 0, 0);
+        WCHAR* value = needed ? ARENA_PUSH_ARRAY_NOZERO(scratch, WCHAR, (u64)needed + 1) : 0;
+        DWORD got = value ? GetEnvironmentVariableW(wname, value, needed + 1) : 0;
+        if (value && got < needed + 1) {
+            int bytes = got ? WideCharToMultiByte(CP_UTF8, 0, value, (int)got, 0, 0, 0, 0) : 0;
+            char* utf8 = (char*)arena_push(arena, (u64)bytes + 1, 1);
+            if (utf8 && (got == 0 || WideCharToMultiByte(CP_UTF8, 0, value, (int)got, utf8, bytes, 0, 0) == bytes)) {
+                utf8[bytes] = 0;
+                *out = str_make(utf8, (u32)bytes);
+                ok = 1;
+            }
+        }
+    }
+    arena_restore(mark);
+    return ok;
+}
+
+// The Microsoft C runtime's rules (CommandLineToArgvW): quotes around
+// arguments with spaces, tabs or quotes; backslashes double only before a
+// quote, and a quote inside is \".
+b32 platform_append_argument(char* line, u32* length, u32 capacity, String argument) {
+    b32 quote = argument.len == 0;
+    for (u32 i = 0; i < argument.len; ++i) {
+        char c = argument.data[i];
+        if (c == ' ' || c == '\t' || c == '"') quote = 1;
+    }
+    u32 len = *length;
+    u32 at = len + (len ? 1 : 0);
+    // Worst case: every byte doubles, plus quotes and the terminator.
+    if ((u64)at + (u64)argument.len * 2 + 3 > capacity) return 0;
+    if (len) line[len] = ' ';
+    if (!quote) {
+        memcpy(line + at, argument.data, argument.len);
+        at += argument.len;
+    } else {
+        line[at++] = '"';
+        u32 slashes = 0;
+        for (u32 i = 0; i < argument.len; ++i) {
+            char c = argument.data[i];
+            if (c == '\\') {
+                ++slashes;
+                line[at++] = c;
+                continue;
+            }
+            if (c == '"') {
+                for (u32 k = 0; k < slashes + 1; ++k) line[at++] = '\\';
+            }
+            slashes = 0;
+            line[at++] = c;
+        }
+        for (u32 k = 0; k < slashes; ++k) line[at++] = '\\';
+        line[at++] = '"';
+    }
+    line[at] = 0;
+    *length = at;
+    return 1;
+}
+
+// A null terminated wide copy of UTF-8 text in `scratch` (empty text: "").
+static WCHAR* win32_wide_text(Arena* scratch, String text, u32 extra) {
+    int needed = text.len ? MultiByteToWideChar(CP_UTF8, 0, text.data, (int)text.len, 0, 0) : 0;
+    if (text.len && needed <= 0) return 0;
+    WCHAR* out = ARENA_PUSH_ARRAY_NOZERO(scratch, WCHAR, (u64)needed + extra + 1);
+    if (!out) return 0;
+    if (needed && MultiByteToWideChar(CP_UTF8, 0, text.data, (int)text.len, out, needed) != needed) return 0;
+    out[needed] = 0;
+    return out;
+}
+
+b32 platform_process_start(PlatformProcess* p, Arena* scratch, String command_line, String working_dir, u32 flags) {
+    memset(p, 0, sizeof(*p));
+    ArenaMark mark = arena_mark(scratch);
+    b32 capture = (flags & PLATFORM_PROCESS_CAPTURE) != 0;
+    WCHAR* command = 0;
+    if (flags & PLATFORM_PROCESS_PAUSE) {
+        // cmd /s strips the outer quotes and runs the rest as typed; pause
+        // keeps the console open after the program ends.
+        static const WCHAR prefix[] = L"cmd.exe /d /s /c \"";
+        static const WCHAR suffix[] = L" & pause\"";
+        const u32 prefix_len = ARRAY_COUNT(prefix) - 1;
+        const u32 suffix_len = ARRAY_COUNT(suffix) - 1;
+        WCHAR* body = win32_wide_text(scratch, command_line, 0);
+        if (body) {
+            u32 body_len = (u32)lstrlenW(body);
+            command = ARENA_PUSH_ARRAY_NOZERO(scratch, WCHAR, (u64)prefix_len + body_len + suffix_len + 1);
+            if (command) {
+                memcpy(command, prefix, prefix_len * sizeof(WCHAR));
+                memcpy(command + prefix_len, body, body_len * sizeof(WCHAR));
+                memcpy(command + prefix_len + body_len, suffix, (suffix_len + 1) * sizeof(WCHAR));
+            }
+        }
+    } else {
+        command = win32_wide_text(scratch, command_line, 0);
+    }
+    WCHAR* dir = working_dir.len ? win32_wide_path(scratch, working_dir, 0) : 0;
+    if (!command || (working_dir.len && !dir)) {
+        arena_restore(mark);
+        return 0;
+    }
+
+    HANDLE job = CreateJobObjectW(0, 0);
+    if (!job) {
+        arena_restore(mark);
+        return 0;
+    }
+    if (capture) {
+        // The build and everything it started end with the handle.
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits;
+        ZeroMemory(&limits, sizeof(limits));
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
+    }
+
+    HANDLE read_end = 0, write_end = 0, null_input = INVALID_HANDLE_VALUE;
+    b32 ok = 1;
+    if (capture) {
+        SECURITY_ATTRIBUTES sa;
+        sa.nLength = sizeof(sa);
+        sa.lpSecurityDescriptor = 0;
+        sa.bInheritHandle = TRUE;
+        ok = CreatePipe(&read_end, &write_end, &sa, 0) && SetHandleInformation(read_end, HANDLE_FLAG_INHERIT, 0);
+        if (ok) {
+            null_input = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING,
+                                     FILE_ATTRIBUTE_NORMAL, 0);
+            ok = null_input != INVALID_HANDLE_VALUE;
+        }
+    }
+
+    // Only the pipe and NUL are inherited, so processes started meanwhile
+    // elsewhere do not keep the pipe open.
+    STARTUPINFOEXW info;
+    ZeroMemory(&info, sizeof(info));
+    info.StartupInfo.cb = capture ? (DWORD)sizeof(info) : (DWORD)sizeof(info.StartupInfo);
+    HANDLE inherited[2] = { write_end, null_input };
+    if (ok && capture) {
+        SIZE_T size = 0;
+        InitializeProcThreadAttributeList(0, 1, 0, &size);
+        info.lpAttributeList = (LPPROC_THREAD_ATTRIBUTE_LIST)arena_push(scratch, size, 16);
+        ok = info.lpAttributeList && InitializeProcThreadAttributeList(info.lpAttributeList, 1, 0, &size);
+        if (ok && !UpdateProcThreadAttribute(info.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited,
+                                             sizeof(inherited), 0, 0)) {
+            DeleteProcThreadAttributeList(info.lpAttributeList);
+            info.lpAttributeList = 0;
+            ok = 0;
+        }
+        info.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        info.StartupInfo.hStdInput = null_input;
+        info.StartupInfo.hStdOutput = write_end;
+        info.StartupInfo.hStdError = write_end;
+    }
+
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof(pi));
+    DWORD creation = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
+    creation |= capture ? (DWORD)(CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT) : (DWORD)CREATE_NEW_CONSOLE;
+    if (ok) {
+        ok = CreateProcessW(0, command, 0, 0, capture ? TRUE : FALSE, creation, 0, dir, &info.StartupInfo, &pi);
+    }
+    if (info.lpAttributeList) DeleteProcThreadAttributeList(info.lpAttributeList);
+    if (write_end) CloseHandle(write_end);
+    if (null_input != INVALID_HANDLE_VALUE) CloseHandle(null_input);
+    arena_restore(mark);
+    if (!ok) {
+        if (read_end) CloseHandle(read_end);
+        CloseHandle(job);
+        return 0;
+    }
+    // In the job before it runs, so everything it starts is in it too.
+    if (!AssignProcessToJobObject(job, pi.hProcess)) {
+        CloseHandle(job);
+        job = 0;
+    }
+    ResumeThread(pi.hThread);
+    CloseHandle(pi.hThread);
+    p->process = (u64)(uintptr_t)pi.hProcess;
+    p->output = (u64)(uintptr_t)read_end;
+    p->group = (u64)(uintptr_t)job;
+    p->flags = flags;
+    return 1;
+}
+
+static void win32_process_reap(PlatformProcess* p, DWORD timeout_ms) {
+    if (p->exited || !p->process) return;
+    HANDLE process = (HANDLE)(uintptr_t)p->process;
+    if (WaitForSingleObject(process, timeout_ms) != WAIT_OBJECT_0) return;
+    DWORD code = 1;
+    if (!GetExitCodeProcess(process, &code)) code = 1;
+    p->exited = 1;
+    p->exit_code = (s32)code;
+}
+
+u32 platform_process_read(PlatformProcess* p, void* buffer, u32 capacity, u32 timeout_ms, b32* finished) {
+    *finished = 0;
+    HANDLE output = (HANDLE)(uintptr_t)p->output;
+    for (u32 attempt = 0; attempt < 2; ++attempt) {
+        DWORD available = 0;
+        BOOL connected = output && PeekNamedPipe(output, 0, 0, 0, &available, 0);
+        if (connected && available) {
+            DWORD got = 0;
+            if (ReadFile(output, buffer, MIN((DWORD)capacity, available), &got, 0) && got) return (u32)got;
+        }
+        if (!connected) {
+            // Every writer is gone.
+            win32_process_reap(p, INFINITE);
+            *finished = 1;
+            return 0;
+        }
+        if (attempt == 0) {
+            // Nothing yet: wait for the process to end (or the timeout),
+            // then look at the pipe once more.
+            win32_process_reap(p, timeout_ms);
+            if (!p->exited) return 0;
+        }
+    }
+    // Exited and drained: processes it started (mspdbsrv.exe, build servers)
+    // may hold the pipe open for minutes; they are not waited for.
+    *finished = 1;
+    return 0;
+}
+
+b32 platform_process_wait(PlatformProcess* p, u32 timeout_ms, s32* exit_code) {
+    win32_process_reap(p, timeout_ms);
+    if (!p->exited) return 0;
+    if (exit_code) *exit_code = p->exit_code;
+    return 1;
+}
+
+void platform_process_kill(PlatformProcess* p) {
+    if (p->group) TerminateJobObject((HANDLE)(uintptr_t)p->group, 1);
+    else if (p->process) TerminateProcess((HANDLE)(uintptr_t)p->process, 1);
+}
+
+void platform_process_close(PlatformProcess* p) {
+    if (p->output) CloseHandle((HANDLE)(uintptr_t)p->output);
+    if (p->process) CloseHandle((HANDLE)(uintptr_t)p->process);
+    if (p->group) CloseHandle((HANDLE)(uintptr_t)p->group);
+    memset(p, 0, sizeof(*p));
+}
+
 #endif // _WIN32
