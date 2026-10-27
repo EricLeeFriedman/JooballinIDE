@@ -612,6 +612,29 @@ static void test_draw_text_layout(void) {
     CHECK(draw_text_hit(&font, STR("A\tA"), 8.9f) == 1 && draw_text_hit(&font, STR("A\tA"), 9.1f) == 2);
     CHECK(draw_text_hit(&font, STR("\xE2\x82\xAC" "A"), 3.1f) == 3);
 
+    // Every tab reaches the next stop even when the stop width and the
+    // origin are fractional, also when a line is drawn in several runs.
+    DrawFont wide;
+    draw_font_init(&wide, &g_font, 0, 26.0f);
+    CHECK(fabsf(wide.tab_width - 31.2f) < 1e-4f);
+    b32 tabs_ok = 1;
+    for (u32 k = 0; k < 800; ++k) {
+        f32 origin = 0.25f * (f32)k;
+        f32 whole = draw_text_at(&list, &wide, origin, origin, 50.0f, STR("\t\t\t"), 0);
+        f32 pen = origin;
+        for (u32 t = 0; t < 3; ++t) pen = draw_text_at(&list, &wide, origin, pen, 50.0f, STR("\t"), 0);
+        if (fabsf(whole - origin - 3.0f * wide.tab_width) > 1e-3f) tabs_ok = 0;
+        if (fabsf(pen - origin - 3.0f * wide.tab_width) > 1e-3f) tabs_ok = 0;
+    }
+    CHECK(tabs_ok);
+    b32 hits_ok = 1;
+    for (u32 t = 1; t <= 8; ++t) {
+        f32 middle = ((f32)t - 0.5f) * wide.tab_width;
+        if (draw_text_hit(&wide, STR("\t\t\t\t\t\t\t\tA"), middle - 1.0f) != t - 1) hits_ok = 0;
+        if (draw_text_hit(&wide, STR("\t\t\t\t\t\t\t\tA"), middle + 1.0f) != t) hits_ok = 0;
+    }
+    CHECK(hits_ok);
+
     // Text outside the clip rectangle never reaches the glyph cache.
     u32 rasterized = atlas.stats.rasterized;
     quads = list.quad_count;

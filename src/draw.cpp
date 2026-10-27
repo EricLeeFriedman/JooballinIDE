@@ -170,6 +170,15 @@ static void draw_glyph_info(const DrawFont* font, u32 codepoint, u32* glyph, f32
     }
 }
 
+// The tab stop after `offset` pixels from where stops count. The pen gets
+// there through float sums that can fall a hair short of a stop it is on, so
+// anything within 1/256 of a stop counts as on it; otherwise a tab could add
+// no width.
+static f32 draw_tab_stop(const DrawFont* font, f32 offset) {
+    if (font->tab_width <= 0.0f) return offset;
+    return floorf(offset / font->tab_width + 1.0f + 1.0f / 256.0f) * font->tab_width;
+}
+
 // Shared layout loop: advances the pen (starting at `pen`) exactly like
 // drawing does; tab stops count from `x`. When `list` is null nothing is
 // drawn.
@@ -195,10 +204,7 @@ static f32 draw_text_run(DrawList* list, const DrawFont* font, f32 x, f32 pen, f
         if (codepoint < 0x80) ++i;
         else codepoint = utf8_next(text, &i);
         if (codepoint == '\t') {
-            if (font->tab_width > 0.0f) {
-                f32 stops = floorf((pen - x) / font->tab_width + 1.0f);
-                pen = x + stops * font->tab_width;
-            }
+            pen = x + draw_tab_stop(font, pen - x);
             previous = INVALID_INDEX;
             continue;
         }
@@ -309,7 +315,7 @@ u32 draw_text_hit(const DrawFont* font, String text, f32 x) {
         else codepoint = utf8_next(text, &i);
         f32 next = pen;
         if (codepoint == '\t') {
-            if (font->tab_width > 0.0f) next = floorf(pen / font->tab_width + 1.0f) * font->tab_width;
+            next = draw_tab_stop(font, pen);
             previous = INVALID_INDEX;
         } else if (codepoint == '\n' || codepoint == '\r') {
             previous = INVALID_INDEX;
