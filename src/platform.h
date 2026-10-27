@@ -21,6 +21,7 @@ void  platform_free_block(void* block, u64 size);
 // conversion. Returns 0 if the file cannot be read or `dest` is full.
 b32 platform_read_file(Arena* dest, Arena* scratch, String path, String* out_contents);
 b32 platform_file_exists(Arena* scratch, String path);
+b32 platform_directory_exists(Arena* scratch, String path);
 
 // File size and an opaque last-write timestamp (equal timestamps mean the
 // file was not modified, nothing more).

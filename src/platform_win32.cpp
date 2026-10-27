@@ -224,6 +224,14 @@ b32 platform_file_exists(Arena* scratch, String path) {
     return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
 }
 
+b32 platform_directory_exists(Arena* scratch, String path) {
+    ArenaMark mark = arena_mark(scratch);
+    WCHAR* wpath = win32_wide_path(scratch, path, 1);
+    DWORD attributes = wpath ? GetFileAttributesW(wpath) : INVALID_FILE_ATTRIBUTES;
+    arena_restore(mark);
+    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY);
+}
+
 b32 platform_file_info(Arena* scratch, String path, PlatformFileInfo* out) {
     memset(out, 0, sizeof(*out));
     ArenaMark mark = arena_mark(scratch);

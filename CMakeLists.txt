@@ -79,6 +79,7 @@ set(JOOBALLIN_CORE_SOURCES
     src/ui_editor.cpp
     src/symbol_colors.cpp
     src/build.cpp
+    src/build_eval.cpp
 )
 if(WIN32)
     list(APPEND JOOBALLIN_CORE_SOURCES src/platform_win32.cpp)

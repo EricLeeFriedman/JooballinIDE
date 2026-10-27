@@ -82,6 +82,15 @@ b32 platform_file_exists(Arena* scratch, String path) {
     return exists;
 }
 
+b32 platform_directory_exists(Arena* scratch, String path) {
+    ArenaMark mark = arena_mark(scratch);
+    char* cpath = posix_path(scratch, path);
+    struct stat st;
+    b32 exists = cpath && stat(cpath, &st) == 0 && S_ISDIR(st.st_mode);
+    arena_restore(mark);
+    return exists;
+}
+
 static void posix_info(struct stat* st, PlatformFileInfo* out) {
     out->size = (u64)st->st_size;
     out->modified = (u64)st->st_mtim.tv_sec * 1000000000ull + (u64)st->st_mtim.tv_nsec;

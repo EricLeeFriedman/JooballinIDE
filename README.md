@@ -134,6 +134,18 @@ software rasterizer.
     passes, saving changed documents first. Its output streams into the
     **Output** panel (**View > Output**, `Ctrl+Alt+O`) with the errors and
     warnings counted. Set `JOOBALLIN_MSBUILD` to use another MSBuild command.
+  * NMake projects (`ConfigurationType` `Makefile`, which is what Unreal
+    Engine generates) build without MSBuild: the IDE evaluates the project
+    for the chosen configuration (the project file, the files it imports
+    that exist, its `.user` file, `$(SolutionDir)`, `$(ProjectDir)`, ...
+    and environment variables) and runs `NMakeBuildCommandLine`,
+    `NMakeReBuildCommandLine` (without one, Clean then Build) or
+    `NMakeCleanCommandLine` in the project's directory, as Visual Studio's
+    makefile targets do. Start runs `LocalDebuggerCommand` or the
+    `NMakeOutput` with the debugger arguments, also without MSBuild. A
+    command line that refers to what only MSBuild can evaluate (a property
+    from the SDK's own `.props` files, a property function) is built with
+    MSBuild instead, and the Output panel says why.
   * Starting asks MSBuild what Visual Studio's Start Without Debugging would
     run: the C++ debugger command (`LocalDebuggerCommand`, by default the
     NMake output or the target, with its arguments and working directory,
@@ -147,7 +159,8 @@ software rasterizer.
     the solution.
   * `jooballin_dump --targets [--config "NAME|PLATFORM"] file.sln` prints
     what the toolbar offers: configurations, platforms, every startup project
-    with the configuration it builds in, and the MSBuild command line.
+    with the configuration it builds in, and the NMake command line or the
+    MSBuild command line Build runs.
 * **Docking.** Every panel (documents, the Solution Explorers, Details,
   Renderer Statistics, the welcome page) lives in a docking layout like
   Visual Studio's: drag a tab along its bar to reorder it, or away from it to

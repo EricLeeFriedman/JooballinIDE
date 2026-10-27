@@ -2750,7 +2750,7 @@ static u32 gpu_toolbar(Ui* ui, UiRect r) {
         const char* verb = q->action == BUILD_ACTION_CLEAN ? "Cleaning" : q->action == BUILD_ACTION_REBUILD ? "Rebuilding" : "Building";
         if (phase == BUILD_PHASE_LOCATING) {
             n = snprintf(text, sizeof(text), "Finding MSBuild...");
-        } else if (phase == BUILD_PHASE_BUILDING) {
+        } else if (phase == BUILD_PHASE_PREPARING || phase == BUILD_PHASE_BUILDING) {
             u32 errors = atomic_load_u32(&runner->errors);
             n = errors ? snprintf(text, sizeof(text), "%s %s (%s|%s)... %u error%s", verb, q->project_name,
                                   q->configuration, q->platform, errors, errors == 1 ? "" : "s")
