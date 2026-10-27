@@ -695,4 +695,15 @@ enum UiChromeAction {
 // flags so the platform layer can answer non-client hit tests. Returns the
 // window button chosen; the menu command chosen goes to *command.
 u32  ui_title_bar(Ui* ui, UiRect r, String title, const UiMenu* menus, u32 menu_count, u32* command);
+
+// The app mark: an accent square with the initial. The title bar draws it
+// UI_MARK_SIZE pixels wide per unit of scale with the UI font (12 pixels per
+// em per unit of scale); the window icons are the same mark at their size.
+#define UI_MARK_SIZE 16.0f
+void ui_draw_mark(DrawList* list, const DrawFont* font, f32 x, f32 y, f32 size, u32 fill, u32 text);
+// Renders the mark filling a size x size image (DRAW_RGBA pixels, opaque) as
+// the title bar would draw it at that size, for window icons. `font` is the
+// UI font. Temporaries come from `arena` and are released. Returns 0 when
+// they do not fit (the pixels are then undefined).
+b32  ui_render_mark(const Font* font, u32 size, u32 fill, u32 text, u32* pixels, Arena* arena);
 void ui_status_bar(Ui* ui, UiRect r, String left, String right);

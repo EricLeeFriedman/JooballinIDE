@@ -219,7 +219,9 @@ software rasterizer.
   arrows, mnemonics). **View > Renderer Statistics** shows frame times,
   quads, memory and glyph cache use, and **View > Dark Mode** switches
   themes. The window keeps Windows snap layouts, resizing and moving although
-  it draws its own caption, and follows each monitor's DPI.
+  it draws its own caption, and follows each monitor's DPI. Its taskbar and
+  Alt+Tab icon is the title bar's mark (the accent square with the J),
+  rendered by the reference renderer at the icon sizes for that DPI.
 
 `jooballin_dump [--kinds] [--quiet] [--profile] [--repeat N] [--threads N]
 [--search-threads N] [--index] [--reindex] [--find-file TEXT]
