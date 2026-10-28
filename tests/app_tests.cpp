@@ -1145,6 +1145,7 @@ static void test_shell_window(void) {
         ICONINFO info;
         if (!icon || !GetIconInfo(icon, &info)) continue;
         BITMAP bitmap;
+        memset(&bitmap, 0, sizeof(bitmap));
         CHECK(info.hbmColor && GetObjectW(info.hbmColor, sizeof(bitmap), &bitmap) == (int)sizeof(bitmap));
         u32 size = info.hbmColor ? (u32)bitmap.bmWidth : 0;
         CHECK(size >= 16 && (u32)bitmap.bmHeight == size);

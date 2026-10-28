@@ -1778,6 +1778,7 @@ static b32 cpl_decl_at(String text, u32 pos, u32 len, SourceLanguage lang, Compl
     for (u32 seg = s; seg < n;) {
         u32 k = cpl_segment_end(t, seg, n);
         CompletionDecl d;
+        memset(&d, 0, sizeof(d));
         b32 ok = k > seg && cpl_parse_one(&lx, t, seg, k, 0, &previous, &d);
         if (ok && d.name_start == pos) {
             *out = d;
