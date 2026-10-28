@@ -73,13 +73,14 @@ software rasterizer.
   (source files, projects, solution items, the solution itself) by name, or by
   path when the query contains `/` or `\`.
 * **File > Toggle Header/Source File** (`Alt+O`, also in the editor's context
-  menu) switches between a C/C++ header (`.h`, `.hpp`, `.hh`, `.hxx`) and its
-  source file (`.cpp`, `.cc`, `.cxx`, `.c`) of the same name, ignoring case.
+  menu) switches between a header (`.h`) and its source file (`.cpp` or `.c`)
+  of the same name, ignoring case; other extensions (`.hpp`, `.cc`, ...) do
+  not take part.
   A solution file in the same folder comes first, then one next to it on disk
   (even when the solution does not list it, or no solution is open), then the
   solution's file whose folder is nearest (so `Public\Widget.h` and
-  `Private\Widget.cpp` pair up). `.cpp` is preferred to `.c`, and `.h` to
-  `.hpp`. When nothing pairs with the file, it beeps. Solution files are
+  `Private\Widget.cpp` pair up). `.cpp` is preferred to `.c`. When nothing
+  pairs with the file, it beeps. Solution files are
   looked up by name in a table the indexer builds in the background moments
   after a solution loads, so a lookup costs the same on any solution size;
   the disk is checked on a background thread and the file opens when the

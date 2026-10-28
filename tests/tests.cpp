@@ -5054,14 +5054,19 @@ static u32 test_counterpart(SearchIndex* index, Arena* scratch, String dir, cons
 // then the nearest one (Unreal's Public/Private folders), whatever the
 // solution's size, without the UI thread scanning the solution.
 static void test_toggle_header_source_in_solution(void) {
+    // Only .h pairs with .cpp and .c.
     CHECK(tree_counterpart_kind(STR("a/b/Widget.h")) == COUNTERPART_HEADER);
-    CHECK(tree_counterpart_kind(STR("Widget.HPP")) == COUNTERPART_HEADER);
-    CHECK(tree_counterpart_kind(STR("Widget.hh")) == COUNTERPART_HEADER);
-    CHECK(tree_counterpart_kind(STR("Widget.hxx")) == COUNTERPART_HEADER);
+    CHECK(tree_counterpart_kind(STR("Widget.H")) == COUNTERPART_HEADER);
     CHECK(tree_counterpart_kind(STR("Widget.cpp")) == COUNTERPART_SOURCE);
+    CHECK(tree_counterpart_kind(STR("Widget.CPP")) == COUNTERPART_SOURCE);
+    CHECK(tree_counterpart_kind(STR("Widget.c")) == COUNTERPART_SOURCE);
     CHECK(tree_counterpart_kind(STR("Widget.C")) == COUNTERPART_SOURCE);
-    CHECK(tree_counterpart_kind(STR("Widget.cc")) == COUNTERPART_SOURCE);
-    CHECK(tree_counterpart_kind(STR("Widget.cxx")) == COUNTERPART_SOURCE);
+    CHECK(tree_counterpart_kind(STR("Widget.hpp")) == COUNTERPART_NONE);
+    CHECK(tree_counterpart_kind(STR("Widget.hh")) == COUNTERPART_NONE);
+    CHECK(tree_counterpart_kind(STR("Widget.hxx")) == COUNTERPART_NONE);
+    CHECK(tree_counterpart_kind(STR("Widget.inl")) == COUNTERPART_NONE);
+    CHECK(tree_counterpart_kind(STR("Widget.cc")) == COUNTERPART_NONE);
+    CHECK(tree_counterpart_kind(STR("Widget.cxx")) == COUNTERPART_NONE);
     CHECK(tree_counterpart_kind(STR("Widget.cs")) == COUNTERPART_NONE);
     CHECK(tree_counterpart_kind(STR("notes.txt")) == COUNTERPART_NONE);
     CHECK(tree_counterpart_kind(STR("Makefile")) == COUNTERPART_NONE);
@@ -5081,6 +5086,8 @@ static void test_toggle_header_source_in_solution(void) {
         "<ClInclude Include='Foo.h'/><ClCompile Include='Foo.c'/><ClCompile Include='Foo.cpp'/>"
         "<ClInclude Include='Foo.hpp'/><ClCompile Include='FooBar.cpp'/>"
         "<ClInclude Include='Bar.hpp'/><ClCompile Include='Detail/Bar.cpp'/>"
+        "<ClInclude Include='Baz.h'/><ClCompile Include='Baz.cc'/>"
+        "<ClInclude Include='Plain.h'/><ClCompile Include='Plain.c'/>"
         "<ClInclude Include='MIXED.H'/><ClCompile Include='mixed.CPP'/>"
         "<ClInclude Include='Same/Thing.h'/><ClCompile Include='Same/Deeper/Thing.cpp'/>"
         "<ClCompile Include='Same/Thing.cpp'/><ClCompile Include='Thing.cpp'/>"
@@ -5098,18 +5105,23 @@ static void test_toggle_header_source_in_solution(void) {
     search_index_begin(&index, &tree, &f.sol, STR(""));
     search_index_wait(&index);
     CHECK(FILE_OF("Foo.cpp") != INVALID_INDEX && FILE_OF("Public/Widget.h") != INVALID_INDEX);
-    // Both ways, in the same folder; .cpp before .c and .h before .hpp.
+    // Both ways, in the same folder; .cpp before .c.
     CHECK(PAIR("Foo.h") == FILE_OF("Foo.cpp"));
-    CHECK(PAIR("Foo.hpp") == FILE_OF("Foo.cpp"));
     CHECK(PAIR("Foo.cpp") == FILE_OF("Foo.h"));
     CHECK(PAIR("Foo.c") == FILE_OF("Foo.h"));
+    CHECK(PAIR("Plain.h") == FILE_OF("Plain.c"));
+    CHECK(PAIR("Plain.c") == FILE_OF("Plain.h"));
+    // Other extensions do not pair, either way.
+    CHECK(PAIR("Foo.hpp") == INVALID_INDEX);
+    CHECK(PAIR("Bar.hpp") == INVALID_INDEX);
+    CHECK(PAIR("Detail/Bar.cpp") == INVALID_INDEX);
+    CHECK(PAIR("Baz.h") == INVALID_INDEX);
+    CHECK(PAIR("Baz.cc") == INVALID_INDEX);
     CHECK(PAIR("FooBar.cpp") == INVALID_INDEX);   // the whole name pairs, not a prefix
     // Public/Private: the sibling folder beats another module's file.
     CHECK(PAIR("Public/Widget.h") == FILE_OF("Private/Widget.cpp"));
     CHECK(PAIR("Private/Widget.cpp") == FILE_OF("Public/Widget.h"));
     CHECK(PAIR("../Other/Widget.cpp") == FILE_OF("Public/Widget.h"));
-    CHECK(PAIR("Bar.hpp") == FILE_OF("Detail/Bar.cpp"));
-    CHECK(PAIR("Detail/Bar.cpp") == FILE_OF("Bar.hpp"));
     // Names and extensions ignore case.
     CHECK(PAIR("MIXED.H") == FILE_OF("mixed.CPP"));
     CHECK(PAIR("mixed.CPP") == FILE_OF("MIXED.H"));
@@ -5155,7 +5167,7 @@ static void test_toggle_header_source_on_disk(void) {
     char root[160], path[260], expected[260];
     snprintf(root, sizeof(root), "jooballin_counterpart_test_%llu", (unsigned long long)platform_ticks());
     CHECK(test_make_directory(root));
-    const char* disk_files[] = { "a.h", "a.hpp", "a.cpp", "b.cpp", "c.HPP" };
+    const char* disk_files[] = { "a.h", "a.hpp", "a.cpp", "b.cpp", "b.hpp", "c.H", "d.c", "d.h", "e.h", "e.cc" };
     for (u32 i = 0; i < ARRAY_COUNT(disk_files); ++i) {
         snprintf(path, sizeof(path), "%s/%s", root, disk_files[i]);
         CHECK(test_write_file(path, "// test\n"));
@@ -5167,14 +5179,22 @@ static void test_toggle_header_source_on_disk(void) {
     snprintf(path, sizeof(path), "%s/a.h", root);
     snprintf(expected, sizeof(expected), "%s/a.cpp", root);
     CHECK(workspace_counterpart_on_disk(arena, arena, str_cstr(path), &out) && out == str_cstr(expected));
-    snprintf(path, sizeof(path), "%s/a.hpp", root);
-    CHECK(workspace_counterpart_on_disk(arena, arena, str_cstr(path), &out) && out == str_cstr(expected));
-    // .h before .hpp.
     snprintf(path, sizeof(path), "%s/a.cpp", root);
     snprintf(expected, sizeof(expected), "%s/a.h", root);
     CHECK(workspace_counterpart_on_disk(arena, arena, str_cstr(path), &out) && out == str_cstr(expected));
+    snprintf(path, sizeof(path), "%s/d.h", root);
+    snprintf(expected, sizeof(expected), "%s/d.c", root);
+    CHECK(workspace_counterpart_on_disk(arena, arena, str_cstr(path), &out) && out == str_cstr(expected));
+    snprintf(path, sizeof(path), "%s/d.c", root);
+    snprintf(expected, sizeof(expected), "%s/d.h", root);
+    CHECK(workspace_counterpart_on_disk(arena, arena, str_cstr(path), &out) && out == str_cstr(expected));
+    // Other extensions do not pair: b.hpp is no header, e.cc no source file.
     snprintf(path, sizeof(path), "%s/b.cpp", root);
     CHECK(!workspace_counterpart_on_disk(arena, arena, str_cstr(path), &out) && out.len == 0);
+    snprintf(path, sizeof(path), "%s/a.hpp", root);
+    CHECK(!workspace_counterpart_on_disk(arena, arena, str_cstr(path), &out));
+    snprintf(path, sizeof(path), "%s/e.h", root);
+    CHECK(!workspace_counterpart_on_disk(arena, arena, str_cstr(path), &out));
     snprintf(path, sizeof(path), "%s/notes.txt", root);
     CHECK(!workspace_counterpart_on_disk(arena, arena, str_cstr(path), &out));
 
@@ -5201,14 +5221,14 @@ static void test_toggle_header_source_on_disk(void) {
     snprintf(expected, sizeof(expected), "%s/a.h", root);
     u32 older = counterpart_finder_post(&finder, str_cstr(path));
     snprintf(path, sizeof(path), "%s/c.cpp", root);
-    snprintf(expected, sizeof(expected), "%s/c.HPP", root);
+    snprintf(expected, sizeof(expected), "%s/c.H", root);
     request = counterpart_finder_post(&finder, str_cstr(path));
     CHECK(older != request);
     CHECK(test_counterpart_answer(&finder, request, answer, sizeof(answer), &length));
 #if defined(_WIN32)
     CHECK(str_eq_nocase(str_make(answer, length), str_cstr(expected)));   // the disk ignores case
 #else
-    CHECK(length == 0);   // c.hpp is not c.HPP on a case-sensitive disk
+    CHECK(length == 0);   // c.h is not c.H on a case-sensitive disk
 #endif
     CHECK(!counterpart_finder_answer(&finder, older, answer, sizeof(answer), &length));
     // An answer is only copied where it fits.

@@ -100,7 +100,7 @@ b32    workspace_is_text_file(String path);
 
 // Toggle Header/Source on disk: the file in `path`'s folder that pairs with
 // the C/C++ file at `path` (tree_counterpart_kind), trying the extensions in
-// order (.cpp before .c, .h before .hpp). Reads the disk, so it runs on the
+// order (.cpp before .c). Reads the disk, so it runs on the
 // CounterpartFinder's thread. Sets *out (built in `arena`); returns 0 when
 // none exists.
 b32    workspace_counterpart_on_disk(Arena* arena, Arena* scratch, String path, String* out);

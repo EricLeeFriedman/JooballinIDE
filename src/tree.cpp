@@ -387,8 +387,8 @@ String tree_node_path(Tree* tree, Solution* sol, u32 node) {
 // ---------------------------------------------------------------------------
 // Toggle Header/Source.
 
-static const char* const g_header_extensions[] = { ".h", ".hpp", ".hh", ".hxx" };
-static const char* const g_source_extensions[] = { ".cpp", ".cc", ".cxx", ".c" };
+static const char* const g_header_extensions[] = { ".h" };
+static const char* const g_source_extensions[] = { ".cpp", ".c" };
 
 static u32 tree_extension_rank(String path, const char* const* extensions, u32 count) {
     String ext = path_extension(path);
