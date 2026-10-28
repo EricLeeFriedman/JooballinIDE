@@ -5033,30 +5033,27 @@ static b32 test_write_file(const char* path, const char* text) {
     return 1;
 }
 
-// The tree node of the file `rel` (relative to `dir`), or INVALID_INDEX.
-static u32 test_file_node(Tree* tree, Solution* sol, Arena* scratch, String dir, const char* rel) {
+// The indexed file `rel` (relative to `dir`), or INVALID_INDEX.
+static u32 test_indexed_file(SearchIndex* index, Arena* scratch, String dir, const char* rel) {
     ArenaMark mark = arena_mark(scratch);
-    String path = path_join_normalize(scratch, dir, str_cstr(rel), PATH_SEP);
-    u32 found = INVALID_INDEX;
-    for (u32 i = 0; i < tree->count && found == INVALID_INDEX; ++i) {
-        if (tree->nodes[i].kind == NODE_FILE && tree_node_path(tree, sol, i) == path) found = i;
-    }
+    u32 found = strmap_get(&index->file_map, path_join_normalize(scratch, dir, str_cstr(rel), PATH_SEP));
     arena_restore(mark);
     return found;
 }
 
-// The node Toggle Header/Source goes to from the file `rel`.
-static u32 test_counterpart(Tree* tree, Solution* sol, Arena* scratch, String dir, const char* rel) {
+// The indexed file Toggle Header/Source goes to from the file `rel`.
+static u32 test_counterpart(SearchIndex* index, Arena* scratch, String dir, const char* rel) {
     ArenaMark mark = arena_mark(scratch);
-    u32 found = tree_find_counterpart(tree, sol, path_join_normalize(scratch, dir, str_cstr(rel), PATH_SEP));
+    u32 found = search_find_counterpart(index, path_join_normalize(scratch, dir, str_cstr(rel), PATH_SEP));
     arena_restore(mark);
     return found;
 }
 
 // Toggle Header/Source (Alt+O) goes from a C/C++ source file to its header
-// and back: the same name in the same folder first, then the solution's
-// file nearest to it (Unreal's Public/Private folders), then a file on disk.
-static void test_toggle_header_source(void) {
+// and back: the solution's file of the same name in the same folder first,
+// then the nearest one (Unreal's Public/Private folders), whatever the
+// solution's size, without the UI thread scanning the solution.
+static void test_toggle_header_source_in_solution(void) {
     CHECK(tree_counterpart_kind(STR("a/b/Widget.h")) == COUNTERPART_HEADER);
     CHECK(tree_counterpart_kind(STR("Widget.HPP")) == COUNTERPART_HEADER);
     CHECK(tree_counterpart_kind(STR("Widget.hh")) == COUNTERPART_HEADER);
@@ -5070,25 +5067,12 @@ static void test_toggle_header_source(void) {
     CHECK(tree_counterpart_kind(STR("Makefile")) == COUNTERPART_NONE);
     CHECK(tree_counterpart_kind(STR(".h")) == COUNTERPART_NONE);
 
-    char root[160], dir[200], path[260];
-    snprintf(root, sizeof(root), "jooballin_counterpart_test_%llu", (unsigned long long)platform_ticks());
-    const char* folders[] = { "", "/Mod", "/Other", "/Loose" };
-    for (u32 i = 0; i < ARRAY_COUNT(folders); ++i) {
-        snprintf(dir, sizeof(dir), "%s%s", root, folders[i]);
-        CHECK(test_make_directory(dir));
-    }
-    // On disk only: next to a header of the solution, and a folder without a solution.
-    const char* disk_files[] = { "/Mod/Disk.cpp", "/Loose/a.h", "/Loose/a.hpp", "/Loose/a.cpp", "/Loose/b.cpp" };
-    for (u32 i = 0; i < ARRAY_COUNT(disk_files); ++i) {
-        snprintf(path, sizeof(path), "%s%s", root, disk_files[i]);
-        CHECK(test_write_file(path, "// test\n"));
-    }
-
     Fixture f;
     CHECK(fixture_begin(&f, test_capacity()));
+    SearchIndex index;
+    CHECK(search_init(&index, &f.memory.search, test_search_config()));
     u32 p = solution_add_project(&f.sol, &f.memory, STR("Mod"), STR("Mod.vcxproj"), STR(""), STR(""), INVALID_INDEX);
-    snprintf(dir, sizeof(dir), "%s/Mod", root);
-    String mod = str_cstr(dir);
+    String mod = STR("/base/Mod");
     f.sol.projects[p].dir = mod;
     project_parse(&f.sol, &f.memory, p, STR(
         "<Project><ItemGroup>"
@@ -5100,100 +5084,152 @@ static void test_toggle_header_source(void) {
         "<ClInclude Include='MIXED.H'/><ClCompile Include='mixed.CPP'/>"
         "<ClInclude Include='Same/Thing.h'/><ClCompile Include='Same/Deeper/Thing.cpp'/>"
         "<ClCompile Include='Same/Thing.cpp'/><ClCompile Include='Thing.cpp'/>"
-        "<ClInclude Include='Disk.h'/><ClCompile Include='../Other/Disk.cpp'/>"
-        "<ClInclude Include='Gizmo.h'/><ClCompile Include='../Other/Gizmo.cpp'/>"
+        "<ClCompile Include='Tie/Right/Gadget.cpp'/><ClCompile Include='Tie/Left/Gadget.cpp'/>"
         "<ClCompile Include='Lonely.cpp'/><None Include='Notes.txt'/><None Include='Notes.h.txt'/>"
         "</ItemGroup></Project>"));
     CHECK(f.sol.projects[p].load_error.len == 0);
     Tree tree;
     CHECK(tree_build(&tree, &f.sol, &f.memory));
     Arena* scratch = &f.memory.scratch;
-#define NODE(rel) test_file_node(&tree, &f.sol, scratch, mod, rel)
-#define PAIR(rel) test_counterpart(&tree, &f.sol, scratch, mod, rel)
-    CHECK(NODE("Foo.cpp") != INVALID_INDEX && NODE("Public/Widget.h") != INVALID_INDEX);
+#define FILE_OF(rel) test_indexed_file(&index, scratch, mod, rel)
+#define PAIR(rel) test_counterpart(&index, scratch, mod, rel)
+    // Nothing is known before the solution's files are indexed.
+    CHECK(PAIR("Foo.h") == INVALID_INDEX);
+    search_index_begin(&index, &tree, &f.sol, STR(""));
+    search_index_wait(&index);
+    CHECK(FILE_OF("Foo.cpp") != INVALID_INDEX && FILE_OF("Public/Widget.h") != INVALID_INDEX);
     // Both ways, in the same folder; .cpp before .c and .h before .hpp.
-    CHECK(PAIR("Foo.h") == NODE("Foo.cpp"));
-    CHECK(PAIR("Foo.hpp") == NODE("Foo.cpp"));
-    CHECK(PAIR("Foo.cpp") == NODE("Foo.h"));
-    CHECK(PAIR("Foo.c") == NODE("Foo.h"));
+    CHECK(PAIR("Foo.h") == FILE_OF("Foo.cpp"));
+    CHECK(PAIR("Foo.hpp") == FILE_OF("Foo.cpp"));
+    CHECK(PAIR("Foo.cpp") == FILE_OF("Foo.h"));
+    CHECK(PAIR("Foo.c") == FILE_OF("Foo.h"));
     CHECK(PAIR("FooBar.cpp") == INVALID_INDEX);   // the whole name pairs, not a prefix
     // Public/Private: the sibling folder beats another module's file.
-    CHECK(PAIR("Public/Widget.h") == NODE("Private/Widget.cpp"));
-    CHECK(PAIR("Private/Widget.cpp") == NODE("Public/Widget.h"));
-    CHECK(PAIR("../Other/Widget.cpp") == NODE("Public/Widget.h"));
-    CHECK(PAIR("Bar.hpp") == NODE("Detail/Bar.cpp"));
-    CHECK(PAIR("Detail/Bar.cpp") == NODE("Bar.hpp"));
+    CHECK(PAIR("Public/Widget.h") == FILE_OF("Private/Widget.cpp"));
+    CHECK(PAIR("Private/Widget.cpp") == FILE_OF("Public/Widget.h"));
+    CHECK(PAIR("../Other/Widget.cpp") == FILE_OF("Public/Widget.h"));
+    CHECK(PAIR("Bar.hpp") == FILE_OF("Detail/Bar.cpp"));
+    CHECK(PAIR("Detail/Bar.cpp") == FILE_OF("Bar.hpp"));
     // Names and extensions ignore case.
-    CHECK(PAIR("MIXED.H") == NODE("mixed.CPP"));
-    CHECK(PAIR("mixed.CPP") == NODE("MIXED.H"));
+    CHECK(PAIR("MIXED.H") == FILE_OF("mixed.CPP"));
+    CHECK(PAIR("mixed.CPP") == FILE_OF("MIXED.H"));
     // The same folder beats one below it and one above it.
-    CHECK(PAIR("Same/Thing.h") == NODE("Same/Thing.cpp"));
-    CHECK(PAIR("Same/Deeper/Thing.cpp") == NODE("Same/Thing.h"));
-    CHECK(PAIR("Thing.cpp") == NODE("Same/Thing.h"));
+    CHECK(PAIR("Same/Thing.h") == FILE_OF("Same/Thing.cpp"));
+    CHECK(PAIR("Same/Deeper/Thing.cpp") == FILE_OF("Same/Thing.h"));
+    CHECK(PAIR("Thing.cpp") == FILE_OF("Same/Thing.h"));
+    // Equally near files: solution order decides.
+    u32 right = FILE_OF("Tie/Right/Gadget.cpp"), left = FILE_OF("Tie/Left/Gadget.cpp");
+    CHECK(right != INVALID_INDEX && left != INVALID_INDEX && PAIR("Tie/Gadget.h") == MIN(right, left));
     CHECK(PAIR("Lonely.cpp") == INVALID_INDEX);
     CHECK(PAIR("Notes.txt") == INVALID_INDEX);
+    CHECK(PAIR("Notes.h") == INVALID_INDEX);
     // A file outside the solution still finds its counterpart in it.
-    CHECK(PAIR("Unlisted/Gizmo.cpp") == NODE("Gizmo.h"));
-
-    // The workspace adds the files on disk next to the file.
-    Workspace ws;
-    memset(&ws, 0, sizeof(ws));
-    ws.sol = f.sol;
-    ws.tree = tree;
-    ws.state = WORKSPACE_READY;
-    Arena* arena = &f.memory.strings;
-    String out;
-    u32 node;
-    snprintf(path, sizeof(path), "%s/Foo.h", dir);
-    CHECK(workspace_find_counterpart(&ws, arena, scratch, str_cstr(path), &out, &node));
-    CHECK(node == NODE("Foo.cpp") && out == tree_node_path(&tree, &f.sol, node));
-    // Disk.cpp next to Disk.h is not in the solution but beats Other/Disk.cpp.
-    snprintf(path, sizeof(path), "%s/Disk.h", dir);
-    CHECK(workspace_find_counterpart(&ws, arena, scratch, str_cstr(path), &out, &node));
-    snprintf(path, sizeof(path), "%s/Disk.cpp", dir);
-    CHECK(node == INVALID_INDEX && out == str_cstr(path));
-    // Nothing next to it on disk: the solution's nearest one.
-    snprintf(path, sizeof(path), "%s/Gizmo.h", dir);
-    CHECK(workspace_find_counterpart(&ws, arena, scratch, str_cstr(path), &out, &node));
-    CHECK(node == NODE("../Other/Gizmo.cpp") && out == tree_node_path(&tree, &f.sol, node));
-    snprintf(path, sizeof(path), "%s/Lonely.cpp", dir);
-    CHECK(!workspace_find_counterpart(&ws, arena, scratch, str_cstr(path), &out, &node));
-    CHECK(out.len == 0 && node == INVALID_INDEX);
-    snprintf(path, sizeof(path), "%s/Notes.txt", dir);
-    CHECK(!workspace_find_counterpart(&ws, arena, scratch, str_cstr(path), &out, &node));
+    CHECK(PAIR("Unlisted/Foo.h") == FILE_OF("Foo.cpp"));
+    // The files are gone with the solution.
+    search_index_clear(&index);
+    CHECK(PAIR("Foo.h") == INVALID_INDEX);
 #undef PAIR
-#undef NODE
-
-    // Without a solution only the disk is searched.
-    memset(&ws, 0, sizeof(ws));
-    ws.state = WORKSPACE_EMPTY;
-    char expected[260];
-    snprintf(path, sizeof(path), "%s/Loose/a.h", root);
-    snprintf(expected, sizeof(expected), "%s/Loose/a.cpp", root);
-    CHECK(workspace_find_counterpart(&ws, arena, scratch, str_cstr(path), &out, &node));
-    CHECK(out == str_cstr(expected) && node == INVALID_INDEX);
-    snprintf(path, sizeof(path), "%s/Loose/a.cpp", root);
-    snprintf(expected, sizeof(expected), "%s/Loose/a.h", root);
-    CHECK(workspace_find_counterpart(&ws, arena, scratch, str_cstr(path), &out, &node));
-    CHECK(out == str_cstr(expected));
-    snprintf(path, sizeof(path), "%s/Loose/b.cpp", root);
-    CHECK(!workspace_find_counterpart(&ws, arena, scratch, str_cstr(path), &out, &node));
-    // Not while a load owns the tree either.
-    ws.state = WORKSPACE_LOADING;
-    snprintf(path, sizeof(path), "%s/Loose/a.hpp", root);
-    snprintf(expected, sizeof(expected), "%s/Loose/a.cpp", root);
-    CHECK(workspace_find_counterpart(&ws, arena, scratch, str_cstr(path), &out, &node));
-    CHECK(out == str_cstr(expected));
+#undef FILE_OF
+    search_shutdown(&index);
     memory_shutdown(&f.memory);
+}
+
+static u32 g_counterpart_notified;
+
+static void test_counterpart_notify(void* user) {
+    atomic_add_u32((volatile u32*)user, 1);
+}
+
+// Waits (up to 5 s) for the answer to `request`.
+static b32 test_counterpart_answer(CounterpartFinder* finder, u32 request, char* out, u32 capacity, u32* length) {
+    for (u32 i = 0; i < 5000; ++i) {
+        if (counterpart_finder_answer(finder, request, out, capacity, length)) return 1;
+        platform_sleep_ms(1);
+    }
+    return 0;
+}
+
+// Toggle Header/Source also finds the counterpart next to the file on disk,
+// on a thread of its own so the UI thread never waits on the disk.
+static void test_toggle_header_source_on_disk(void) {
+    char root[160], path[260], expected[260];
+    snprintf(root, sizeof(root), "jooballin_counterpart_test_%llu", (unsigned long long)platform_ticks());
+    CHECK(test_make_directory(root));
+    const char* disk_files[] = { "a.h", "a.hpp", "a.cpp", "b.cpp", "c.HPP" };
+    for (u32 i = 0; i < ARRAY_COUNT(disk_files); ++i) {
+        snprintf(path, sizeof(path), "%s/%s", root, disk_files[i]);
+        CHECK(test_write_file(path, "// test\n"));
+    }
+    Memory memory;
+    CHECK(memory_init(&memory, test_budget()));
+    Arena* arena = &memory.scratch;
+    String out;
+    snprintf(path, sizeof(path), "%s/a.h", root);
+    snprintf(expected, sizeof(expected), "%s/a.cpp", root);
+    CHECK(workspace_counterpart_on_disk(arena, arena, str_cstr(path), &out) && out == str_cstr(expected));
+    snprintf(path, sizeof(path), "%s/a.hpp", root);
+    CHECK(workspace_counterpart_on_disk(arena, arena, str_cstr(path), &out) && out == str_cstr(expected));
+    // .h before .hpp.
+    snprintf(path, sizeof(path), "%s/a.cpp", root);
+    snprintf(expected, sizeof(expected), "%s/a.h", root);
+    CHECK(workspace_counterpart_on_disk(arena, arena, str_cstr(path), &out) && out == str_cstr(expected));
+    snprintf(path, sizeof(path), "%s/b.cpp", root);
+    CHECK(!workspace_counterpart_on_disk(arena, arena, str_cstr(path), &out) && out.len == 0);
+    snprintf(path, sizeof(path), "%s/notes.txt", root);
+    CHECK(!workspace_counterpart_on_disk(arena, arena, str_cstr(path), &out));
+
+    // The thread: post, then read the answer once it is in.
+    CounterpartFinder finder;
+    memset(&finder, 0, sizeof(finder));
+    CHECK(counterpart_finder_post(&finder, STR("x.h")) == 0);   // not started
+    CHECK(counterpart_finder_init(&finder, test_counterpart_notify, &g_counterpart_notified));
+    char answer[COUNTERPART_PATH_CAPACITY];
+    u32 length = 0;
+    snprintf(path, sizeof(path), "%s/a.h", root);
+    snprintf(expected, sizeof(expected), "%s/a.cpp", root);
+    u32 request = counterpart_finder_post(&finder, str_cstr(path));
+    CHECK(request != 0);
+    CHECK(test_counterpart_answer(&finder, request, answer, sizeof(answer), &length));
+    CHECK(str_make(answer, length) == str_cstr(expected) && answer[length] == 0);
+    CHECK(atomic_load_u32(&g_counterpart_notified) >= 1);
+    // Nothing pairs with it: answered, empty.
+    snprintf(path, sizeof(path), "%s/b.cpp", root);
+    request = counterpart_finder_post(&finder, str_cstr(path));
+    CHECK(test_counterpart_answer(&finder, request, answer, sizeof(answer), &length) && length == 0);
+    // A newer request replaces the one in flight: only its answer is given.
+    snprintf(path, sizeof(path), "%s/a.cpp", root);
+    snprintf(expected, sizeof(expected), "%s/a.h", root);
+    u32 older = counterpart_finder_post(&finder, str_cstr(path));
+    snprintf(path, sizeof(path), "%s/c.cpp", root);
+    snprintf(expected, sizeof(expected), "%s/c.HPP", root);
+    request = counterpart_finder_post(&finder, str_cstr(path));
+    CHECK(older != request);
+    CHECK(test_counterpart_answer(&finder, request, answer, sizeof(answer), &length));
+#if defined(_WIN32)
+    CHECK(str_eq_nocase(str_make(answer, length), str_cstr(expected)));   // the disk ignores case
+#else
+    CHECK(length == 0);   // c.hpp is not c.HPP on a case-sensitive disk
+#endif
+    CHECK(!counterpart_finder_answer(&finder, older, answer, sizeof(answer), &length));
+    // An answer is only copied where it fits.
+    snprintf(path, sizeof(path), "%s/a.cpp", root);
+    request = counterpart_finder_post(&finder, str_cstr(path));
+    CHECK(test_counterpart_answer(&finder, request, answer, sizeof(answer), &length) && length > 0);
+    CHECK(!counterpart_finder_answer(&finder, request, answer, length, &length));
+    // Paths that cannot be posted.
+    CHECK(counterpart_finder_post(&finder, STR("")) == 0);
+    static char long_path[COUNTERPART_PATH_CAPACITY + 2];
+    memset(long_path, 'a', sizeof(long_path));
+    CHECK(counterpart_finder_post(&finder, str_make(long_path, sizeof(long_path))) == 0);
+    counterpart_finder_shutdown(&finder);
+    CHECK(counterpart_finder_post(&finder, STR("x.h")) == 0);
+    memory_shutdown(&memory);
 
     for (u32 i = 0; i < ARRAY_COUNT(disk_files); ++i) {
-        snprintf(path, sizeof(path), "%s%s", root, disk_files[i]);
+        snprintf(path, sizeof(path), "%s/%s", root, disk_files[i]);
         CHECK(remove(path) == 0);
     }
-    for (u32 i = ARRAY_COUNT(folders); i-- > 0;) {
-        snprintf(dir, sizeof(dir), "%s%s", root, folders[i]);
-        test_remove_directory(dir);
-    }
+    test_remove_directory(root);
 }
 
 // raddbg is looked for next to the IDE, then on PATH.
@@ -5937,7 +5973,8 @@ int main(int argc, char** argv) {
     test_build_runner();
     test_build_runner_without_msbuild();
     test_debugger_packets();
-    test_toggle_header_source();
+    test_toggle_header_source_in_solution();
+    test_toggle_header_source_on_disk();
     test_debugger_find();
     test_debugger_sync();
     test_build_nmake_evaluation();

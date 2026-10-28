@@ -79,7 +79,11 @@ software rasterizer.
   (even when the solution does not list it, or no solution is open), then the
   solution's file whose folder is nearest (so `Public\Widget.h` and
   `Private\Widget.cpp` pair up). `.cpp` is preferred to `.c`, and `.h` to
-  `.hpp`. When nothing pairs with the file, it beeps.
+  `.hpp`. When nothing pairs with the file, it beeps. Solution files are
+  looked up by name in a table the indexer builds in the background moments
+  after a solution loads, so a lookup costs the same on any solution size;
+  the disk is checked on a background thread and the file opens when the
+  answer arrives, so the window never waits.
 * **File > Go To Symbol...** (`Alt+Shift+S`) finds classes, structs, unions,
   enums and enumerators, interfaces, namespaces, functions and methods,
   global and member variables, properties, typedefs/aliases and macros in

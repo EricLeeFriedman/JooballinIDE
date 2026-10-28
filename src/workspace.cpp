@@ -312,20 +312,10 @@ b32 workspace_is_text_file(String path) {
     return 0;
 }
 
-b32 workspace_find_counterpart(Workspace* ws, Arena* arena, Arena* scratch, String path, String* out, u32* node) {
+b32 workspace_counterpart_on_disk(Arena* arena, Arena* scratch, String path, String* out) {
     *out = str_make("", 0);
-    *node = INVALID_INDEX;
     const char* const* extensions;
     u32 extension_count = tree_counterpart_extensions(tree_counterpart_kind(path), &extensions);
-    if (!extension_count) return 0;
-    // The tree belongs to the loader while it runs.
-    u32 found = workspace_ready(ws) ? tree_find_counterpart(&ws->tree, &ws->sol, path) : INVALID_INDEX;
-    String found_path = found != INVALID_INDEX ? tree_node_path(&ws->tree, &ws->sol, found) : str_make("", 0);
-    if (found != INVALID_INDEX && path_eq(path_directory(found_path), path_directory(path))) {
-        *out = str_copy(arena, found_path);
-        *node = found;
-        return out->len > 0;
-    }
     String name = path_file_name(path);
     String folder = str_prefix(path, path.len - name.len);   // with its separator
     String stem = path_stem(path);
@@ -338,10 +328,96 @@ b32 workspace_find_counterpart(Workspace* ws, Arena* arena, Arena* scratch, Stri
         }
         arena_restore(mark);
     }
-    if (found == INVALID_INDEX) return 0;
-    *out = str_copy(arena, found_path);
-    *node = found;
-    return out->len > 0;
+    return 0;
+}
+
+static void counterpart_lock(CounterpartFinder* f) {
+    while (atomic_cas_u32(&f->lock, 0, 1) != 0) cpu_relax();
+}
+
+static void counterpart_unlock(CounterpartFinder* f) {
+    atomic_store_u32(&f->lock, 0);
+}
+
+static void counterpart_thread(void* data) {
+    CounterpartFinder* f = (CounterpartFinder*)data;
+    for (;;) {
+        platform_semaphore_wait(&f->wake);
+        if (atomic_load_u32(&f->quit)) break;
+        counterpart_lock(f);
+        u32 request = f->posted;
+        u32 length = f->request_length;
+        b32 fresh = request != f->answered;
+        memcpy(f->path, f->request, length);
+        counterpart_unlock(f);
+        if (!fresh) continue;
+        ArenaMark mark = arena_mark(&f->scratch);
+        String found;
+        if (!workspace_counterpart_on_disk(&f->scratch, &f->scratch, str_make(f->path, length), &found) ||
+            found.len >= COUNTERPART_PATH_CAPACITY) {
+            found = str_make("", 0);
+        }
+        counterpart_lock(f);
+        // A newer request replaced this one: only its answer is wanted.
+        b32 newest = f->posted == request;
+        if (newest) {
+            memcpy(f->answer, found.data, found.len);
+            f->answer_length = found.len;
+            f->answered = request;
+        }
+        counterpart_unlock(f);
+        arena_restore(mark);
+        if (newest && f->notify) f->notify(f->user);
+    }
+}
+
+b32 counterpart_finder_init(CounterpartFinder* f, void (*notify)(void* user), void* user) {
+    memset(f, 0, sizeof(*f));
+    f->notify = notify;
+    f->user = user;
+    arena_init(&f->scratch, f->scratch_block, sizeof(f->scratch_block), "counterpart");
+    if (!platform_semaphore_init(&f->wake)) return 0;
+    if (!platform_thread_start(&f->thread, counterpart_thread, f)) {
+        platform_semaphore_destroy(&f->wake);
+        return 0;
+    }
+    f->started = 1;
+    return 1;
+}
+
+void counterpart_finder_shutdown(CounterpartFinder* f) {
+    if (!f->started) return;
+    atomic_store_u32(&f->quit, 1);
+    platform_semaphore_signal(&f->wake, 1);
+    platform_thread_join(&f->thread);
+    platform_semaphore_destroy(&f->wake);
+    f->started = 0;
+}
+
+u32 counterpart_finder_post(CounterpartFinder* f, String path) {
+    if (!f->started || path.len == 0 || path.len > COUNTERPART_PATH_CAPACITY) return 0;
+    counterpart_lock(f);
+    memcpy(f->request, path.data, path.len);
+    f->request_length = path.len;
+    u32 request = ++f->posted;
+    if (!request) request = ++f->posted;   // 0 means "not posted"
+    counterpart_unlock(f);
+    platform_semaphore_signal(&f->wake, 1);
+    return request;
+}
+
+b32 counterpart_finder_answer(CounterpartFinder* f, u32 request, char* out, u32 capacity, u32* length) {
+    *length = 0;
+    if (!f->started || !request) return 0;
+    counterpart_lock(f);
+    b32 ready = f->posted == request && f->answered == request && f->answer_length < capacity;
+    if (ready) {
+        memcpy(out, f->answer, f->answer_length);
+        out[f->answer_length] = 0;
+        *length = f->answer_length;
+    }
+    counterpart_unlock(f);
+    return ready;
 }
 
 // Whether `text` is well-formed UTF-8 (no overlong forms or surrogates).

@@ -68,11 +68,5 @@ u32    tree_counterpart_kind(String path);
 // The extensions that pair with `path`'s kind, most usual first (.cpp before
 // .c, .h before .hpp). Returns how many (0 for COUNTERPART_NONE).
 u32    tree_counterpart_extensions(u32 kind, const char* const** out);
-// The file node that pairs with the C/C++ file at `path`: a source file's
-// header or a header's source file, of the same name ignoring case. The one
-// in `path`'s folder wins, then the one whose folder shares the most of it
-// and is the fewest folders away (Public/Foo.h and Private/Foo.cpp), then the
-// more usual extension, then tree order. INVALID_INDEX when none.
-u32    tree_find_counterpart(Tree* tree, Solution* sol, String path);
 // Natural ("logical") case-insensitive comparison: "file2" < "file10".
 s32    str_cmp_natural(String a, String b);

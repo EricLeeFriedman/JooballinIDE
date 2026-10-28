@@ -81,6 +81,8 @@
 #define GPU_FLOAT_HITS 2048
 #define GPU_WM_SYNC_WINDOWS (WM_APP + 3)
 #define GPU_WM_BUILD (WM_APP + 4)
+// The counterpart finder answered a Toggle Header/Source request.
+#define GPU_WM_COUNTERPART (WM_APP + 5)
 #define GPU_TIMER_BUILD 3
 #define GPU_TIMER_REFERENCES 4
 #define GPU_BUILD_TIMER_MS 50
@@ -325,6 +327,13 @@ struct GpuApp {
     DebuggerSync debugger_sync;
     b32         debugger_sync_ready;
     b32         debugger_following;  // the sync is enabled (the debugger Start Debugging ran runs)
+
+    // Toggle Header/Source: the thread that looks on disk, the request
+    // waiting for its answer (0 when none) and the file it is for.
+    CounterpartFinder counterpart;
+    b32         counterpart_ready;
+    u32         counterpart_request;
+    char        counterpart_file[GPU_DOCUMENT_PATH];
 
     // Microsoft Defender exclusion offer.
     char*       defender_text;   // GPU_DEFENDER_BYTES
@@ -755,27 +764,85 @@ static b32 gpu_open_file(String path, u32 node, const char** error) {
     return ok;
 }
 
-// Toggle Header/Source: opens the header of the active C/C++ source file, or
-// the source file of the active header, in the editor.
-static void gpu_toggle_header_source(void) {
-    GpuDocument* doc = gpu_active_document();
-    if (!doc) return;
-    Arena* temp = &g_gpu.ui_memory.temp;
-    ArenaMark mark = arena_mark(temp);
-    String path;
-    u32 node;
+// Toggle Header/Source opens the header of the active C/C++ source file, or
+// the source file of the active header: a solution file in the same folder
+// at once, else (after the counterpart finder looked on disk) the file next
+// to it on disk, else the solution's nearest one.
+static void gpu_open_counterpart(String path, u32 node) {
     const char* error = 0;
-    if (!workspace_find_counterpart(&g_gpu.workspace, temp, &g_gpu.ui_memory.scratch, str_cstr(doc->path), &path,
-                                    &node)) {
-        MessageBeep(MB_OK);
-    } else if (gpu_open_file(path, node, &error)) {
+    if (gpu_open_file(path, node, &error)) {
         gpu_focus_panel(g_gpu.dock.active_document);
     } else {
         char first[160];
         snprintf(first, sizeof(first), "%s\n", error ? error : "Unable to open this file.");
         gpu_show_error(first, path);
     }
-    arena_restore(mark);
+    gpu_dirty();
+}
+
+// The solution's file that pairs with `path`, or INVALID_INDEX.
+static u32 gpu_solution_counterpart(String path) {
+    if (!workspace_ready(&g_gpu.workspace) || !g_gpu.search_ready) return INVALID_INDEX;
+    return search_find_counterpart(&g_gpu.search, path);
+}
+
+// Opens the solution's file that pairs with `path`; beeps when there is none.
+static void gpu_open_solution_counterpart(String path) {
+    u32 file = gpu_solution_counterpart(path);
+    if (file == INVALID_INDEX) {
+        MessageBeep(MB_OK);
+        return;
+    }
+    gpu_open_counterpart(search_file_path(&g_gpu.search, file), g_gpu.search.file_node[file]);
+}
+
+static void gpu_toggle_header_source(void) {
+    GpuDocument* doc = gpu_active_document();
+    if (!doc) return;
+    String path = str_cstr(doc->path);
+    if (!tree_counterpart_kind(path)) {
+        MessageBeep(MB_OK);
+        return;
+    }
+    u32 file = gpu_solution_counterpart(path);
+    String found = file != INVALID_INDEX ? search_file_path(&g_gpu.search, file) : str_make("", 0);
+    if (file != INVALID_INDEX && path_eq(path_directory(found), path_directory(path))) {
+        g_gpu.counterpart_request = 0;
+        gpu_open_counterpart(found, g_gpu.search.file_node[file]);
+        return;
+    }
+    u32 request = g_gpu.counterpart_ready ? counterpart_finder_post(&g_gpu.counterpart, path) : 0;
+    if (request && path.len < sizeof(g_gpu.counterpart_file)) {
+        g_gpu.counterpart_request = request;
+        memcpy(g_gpu.counterpart_file, path.data, path.len);
+        g_gpu.counterpart_file[path.len] = 0;
+        return;
+    }
+    g_gpu.counterpart_request = 0;
+    gpu_open_solution_counterpart(path);
+}
+
+// Runs on the counterpart finder's thread when it has an answer.
+static void gpu_counterpart_notify(void* user) {
+    (void)user;
+    HWND hwnd = g_gpu.window.hwnd;
+    if (hwnd) PostMessageW(hwnd, GPU_WM_COUNTERPART, 0, 0);
+}
+
+// The answer to the waiting request, for the file it was asked for while it
+// is still the active one.
+static void gpu_counterpart_poll(void) {
+    if (!g_gpu.counterpart_request) return;
+    char found[GPU_DOCUMENT_PATH];
+    u32 length = 0;
+    if (!counterpart_finder_answer(&g_gpu.counterpart, g_gpu.counterpart_request, found, sizeof(found), &length)) {
+        return;
+    }
+    g_gpu.counterpart_request = 0;
+    GpuDocument* doc = gpu_active_document();
+    if (!doc || strcmp(doc->path, g_gpu.counterpart_file) != 0) return;
+    if (length) gpu_open_counterpart(str_make(found, length), INVALID_INDEX);
+    else gpu_open_solution_counterpart(str_cstr(doc->path));
 }
 
 // Opens a file chosen outside the solution (dialog, drop, command line).
@@ -3445,6 +3512,10 @@ static b32 gpu_hook(Win32Window* window, UINT message, WPARAM wparam, LPARAM lpa
         gpu_build_poll();
         *result = 0;
         return 1;
+    case GPU_WM_COUNTERPART:
+        gpu_counterpart_poll();
+        *result = 0;
+        return 1;
     case WM_TIMER:
         if (wparam == GPU_TIMER_BUILD) {
             gpu_build_poll();
@@ -3645,6 +3716,7 @@ static b32 gpu_init(HINSTANCE instance, b32 force_software, const wchar_t* path,
     g_gpu.build_ready = build_runner_init(&g_gpu.build, &g_gpu.memory.permanent, msbuild, gpu_build_notify, 0);
     arena_restore(temp_mark);
     g_gpu.debugger_sync_ready = debugger_sync_init(&g_gpu.debugger_sync, DEBUGGER_IPC_PORT);
+    g_gpu.counterpart_ready = counterpart_finder_init(&g_gpu.counterpart, gpu_counterpart_notify, 0);
     gpu_debugger_find();
     gpu_recent_load();
     gpu_layout_load();

@@ -98,12 +98,50 @@ const char* workspace_kind_name(u32 kind);
 // Whether a file is shown as text when it is opened (by extension).
 b32    workspace_is_text_file(String path);
 
-// Toggle Header/Source: the file that pairs with the C/C++ file at `path`
-// (tree_find_counterpart). A solution file in `path`'s folder comes first,
-// then a file next to it on disk, then the solution's nearest one elsewhere.
-// Sets *out (built in `arena`) and *node (INVALID_INDEX when the file is not
-// one of the loaded solution's); returns 0 when nothing pairs with it.
-b32    workspace_find_counterpart(Workspace* ws, Arena* arena, Arena* scratch, String path, String* out, u32* node);
+// Toggle Header/Source on disk: the file in `path`'s folder that pairs with
+// the C/C++ file at `path` (tree_counterpart_kind), trying the extensions in
+// order (.cpp before .c, .h before .hpp). Reads the disk, so it runs on the
+// CounterpartFinder's thread. Sets *out (built in `arena`); returns 0 when
+// none exists.
+b32    workspace_counterpart_on_disk(Arena* arena, Arena* scratch, String path, String* out);
+
+// The thread that looks for counterparts on disk, so the UI thread never
+// touches the disk: post the active file, then read the answer once `notify`
+// (called on that thread) has run. A newer post replaces the one in flight;
+// only the newest answer is kept.
+#define COUNTERPART_PATH_CAPACITY 4096
+
+struct CounterpartFinder {
+    PlatformThread    thread;
+    PlatformSemaphore wake;
+    volatile u32      quit;
+    volatile u32      lock;
+    void            (*notify)(void* user);
+    void*             user;
+    // Under `lock`: the newest request and the newest answer.
+    char  request[COUNTERPART_PATH_CAPACITY];
+    u32   request_length;
+    u32   posted;          // the newest request's number
+    char  answer[COUNTERPART_PATH_CAPACITY];
+    u32   answer_length;   // 0 when nothing pairs with the file
+    u32   answered;        // the number of the request `answer` is for
+    // The thread's.
+    char  path[COUNTERPART_PATH_CAPACITY];
+    u8    scratch_block[KB(64)];
+    Arena scratch;
+    b32   started;
+};
+
+// Starts the thread (at start-up). `notify` may be null.
+b32  counterpart_finder_init(CounterpartFinder* f, void (*notify)(void* user), void* user);
+void counterpart_finder_shutdown(CounterpartFinder* f);
+// Posts the file to look for the counterpart of. Returns the request's
+// number, or 0 when it cannot be posted (not started, or the path is too long).
+u32  counterpart_finder_post(CounterpartFinder* f, String path);
+// The answer to `request`: 1 once it is in, with the counterpart's path in
+// `out` (*length 0 when nothing pairs with the file); 0 while it is looked
+// for, after a newer request replaced it, or when `capacity` is too small.
+b32  counterpart_finder_answer(CounterpartFinder* f, u32 request, char* out, u32 capacity, u32* length);
 
 // Reads a text file for viewing: at most `max_bytes`, no NUL bytes, valid
 // UTF-8 (a byte order mark is skipped). On failure returns 0 and sets
