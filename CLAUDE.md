@@ -6,11 +6,41 @@ Follow it for every task.
 ## Project
 - A Windows IDE for C/C++ solutions that behaves like Visual Studio, but faster.
 - Written in C-style C++. No third-party libraries.
-- Build: [TODO: build command]
-- Tests: [TODO: test command]
+- Build (Windows, Visual Studio 2026; full verification steps are in
+  `AGENTS.md`):
+  ```powershell
+  cmake -S . -B out\build\msvc -G "Visual Studio 18 2026" -A x64 -DBUILD_TESTING=ON
+  cmake --build out\build\msvc --config Debug --parallel
+  cmake --build out\build\msvc --config Release --parallel
+  ```
+- Tests: run in both configurations.
+  ```powershell
+  ctest --test-dir out\build\msvc -C Debug --output-on-failure --no-tests=error
+  ctest --test-dir out\build\msvc -C Release --output-on-failure --no-tests=error
+  ```
 - Profiling: `jooballin_dump --profile/--repeat/--reindex`
-- Code layout: [TODO: one line per main folder, e.g. `src/ui/` - UI and input]
-- Hot-path code: [TODO: list the folders/files where speed matters most]
+- Code layout:
+  - `src/` - every module, in one flat folder. Each header opens with a
+    comment that states its contract. `win32_*.cpp`, `platform_win32.cpp` and
+    `render_d3d11.cpp` are Windows only; the rest is the platform independent
+    core (`platform_posix.cpp` exists only so the core builds and tests on
+    Linux).
+  - `src/shaders/` - the HLSL shaders, compiled at build time. Keep them in
+    sync with `src/render_cpu.cpp`.
+  - `tests/` - the test programs; `tests/data/Sample` is the sample solution
+    and `tests/golden` holds the reference images.
+  - `tools/` - `jooballin_dump`, the command-line loader, indexer and
+    benchmark.
+- Hot-path code:
+  - Solution loading: `solution*.cpp`, `project.cpp`, `xml.cpp`, `tree.cpp`,
+    `jobs.cpp`, `platform_win32.cpp`.
+  - Indexing and search: `search.cpp`, `symbols.cpp`, `symbol_colors.cpp`,
+    `finder.cpp`.
+  - Editing: `editor.cpp`, `ui_editor.cpp`, `syntax.cpp`.
+  - Every frame: `ui*.cpp`, `dock.cpp`, `explorer.cpp`, `draw.cpp`,
+    `font.cpp`, `glyph_atlas.cpp`, `render_d3d11.cpp`, and the frame code in
+    `win32_main.cpp` and `win32_window.cpp`. A release build builds a frame in
+    under 2 ms (`tests/app_tests.cpp`).
 
 ## Development axioms
 
@@ -34,7 +64,11 @@ away for speed. Never crash, never read out of bounds, never corrupt state.
    - Disk I/O, parsing, scanning, searching, building and talking to other
      processes all run on background threads.
    - The UI posts a request and polls for the result.
-   - Any wait on the UI thread must be under [TODO: X] ms.
+   - No waits on the UI thread, of any length: no disk, no process, no GPU, no
+     modal dialog. The only place it may block is the message loop waiting
+     for input or an event when there is nothing to do.
+   - Existing waits are tracked in issue #35. Don't add new ones; when you
+     touch code with one, move it off the UI thread.
    - Users never see a spinner that blocks input.
    - Requests work like this:
      - Results stream in and improve while the user keeps typing.
@@ -57,8 +91,18 @@ away for speed. Never crash, never read out of bounds, never corrupt state.
      piece.
    - Capacities are fixed and chosen up front.
    - Tests check that the process heap doesn't grow while frames are built.
-   - Allowed exceptions: [TODO: list any start-up allocations or OS calls that
-     are OK, or write "none"]
+   - Allowed exceptions: heap use inside OS components the app cannot do
+     without, and never in the app's own code. There is no supported way to
+     make Direct3D or Windows allocate from our memory, so instead these must
+     happen at start-up wherever possible and never on the per-frame path:
+     - Direct3D, DXGI and DWM, including their own threads.
+     - Window creation and the native Open dialogs.
+     - Shell file icons (`SHGetImageList`, `SHGetFileInfoW`).
+     - Starting processes (MSBuild, the program, raddbg, the Defender
+       exclusion prompt) and Winsock sockets for raddbg.
+   - Shrinking this list is tracked in issue #36. Don't add to it; prefer
+     replacing an OS component with our own code (as the renderer, fonts and
+     UI already do).
 
 5. **Full is not fatal.**
    - When a fixed capacity runs out, the app degrades visibly and keeps running.
