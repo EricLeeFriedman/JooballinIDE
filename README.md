@@ -227,7 +227,9 @@ software rasterizer.
   arrows, mnemonics). **View > Renderer Statistics** shows frame times,
   quads, memory and glyph cache use, and **View > Dark Mode** switches
   themes. The window keeps Windows snap layouts, resizing and moving although
-  it draws its own caption, and follows each monitor's DPI.
+  it draws its own caption, and follows each monitor's DPI. Its taskbar and
+  Alt+Tab icon is the title bar's mark (the accent square with the J),
+  rendered by the reference renderer at the icon sizes for that DPI.
 
 `jooballin_dump [--kinds] [--quiet] [--profile] [--repeat N] [--threads N]
 [--search-threads N] [--index] [--reindex] [--find-file TEXT]
@@ -448,8 +450,8 @@ build\Release\JooballinIDE.exe
 Visual Studio 2026 is the only supported Visual Studio version. Compiler
 warnings are errors on every target; MSVC linker warnings are errors too. Changes must pass native MSVC builds and tests in **both Debug
 and Release**, not just Linux. CI builds with Visual Studio 2026
-on an explicitly matched Windows runner. See [AGENTS.md](AGENTS.md) for the
-verification commands and agent requirements. CI's `Build verification` check
+on an explicitly matched Windows runner. See [CLAUDE.md](CLAUDE.md) for the
+verification commands and contributor rules. CI's `Build verification` check
 only passes after all platform jobs succeed; make it a required status check
 where branch protection is available.
 
