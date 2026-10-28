@@ -1,0 +1,981 @@
+// scaffold.cpp - new solution and project files, and adding projects to
+// solution files.
+#include "scaffold.h"
+#include "platform.h"
+#include "text.h"
+
+#include <stdio.h>
+
+#define SCAFFOLD_CPP_TYPE_GUID "{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}"
+#define SCAFFOLD_CSHARP_TYPE_GUID "{9A19103F-16F7-4668-BE54-9A1E7A4F7556}"
+// Solution configurations read from a .sln (more are left unmapped).
+#define SCAFFOLD_MAX_CONFIGS 256
+
+// ---------------------------------------------------------------------------
+// Text appended piece by piece to the end of an arena.
+
+struct ScaffoldText {
+    Arena* arena;
+    char*  start;
+    char*  end;
+    b32    failed;
+};
+
+static void st_begin(ScaffoldText* t, Arena* arena) {
+    t->arena = arena;
+    t->start = (char*)arena_push(arena, 0, 1);
+    t->end = t->start;
+    t->failed = t->start == 0;
+}
+
+static void st_put(ScaffoldText* t, String s) {
+    if (t->failed || !s.len) return;
+    char* dest = (char*)arena_push(t->arena, s.len, 1);
+    // Pieces must follow each other (a chunked arena may jump).
+    if (!dest || dest != t->end) {
+        t->failed = 1;
+        return;
+    }
+    memcpy(dest, s.data, s.len);
+    t->end += s.len;
+}
+
+static void st_cstr(ScaffoldText* t, const char* s) {
+    st_put(t, str_cstr(s));
+}
+
+// Template text: every '\n' becomes `nl`.
+static void st_lines(ScaffoldText* t, const char* text, String nl) {
+    String s = str_cstr(text);
+    u32 start = 0;
+    for (u32 i = 0; i < s.len; ++i) {
+        if (s.data[i] != '\n') continue;
+        st_put(t, str_make(s.data + start, i - start));
+        st_put(t, nl);
+        start = i + 1;
+    }
+    st_put(t, str_skip(s, start));
+}
+
+// Text escaped for an XML attribute value or element.
+static void st_xml(ScaffoldText* t, String s) {
+    u32 start = 0;
+    for (u32 i = 0; i < s.len; ++i) {
+        const char* entity = 0;
+        switch (s.data[i]) {
+        case '&': entity = "&amp;"; break;
+        case '<': entity = "&lt;"; break;
+        case '>': entity = "&gt;"; break;
+        case '"': entity = "&quot;"; break;
+        case '\'': entity = "&apos;"; break;
+        default: break;
+        }
+        if (!entity) continue;
+        st_put(t, str_make(s.data + start, i - start));
+        st_cstr(t, entity);
+        start = i + 1;
+    }
+    st_put(t, str_skip(s, start));
+}
+
+// The text, zero terminated, or an empty string when something did not fit.
+static String st_end(ScaffoldText* t) {
+    char* terminator = t->failed ? 0 : (char*)arena_push(t->arena, 1, 1);
+    if (!terminator || terminator != t->end) return str_make("", 0);
+    *terminator = 0;
+    return str_make(t->start, (u32)(t->end - t->start));
+}
+
+// ---------------------------------------------------------------------------
+// Names and paths.
+
+const char* scaffold_check_name(String name) {
+    if (!name.len) return "Enter a name.";
+    if (name.len > SCAFFOLD_NAME_MAX) return "The name is too long.";
+    for (u32 i = 0; i < name.len; ++i) {
+        u8 c = (u8)name.data[i];
+        if (c < 32 || c == 127) return "Names cannot contain control characters.";
+        if (c < 128 && strchr("/?:&\\*\"<>|#%", (char)c)) {
+            return "Names cannot contain any of these characters: / ? : & \\ * \" < > | # %";
+        }
+    }
+    if (name.data[0] == ' ') return "Names cannot start with a space.";
+    char last = name.data[name.len - 1];
+    if (last == ' ' || last == '.') return "Names cannot end with a space or a period.";
+    // Windows reserves device names, with any extension.
+    u32 dot = str_find_char(name, '.', 0);
+    String stem = dot == INVALID_INDEX ? name : str_prefix(name, dot);
+    static const char* const reserved[] = { "CON", "PRN", "AUX", "NUL" };
+    for (u32 i = 0; i < ARRAY_COUNT(reserved); ++i) {
+        if (str_eq_nocase(stem, str_cstr(reserved[i]))) return "The name is reserved by Windows.";
+    }
+    if (stem.len == 4 && (str_starts_with_nocase(stem, STR("COM")) || str_starts_with_nocase(stem, STR("LPT"))) &&
+        stem.data[3] >= '0' && stem.data[3] <= '9') {
+        return "The name is reserved by Windows.";
+    }
+    return 0;
+}
+
+const char* scaffold_check_location(String location) {
+    if (!location.len) return "Enter a location.";
+    if (!path_is_absolute(location)) return "The location must be a full path, such as C:\\Projects.";
+    for (u32 i = 0; i < location.len; ++i) {
+        u8 c = (u8)location.data[i];
+        if (c < 32 || c == 127) return "The location cannot contain control characters.";
+        if (c < 128 && strchr("<>\"|?*", (char)c)) {
+            return "The location cannot contain any of these characters: < > \" | ? *";
+        }
+        if (c == ':' && i != 1) return "The location can only have a colon after its drive letter.";
+    }
+    return 0;
+}
+
+static const char* scaffold_extension(u32 kind, b32 slnx) {
+    switch (kind) {
+    case SCAFFOLD_SOLUTION: return slnx ? ".slnx" : ".sln";
+    case SCAFFOLD_CPP_PROJECT: return ".vcxproj";
+    case SCAFFOLD_CSHARP_PROJECT: return ".csproj";
+    default: return "";
+    }
+}
+
+String scaffold_path(Arena* arena, String location, String name, u32 kind, b32 slnx) {
+    while (location.len && char_is_sep(location.data[location.len - 1])) --location.len;
+    ScaffoldText t;
+    st_begin(&t, arena);
+    st_put(&t, location);
+    st_cstr(&t, PATH_SEP_STR);
+    st_put(&t, name);
+    st_cstr(&t, PATH_SEP_STR);
+    st_put(&t, name);
+    st_cstr(&t, scaffold_extension(kind, slnx));
+    return st_end(&t);
+}
+
+// splitmix64: every seed gives a well mixed sequence.
+static u64 scaffold_next(u64* state) {
+    u64 z = (*state += 0x9E3779B97F4A7C15ull);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return z ^ (z >> 31);
+}
+
+ScaffoldGuid scaffold_guid(u64 seed) {
+    ScaffoldGuid guid;
+    u64 state = seed;
+    u64 halves[2] = { scaffold_next(&state), scaffold_next(&state) };
+    for (u32 i = 0; i < 16; ++i) guid.bytes[i] = (u8)(halves[i / 8] >> ((i % 8) * 8));
+    guid.bytes[6] = (u8)((guid.bytes[6] & 0x0F) | 0x40);   // version 4
+    guid.bytes[8] = (u8)((guid.bytes[8] & 0x3F) | 0x80);   // RFC 4122 variant
+    return guid;
+}
+
+void scaffold_guid_format(ScaffoldGuid guid, b32 upper, b32 braces, char* out) {
+    const char* digits = upper ? "0123456789ABCDEF" : "0123456789abcdef";
+    u32 n = 0;
+    if (braces) out[n++] = '{';
+    for (u32 i = 0; i < 16; ++i) {
+        if (i == 4 || i == 6 || i == 8 || i == 10) out[n++] = '-';
+        out[n++] = digits[guid.bytes[i] >> 4];
+        out[n++] = digits[guid.bytes[i] & 15];
+    }
+    if (braces) out[n++] = '}';
+    out[n] = 0;
+}
+
+// The next path component after *at (separators skipped); 0 at the end.
+static b32 scaffold_component(String path, u32* at, String* out) {
+    u32 i = *at;
+    while (i < path.len && char_is_sep(path.data[i])) ++i;
+    if (i >= path.len) {
+        *at = i;
+        return 0;
+    }
+    u32 start = i;
+    while (i < path.len && !char_is_sep(path.data[i])) ++i;
+    *out = str_make(path.data + start, i - start);
+    *at = i;
+    return 1;
+}
+
+String scaffold_relative_path(Arena* arena, String from_dir, String to, char sep) {
+    char sep_text[2] = { sep, 0 };
+    ScaffoldText t;
+    st_begin(&t, arena);
+    // Skip the components both share.
+    u32 from_at = 0, to_at = 0;
+    u32 shared = 0;
+    String a = str_make("", 0);
+    String b = str_make("", 0);
+    for (;;) {
+        u32 from_next = from_at, to_next = to_at;
+        if (!scaffold_component(from_dir, &from_next, &a) || !scaffold_component(to, &to_next, &b)) break;
+        if (!str_eq_nocase(a, b)) break;
+        from_at = from_next;
+        to_at = to_next;
+        ++shared;
+    }
+    b32 rooted_alike = from_dir.len && to.len && char_is_sep(from_dir.data[0]) == char_is_sep(to.data[0]);
+    if (shared == 0 || !rooted_alike) {
+        // Different drives (or roots): the full path, with `sep`.
+        u32 start = 0;
+        for (u32 i = 0; i <= to.len; ++i) {
+            if (i < to.len && !char_is_sep(to.data[i])) continue;
+            st_put(&t, str_make(to.data + start, i - start));
+            if (i < to.len) st_cstr(&t, sep_text);
+            start = i + 1;
+        }
+        return st_end(&t);
+    }
+    while (scaffold_component(from_dir, &from_at, &a)) {
+        st_cstr(&t, "..");
+        st_cstr(&t, sep_text);
+    }
+    b32 first = 1;
+    while (scaffold_component(to, &to_at, &b)) {
+        if (!first) st_cstr(&t, sep_text);
+        st_put(&t, b);
+        first = 0;
+    }
+    return st_end(&t);
+}
+
+// ---------------------------------------------------------------------------
+// New files.
+
+static const String k_crlf = { "\r\n", 2 };
+
+String scaffold_solution_text(Arena* arena, b32 slnx, ScaffoldGuid solution_guid) {
+    ScaffoldText t;
+    st_begin(&t, arena);
+    if (slnx) {
+        st_lines(&t, "<Solution />\n", k_crlf);
+        return st_end(&t);
+    }
+    char guid[39];
+    scaffold_guid_format(solution_guid, 1, 1, guid);
+    st_cstr(&t, "\xEF\xBB\xBF");
+    st_lines(&t,
+             "\n"
+             "Microsoft Visual Studio Solution File, Format Version 12.00\n"
+             "# Visual Studio Version 18\n"
+             "VisualStudioVersion = 18.0.0.0\n"
+             "MinimumVisualStudioVersion = 10.0.40219.1\n"
+             "Global\n"
+             "\tGlobalSection(SolutionProperties) = preSolution\n"
+             "\t\tHideSolutionNode = FALSE\n"
+             "\tEndGlobalSection\n"
+             "\tGlobalSection(ExtensibilityGlobals) = postSolution\n"
+             "\t\tSolutionGuid = ",
+             k_crlf);
+    st_cstr(&t, guid);
+    st_lines(&t,
+             "\n"
+             "\tEndGlobalSection\n"
+             "EndGlobal\n",
+             k_crlf);
+    return st_end(&t);
+}
+
+// Visual Studio's Empty Project template. The toolset is the one of the
+// MSBuild that builds it, so the project builds with Visual Studio 2026 as
+// well as with an older Visual Studio found instead.
+String scaffold_vcxproj_text(Arena* arena, String name, ScaffoldGuid project_guid) {
+    static const char* const configurations[] = { "Debug", "Release" };
+    static const char* const platforms[] = { "Win32", "x64" };
+    char guid[39];
+    scaffold_guid_format(project_guid, 0, 1, guid);
+    ScaffoldText t;
+    st_begin(&t, arena);
+    st_cstr(&t, "\xEF\xBB\xBF");
+    st_lines(&t,
+             "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+             "<Project DefaultTargets=\"Build\" xmlns=\"http://schemas.microsoft.com/developer/msbuild/2003\">\n"
+             "  <ItemGroup Label=\"ProjectConfigurations\">\n",
+             k_crlf);
+    for (u32 p = 0; p < ARRAY_COUNT(platforms); ++p) {
+        for (u32 c = 0; c < ARRAY_COUNT(configurations); ++c) {
+            char block[512];
+            snprintf(block, sizeof(block),
+                     "    <ProjectConfiguration Include=\"%s|%s\">\n"
+                     "      <Configuration>%s</Configuration>\n"
+                     "      <Platform>%s</Platform>\n"
+                     "    </ProjectConfiguration>\n",
+                     configurations[c], platforms[p], configurations[c], platforms[p]);
+            st_lines(&t, block, k_crlf);
+        }
+    }
+    st_lines(&t,
+             "  </ItemGroup>\n"
+             "  <PropertyGroup Label=\"Globals\">\n"
+             "    <VCProjectVersion>18.0</VCProjectVersion>\n"
+             "    <Keyword>Win32Proj</Keyword>\n"
+             "    <ProjectGuid>",
+             k_crlf);
+    st_cstr(&t, guid);
+    st_lines(&t,
+             "</ProjectGuid>\n"
+             "    <RootNamespace>",
+             k_crlf);
+    st_xml(&t, name);
+    st_lines(&t,
+             "</RootNamespace>\n"
+             "    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>\n"
+             "  </PropertyGroup>\n"
+             "  <Import Project=\"$(VCTargetsPath)\\Microsoft.Cpp.Default.props\" />\n",
+             k_crlf);
+    for (u32 p = 0; p < ARRAY_COUNT(platforms); ++p) {
+        for (u32 c = 0; c < ARRAY_COUNT(configurations); ++c) {
+            b32 debug = c == 0;
+            char block[1024];
+            snprintf(block, sizeof(block),
+                     "  <PropertyGroup Condition=\"'$(Configuration)|$(Platform)'=='%s|%s'\" Label=\"Configuration\">\n"
+                     "    <ConfigurationType>Application</ConfigurationType>\n"
+                     "    <UseDebugLibraries>%s</UseDebugLibraries>\n"
+                     "    <PlatformToolset>$(DefaultPlatformToolset)</PlatformToolset>\n"
+                     "%s"
+                     "    <CharacterSet>Unicode</CharacterSet>\n"
+                     "  </PropertyGroup>\n",
+                     configurations[c], platforms[p], debug ? "true" : "false",
+                     debug ? "" : "    <WholeProgramOptimization>true</WholeProgramOptimization>\n");
+            st_lines(&t, block, k_crlf);
+        }
+    }
+    st_lines(&t,
+             "  <Import Project=\"$(VCTargetsPath)\\Microsoft.Cpp.props\" />\n"
+             "  <ImportGroup Label=\"ExtensionSettings\">\n"
+             "  </ImportGroup>\n"
+             "  <ImportGroup Label=\"Shared\">\n"
+             "  </ImportGroup>\n",
+             k_crlf);
+    for (u32 p = 0; p < ARRAY_COUNT(platforms); ++p) {
+        for (u32 c = 0; c < ARRAY_COUNT(configurations); ++c) {
+            char block[512];
+            snprintf(block, sizeof(block),
+                     "  <ImportGroup Label=\"PropertySheets\" Condition=\"'$(Configuration)|$(Platform)'=='%s|%s'\">\n"
+                     "    <Import Project=\"$(UserRootDir)\\Microsoft.Cpp.$(Platform).user.props\" "
+                     "Condition=\"exists('$(UserRootDir)\\Microsoft.Cpp.$(Platform).user.props')\" "
+                     "Label=\"LocalAppDataPlatform\" />\n"
+                     "  </ImportGroup>\n",
+                     configurations[c], platforms[p]);
+            st_lines(&t, block, k_crlf);
+        }
+    }
+    st_lines(&t, "  <PropertyGroup Label=\"UserMacros\" />\n", k_crlf);
+    for (u32 p = 0; p < ARRAY_COUNT(platforms); ++p) {
+        for (u32 c = 0; c < ARRAY_COUNT(configurations); ++c) {
+            b32 debug = c == 0;
+            char block[2048];
+            snprintf(block, sizeof(block),
+                     "  <ItemDefinitionGroup Condition=\"'$(Configuration)|$(Platform)'=='%s|%s'\">\n"
+                     "    <ClCompile>\n"
+                     "      <WarningLevel>Level3</WarningLevel>\n"
+                     "%s"
+                     "      <SDLCheck>true</SDLCheck>\n"
+                     "      <PreprocessorDefinitions>%s%s;_CONSOLE;%%(PreprocessorDefinitions)</PreprocessorDefinitions>\n"
+                     "      <ConformanceMode>true</ConformanceMode>\n"
+                     "    </ClCompile>\n"
+                     "    <Link>\n"
+                     "      <SubSystem>Console</SubSystem>\n"
+                     "%s"
+                     "      <GenerateDebugInformation>true</GenerateDebugInformation>\n"
+                     "    </Link>\n"
+                     "  </ItemDefinitionGroup>\n",
+                     configurations[c], platforms[p],
+                     debug ? "" : "      <FunctionLevelLinking>true</FunctionLevelLinking>\n"
+                                  "      <IntrinsicFunctions>true</IntrinsicFunctions>\n",
+                     p == 0 ? "WIN32;" : "", debug ? "_DEBUG" : "NDEBUG",
+                     debug ? "" : "      <EnableCOMDATFolding>true</EnableCOMDATFolding>\n"
+                                  "      <OptimizeReferences>true</OptimizeReferences>\n");
+            st_lines(&t, block, k_crlf);
+        }
+    }
+    st_lines(&t,
+             "  <Import Project=\"$(VCTargetsPath)\\Microsoft.Cpp.targets\" />\n"
+             "  <ImportGroup Label=\"ExtensionTargets\">\n"
+             "  </ImportGroup>\n"
+             "</Project>\n",
+             k_crlf);
+    return st_end(&t);
+}
+
+// The filters of Visual Studio's Empty Project, with their well-known
+// identifiers.
+String scaffold_filters_text(Arena* arena) {
+    ScaffoldText t;
+    st_begin(&t, arena);
+    st_cstr(&t, "\xEF\xBB\xBF");
+    st_lines(&t,
+             "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+             "<Project ToolsVersion=\"4.0\" xmlns=\"http://schemas.microsoft.com/developer/msbuild/2003\">\n"
+             "  <ItemGroup>\n"
+             "    <Filter Include=\"Source Files\">\n"
+             "      <UniqueIdentifier>{4FC737F1-C7A5-4376-A066-2A32D752A2FF}</UniqueIdentifier>\n"
+             "      <Extensions>cpp;c;cc;cxx;c++;cppm;ixx;def;odl;idl;hpj;bat;asm;asmx</Extensions>\n"
+             "    </Filter>\n"
+             "    <Filter Include=\"Header Files\">\n"
+             "      <UniqueIdentifier>{93995380-89BD-4b04-88EB-625FBE52EBFB}</UniqueIdentifier>\n"
+             "      <Extensions>h;hh;hpp;hxx;h++;hm;inl;inc;ipp;xsd</Extensions>\n"
+             "    </Filter>\n"
+             "    <Filter Include=\"Resource Files\">\n"
+             "      <UniqueIdentifier>{67DA6AB6-F800-4c08-8B7A-83BB121AAD01}</UniqueIdentifier>\n"
+             "      <Extensions>rc;ico;cur;bmp;dlg;rc2;rct;bin;rgs;gif;jpg;jpeg;jpe;resx;tiff;tif;png;wav;"
+             "mfcribbon-ms</Extensions>\n"
+             "    </Filter>\n"
+             "  </ItemGroup>\n"
+             "</Project>\n",
+             k_crlf);
+    return st_end(&t);
+}
+
+// An SDK-style class library without sources (it builds as it is), for the
+// .NET of Visual Studio 2026.
+String scaffold_csproj_text(Arena* arena) {
+    ScaffoldText t;
+    st_begin(&t, arena);
+    st_lines(&t,
+             "<Project Sdk=\"Microsoft.NET.Sdk\">\n"
+             "\n"
+             "  <PropertyGroup>\n"
+             "    <TargetFramework>net10.0</TargetFramework>\n"
+             "    <ImplicitUsings>enable</ImplicitUsings>\n"
+             "    <Nullable>enable</Nullable>\n"
+             "  </PropertyGroup>\n"
+             "\n"
+             "</Project>\n",
+             k_crlf);
+    return st_end(&t);
+}
+
+// ---------------------------------------------------------------------------
+// Adding a project to a .sln.
+
+static String scaffold_newline(String text) {
+    return str_find(text, STR("\r\n"), 0) != INVALID_INDEX ? k_crlf : STR("\n");
+}
+
+struct SlnLine {
+    u32    start;
+    u32    next;      // start of the next line
+    String trimmed;
+};
+
+static b32 sln_next_line(String text, u32* at, SlnLine* line) {
+    if (*at >= text.len) return 0;
+    u32 start = *at;
+    u32 end = start;
+    while (end < text.len && text.data[end] != '\n') ++end;
+    line->start = start;
+    line->next = end < text.len ? end + 1 : end;
+    line->trimmed = str_trim(str_make(text.data + start, end - start));
+    *at = line->next;
+    return 1;
+}
+
+// The project configuration a solution configuration builds: Debug for
+// Debug-like names, else Release, on a platform the new project has.
+static void sln_project_config(String solution_config, u32 kind, String* configuration, String* platform) {
+    u32 bar = str_find_char(solution_config, '|', 0);
+    String name = bar == INVALID_INDEX ? solution_config : str_prefix(solution_config, bar);
+    String solution_platform = bar == INVALID_INDEX ? str_make("", 0) : str_trim(str_skip(solution_config, bar + 1));
+    b32 debug = 0;
+    for (u32 i = 0; i + 5 <= name.len && !debug; ++i) debug = str_eq_nocase(str_make(name.data + i, 5), STR("debug"));
+    *configuration = debug ? STR("Debug") : STR("Release");
+    if (kind == SCAFFOLD_CSHARP_PROJECT) {
+        *platform = STR("Any CPU");
+    } else if (str_eq_nocase(solution_platform, STR("x86")) || str_eq_nocase(solution_platform, STR("Win32"))) {
+        *platform = STR("Win32");
+    } else {
+        *platform = STR("x64");
+    }
+}
+
+static void sln_config_lines(ScaffoldText* t, const char* guid, const String* configs, u32 count, u32 kind,
+                             String nl) {
+    for (u32 i = 0; i < count; ++i) {
+        String configuration = str_make("", 0);
+        String platform = str_make("", 0);
+        sln_project_config(configs[i], kind, &configuration, &platform);
+        static const char* const suffixes[] = { ".ActiveCfg = ", ".Build.0 = " };
+        for (u32 s = 0; s < ARRAY_COUNT(suffixes); ++s) {
+            st_cstr(t, "\t\t");
+            st_cstr(t, guid);
+            st_cstr(t, ".");
+            st_put(t, configs[i]);
+            st_cstr(t, suffixes[s]);
+            st_put(t, configuration);
+            st_cstr(t, "|");
+            st_put(t, platform);
+            st_put(t, nl);
+        }
+    }
+}
+
+struct ScaffoldInsert {
+    u32    at;
+    String text;
+};
+
+b32 scaffold_add_to_sln(Arena* arena, String text, String name, String relative_path, u32 kind, ScaffoldGuid guid,
+                        String* out, const char** error) {
+    *out = str_make("", 0);
+    *error = 0;
+    if (kind != SCAFFOLD_CPP_PROJECT && kind != SCAFFOLD_CSHARP_PROJECT) {
+        *error = "only C++ and C# projects can be added";
+        return 0;
+    }
+    if (str_find(text, STR("Microsoft Visual Studio Solution File"), 0) == INVALID_INDEX) {
+        *error = "it is not a Visual Studio solution file";
+        return 0;
+    }
+    String nl = scaffold_newline(text);
+    // Where the Global section and its configuration sections are.
+    u32 global = INVALID_INDEX, after_global = INVALID_INDEX, end_global = INVALID_INDEX;
+    u32 configs_end = INVALID_INDEX, after_configs = INVALID_INDEX, project_configs_end = INVALID_INDEX;
+    String configs[SCAFFOLD_MAX_CONFIGS];
+    u32 config_count = 0;
+    u32 section = 0;   // 1: solution configurations, 2: project configurations, 3: another
+    SlnLine line;
+    memset(&line, 0, sizeof(line));
+    u32 at = 0;
+    while (sln_next_line(text, &at, &line)) {
+        if (global == INVALID_INDEX) {
+            if (str_eq_nocase(line.trimmed, STR("Global"))) {
+                global = line.start;
+                after_global = line.next;
+            }
+            continue;
+        }
+        if (str_eq_nocase(line.trimmed, STR("EndGlobal"))) {
+            end_global = line.start;
+            break;
+        }
+        if (str_starts_with_nocase(line.trimmed, STR("GlobalSection("))) {
+            section = str_starts_with_nocase(line.trimmed, STR("GlobalSection(SolutionConfigurationPlatforms)")) ? 1u
+                      : str_starts_with_nocase(line.trimmed, STR("GlobalSection(ProjectConfigurationPlatforms)")) ? 2u
+                                                                                                                  : 3u;
+            continue;
+        }
+        if (str_eq_nocase(line.trimmed, STR("EndGlobalSection"))) {
+            if (section == 1 && configs_end == INVALID_INDEX) {
+                configs_end = line.start;
+                after_configs = line.next;
+            } else if (section == 2 && project_configs_end == INVALID_INDEX) {
+                project_configs_end = line.start;
+            }
+            section = 0;
+            continue;
+        }
+        if (section == 1 && configs_end == INVALID_INDEX && config_count < SCAFFOLD_MAX_CONFIGS) {
+            u32 eq = str_find_char(line.trimmed, '=', 0);
+            String key = str_trim(eq == INVALID_INDEX ? line.trimmed : str_prefix(line.trimmed, eq));
+            if (key.len) configs[config_count++] = key;
+        }
+    }
+    if (global != INVALID_INDEX && end_global == INVALID_INDEX) {
+        *error = "its Global section has no EndGlobal";
+        return 0;
+    }
+
+    // A solution without configurations gets the ones Visual Studio gives
+    // the first project of its kind.
+    static const String cpp_defaults[] = { STR("Debug|x64"), STR("Debug|x86"), STR("Release|x64"), STR("Release|x86") };
+    static const String csharp_defaults[] = { STR("Debug|Any CPU"), STR("Release|Any CPU") };
+    b32 defaults = config_count == 0;
+    if (defaults) {
+        const String* list = kind == SCAFFOLD_CPP_PROJECT ? cpp_defaults : csharp_defaults;
+        config_count = kind == SCAFFOLD_CPP_PROJECT ? ARRAY_COUNT(cpp_defaults) : ARRAY_COUNT(csharp_defaults);
+        for (u32 i = 0; i < config_count; ++i) configs[i] = list[i];
+    }
+
+    char guid_text[39];
+    scaffold_guid_format(guid, 1, 1, guid_text);
+    ScaffoldText t;
+
+    // The pieces to insert, built first.
+    st_begin(&t, arena);
+    st_cstr(&t, "Project(\"");
+    st_cstr(&t, kind == SCAFFOLD_CPP_PROJECT ? SCAFFOLD_CPP_TYPE_GUID : SCAFFOLD_CSHARP_TYPE_GUID);
+    st_cstr(&t, "\") = \"");
+    st_put(&t, name);
+    st_cstr(&t, "\", \"");
+    st_put(&t, relative_path);
+    st_cstr(&t, "\", \"");
+    st_cstr(&t, guid_text);
+    st_cstr(&t, "\"");
+    st_put(&t, nl);
+    st_cstr(&t, "EndProject");
+    st_put(&t, nl);
+    String project = st_end(&t);
+
+    st_begin(&t, arena);
+    for (u32 i = 0; defaults && i < config_count; ++i) {
+        st_cstr(&t, "\t\t");
+        st_put(&t, configs[i]);
+        st_cstr(&t, " = ");
+        st_put(&t, configs[i]);
+        st_put(&t, nl);
+    }
+    String solution_lines = st_end(&t);
+
+    st_begin(&t, arena);
+    sln_config_lines(&t, guid_text, configs, config_count, kind, nl);
+    String project_lines = st_end(&t);
+
+    st_begin(&t, arena);
+    st_cstr(&t, "\tGlobalSection(SolutionConfigurationPlatforms) = preSolution");
+    st_put(&t, nl);
+    st_put(&t, solution_lines);
+    st_cstr(&t, "\tEndGlobalSection");
+    st_put(&t, nl);
+    String solution_section = st_end(&t);
+
+    st_begin(&t, arena);
+    st_cstr(&t, "\tGlobalSection(ProjectConfigurationPlatforms) = postSolution");
+    st_put(&t, nl);
+    st_put(&t, project_lines);
+    st_cstr(&t, "\tEndGlobalSection");
+    st_put(&t, nl);
+    String project_section = st_end(&t);
+
+    if (!project.len || !project_lines.len || !solution_section.len || !project_section.len ||
+        (defaults && !solution_lines.len)) {
+        *error = "there is not enough memory";
+        return 0;
+    }
+
+    // Where they go, in text order.
+    ScaffoldInsert inserts[4];
+    u32 insert_count = 0;
+    b32 no_global = global == INVALID_INDEX;
+    if (!no_global) {
+        inserts[insert_count++] = { global, project };
+        if (configs_end == INVALID_INDEX) {
+            inserts[insert_count++] = { after_global, solution_section };
+        } else if (defaults) {
+            inserts[insert_count++] = { configs_end, solution_lines };
+        }
+        if (project_configs_end != INVALID_INDEX) {
+            inserts[insert_count++] = { project_configs_end, project_lines };
+        } else {
+            inserts[insert_count++] = { configs_end != INVALID_INDEX ? after_configs : after_global, project_section };
+        }
+        // Stable: equal offsets keep the order above.
+        for (u32 i = 1; i < insert_count; ++i) {
+            for (u32 j = i; j > 0 && inserts[j - 1].at > inserts[j].at; --j) {
+                ScaffoldInsert swap = inserts[j];
+                inserts[j] = inserts[j - 1];
+                inserts[j - 1] = swap;
+            }
+        }
+    }
+
+    st_begin(&t, arena);
+    u32 copied = 0;
+    for (u32 i = 0; i < insert_count; ++i) {
+        st_put(&t, str_make(text.data + copied, inserts[i].at - copied));
+        st_put(&t, inserts[i].text);
+        copied = inserts[i].at;
+    }
+    st_put(&t, str_skip(text, copied));
+    if (no_global) {
+        if (text.len && text.data[text.len - 1] != '\n') st_put(&t, nl);
+        st_put(&t, project);
+        st_cstr(&t, "Global");
+        st_put(&t, nl);
+        st_put(&t, solution_section);
+        st_put(&t, project_section);
+        st_cstr(&t, "EndGlobal");
+        st_put(&t, nl);
+    }
+    *out = st_end(&t);
+    if (!out->len) {
+        *error = "there is not enough memory";
+        return 0;
+    }
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// Adding a project to a .slnx.
+
+b32 scaffold_add_to_slnx(Arena* arena, String text, String relative_path, u32 kind, ScaffoldGuid guid, String* out,
+                         const char** error) {
+    *out = str_make("", 0);
+    *error = 0;
+    if (kind != SCAFFOLD_CPP_PROJECT && kind != SCAFFOLD_CSHARP_PROJECT) {
+        *error = "only C++ and C# projects can be added";
+        return 0;
+    }
+    String nl = scaffold_newline(text);
+    // The root element's start tag.
+    u32 open = INVALID_INDEX;
+    for (u32 at = 0; (at = str_find(text, STR("<Solution"), at)) != INVALID_INDEX; ++at) {
+        u32 after = at + 9;
+        if (after < text.len && (char_is_space(text.data[after]) || text.data[after] == '>' || text.data[after] == '/')) {
+            open = at;
+            break;
+        }
+    }
+    u32 tag_end = INVALID_INDEX;
+    char quote = 0;
+    for (u32 i = open == INVALID_INDEX ? text.len : open + 9; i < text.len; ++i) {
+        char c = text.data[i];
+        if (quote) {
+            if (c == quote) quote = 0;
+        } else if (c == '"' || c == '\'') {
+            quote = c;
+        } else if (c == '>') {
+            tag_end = i;
+            break;
+        }
+    }
+    if (tag_end == INVALID_INDEX) {
+        *error = "it has no <Solution> element";
+        return 0;
+    }
+    b32 self_closing = text.data[tag_end - 1] == '/';
+    u32 close = INVALID_INDEX;
+    for (u32 at = tag_end; !self_closing && (at = str_find(text, STR("</Solution"), at)) != INVALID_INDEX; ++at) {
+        close = at;
+    }
+    if (!self_closing && close == INVALID_INDEX) {
+        *error = "its <Solution> element is not closed";
+        return 0;
+    }
+
+    char guid_text[39];
+    scaffold_guid_format(guid, 0, 0, guid_text);
+    // C++ projects build for x64 and x86 (Win32), which a solution without
+    // configurations would not offer.
+    b32 platforms = kind == SCAFFOLD_CPP_PROJECT && str_find(text, STR("<Configurations"), 0) == INVALID_INDEX;
+    ScaffoldText t;
+    st_begin(&t, arena);
+    if (platforms) {
+        st_cstr(&t, "  <Configurations>");
+        st_put(&t, nl);
+        st_cstr(&t, "    <Platform Name=\"x64\" />");
+        st_put(&t, nl);
+        st_cstr(&t, "    <Platform Name=\"x86\" />");
+        st_put(&t, nl);
+        st_cstr(&t, "  </Configurations>");
+        st_put(&t, nl);
+    }
+    String configurations = platforms ? st_end(&t) : str_make("", 0);
+
+    st_begin(&t, arena);
+    st_cstr(&t, "  <Project Path=\"");
+    st_xml(&t, relative_path);
+    if (kind == SCAFFOLD_CPP_PROJECT) {
+        st_cstr(&t, "\" Id=\"");
+        st_cstr(&t, guid_text);
+    }
+    st_cstr(&t, "\" />");
+    st_put(&t, nl);
+    String project = st_end(&t);
+    if (!project.len || (platforms && !configurations.len)) {
+        *error = "there is not enough memory";
+        return 0;
+    }
+
+    st_begin(&t, arena);
+    if (self_closing) {
+        // <Solution /> becomes <Solution> ... </Solution>.
+        u32 slash = tag_end - 1;
+        while (slash > open + 9 && char_is_space(text.data[slash - 1])) --slash;
+        st_put(&t, str_prefix(text, slash));
+        st_cstr(&t, ">");
+        st_put(&t, nl);
+        st_put(&t, configurations);
+        st_put(&t, project);
+        st_cstr(&t, "</Solution>");
+        st_put(&t, str_skip(text, tag_end + 1));
+    } else {
+        // The configurations come first, the project last.
+        st_put(&t, str_prefix(text, tag_end + 1));
+        if (platforms) {
+            st_put(&t, nl);
+            st_put(&t, str_prefix(configurations, configurations.len - nl.len));
+        }
+        // On a line of its own, before the closing tag's line.
+        u32 line_start = close;
+        while (line_start > tag_end + 1 && (text.data[line_start - 1] == ' ' || text.data[line_start - 1] == '\t')) {
+            --line_start;
+        }
+        b32 own_line = text.data[line_start - 1] == '\n';
+        u32 at = own_line ? line_start : close;
+        st_put(&t, str_make(text.data + tag_end + 1, at - (tag_end + 1)));
+        if (!own_line) st_put(&t, nl);
+        st_put(&t, project);
+        st_put(&t, str_skip(text, at));
+    }
+    *out = st_end(&t);
+    if (!out->len) {
+        *error = "there is not enough memory";
+        return 0;
+    }
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// Disk.
+
+static void scaffold_error(char* error, u32 capacity, const char* first, String path, const char* last) {
+    if (!error || !capacity) return;
+    snprintf(error, capacity, "%s%.*s%s", first, (int)MIN(path.len, 4096u), path.data, last);
+}
+
+// Creates `dir` and every missing directory above it.
+static b32 scaffold_make_directories(Arena* scratch, String dir) {
+    if (!dir.len) return 0;
+    if (platform_directory_exists(scratch, dir)) return 1;
+    for (u32 i = 1; i < dir.len; ++i) {
+        // Roots ("C:", "\\server\share") cannot be created; only the last
+        // result counts.
+        if (char_is_sep(dir.data[i]) && !char_is_sep(dir.data[i - 1])) {
+            platform_create_directory(scratch, str_prefix(dir, i), 0);
+        }
+    }
+    return platform_create_directory(scratch, dir, 0);
+}
+
+// Writes a file that does not exist yet (deleted again when writing fails).
+static b32 scaffold_write_new(Arena* scratch, String path, String bom, String text) {
+    PlatformFile file;
+    memset(&file, 0, sizeof(file));
+    if (!platform_file_create(scratch, path, &file)) return 0;
+    b32 ok = platform_file_write(&file, bom.data, bom.len) && platform_file_write(&file, text.data, text.len);
+    platform_file_close(&file);
+    if (!ok) platform_delete_file(scratch, path);
+    return ok;
+}
+
+static b32 scaffold_exists(Arena* scratch, String path) {
+    return platform_file_exists(scratch, path) || platform_directory_exists(scratch, path);
+}
+
+static b32 scaffold_create_solution(Arena* arena, Arena* scratch, String path, u64 seed, char* error,
+                                    u32 capacity) {
+    if (scaffold_exists(scratch, path)) {
+        scaffold_error(error, capacity, "", path, " already exists.");
+        return 0;
+    }
+    String dir = path_directory(path);
+    if (!scaffold_make_directories(scratch, dir)) {
+        scaffold_error(error, capacity, "Unable to create the folder ", dir, ".");
+        return 0;
+    }
+    b32 slnx = str_eq_nocase(path_extension(path), STR(".slnx"));
+    String text = scaffold_solution_text(arena, slnx, scaffold_guid(seed));
+    if (!text.len) {
+        scaffold_error(error, capacity, "Not enough memory to create ", path, ".");
+        return 0;
+    }
+    if (!scaffold_write_new(scratch, path, str_make("", 0), text)) {
+        scaffold_error(error, capacity, "Unable to write ", path, ".");
+        return 0;
+    }
+    return 1;
+}
+
+static b32 scaffold_create_project(Arena* arena, Arena* scratch, u32 kind, String solution_path, String project_path,
+                                   u64 seed, char* error, u32 capacity) {
+    String raw = str_make("", 0);
+    if (!platform_read_file(arena, scratch, solution_path, &raw)) {
+        scaffold_error(error, capacity, "Unable to read the solution ", solution_path, ".");
+        return 0;
+    }
+    const u8* bytes = (const u8*)raw.data;
+    // The solution keeps a UTF-8 byte order mark (Visual Studio writes one);
+    // UTF-16 is written back as UTF-8 with one.
+    b32 bom = (raw.len >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF) ||
+              (raw.len >= 2 && ((bytes[0] == 0xFF && bytes[1] == 0xFE) || (bytes[0] == 0xFE && bytes[1] == 0xFF)));
+    String text = text_decode_to_utf8(arena, raw);
+    if (!text.len && raw.len > 3) {
+        scaffold_error(error, capacity, "Not enough memory to read ", solution_path, ".");
+        return 0;
+    }
+    String filters = kind == SCAFFOLD_CPP_PROJECT ? str_concat(arena, project_path, STR(".filters")) : str_make("", 0);
+    if (kind == SCAFFOLD_CPP_PROJECT && !filters.len) {
+        scaffold_error(error, capacity, "Not enough memory to create ", project_path, ".");
+        return 0;
+    }
+    if (scaffold_exists(scratch, project_path)) {
+        scaffold_error(error, capacity, "", project_path, " already exists.");
+        return 0;
+    }
+    if (filters.len && scaffold_exists(scratch, filters)) {
+        scaffold_error(error, capacity, "", filters, " already exists.");
+        return 0;
+    }
+
+    // The solution is edited before anything is written, so a solution that
+    // cannot be edited leaves the disk as it was.
+    b32 slnx = str_eq_nocase(path_extension(solution_path), STR(".slnx"));
+    ScaffoldGuid guid = scaffold_guid(seed);
+    String relative = scaffold_relative_path(arena, path_directory(solution_path), project_path, slnx ? '/' : '\\');
+    String edited = str_make("", 0);
+    const char* why = 0;
+    b32 ok = relative.len != 0;
+    if (ok && slnx) ok = scaffold_add_to_slnx(arena, text, relative, kind, guid, &edited, &why);
+    else if (ok) ok = scaffold_add_to_sln(arena, text, path_stem(project_path), relative, kind, guid, &edited, &why);
+    if (!ok) {
+        char reason[256];
+        snprintf(reason, sizeof(reason), ": %s.", why ? why : "there is not enough memory");
+        scaffold_error(error, capacity, "Unable to add the project to ", solution_path, reason);
+        return 0;
+    }
+    String project = kind == SCAFFOLD_CPP_PROJECT ? scaffold_vcxproj_text(arena, path_stem(project_path), guid)
+                                                  : scaffold_csproj_text(arena);
+    String filters_text = kind == SCAFFOLD_CPP_PROJECT ? scaffold_filters_text(arena) : str_make("", 0);
+    String saving = str_concat(arena, solution_path, STR(".jooballin-save"));
+    if (!project.len || (filters.len && !filters_text.len) || !saving.len) {
+        scaffold_error(error, capacity, "Not enough memory to create ", project_path, ".");
+        return 0;
+    }
+
+    String dir = path_directory(project_path);
+    if (!scaffold_make_directories(scratch, dir)) {
+        scaffold_error(error, capacity, "Unable to create the folder ", dir, ".");
+        return 0;
+    }
+    String none = str_make("", 0);
+    if (!scaffold_write_new(scratch, project_path, none, project)) {
+        scaffold_error(error, capacity, "Unable to write ", project_path, ".");
+        return 0;
+    }
+    if (filters.len && !scaffold_write_new(scratch, filters, none, filters_text)) {
+        platform_delete_file(scratch, project_path);
+        scaffold_error(error, capacity, "Unable to write ", filters, ".");
+        return 0;
+    }
+    // The solution is replaced in one step: a failure leaves the old one.
+    ok = scaffold_write_new(scratch, saving, bom ? STR("\xEF\xBB\xBF") : none, edited) &&
+         platform_replace_file(scratch, saving, solution_path);
+    if (!ok) {
+        platform_delete_file(scratch, saving);
+        platform_delete_file(scratch, project_path);
+        if (filters.len) platform_delete_file(scratch, filters);
+        scaffold_error(error, capacity, "Unable to write the solution ", solution_path, ".");
+        return 0;
+    }
+    return 1;
+}
+
+b32 scaffold_create(Arena* arena, Arena* scratch, u32 kind, String solution_path, String project_path, u64 seed,
+                    char* error, u32 error_capacity) {
+    if (error && error_capacity) error[0] = 0;
+    ArenaMark mark = arena_mark(arena);
+    ArenaMark scratch_mark = arena_mark(scratch);
+    b32 ok = 0;
+    if (kind == SCAFFOLD_SOLUTION) {
+        ok = scaffold_create_solution(arena, scratch, solution_path, seed, error, error_capacity);
+    } else if (kind == SCAFFOLD_CPP_PROJECT || kind == SCAFFOLD_CSHARP_PROJECT) {
+        ok = scaffold_create_project(arena, scratch, kind, solution_path, project_path, seed, error, error_capacity);
+    } else {
+        scaffold_error(error, error_capacity, "Nothing to create.", str_make("", 0), "");
+    }
+    arena_restore(scratch_mark);
+    arena_restore(mark);
+    return ok;
+}

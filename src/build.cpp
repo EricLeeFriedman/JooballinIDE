@@ -288,7 +288,7 @@ b32 build_selection_save(const Solution* sol, Arena* scratch, const BuildSelecti
     ArenaMark mark = arena_mark(scratch);
     String path = build_settings_path(scratch, sol);
     b32 ok = path.len != 0;
-    if (ok) ok = platform_create_directory(scratch, path_directory(path));
+    if (ok) ok = platform_create_directory(scratch, path_directory(path), 1);
     String text = STR("# Jooballin IDE: the toolbar's startup project and configuration\n");
     if (ok && selection->project < sol->project_count) {
         text = str_concat3(scratch, text, STR("project="), sol->projects[selection->project].path);
@@ -1084,7 +1084,7 @@ static b32 runner_nmake(BuildRunner* r, const BuildRequest* q, const BuildNmake*
         String script = str_concat3(scratch, dir, STR(PATH_SEP_STR), str_cstr(name));
         String body = build_script_text(scratch, command);
         PlatformFile file;
-        b32 ok = dir.len && script.len && body.len && platform_create_directory(scratch, dir) &&
+        b32 ok = dir.len && script.len && body.len && platform_create_directory(scratch, dir, 1) &&
                  platform_file_create(scratch, script, &file);
         if (ok) {
             ok = platform_file_write(&file, body.data, body.len);

@@ -174,7 +174,7 @@ static HANDLE win32_nt_open(Arena* scratch, String path, b32 directory) {
                                             WIN32_FILE_NON_DIRECTORY_FILE | WIN32_FILE_SEQUENTIAL_ONLY);
 }
 
-static HANDLE win32_nt_create(Arena* scratch, String path, b32 directory) {
+static HANDLE win32_nt_create(Arena* scratch, String path, b32 directory, b32 hidden) {
     UNICODE_STRING name;
     if (!win32_nt_name(scratch, path, &name)) return 0;
     OBJECT_ATTRIBUTES attributes;
@@ -185,7 +185,7 @@ static HANDLE win32_nt_create(Arena* scratch, String path, b32 directory) {
     ULONG options = WIN32_FILE_SYNCHRONOUS_IO_NONALERT |
                     (directory ? WIN32_FILE_DIRECTORY_FILE : WIN32_FILE_NON_DIRECTORY_FILE | WIN32_FILE_SEQUENTIAL_ONLY);
     LONG status = win32_nt.create_file(&handle, access, &attributes, &io, 0,
-                                       directory ? FILE_ATTRIBUTE_HIDDEN : FILE_ATTRIBUTE_NORMAL,
+                                       hidden ? FILE_ATTRIBUTE_HIDDEN : FILE_ATTRIBUTE_NORMAL,
                                        FILE_SHARE_READ | (directory ? FILE_SHARE_WRITE | FILE_SHARE_DELETE : 0),
                                        directory ? WIN32_FILE_OPEN_IF : WIN32_FILE_OVERWRITE_IF, options, 0, 0);
     return status < 0 ? 0 : handle;
@@ -279,7 +279,7 @@ b32 platform_file_open_read(Arena* scratch, String path, PlatformFile* out, Plat
 
 b32 platform_file_create(Arena* scratch, String path, PlatformFile* out) {
     ArenaMark mark = arena_mark(scratch);
-    HANDLE file = win32_nt_create(scratch, path, 0);
+    HANDLE file = win32_nt_create(scratch, path, 0, 0);
     arena_restore(mark);
     out->handle = (u64)(uintptr_t)file;
     return file != 0;
@@ -316,9 +316,9 @@ void platform_file_close(PlatformFile* file) {
     file->handle = 0;
 }
 
-b32 platform_create_directory(Arena* scratch, String path) {
+b32 platform_create_directory(Arena* scratch, String path, b32 hidden) {
     ArenaMark mark = arena_mark(scratch);
-    HANDLE dir = win32_nt_create(scratch, path, 1);
+    HANDLE dir = win32_nt_create(scratch, path, 1, hidden);
     arena_restore(mark);
     if (dir) CloseHandle(dir);
     return dir != 0;

@@ -6,6 +6,10 @@
 // coalesced: the newest path is loaded as soon as the running load ends and
 // the result of the superseded load is thrown away.
 //
+// New solutions and projects are created on the same thread, right before
+// the load that shows them (workspace_create): the files are written, then
+// the solution is loaded as if it had been opened.
+//
 // Everything here is platform independent; the platform layer adds what it
 // needs through two hooks that run on the loader thread: `worker` after the
 // tree is built (file icons) and `notify` when the load is done (to wake the
@@ -16,8 +20,10 @@
 #include "explorer.h"
 #include "search.h"
 #include "platform.h"
+#include "scaffold.h"
 
 #define WORKSPACE_PATH_CAPACITY 32768
+#define WORKSPACE_ERROR_CAPACITY 1024
 #define WORKSPACE_RECENT_CAPACITY 8
 #define WORKSPACE_PREVIEW_MAX_BYTES MB(1)
 
@@ -60,6 +66,15 @@ struct Workspace {
     b32          worker_rebuild;  // owned by the loader while it runs
     u64          request_start;
 
+    // Creation before loading (workspace_create).
+    u32          create_kind;     // ScaffoldKind created by the next load, SCAFFOLD_NONE for none
+    char*        create_path;     // the project it creates (UTF-8)
+    u32          worker_create;   // owned by the loader while it runs
+    char*        worker_create_path;
+    b32          create_ok;       // written by the loader
+    u32          created;         // what the last finished load created (or failed to), until taken
+    char         create_error[WORKSPACE_ERROR_CAPACITY];   // why it failed (written by the loader)
+
     WorkspaceHookFn worker;       // loader thread, after the tree is built
     WorkspaceHookFn notify;       // loader thread, when it is done
     void*        user;
@@ -75,6 +90,17 @@ void workspace_shutdown(Workspace* ws);
 b32  workspace_open(Workspace* ws, String path);
 // Loads the current solution again, optionally rebuilding its symbol index.
 b32  workspace_reload(Workspace* ws, b32 rebuild_index);
+// Requests creating a blank solution at `solution_path` (kind
+// SCAFFOLD_SOLUTION) or a project at `project_path` added to the solution at
+// `solution_path` (scaffold.h), then loading that solution. It replaces any
+// request in flight, like workspace_open. When a project cannot be created
+// the solution loads as it is; when a solution cannot be created nothing is
+// loaded (WORKSPACE_EMPTY). Returns 0 when the paths cannot be used.
+b32  workspace_create(Workspace* ws, u32 kind, String solution_path, String project_path);
+// What the last finished load created: 1 once (and never for a load that
+// was superseded or closed) with its ScaffoldKind and, when it failed, a
+// sentence saying why in *error (null when it worked).
+b32  workspace_take_creation(Workspace* ws, u32* kind, const char** error);
 void workspace_close(Workspace* ws);
 // Finishes a load whose thread is done and starts a queued one. Call it on
 // the UI thread when notified (and whenever convenient: it never blocks

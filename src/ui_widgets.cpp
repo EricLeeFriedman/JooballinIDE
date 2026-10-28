@@ -517,10 +517,16 @@ static b32 ui_field_insert(UiTextField* f, String text) {
 }
 
 void ui_text_field_set(UiTextField* field, String text) {
-    field->length = 0;
-    field->cursor = field->anchor = 0;
-    if (field->capacity) field->text[0] = 0;
-    ui_field_insert(field, text);
+    if (text.data == field->text && field->capacity) {
+        // The field's own text (or the start of it) is kept.
+        field->length = MIN(text.len, field->length);
+        field->text[field->length] = 0;
+    } else {
+        field->length = 0;
+        field->cursor = field->anchor = 0;
+        if (field->capacity) field->text[0] = 0;
+        ui_field_insert(field, text);
+    }
     field->anchor = 0;
     field->cursor = field->length;
     field->scroll = 0.0f;

@@ -168,7 +168,8 @@ void platform_file_close(PlatformFile* file) {
     file->handle = 0;
 }
 
-b32 platform_create_directory(Arena* scratch, String path) {
+b32 platform_create_directory(Arena* scratch, String path, b32 hidden) {
+    (void)hidden;   // dot names are hidden here
     ArenaMark mark = arena_mark(scratch);
     char* cpath = posix_path(scratch, path);
     b32 ok = 0;

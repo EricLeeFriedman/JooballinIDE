@@ -18,7 +18,9 @@ b32 workspace_init(Workspace* ws, Memory* memory, SearchIndex* search, Workspace
     memset(ws, 0, sizeof(*ws));
     ws->path = (char*)arena_push_zero(&memory->permanent, WORKSPACE_PATH_CAPACITY, 1);
     ws->worker_path = (char*)arena_push_zero(&memory->permanent, WORKSPACE_PATH_CAPACITY, 1);
-    if (!ws->path || !ws->worker_path) return 0;
+    ws->create_path = (char*)arena_push_zero(&memory->permanent, WORKSPACE_PATH_CAPACITY, 1);
+    ws->worker_create_path = (char*)arena_push_zero(&memory->permanent, WORKSPACE_PATH_CAPACITY, 1);
+    if (!ws->path || !ws->worker_path || !ws->create_path || !ws->worker_create_path) return 0;
     ws->memory = memory;
     ws->search = search;
     ws->capacity = solution_default_capacity();
@@ -34,7 +36,21 @@ b32 workspace_init(Workspace* ws, Memory* memory, SearchIndex* search, Workspace
 static void workspace_loader(void* data) {
     Workspace* ws = (Workspace*)data;
     Memory* memory = ws->memory;
-    b32 ok = solution_load(memory, str_cstr(ws->worker_path), ws->capacity, &ws->sol);
+    b32 ok = 1;
+    if (ws->worker_create != SCAFFOLD_NONE) {
+        // The solution arenas are empty until the load: borrow them.
+        String solution = str_cstr(ws->worker_path);
+        u64 seed = platform_ticks() ^ str_hash_nocase(solution) ^ ((u64)ws->worker_create << 56);
+        ws->create_ok = scaffold_create(&memory->files, &memory->scratch, ws->worker_create, solution,
+                                        str_cstr(ws->worker_create_path), seed, ws->create_error,
+                                        sizeof(ws->create_error));
+        // The load gets them as fresh as before (not even marked full).
+        memory_reset_solution(memory);
+        // Without its project the solution still loads; without the
+        // solution there is nothing to load.
+        ok = ws->create_ok || ws->worker_create != SCAFFOLD_SOLUTION;
+    }
+    ok = ok && solution_load(memory, str_cstr(ws->worker_path), ws->capacity, &ws->sol);
     if (ok) {
         u64 start = platform_ticks();
         ok = tree_build(&ws->tree, &ws->sol, memory) && explorer_init(&ws->explorer, &memory->scratch, &ws->tree);
@@ -69,6 +85,12 @@ static void workspace_start(Workspace* ws) {
     memcpy(ws->worker_path, ws->path, strlen(ws->path) + 1);
     ws->worker_rebuild = ws->rebuild_index;
     ws->rebuild_index = 0;
+    ws->worker_create = ws->create_kind;
+    ws->create_kind = SCAFFOLD_NONE;
+    memcpy(ws->worker_create_path, ws->create_path, strlen(ws->create_path) + 1);
+    ws->create_ok = 0;
+    ws->created = SCAFFOLD_NONE;
+    ws->create_error[0] = 0;
     ws->pending = 0;
     ws->discard = 0;
     ws->load_ok = 0;
@@ -87,8 +109,8 @@ static void workspace_start(Workspace* ws) {
     }
 }
 
-b32 workspace_open(Workspace* ws, String path) {
-    if (!path.len || path.len >= WORKSPACE_PATH_CAPACITY) return 0;
+// Loads `path` now, or once the running load ends.
+static b32 workspace_request(Workspace* ws, String path) {
     // A queued index rebuild only survives a reload of the same solution.
     if (strlen(ws->path) != path.len || memcmp(ws->path, path.data, path.len) != 0) ws->rebuild_index = 0;
     memmove(ws->path, path.data, path.len);
@@ -106,6 +128,31 @@ b32 workspace_open(Workspace* ws, String path) {
     return 1;
 }
 
+b32 workspace_open(Workspace* ws, String path) {
+    if (!path.len || path.len >= WORKSPACE_PATH_CAPACITY) return 0;
+    ws->create_kind = SCAFFOLD_NONE;
+    return workspace_request(ws, path);
+}
+
+b32 workspace_create(Workspace* ws, u32 kind, String solution_path, String project_path) {
+    if (kind == SCAFFOLD_NONE || kind >= SCAFFOLD_KIND_COUNT) return 0;
+    if (!solution_path.len || solution_path.len >= WORKSPACE_PATH_CAPACITY) return 0;
+    if (kind != SCAFFOLD_SOLUTION && (!project_path.len || project_path.len >= WORKSPACE_PATH_CAPACITY)) return 0;
+    if (kind == SCAFFOLD_SOLUTION) project_path = str_make("", 0);
+    memmove(ws->create_path, project_path.data, project_path.len);
+    ws->create_path[project_path.len] = 0;
+    ws->create_kind = kind;
+    return workspace_request(ws, solution_path);
+}
+
+b32 workspace_take_creation(Workspace* ws, u32* kind, const char** error) {
+    if (ws->created == SCAFFOLD_NONE) return 0;
+    *kind = ws->created;
+    *error = ws->create_ok ? 0 : ws->create_error;
+    ws->created = SCAFFOLD_NONE;
+    return 1;
+}
+
 b32 workspace_reload(Workspace* ws, b32 rebuild_index) {
     if (!ws->path[0]) return 0;
     ws->rebuild_index = rebuild_index;
@@ -117,6 +164,7 @@ b32 workspace_reload(Workspace* ws, b32 rebuild_index) {
 
 void workspace_close(Workspace* ws) {
     ws->path[0] = 0;
+    ws->create_kind = SCAFFOLD_NONE;
     ws->index_watch = 0;
     ws->rebuild_index = 0;
     ws->state = WORKSPACE_EMPTY;
@@ -148,7 +196,14 @@ b32 workspace_poll(Workspace* ws) {
         memory_reset_solution(ws->memory);
         return 1;
     }
-    ws->state = ws->load_ok ? WORKSPACE_READY : WORKSPACE_FAILED;
+    ws->created = ws->worker_create;
+    // A solution that could not be created leaves nothing open.
+    b32 nothing = ws->worker_create == SCAFFOLD_SOLUTION && !ws->create_ok;
+    if (nothing) {
+        ws->path[0] = 0;
+        if (ws->search) search_index_cancel(ws->search);
+    }
+    ws->state = ws->load_ok ? WORKSPACE_READY : nothing ? WORKSPACE_EMPTY : WORKSPACE_FAILED;
     ws->index_watch = ws->load_ok && ws->search && ws->index_cpu_ok;
     ws->ready_ms = platform_ticks_to_ms(platform_ticks() - ws->request_start);
     if (!ws->load_ok) {
@@ -221,7 +276,9 @@ u32 workspace_status(Workspace* ws, char* out, u32 capacity) {
     case WORKSPACE_LOADING:
         n = snprintf(out, capacity, "%s",
                      ws->pending ? "Waiting for the previous load; latest solution queued..."
-                                 : "Loading solution in background...");
+                     : ws->worker_create == SCAFFOLD_SOLUTION ? "Creating the solution..."
+                     : ws->worker_create != SCAFFOLD_NONE ? "Creating the project..."
+                                                          : "Loading solution in background...");
         break;
     case WORKSPACE_FAILED:
         n = snprintf(out, capacity, "Unable to open %s", ws->path);
