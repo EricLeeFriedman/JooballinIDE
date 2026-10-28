@@ -89,6 +89,7 @@ enum BuildAction {
 struct BuildRequest {
     u32  action;
     u32  kind;                                  // ProjectKind
+    b32  restore;                               // NuGet restore first (SDK-style or PackageReference projects)
     char project_name[BUILD_NAME_CAPACITY];
     char project_path[BUILD_PATH_CAPACITY];
     char solution_path[BUILD_PATH_CAPACITY];
@@ -105,7 +106,10 @@ b32 build_request_init(BuildRequest* request, const Solution* sol, u32 project, 
 // Appends the MSBuild arguments of a request (after the MSBuild command):
 // the project, its configuration, the Solution* properties and the target
 // (Build, Rebuild or Clean), or with `query` the -getProperty switches that
-// ask for what to run. Returns 0 when they do not fit.
+// ask for what to run. Like Visual Studio, projects that need a NuGet
+// restore (SDK-style projects, whose build reads obj/project.assets.json,
+// and projects with PackageReference items) get -restore; other projects do
+// not pay for it. Returns 0 when they do not fit.
 b32 build_msbuild_arguments(const BuildRequest* request, b32 query, char* line, u32* length, u32 capacity);
 
 enum BuildRunProperty {

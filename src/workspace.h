@@ -71,6 +71,8 @@ struct Workspace {
     char*        create_path;     // the project it creates (UTF-8)
     u32          worker_create;   // owned by the loader while it runs
     char*        worker_create_path;
+    char*        create_item_path;        // the file it adds (SCAFFOLD_ITEM)
+    char*        worker_create_item_path;
     b32          create_ok;       // written by the loader
     u32          created;         // what the last finished load created (or failed to), until taken
     u32          created_node;    // the tree node of the project created (loader), or INVALID_INDEX
@@ -92,17 +94,19 @@ b32  workspace_open(Workspace* ws, String path);
 // Loads the current solution again, optionally rebuilding its symbol index.
 b32  workspace_reload(Workspace* ws, b32 rebuild_index);
 // Requests creating a blank solution at `solution_path` (kind
-// SCAFFOLD_SOLUTION) or a project at `project_path` added to the solution at
-// `solution_path` (scaffold.h), then loading that solution. It replaces any
-// request in flight, like workspace_open. When a project cannot be created
-// the solution loads as it is; when a solution cannot be created nothing is
-// loaded (WORKSPACE_EMPTY). Returns 0 when the paths cannot be used.
-b32  workspace_create(Workspace* ws, u32 kind, String solution_path, String project_path);
+// SCAFFOLD_SOLUTION), a project at `project_path` added to the solution at
+// `solution_path`, or an empty file at `item_path` added to the project at
+// `project_path` (SCAFFOLD_ITEM; scaffold.h), then loading that solution. It
+// replaces any request in flight, like workspace_open. When a project or
+// file cannot be created the solution loads as it is; when a solution
+// cannot be created nothing is loaded (WORKSPACE_EMPTY). Returns 0 when the
+// paths cannot be used.
+b32  workspace_create(Workspace* ws, u32 kind, String solution_path, String project_path, String item_path);
 // What the last finished load created: 1 once (and never for a load that
 // was superseded or closed) with its ScaffoldKind and, when it failed, a
 // sentence saying why in *error (null when it worked). *node is the tree
-// node of the project created, found by the loader (INVALID_INDEX for a
-// solution, a failure or a project the tree does not show).
+// node of the project or file created, found by the loader (INVALID_INDEX
+// for a solution, a failure or a project or file the tree does not show).
 b32  workspace_take_creation(Workspace* ws, u32* kind, const char** error, u32* node);
 void workspace_close(Workspace* ws);
 // Finishes a load whose thread is done and starts a queued one. Call it on

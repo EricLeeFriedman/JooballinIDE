@@ -2558,6 +2558,14 @@ static void test_scaffold_creates_solutions_and_projects(void) {
     String filters = str_concat(&memory.permanent, core, STR(".filters"));
     CHECK(platform_file_exists(scratch, core) && platform_file_exists(scratch, filters) &&
           platform_file_exists(scratch, tools));
+    // The C# project restores without package sources; the C++ one gets none.
+    String nuget = str_concat(&memory.permanent, path_directory(tools), STR(PATH_SEP_STR "NuGet.Config"));
+    String nuget_text = str_make("", 0);
+    CHECK(platform_read_file(&memory.permanent, scratch, nuget, &nuget_text));
+    CHECK(str_find(nuget_text, STR("<packageSources>\r\n    <clear />"), 0) != INVALID_INDEX);
+    CHECK(str_find(nuget_text, STR("<auditSources>\r\n    <clear />"), 0) != INVALID_INDEX);
+    CHECK(!platform_file_exists(scratch, str_concat(&memory.permanent, path_directory(core),
+                                                     STR(PATH_SEP_STR "NuGet.Config"))));
     // The same project again is refused and leaves the solution alone.
     String before = str_make("", 0);
     CHECK(platform_read_file(&memory.permanent, scratch, sol_path, &before));
@@ -2567,12 +2575,26 @@ static void test_scaffold_creates_solutions_and_projects(void) {
     CHECK(platform_read_file(&memory.permanent, scratch, sol_path, &after) && before == after);
     CHECK(files->used == 0 && scratch->used == 0);
 
-    // The solution loads with both projects, and the toolbar's
+    // A NuGet.Config already in the folder is kept.
+    String own_dir = str_concat(&memory.permanent, root, STR(PATH_SEP_STR "Own"));
+    CHECK(platform_create_directory(scratch, own_dir, 0));
+    String own_nuget = str_concat(&memory.permanent, own_dir, STR(PATH_SEP_STR "NuGet.Config"));
+    PlatformFile own_file;
+    memset(&own_file, 0, sizeof(own_file));
+    CHECK(platform_file_create(scratch, own_nuget, &own_file));
+    CHECK(platform_file_write(&own_file, "<configuration />", 17));
+    platform_file_close(&own_file);
+    String own = scaffold_path(&memory.permanent, root, STR("Own"), SCAFFOLD_CSHARP_PROJECT, 1);
+    CHECK(scaffold_create(files, scratch, SCAFFOLD_CSHARP_PROJECT, sol_path, own, 10, error, sizeof(error)));
+    String own_text = str_make("", 0);
+    CHECK(platform_read_file(&memory.permanent, scratch, own_nuget, &own_text) && own_text == STR("<configuration />"));
+
+    // The solution loads with its projects, and the toolbar's
     // configurations build them.
     Solution sol;
     CHECK(solution_load(&memory, sol_path, test_capacity(), &sol));
-    CHECK(sol.project_count == 2 && sol.diagnostic_count == 0 && !sol.truncated);
-    if (sol.project_count == 2) {
+    CHECK(sol.project_count == 3 && sol.diagnostic_count == 0 && !sol.truncated);
+    if (sol.project_count == 3) {
         CHECK_STR(sol.projects[0].name, "Core");
         CHECK_STR(sol.projects[1].name, "Tools");
         CHECK(sol.projects[0].kind == PROJECT_KIND_CPP && (sol.projects[0].flags & PROJECT_FLAG_LOADED));
@@ -2624,12 +2646,192 @@ static void test_scaffold_creates_solutions_and_projects(void) {
     CHECK(!platform_directory_exists(scratch, path_directory(lost)));
 
     // Clean up.
-    String remove_files[] = { sol_path, core, filters, tools, classic, app, broken };
+    String remove_files[] = { sol_path, core, filters, tools, nuget, own, own_nuget, classic, app, broken };
     for (u32 i = 0; i < ARRAY_COUNT(remove_files); ++i) CHECK(platform_delete_file(scratch, remove_files[i]));
     String app_filters = str_concat(&memory.permanent, app, STR(".filters"));
     CHECK(platform_delete_file(scratch, app_filters));
-    String remove_dirs[] = { path_directory(core), path_directory(tools), path_directory(app), path_directory(classic), sol_dir, location,
-                             path_directory(location), root };
+    String remove_dirs[] = { path_directory(core), path_directory(tools), own_dir, path_directory(app),
+                             path_directory(classic), sol_dir, location, path_directory(location), root };
+    for (u32 i = 0; i < ARRAY_COUNT(remove_dirs); ++i) {
+        char path[1024];
+        snprintf(path, sizeof(path), "%.*s", (int)remove_dirs[i].len, remove_dirs[i].data);
+        test_remove_directory(path);
+    }
+    memory_shutdown(&memory);
+}
+
+// Add New Item: the names, item types and project edits Visual Studio makes.
+static void test_scaffold_item_text(void) {
+    Fixture f;
+    CHECK(fixture_begin(&f, test_capacity()));
+    Arena* a = &f.memory.scratch;
+
+    CHECK_STR(scaffold_item_name(a, STR("Source"), STR(".cpp")), "Source.cpp");
+    CHECK_STR(scaffold_item_name(a, STR("main.c"), STR(".cpp")), "main.c");
+    CHECK_STR(scaffold_item_name(a, STR("My.Game"), STR(".cs")), "My.Game");
+    u32 number = 99;
+    CHECK(scaffold_numbered_name(STR("Source.cpp"), STR("Source"), STR(".cpp"), &number) && number == 0);
+    CHECK(scaffold_numbered_name(STR("source12.CPP"), STR("Source"), STR(".cpp"), &number) && number == 12);
+    CHECK(!scaffold_numbered_name(STR("SourceX.cpp"), STR("Source"), STR(".cpp"), &number));
+    CHECK(!scaffold_numbered_name(STR("Source1.h"), STR("Source"), STR(".cpp"), &number));
+    CHECK(!scaffold_numbered_name(STR("Sour.cpp"), STR("Source"), STR(".cpp"), &number));
+    CHECK(!scaffold_numbered_name(STR("Source12345678901.cpp"), STR("Source"), STR(".cpp"), &number));
+
+    CHECK(strcmp(scaffold_item_type(SCAFFOLD_CPP_PROJECT, STR("a.cpp")), "ClCompile") == 0);
+    CHECK(strcmp(scaffold_item_type(SCAFFOLD_CPP_PROJECT, STR("a.C")), "ClCompile") == 0);
+    CHECK(strcmp(scaffold_item_type(SCAFFOLD_CPP_PROJECT, STR("a.ixx")), "ClCompile") == 0);
+    CHECK(strcmp(scaffold_item_type(SCAFFOLD_CPP_PROJECT, STR("a.hpp")), "ClInclude") == 0);
+    CHECK(strcmp(scaffold_item_type(SCAFFOLD_CPP_PROJECT, STR("notes.txt")), "None") == 0);
+    CHECK(strcmp(scaffold_item_type(SCAFFOLD_CSHARP_PROJECT, STR("A.cs")), "Compile") == 0);
+    CHECK(strcmp(scaffold_item_type(SCAFFOLD_CSHARP_PROJECT, STR("a.cpp")), "None") == 0);
+    CHECK(strcmp(scaffold_item_filter(STR("ClCompile")), "Source Files") == 0);
+    CHECK(strcmp(scaffold_item_filter(STR("ClInclude")), "Header Files") == 0);
+    CHECK(strcmp(scaffold_item_filter(STR("None")), "") == 0);
+
+    CHECK(scaffold_is_sdk_project(scaffold_csproj_text(a)));
+    CHECK(scaffold_is_sdk_project(STR("<Project>\n  <Sdk Name=\"Microsoft.NET.Sdk\" />\n</Project>")));
+    CHECK(scaffold_is_sdk_project(STR("<Project>\n  <Import Project=\"Sdk.props\" Sdk=\"Microsoft.NET.Sdk\" />\n</Project>")));
+    CHECK(!scaffold_is_sdk_project(scaffold_vcxproj_text(a, STR("Game"), scaffold_guid(1))));
+    CHECK(!scaffold_is_sdk_project(STR("<Other Sdk=\"x\" />")));
+    CHECK(!scaffold_is_sdk_project(STR("")));
+
+    // The new <ItemGroup> goes before the import of the C++ targets, with
+    // the file's line endings.
+    String out = str_make("", 0);
+    const char* error = 0;
+    String vcxproj = scaffold_vcxproj_text(a, STR("Game"), scaffold_guid(1));
+    CHECK(scaffold_add_item(a, vcxproj, STR("ClCompile"), STR("Source.cpp"), STR(""), &out, &error));
+    u32 group = str_find(out, STR("  <ItemGroup>\r\n    <ClCompile Include=\"Source.cpp\" />\r\n  </ItemGroup>\r\n"
+                                  "  <Import Project=\"$(VCTargetsPath)\\Microsoft.Cpp.targets\" />"), 0);
+    CHECK(group != INVALID_INDEX && out.len == vcxproj.len + 71);
+    // A filters file gets the item under its filter, last in <Project>.
+    String filters = scaffold_filters_text(a);
+    CHECK(scaffold_add_item(a, filters, STR("ClInclude"), STR("inc\\A&B;$x.h"), STR("Header Files"), &out, &error));
+    CHECK(str_ends_with_nocase(out, STR("  <ItemGroup>\r\n    <ClInclude Include=\"inc\\A&amp;B%3B%24x.h\">\r\n"
+                                        "      <Filter>Header Files</Filter>\r\n    </ClInclude>\r\n  </ItemGroup>\r\n"
+                                        "</Project>\r\n")));
+    // A legacy C# project: before the C# targets.
+    String legacy = STR("<Project ToolsVersion=\"15.0\">\n  <ItemGroup>\n    <Compile Include=\"A.cs\" />\n  </ItemGroup>\n"
+                        "  <Import Project=\"$(MSBuildToolsPath)\\Microsoft.CSharp.targets\" />\n</Project>");
+    CHECK(scaffold_add_item(a, legacy, STR("Compile"), STR("B.cs"), STR(""), &out, &error));
+    CHECK_STR(out, "<Project ToolsVersion=\"15.0\">\n  <ItemGroup>\n    <Compile Include=\"A.cs\" />\n  </ItemGroup>\n"
+                   "  <ItemGroup>\n    <Compile Include=\"B.cs\" />\n  </ItemGroup>\n"
+                   "  <Import Project=\"$(MSBuildToolsPath)\\Microsoft.CSharp.targets\" />\n</Project>");
+    // A closing tag sharing its line gets one of its own.
+    CHECK(scaffold_add_item(a, STR("<Project><PropertyGroup /></Project>"), STR("None"), STR("x.txt"), STR(""), &out,
+                            &error));
+    CHECK_STR(out, "<Project><PropertyGroup />\n  <ItemGroup>\n    <None Include=\"x.txt\" />\n  </ItemGroup>\n  </Project>");
+
+    // What is not a project is refused, never read past.
+    const char* refused[] = { "", "<Solution />", "<Project", "<Project />", "<Project>\n<ItemGroup>\n</Project>",
+                              "garbage" };
+    for (u32 i = 0; i < ARRAY_COUNT(refused); ++i) {
+        CHECK(!scaffold_add_item(a, str_cstr(refused[i]), STR("None"), STR("x.txt"), STR(""), &out, &error) && error &&
+              out.len == 0);
+    }
+    CHECK(!scaffold_add_item(a, vcxproj, STR(""), STR("x.txt"), STR(""), &out, &error));
+    // Every prefix of a project is either edited or refused.
+    static char copy[16384];
+    for (u32 cut = 0; cut < vcxproj.len && cut < sizeof(copy); cut += 7) {
+        memcpy(copy, vcxproj.data, cut);
+        b32 ok = scaffold_add_item(a, str_make(copy, cut), STR("ClCompile"), STR("a.cpp"), STR(""), &out, &error);
+        CHECK(ok ? out.len > cut : error != 0);
+        scaffold_is_sdk_project(str_make(copy, cut));
+    }
+    // A full arena refuses the edit.
+    Arena tiny;
+    char tiny_block[64];
+    arena_init(&tiny, tiny_block, sizeof(tiny_block), "tiny");
+    CHECK(!scaffold_add_item(&tiny, vcxproj, STR("ClCompile"), STR("a.cpp"), STR(""), &out, &error) && error);
+    CHECK(scaffold_nuget_config_text(&tiny).len == 0);
+    memory_shutdown(&f.memory);
+}
+
+static void test_scaffold_creates_items(void) {
+    Memory memory;
+    CHECK(memory_init(&memory, test_budget()));
+    char dir[128];
+    snprintf(dir, sizeof(dir), "jooballin_item_test_%llu", (unsigned long long)platform_ticks());
+    CHECK(test_make_directory(dir));
+    String root = platform_absolute_path(&memory.permanent, &memory.scratch, str_cstr(dir));
+    char error[512];
+    Arena* files = &memory.files;
+    Arena* scratch = &memory.scratch;
+    String sol_path = scaffold_path(&memory.permanent, root, STR("Game"), SCAFFOLD_SOLUTION, 1);
+    String sol_dir = path_directory(sol_path);
+    String core = scaffold_path(&memory.permanent, sol_dir, STR("Core"), SCAFFOLD_CPP_PROJECT, 1);
+    String tools = scaffold_path(&memory.permanent, sol_dir, STR("Tools"), SCAFFOLD_CSHARP_PROJECT, 1);
+    CHECK(scaffold_create(files, scratch, SCAFFOLD_SOLUTION, sol_path, STR(""), 1, error, sizeof(error)));
+    CHECK(scaffold_create(files, scratch, SCAFFOLD_CPP_PROJECT, sol_path, core, 2, error, sizeof(error)));
+    CHECK(scaffold_create(files, scratch, SCAFFOLD_CSHARP_PROJECT, sol_path, tools, 3, error, sizeof(error)));
+    String core_dir = path_directory(core);
+    String tools_dir = path_directory(tools);
+    String filters = str_concat(&memory.permanent, core, STR(".filters"));
+    String tools_before = str_make("", 0);
+    CHECK(platform_read_file(&memory.permanent, scratch, tools, &tools_before));
+
+    // A source file next to the project, a header in a new folder, and a
+    // C# file (an SDK-style project lists it by itself).
+    String source = str_concat(&memory.permanent, core_dir, STR(PATH_SEP_STR "Source.cpp"));
+    String inc = str_concat(&memory.permanent, core_dir, STR(PATH_SEP_STR "inc"));
+    String header = str_concat(&memory.permanent, inc, STR(PATH_SEP_STR "Header.h"));
+    String code = str_concat(&memory.permanent, tools_dir, STR(PATH_SEP_STR "CodeFile1.cs"));
+    CHECK(scaffold_create_item(files, scratch, core, source, error, sizeof(error)));
+    CHECK(error[0] == 0 && files->used == 0 && scratch->used == 0);
+    CHECK(scaffold_create_item(files, scratch, core, header, error, sizeof(error)));
+    CHECK(scaffold_create_item(files, scratch, tools, code, error, sizeof(error)));
+    String text = str_make("", 0);
+    CHECK(platform_read_file(&memory.permanent, scratch, source, &text) && text.len == 0);
+    CHECK(platform_read_file(&memory.permanent, scratch, code, &text) && text.len == 0);
+    CHECK(platform_read_file(&memory.permanent, scratch, tools, &text) && text == tools_before);
+    // The project keeps its byte order mark.
+    CHECK(platform_read_file(&memory.permanent, scratch, core, &text) && str_starts_with(text, STR("\xEF\xBB\xBF<?xml")));
+    CHECK(str_find(text, STR("<ClInclude Include=\"inc\\Header.h\" />"), 0) != INVALID_INDEX);
+
+    // Nothing is overwritten, and a refused file leaves the project alone.
+    String before = text;
+    CHECK(!scaffold_create_item(files, scratch, core, source, error, sizeof(error)));
+    CHECK(strstr(error, "already exists") != 0);
+    CHECK(platform_read_file(&memory.permanent, scratch, core, &text) && text == before);
+    String other = str_concat(&memory.permanent, root, STR(PATH_SEP_STR "Other.txt"));
+    String not_project = str_concat(&memory.permanent, root, STR(PATH_SEP_STR "Game.vcxitems"));
+    CHECK(!scaffold_create_item(files, scratch, not_project, other, error, sizeof(error)));
+    CHECK(strstr(error, "Only C++ and C#") != 0 && !platform_file_exists(scratch, other));
+    String missing = str_concat(&memory.permanent, root, STR(PATH_SEP_STR "Missing.vcxproj"));
+    CHECK(!scaffold_create_item(files, scratch, missing, other, error, sizeof(error)));
+    CHECK(strstr(error, "Unable to read") != 0 && !platform_file_exists(scratch, other));
+    String broken = str_concat(&memory.permanent, root, STR(PATH_SEP_STR "Broken.vcxproj"));
+    PlatformFile file;
+    memset(&file, 0, sizeof(file));
+    CHECK(platform_file_create(scratch, broken, &file));
+    CHECK(platform_file_write(&file, "<Project>", 9));
+    platform_file_close(&file);
+    CHECK(!scaffold_create_item(files, scratch, broken, other, error, sizeof(error)));
+    CHECK(strstr(error, "Unable to add the file") != 0 && !platform_file_exists(scratch, other));
+    CHECK(files->used == 0 && scratch->used == 0);
+
+    // The solution shows the files where Visual Studio would.
+    Solution sol;
+    CHECK(solution_load(&memory, sol_path, test_capacity(), &sol));
+    CHECK(sol.project_count == 2 && sol.diagnostic_count == 0);
+    b32 found_source = 0, found_header = 0, found_code = 0;
+    for (u32 i = 0; i < sol.item_count; ++i) {
+        const ProjectItem* item = &sol.items[i];
+        if (path_eq(item->abs_path, source)) {
+            found_source = item->item_type == STR("ClCompile") && item->virtual_dir == STR("Source Files");
+        }
+        if (path_eq(item->abs_path, header)) {
+            found_header = item->item_type == STR("ClInclude") && item->virtual_dir == STR("Header Files");
+        }
+        if (path_eq(item->abs_path, code)) found_code = item->item_type == STR("Compile");
+    }
+    CHECK(found_source && found_header && found_code);
+    memory_reset_solution(&memory);
+
+    String nuget = str_concat(&memory.permanent, tools_dir, STR(PATH_SEP_STR "NuGet.Config"));
+    String remove_files[] = { sol_path, core, filters, tools, nuget, source, header, code, broken };
+    for (u32 i = 0; i < ARRAY_COUNT(remove_files); ++i) CHECK(platform_delete_file(scratch, remove_files[i]));
+    String remove_dirs[] = { inc, core_dir, tools_dir, sol_dir, root };
     for (u32 i = 0; i < ARRAY_COUNT(remove_dirs); ++i) {
         char path[1024];
         snprintf(path, sizeof(path), "%.*s", (int)remove_dirs[i].len, remove_dirs[i].data);
@@ -3744,7 +3946,7 @@ static void test_workspace_creates_solutions_and_projects(void) {
     // A blank solution is created, then loaded like any other.
     String sol = scaffold_path(&memory.permanent, root, STR("Blank"), SCAFFOLD_SOLUTION, 1);
     CHECK(!workspace_take_creation(&ws, &kind, &error, &node));
-    CHECK(workspace_create(&ws, SCAFFOLD_SOLUTION, sol, STR("")));
+    CHECK(workspace_create(&ws, SCAFFOLD_SOLUTION, sol, STR(""), STR("")));
     char status[256];
     workspace_status(&ws, status, sizeof(status));
     CHECK(ws.state == WORKSPACE_READY || strcmp(status, "Creating the solution...") == 0);
@@ -3757,7 +3959,7 @@ static void test_workspace_creates_solutions_and_projects(void) {
     // A project is added and the solution loads again with it.
     String sol_dir = path_directory(sol);
     String core = scaffold_path(&memory.permanent, sol_dir, STR("Core"), SCAFFOLD_CPP_PROJECT, 1);
-    CHECK(workspace_create(&ws, SCAFFOLD_CPP_PROJECT, sol, core));
+    CHECK(workspace_create(&ws, SCAFFOLD_CPP_PROJECT, sol, core, STR("")));
     workspace_wait(&ws);
     CHECK(workspace_ready(&ws) && ws.sol.project_count == 1);
     CHECK(workspace_take_creation(&ws, &kind, &error, &node) && kind == SCAFFOLD_CPP_PROJECT && error == 0);
@@ -3766,14 +3968,14 @@ static void test_workspace_creates_solutions_and_projects(void) {
     if (node != INVALID_INDEX) CHECK(ws.tree.nodes[node].kind == NODE_PROJECT);
 
     // A project that cannot be created leaves the solution loaded and says why.
-    CHECK(workspace_create(&ws, SCAFFOLD_CPP_PROJECT, sol, core));
+    CHECK(workspace_create(&ws, SCAFFOLD_CPP_PROJECT, sol, core, STR("")));
     workspace_wait(&ws);
     CHECK(workspace_ready(&ws) && ws.sol.project_count == 1);
     CHECK(workspace_take_creation(&ws, &kind, &error, &node) && kind == SCAFFOLD_CPP_PROJECT && error &&
           strstr(error, "already exists") && node == INVALID_INDEX);
 
     // A solution that cannot be created leaves nothing open.
-    CHECK(workspace_create(&ws, SCAFFOLD_SOLUTION, sol, STR("")));
+    CHECK(workspace_create(&ws, SCAFFOLD_SOLUTION, sol, STR(""), STR("")));
     workspace_wait(&ws);
     CHECK(ws.state == WORKSPACE_EMPTY && ws.path[0] == 0 && ws.tree.count == 0 && memory.model.used == 0);
     CHECK(workspace_take_creation(&ws, &kind, &error, &node) && kind == SCAFFOLD_SOLUTION && error);
@@ -3784,7 +3986,7 @@ static void test_workspace_creates_solutions_and_projects(void) {
     String queued = scaffold_path(&memory.permanent, sol_dir, STR("Queued"), SCAFFOLD_CSHARP_PROJECT, 1);
     probe.hold = 1;
     CHECK(workspace_open(&ws, sol));
-    CHECK(workspace_create(&ws, SCAFFOLD_CSHARP_PROJECT, sol, late));
+    CHECK(workspace_create(&ws, SCAFFOLD_CSHARP_PROJECT, sol, late, STR("")));
     CHECK(workspace_open(&ws, sol));
     probe.hold = 0;
     workspace_wait(&ws);
@@ -3792,20 +3994,38 @@ static void test_workspace_creates_solutions_and_projects(void) {
     CHECK(!workspace_take_creation(&ws, &kind, &error, &node));
     probe.hold = 1;
     CHECK(workspace_open(&ws, sol));
-    CHECK(workspace_create(&ws, SCAFFOLD_CSHARP_PROJECT, sol, queued));
+    CHECK(workspace_create(&ws, SCAFFOLD_CSHARP_PROJECT, sol, queued, STR("")));
     probe.hold = 0;
     workspace_wait(&ws);
     CHECK(workspace_ready(&ws) && ws.sol.project_count == 2);
     CHECK(workspace_take_creation(&ws, &kind, &error, &node) && kind == SCAFFOLD_CSHARP_PROJECT && error == 0);
     CHECK(node != INVALID_INDEX && ws.tree.nodes[node].label == STR("Queued"));
+    // A file is added to a project and the loader finds its node.
+    String source = str_concat(&memory.permanent, path_directory(core), STR(PATH_SEP_STR "Source.cpp"));
+    CHECK(workspace_create(&ws, SCAFFOLD_ITEM, sol, core, source));
+    workspace_status(&ws, status, sizeof(status));
+    CHECK(ws.state == WORKSPACE_READY || strcmp(status, "Adding the file...") == 0);
+    workspace_wait(&ws);
+    CHECK(workspace_ready(&ws) && platform_file_exists(&memory.scratch, source));
+    CHECK(workspace_take_creation(&ws, &kind, &error, &node) && kind == SCAFFOLD_ITEM && error == 0);
+    CHECK(node != INVALID_INDEX && ws.tree.nodes[node].kind == NODE_FILE &&
+          ws.tree.nodes[node].label == STR("Source.cpp"));
+    // Again: refused, and the solution stays loaded.
+    CHECK(workspace_create(&ws, SCAFFOLD_ITEM, sol, core, source));
+    workspace_wait(&ws);
+    CHECK(workspace_ready(&ws));
+    CHECK(workspace_take_creation(&ws, &kind, &error, &node) && kind == SCAFFOLD_ITEM && error &&
+          strstr(error, "already exists") && node == INVALID_INDEX);
     // Bad requests are refused.
-    CHECK(!workspace_create(&ws, SCAFFOLD_NONE, sol, core));
-    CHECK(!workspace_create(&ws, SCAFFOLD_CPP_PROJECT, sol, STR("")));
-    CHECK(!workspace_create(&ws, SCAFFOLD_SOLUTION, STR(""), STR("")));
+    CHECK(!workspace_create(&ws, SCAFFOLD_ITEM, sol, core, STR("")));
+    CHECK(!workspace_create(&ws, SCAFFOLD_NONE, sol, core, STR("")));
+    CHECK(!workspace_create(&ws, SCAFFOLD_CPP_PROJECT, sol, STR(""), STR("")));
+    CHECK(!workspace_create(&ws, SCAFFOLD_SOLUTION, STR(""), STR(""), STR("")));
     workspace_shutdown(&ws);
 
     String filters = str_concat(&memory.permanent, core, STR(".filters"));
-    String remove_files[] = { sol, core, filters, queued };
+    String nuget = str_concat(&memory.permanent, path_directory(queued), STR(PATH_SEP_STR "NuGet.Config"));
+    String remove_files[] = { sol, core, filters, queued, nuget, source };
     for (u32 i = 0; i < ARRAY_COUNT(remove_files); ++i) CHECK(platform_delete_file(&memory.scratch, remove_files[i]));
     String remove_dirs[] = { path_directory(core), path_directory(queued), sol_dir, root };
     for (u32 i = 0; i < ARRAY_COUNT(remove_dirs); ++i) {
@@ -5786,6 +6006,72 @@ static void test_build_command_lines(void) {
     CHECK(errors == 3 && warnings == 1);
 }
 
+// Like Visual Studio, projects that need a NuGet restore get one before
+// they build (an SDK-style project without obj/project.assets.json fails
+// with NETSDK1004); other projects do not pay for it.
+static u32 test_find_project(const Solution* sol, const char* name) {
+    for (u32 i = 0; i < sol->project_count; ++i) {
+        if (sol->projects[i].name == str_cstr(name)) return i;
+    }
+    return INVALID_INDEX;
+}
+
+static b32 test_build_restores(const Solution* sol, u32 project, u32 action, b32 query) {
+    BuildRequest request;
+    if (!build_request_init(&request, sol, project, 0, action)) return 0;
+    static char command[8192];
+    u32 length = 0;
+    if (!build_msbuild_arguments(&request, query, command, &length, sizeof(command))) return 0;
+    return str_find(str_make(command, length), STR("-restore"), 0) != INVALID_INDEX;
+}
+
+static void test_build_restores_nuget_projects(void) {
+    Memory memory;
+    CHECK(memory_init(&memory, test_budget()));
+    Solution sol;
+    CHECK(solution_load(&memory, data_path(&memory.permanent, "Sample/Sample.sln"), test_capacity(), &sol));
+    u32 app = test_find_project(&sol, "App");         // SDK-style
+    u32 legacy = test_find_project(&sol, "Legacy");   // .NET Framework style, no packages
+    u32 engine = test_find_project(&sol, "Engine");   // C++
+    CHECK(app != INVALID_INDEX && legacy != INVALID_INDEX && engine != INVALID_INDEX && sol.config_count > 0);
+    if (app != INVALID_INDEX && legacy != INVALID_INDEX && engine != INVALID_INDEX) {
+        CHECK(test_build_restores(&sol, app, BUILD_ACTION_BUILD, 0));
+        CHECK(test_build_restores(&sol, app, BUILD_ACTION_REBUILD, 0));
+        CHECK(test_build_restores(&sol, app, BUILD_ACTION_CLEAN, 0));
+        CHECK(test_build_restores(&sol, app, BUILD_ACTION_RUN, 0));
+        // Asking for the run properties only evaluates the project.
+        CHECK(!test_build_restores(&sol, app, BUILD_ACTION_RUN, 1));
+        CHECK(!test_build_restores(&sol, legacy, BUILD_ACTION_BUILD, 0));
+        CHECK(!test_build_restores(&sol, engine, BUILD_ACTION_BUILD, 0));
+    }
+    memory_reset_solution(&memory);
+
+    // A project that is not SDK-style restores when it has PackageReference items.
+    char dir[128];
+    snprintf(dir, sizeof(dir), "jooballin_restore_test_%llu", (unsigned long long)platform_ticks());
+    CHECK(test_make_directory(dir));
+    CHECK(write_test_file(dir, "Old.sln",
+                          "Microsoft Visual Studio Solution File, Format Version 12.00\n"
+                          "Project(\"{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}\") = \"Old\", \"Old.csproj\", \"{A}\"\n"
+                          "EndProject\nGlobal\nGlobalSection(SolutionConfigurationPlatforms) = preSolution\n"
+                          "Debug|Any CPU = Debug|Any CPU\nEndGlobalSection\nEndGlobal\n"));
+    CHECK(write_test_file(dir, "Old.csproj",
+                          "<Project ToolsVersion=\"15.0\" xmlns=\"http://schemas.microsoft.com/developer/msbuild/2003\">\n"
+                          "  <ItemGroup>\n    <PackageReference Include=\"Newtonsoft.Json\" Version=\"13.0.3\" />\n"
+                          "  </ItemGroup>\n</Project>\n"));
+    char path[256];
+    snprintf(path, sizeof(path), "%s/Old.sln", dir);
+    String sln = platform_absolute_path(&memory.permanent, &memory.scratch, str_cstr(path));
+    CHECK(solution_load(&memory, sln, test_capacity(), &sol));
+    u32 old = test_find_project(&sol, "Old");
+    CHECK(old != INVALID_INDEX && !(sol.projects[old].flags & PROJECT_FLAG_SDK_STYLE));
+    if (old != INVALID_INDEX) CHECK(test_build_restores(&sol, old, BUILD_ACTION_BUILD, 0));
+    remove_test_file(dir, "Old.sln");
+    remove_test_file(dir, "Old.csproj");
+    test_remove_directory(dir);
+    memory_shutdown(&memory);
+}
+
 static void test_build_choose_launch(void) {
     Arena arena;
     static u8 buffer[KB(64)];
@@ -7375,6 +7661,8 @@ int main(int argc, char** argv) {
     test_scaffold_names_and_paths();
     test_scaffold_edits_solution_files();
     test_scaffold_creates_solutions_and_projects();
+    test_scaffold_item_text();
+    test_scaffold_creates_items();
     test_recent_list();
     test_finder();
     test_editor_basics();
@@ -7400,6 +7688,7 @@ int main(int argc, char** argv) {
     test_build_configurations_slnx();
     test_build_selection_persists();
     test_build_command_lines();
+    test_build_restores_nuget_projects();
     test_build_choose_launch();
     {
         static u8 self[4096];

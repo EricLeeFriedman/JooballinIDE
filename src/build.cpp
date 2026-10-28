@@ -329,6 +329,11 @@ b32 build_request_init(BuildRequest* request, const Solution* sol, u32 project, 
     build_project_config(sol, project, config, &pc);
     request->action = action;
     request->kind = p->kind;
+    request->restore = (p->flags & PROJECT_FLAG_SDK_STYLE) != 0;
+    for (u32 i = 0; !request->restore && i < p->reference_count; ++i) {
+        u32 r = p->first_reference + i;
+        request->restore = r < sol->reference_count && sol->references[r].kind == REFERENCE_PACKAGE;
+    }
     return build_copy(request->project_name, sizeof(request->project_name), p->name) &&
            build_copy(request->project_path, sizeof(request->project_path), p->abs_path) &&
            build_copy(request->solution_path, sizeof(request->solution_path), sol->path) &&
@@ -395,6 +400,7 @@ b32 build_msbuild_arguments(const BuildRequest* request, b32 query, char* line, 
              build_switch(line, length, capacity, "-verbosity:minimal") &&
              build_switch(line, length, capacity, "-consoleLoggerParameters:ForceNoAlign;DisableConsoleColor") &&
              build_switch(line, length, capacity, targets[request->action < ARRAY_COUNT(targets) ? request->action : 0]);
+        if (ok && request->restore) ok = build_switch(line, length, capacity, "-restore");
     }
     ok = ok && build_property(line, length, capacity, "Configuration", str_cstr(request->configuration)) &&
          build_property(line, length, capacity, "Platform", str_cstr(request->platform)) &&

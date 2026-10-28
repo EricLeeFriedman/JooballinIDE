@@ -36,6 +36,13 @@ software rasterizer.
   Source/Header/Resource Files filters, `.csproj`). Names Visual Studio
   refuses are refused the same way. A new C++ project builds with the
   toolset of the MSBuild that builds it (`$(DefaultPlatformToolset)`).
+  * A new C# project also gets a `NuGet.Config` in its folder that clears
+    the package and audit sources (unless the folder has one), so building
+    it never downloads anything: an SDK-style project still needs the
+    restore that writes `obj\project.assets.json`, but without packages that
+    restore only uses the targeting packs that come with the .NET SDK. A
+    project that does reference a package then fails to restore instead of
+    downloading it; delete the file to use NuGet's sources again.
   * The project is added to the solution file with Visual Studio's
     configuration mappings: in a `.sln`, a line pair for every solution
     configuration (Debug-like names build Debug, others Release; `x86`
@@ -49,6 +56,24 @@ software rasterizer.
   * The files are written on the solution loader's thread, which then loads
     the solution and selects the new project. Like Reload Solution, adding a
     project closes the open documents, asking about unsaved changes first.
+* **File > Add > New Item...** (`Ctrl+Shift+A`, also in the Solution
+  Explorer's context menu) adds an empty file to the project holding the
+  Solution Explorer's selection (else the startup project), like Visual
+  Studio's Add New Item: a C++ file (`Source.cpp`) or header (`Header.h`)
+  in a C++ project, a code file (`CodeFile1.cs`) in a C# project. The name
+  is the first one the project does not have yet (`Source1.cpp`, ...); a
+  name typed without an extension gets the template's, and the location is
+  the project's folder (a missing folder is created).
+  * A C++ file goes into the `.vcxproj` as `ClCompile` (sources), `ClInclude`
+    (headers) or `None`, in a new `<ItemGroup>` before the import of
+    `Microsoft.Cpp.targets`, and into the `.vcxproj.filters` under Source
+    Files or Header Files when the project has them. An SDK-style C#
+    project lists `.cs` files by itself and is not changed; an older C#
+    project gets a `Compile` item. The project keeps its line endings and
+    byte order mark and is replaced in one step.
+  * As with a new project, nothing is overwritten, the files are written on
+    the loader thread, the open documents are closed first, and the new file
+    is selected and opened once the solution has loaded again.
 * **File > Open Recent** lists the eight most recently opened solutions and
   persists them between runs in the user's local app-data directory.
 * **File > Reload Solution** re-reads everything from disk.
@@ -207,7 +232,9 @@ software rasterizer.
     underscore).
   * Building runs MSBuild on the startup project with that configuration and
     the `SolutionDir`, `SolutionPath`, `SolutionName`, ... properties Visual
-    Studio passes, saving changed documents first. Its output streams into the
+    Studio passes, saving changed documents first. Like Visual Studio, it
+    restores NuGet packages first (`-restore`) for SDK-style projects and
+    projects with `PackageReference` items; other projects skip it. Its output streams into the
     **Output** panel (**View > Output**, `Ctrl+Alt+O`) with the errors and
     warnings counted.
   * MSBuild is looked for when the IDE starts (the toolbar says "Finding

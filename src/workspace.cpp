@@ -20,7 +20,12 @@ b32 workspace_init(Workspace* ws, Memory* memory, SearchIndex* search, Workspace
     ws->worker_path = (char*)arena_push_zero(&memory->permanent, WORKSPACE_PATH_CAPACITY, 1);
     ws->create_path = (char*)arena_push_zero(&memory->permanent, WORKSPACE_PATH_CAPACITY, 1);
     ws->worker_create_path = (char*)arena_push_zero(&memory->permanent, WORKSPACE_PATH_CAPACITY, 1);
-    if (!ws->path || !ws->worker_path || !ws->create_path || !ws->worker_create_path) return 0;
+    ws->create_item_path = (char*)arena_push_zero(&memory->permanent, WORKSPACE_PATH_CAPACITY, 1);
+    ws->worker_create_item_path = (char*)arena_push_zero(&memory->permanent, WORKSPACE_PATH_CAPACITY, 1);
+    if (!ws->path || !ws->worker_path || !ws->create_path || !ws->worker_create_path || !ws->create_item_path ||
+        !ws->worker_create_item_path) {
+        return 0;
+    }
     ws->memory = memory;
     ws->search = search;
     ws->created_node = INVALID_INDEX;
@@ -42,13 +47,19 @@ static void workspace_loader(void* data) {
         // The solution arenas are empty until the load: borrow them.
         String solution = str_cstr(ws->worker_path);
         u64 seed = platform_ticks() ^ str_hash_nocase(solution) ^ ((u64)ws->worker_create << 56);
-        ws->create_ok = scaffold_create(&memory->files, &memory->scratch, ws->worker_create, solution,
-                                        str_cstr(ws->worker_create_path), seed, ws->create_error,
-                                        sizeof(ws->create_error));
+        if (ws->worker_create == SCAFFOLD_ITEM) {
+            ws->create_ok = scaffold_create_item(&memory->files, &memory->scratch, str_cstr(ws->worker_create_path),
+                                                 str_cstr(ws->worker_create_item_path), ws->create_error,
+                                                 sizeof(ws->create_error));
+        } else {
+            ws->create_ok = scaffold_create(&memory->files, &memory->scratch, ws->worker_create, solution,
+                                            str_cstr(ws->worker_create_path), seed, ws->create_error,
+                                            sizeof(ws->create_error));
+        }
         // The load gets them as fresh as before (not even marked full).
         memory_reset_solution(memory);
-        // Without its project the solution still loads; without the
-        // solution there is nothing to load.
+        // Without its project (or file) the solution still loads; without
+        // the solution there is nothing to load.
         ok = ws->create_ok || ws->worker_create != SCAFFOLD_SOLUTION;
     }
     ok = ok && solution_load(memory, str_cstr(ws->worker_path), ws->capacity, &ws->sol);
@@ -58,13 +69,17 @@ static void workspace_loader(void* data) {
         ws->tree_ms = platform_ticks_to_ms(platform_ticks() - start);
     }
     if (ok && ws->worker_create != SCAFFOLD_SOLUTION && ws->create_ok) {
-        // The node the UI selects, found here so the UI thread never scans
-        // the tree.
-        String created = str_cstr(ws->worker_create_path);
+        // The node the UI selects (the project, or the file in it), found
+        // here so the UI thread never scans the tree.
+        b32 item = ws->worker_create == SCAFFOLD_ITEM;
+        String created = str_cstr(item ? ws->worker_create_item_path : ws->worker_create_path);
         for (u32 node = 0; node < ws->tree.count; ++node) {
             const TreeNode* n = &ws->tree.nodes[node];
-            if (n->kind == NODE_PROJECT && n->ref < ws->sol.project_count &&
-                path_eq(ws->sol.projects[n->ref].abs_path, created)) {
+            b32 found = item ? n->kind == NODE_FILE && n->ref < ws->sol.item_count &&
+                                   path_eq(ws->sol.items[n->ref].abs_path, created)
+                             : n->kind == NODE_PROJECT && n->ref < ws->sol.project_count &&
+                                   path_eq(ws->sol.projects[n->ref].abs_path, created);
+            if (found) {
                 ws->created_node = node;
                 break;
             }
@@ -102,6 +117,7 @@ static void workspace_start(Workspace* ws) {
     ws->worker_create = ws->create_kind;
     ws->create_kind = SCAFFOLD_NONE;
     memcpy(ws->worker_create_path, ws->create_path, strlen(ws->create_path) + 1);
+    memcpy(ws->worker_create_item_path, ws->create_item_path, strlen(ws->create_item_path) + 1);
     ws->create_ok = 0;
     ws->created = SCAFFOLD_NONE;
     ws->created_node = INVALID_INDEX;
@@ -149,13 +165,17 @@ b32 workspace_open(Workspace* ws, String path) {
     return workspace_request(ws, path);
 }
 
-b32 workspace_create(Workspace* ws, u32 kind, String solution_path, String project_path) {
+b32 workspace_create(Workspace* ws, u32 kind, String solution_path, String project_path, String item_path) {
     if (kind == SCAFFOLD_NONE || kind >= SCAFFOLD_KIND_COUNT) return 0;
     if (!solution_path.len || solution_path.len >= WORKSPACE_PATH_CAPACITY) return 0;
     if (kind != SCAFFOLD_SOLUTION && (!project_path.len || project_path.len >= WORKSPACE_PATH_CAPACITY)) return 0;
+    if (kind == SCAFFOLD_ITEM && (!item_path.len || item_path.len >= WORKSPACE_PATH_CAPACITY)) return 0;
     if (kind == SCAFFOLD_SOLUTION) project_path = str_make("", 0);
+    if (kind != SCAFFOLD_ITEM) item_path = str_make("", 0);
     memmove(ws->create_path, project_path.data, project_path.len);
     ws->create_path[project_path.len] = 0;
+    memmove(ws->create_item_path, item_path.data, item_path.len);
+    ws->create_item_path[item_path.len] = 0;
     ws->create_kind = kind;
     return workspace_request(ws, solution_path);
 }
@@ -293,6 +313,7 @@ u32 workspace_status(Workspace* ws, char* out, u32 capacity) {
         n = snprintf(out, capacity, "%s",
                      ws->pending ? "Waiting for the previous load; latest solution queued..."
                      : ws->worker_create == SCAFFOLD_SOLUTION ? "Creating the solution..."
+                     : ws->worker_create == SCAFFOLD_ITEM     ? "Adding the file..."
                      : ws->worker_create != SCAFFOLD_NONE ? "Creating the project..."
                                                           : "Loading solution in background...");
         break;
