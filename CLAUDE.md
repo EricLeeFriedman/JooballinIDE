@@ -170,6 +170,12 @@ away for speed. Never crash, never read out of bounds, never corrupt state.
 - Keep compiler warnings enabled and treated as errors on every target (MSVC
   linker warnings too). Fix diagnostics; never disable warnings or remove
   `/WX` or `-Werror`.
+- Zero-initialize any local that is written only through a pointer or
+  out-parameter, or only on some branches, before it is read:
+  `T x; memset(&x, 0, sizeof(x));` or `T x = {};`. MSVC reports these as
+  C4701/C4703 (errors under `/WX`) even when every path that reads them wrote
+  them first, and GCC and Clang don't warn, so a Linux build can't catch them.
+  Example: `CompletionDecl d;` filled by `ok = k > seg && parse(..., &d)`.
 - Use the existing arenas and handle allocation failure.
 - `src/render_cpu.*` defines the draw list rules; keep it and
   `src/shaders/ui.hlsl` in sync. Regenerate golden images only for intended
