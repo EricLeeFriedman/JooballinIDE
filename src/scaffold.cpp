@@ -3,6 +3,7 @@
 #include "scaffold.h"
 #include "platform.h"
 #include "text.h"
+#include "hash.h"
 #include "xml.h"
 
 #include <stdio.h>
@@ -844,6 +845,8 @@ b32 scaffold_add_to_slnx(Arena* arena, String text, String relative_path, u32 ki
 // ---------------------------------------------------------------------------
 // Adding an item to a project.
 
+static b32 scaffold_exists(Arena* scratch, String path);
+
 String scaffold_item_name(Arena* arena, String name, String extension) {
     if (path_extension(name).len) return name;
     ScaffoldText t;
@@ -853,21 +856,22 @@ String scaffold_item_name(Arena* arena, String name, String extension) {
     return st_end(&t);
 }
 
-b32 scaffold_numbered_name(String file_name, String stem, String extension, u32* number) {
-    if (file_name.len < stem.len + extension.len || !str_starts_with_nocase(file_name, stem) ||
-        !str_ends_with_nocase(file_name, extension)) {
-        return 0;
+b32 scaffold_free_item_name(Arena* scratch, String folder, String stem, String extension, b32 numbered, char* out,
+                            u32 capacity) {
+    while (folder.len && char_is_sep(folder.data[folder.len - 1])) --folder.len;
+    for (u32 number = numbered ? 1 : 0; number < 1000; ++number) {
+        char digits[16] = "";
+        if (number) snprintf(digits, sizeof(digits), "%u", number);
+        int length = snprintf(out, capacity, "%.*s%s%.*s", (int)stem.len, stem.data, digits, (int)extension.len,
+                              extension.data);
+        if (length <= 0 || (u32)length >= capacity) return 0;
+        ArenaMark mark = arena_mark(scratch);
+        String path = str_concat3(scratch, folder, STR(PATH_SEP_STR), str_make(out, (u32)length));
+        b32 taken = !path.len || scaffold_exists(scratch, path);
+        arena_restore(mark);
+        if (!taken) return 1;
     }
-    String digits = str_make(file_name.data + stem.len, file_name.len - stem.len - extension.len);
-    if (digits.len > 9) return 0;
-    u32 n = 0;
-    for (u32 i = 0; i < digits.len; ++i) {
-        char c = digits.data[i];
-        if (c < '0' || c > '9') return 0;
-        n = n * 10 + (u32)(c - '0');
-    }
-    *number = n;
-    return 1;
+    return 0;
 }
 
 static b32 scaffold_extension_in(String extension, const char* const* list, u32 count) {
@@ -927,6 +931,27 @@ static b32 scaffold_has_filter(Arena* arena, String text, String name) {
     while (xml_next(&parser, &token)) {
         if (token.kind != XML_TOKEN_OPEN || token.depth != 3 || xml_local_name(token.name) != STR("Filter")) continue;
         if (xml_attr(token.attrs, STR("Include"), &raw) && str_eq_nocase(xml_decode(arena, raw), name)) return 1;
+    }
+    return 0;
+}
+
+// Whether a project's items include `include` (an item of any type in an
+// <ItemGroup>; the path compares ignoring case and separators).
+static b32 scaffold_project_lists(Arena* arena, String text, String include) {
+    XmlParser parser;
+    xml_init(&parser, text);
+    XmlToken token;
+    memset(&token, 0, sizeof(token));
+    String raw = str_make("", 0);
+    b32 items = 0;
+    while (xml_next(&parser, &token)) {
+        if (token.kind == XML_TOKEN_CLOSE && token.depth == 2) items = 0;
+        if (token.kind != XML_TOKEN_OPEN) continue;
+        if (token.depth == 2) items = xml_local_name(token.name) == STR("ItemGroup");
+        if (token.depth == 3 && items && xml_attr(token.attrs, STR("Include"), &raw) &&
+            path_eq(xml_decode(arena, raw), include)) {
+            return 1;
+        }
     }
     return 0;
 }
@@ -1266,6 +1291,10 @@ static b32 scaffold_create_item_files(Arena* arena, Arena* scratch, String proje
     String type = str_cstr(scaffold_item_type(kind, path_file_name(item_path)));
     b32 listed = kind == SCAFFOLD_CPP_PROJECT || !scaffold_is_sdk_project(project);
     String include = scaffold_relative_path(arena, path_directory(project_path), item_path, '\\');
+    if (include.len && scaffold_project_lists(arena, project, include)) {
+        scaffold_error(error, capacity, "", item_path, " is already in the project.");
+        return 0;
+    }
     String edited = str_make("", 0);
     String edited_filters = str_make("", 0);
     const char* why = 0;

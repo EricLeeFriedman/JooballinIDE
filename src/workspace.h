@@ -176,6 +176,55 @@ u32  counterpart_finder_post(CounterpartFinder* f, String path);
 // for, after a newer request replaced it, or when `capacity` is too small.
 b32  counterpart_finder_answer(CounterpartFinder* f, u32 request, char* out, u32 capacity, u32* length);
 
+// The thread that finds Add New Item's default names on disk
+// (scaffold_free_item_name), so the UI thread never touches the disk and the
+// cost does not grow with the project: post the folder and the templates,
+// then read the names once `notify` (called on that thread) has run. A newer
+// post replaces the one in flight; only the newest answer is kept.
+#define ITEM_NAME_MAX_TEMPLATES 2
+#define ITEM_NAME_CAPACITY 64
+
+// A template's name parts; the text must outlive the request (static text).
+struct ItemNameTemplate {
+    String stem;        // "Source"
+    String extension;   // ".cpp"
+    b32    numbered;    // the first name has a number too (CodeFile1.cs)
+};
+
+struct ItemNameFinder {
+    PlatformThread    thread;
+    PlatformSemaphore wake;
+    volatile u32      quit;
+    volatile u32      lock;
+    void            (*notify)(void* user);
+    void*             user;
+    // Under `lock`: the newest request and the newest answer.
+    char             folder[COUNTERPART_PATH_CAPACITY];
+    u32              folder_length;
+    ItemNameTemplate templates[ITEM_NAME_MAX_TEMPLATES];
+    u32              template_count;
+    volatile u32     posted;      // the newest request's number
+    char             names[ITEM_NAME_MAX_TEMPLATES][ITEM_NAME_CAPACITY];
+    u32              answered;    // the number of the request `names` are for
+    // The thread's.
+    char             path[COUNTERPART_PATH_CAPACITY];
+    u8               scratch_block[KB(64)];
+    Arena            scratch;
+    b32              started;
+};
+
+// Starts the thread (at start-up). `notify` may be null.
+b32  item_name_finder_init(ItemNameFinder* f, void (*notify)(void* user), void* user);
+void item_name_finder_shutdown(ItemNameFinder* f);
+// Posts a folder and up to ITEM_NAME_MAX_TEMPLATES templates. Returns the
+// request's number, or 0 when it cannot be posted (not started, no
+// templates, or the folder is too long).
+u32  item_name_finder_post(ItemNameFinder* f, String folder, const ItemNameTemplate* templates, u32 count);
+// The answer to `request`: 1 once it is in, with each template's name in
+// `names` (empty when none was free); 0 while it is looked for or after a
+// newer request replaced it.
+b32  item_name_finder_answer(ItemNameFinder* f, u32 request, char (*names)[ITEM_NAME_CAPACITY], u32 count);
+
 // Reads a text file for viewing: at most `max_bytes`, no NUL bytes, valid
 // UTF-8 (a byte order mark is skipped). On failure returns 0 and sets
 // *error to a sentence for the user.

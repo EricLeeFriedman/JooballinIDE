@@ -986,20 +986,27 @@ static void test_shell_create(void) {
     CHECK(workspace_ready(ws) && !g_gpu.error_open);
     selected = g_gpu.explorers[g_gpu.explorer_view].selected_node;
     CHECK(selected < ws->tree.count && ws->tree.nodes[selected].label == STR("CodeFile1.cs"));
-    // The next name is free; a name the project has (without its extension,
-    // in another case) is refused in the dialog.
+    // The next name is free once the item name finder has looked at the
+    // folder; a file that exists (named without its extension, in another
+    // case) is refused when creating, and the solution stays loaded.
     for (u32 i = 0; i < ws->tree.count; ++i) {
         if (ws->tree.nodes[i].kind == NODE_PROJECT && ws->tree.nodes[i].label == STR("Core")) core = i;
     }
     g_gpu.explorers[g_gpu.explorer_view].selected_node = core;
     gpu_execute(GPU_CMD_ADD_ITEM);
     settle_shell();
-    CHECK(ui_text_field_string(&g_gpu.create.name) == STR("Source1.cpp"));
+    for (u32 i = 0; i < 200 && g_gpu.item_request; ++i) {
+        Sleep(5);
+        settle_shell();
+    }
+    CHECK(g_gpu.item_request == 0 && ui_text_field_string(&g_gpu.create.name) == STR("Source1.cpp"));
     shell_type("source");
     shell_key(VK_RETURN);
-    CHECK(g_gpu.create.open && strstr(g_gpu.create.error, "already has a file") != 0);
-    shell_key(VK_ESCAPE);
-    CHECK(!g_gpu.create.open && w->viewport.modal == 0);
+    CHECK(!g_gpu.create.open);
+    require(shell_wait_workspace(), "existing file");
+    CHECK(workspace_ready(ws) && g_gpu.error_open && strstr(g_gpu.error_text, "already exists") != 0);
+    shell_key(VK_RETURN);
+    CHECK(!g_gpu.error_open && w->viewport.modal == 0);
 
     printf("shell: create fails\n");
     // Ctrl+Shift+N; a solution that exists is not overwritten: nothing is

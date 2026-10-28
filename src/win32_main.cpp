@@ -85,6 +85,8 @@
 #define GPU_WM_BUILD (WM_APP + 4)
 // The counterpart finder answered a Toggle Header/Source request.
 #define GPU_WM_COUNTERPART (WM_APP + 5)
+// The item name finder answered an Add New Item request.
+#define GPU_WM_ITEM_NAMES (WM_APP + 6)
 #define GPU_TIMER_BUILD 3
 #define GPU_TIMER_REFERENCES 4
 #define GPU_BUILD_TIMER_MS 50
@@ -290,12 +292,17 @@ struct GpuApp {
     char*       create_project;  // WORKSPACE_PATH_CAPACITY: the project created or added to (empty for a solution)
     char*       create_item;     // WORKSPACE_PATH_CAPACITY: the file created (SCAFFOLD_ITEM)
     // Add New Item: the project (an index into the loaded solution), its
-    // ScaffoldKind, the template shown last frame and each template's
-    // default file name.
+    // ScaffoldKind, the template shown last frame, each template's default
+    // file name, and the item name finder's request for the folder in
+    // item_folder.
     u32         item_project;
     u32         item_kind;
     u32         item_choice;
-    char        item_defaults[2][64];
+    char        item_defaults[ITEM_NAME_MAX_TEMPLATES][ITEM_NAME_CAPACITY];
+    ItemNameFinder item_names;
+    b32         item_names_ready;
+    u32         item_request;
+    char        item_folder[UI_CREATE_LOCATION_CAPACITY];
     u32         create_template; // the template chosen last
     char        create_location[UI_CREATE_LOCATION_CAPACITY];   // where the last solution went
     // Unsaved changes: the question asked before closing a tab or the solution.
@@ -2153,22 +2160,17 @@ static const String g_create_formats[] = { STR("XML Solution File (.slnx)"), STR
 // Add New Item's templates: empty files named like Visual Studio's (Source.cpp,
 // Source1.cpp, ...; CodeFile1.cs, CodeFile2.cs, ...). Their labels are the
 // dialog's choices, in the same order.
-struct GpuItemTemplate {
-    String stem;
-    String extension;
-    b32    numbered;   // the first name has a number too
-};
-static const GpuItemTemplate g_cpp_items[] = {
+static const ItemNameTemplate g_cpp_items[] = {
     { STR("Source"), STR(".cpp"), 0 },
     { STR("Header"), STR(".h"), 0 },
 };
 static const String g_cpp_item_labels[] = { STR("C++ File (.cpp)"), STR("Header File (.h)") };
-static const GpuItemTemplate g_csharp_items[] = {
+static const ItemNameTemplate g_csharp_items[] = {
     { STR("CodeFile"), STR(".cs"), 1 },
 };
 static const String g_csharp_item_labels[] = { STR("Code File (.cs)") };
 
-static const GpuItemTemplate* gpu_item_templates(u32 kind, u32* count) {
+static const ItemNameTemplate* gpu_item_templates(u32 kind, u32* count) {
     *count = kind == SCAFFOLD_CSHARP_PROJECT ? ARRAY_COUNT(g_csharp_items) : ARRAY_COUNT(g_cpp_items);
     // At most as many as GpuApp::item_defaults holds.
     *count = MIN(*count, (u32)ARRAY_COUNT(g_gpu.item_defaults));
@@ -2218,6 +2220,45 @@ static void gpu_show_create(u32 kind) {
     gpu_dirty();
 }
 
+// Asks the item name finder for the default names in the folder the
+// dialog's location names, unless it was asked for that folder already.
+static void gpu_item_names_post(void) {
+    String folder = str_trim(ui_text_field_string(&g_gpu.create.location));
+    if (!g_gpu.item_names_ready || str_cstr(g_gpu.item_folder) == folder || folder.len >= sizeof(g_gpu.item_folder)) {
+        return;
+    }
+    memcpy(g_gpu.item_folder, folder.data, folder.len);
+    g_gpu.item_folder[folder.len] = 0;
+    u32 count = 0;
+    const ItemNameTemplate* templates = gpu_item_templates(g_gpu.item_kind, &count);
+    g_gpu.item_request = item_name_finder_post(&g_gpu.item_names, folder, templates, count);
+}
+
+// Takes the finder's answer: the default names change, and so does the name
+// shown unless it was typed.
+static void gpu_item_names_poll(void) {
+    if (!g_gpu.item_request || !g_gpu.create.open || g_gpu.create_kind != SCAFFOLD_ITEM) return;
+    char names[ITEM_NAME_MAX_TEMPLATES][ITEM_NAME_CAPACITY];
+    u32 count = 0;
+    gpu_item_templates(g_gpu.item_kind, &count);
+    if (!item_name_finder_answer(&g_gpu.item_names, g_gpu.item_request, names, count)) return;
+    g_gpu.item_request = 0;
+    u32 shown = g_gpu.item_choice < count ? g_gpu.item_choice : 0;
+    b32 untouched = str_eq_nocase(ui_text_field_string(&g_gpu.create.name), str_cstr(g_gpu.item_defaults[shown]));
+    for (u32 t = 0; t < count; ++t) {
+        if (names[t][0]) memcpy(g_gpu.item_defaults[t], names[t], sizeof(names[t]));
+    }
+    if (untouched) ui_text_field_set(&g_gpu.create.name, str_cstr(g_gpu.item_defaults[shown]));
+    gpu_dirty();
+}
+
+// Runs on the item name finder's thread when it has an answer.
+static void gpu_item_names_notify(void* user) {
+    (void)user;
+    HWND hwnd = g_gpu.window.hwnd;
+    if (hwnd) PostMessageW(hwnd, GPU_WM_ITEM_NAMES, 0, 0);
+}
+
 // The project Add New Item adds to: the one holding the Solution Explorer's
 // selection, else the startup project. INVALID_INDEX when there is none.
 static u32 gpu_item_target_project(void) {
@@ -2253,36 +2294,24 @@ static void gpu_show_add_item(void) {
         return;
     }
     gpu_close_finder();
-    // The first free number of every template, from one pass over the
-    // project's files (numbers past 255 are not tracked).
-    u32 count = 0;
-    const GpuItemTemplate* templates = gpu_item_templates(kind, &count);
-    u64 taken[ARRAY_COUNT(g_gpu.item_defaults)][4];
-    memset(taken, 0, sizeof(taken));
-    for (u32 i = 0; i < p->item_count; ++i) {
-        u32 item = p->first_item + i;
-        if (item >= ws->sol.item_count) break;
-        String file = path_file_name(ws->sol.items[item].abs_path);
-        for (u32 t = 0; t < count; ++t) {
-            u32 number = 0;
-            if (scaffold_numbered_name(file, templates[t].stem, templates[t].extension, &number) && number < 256) {
-                taken[t][number / 64] |= 1ull << (number % 64);
-            }
-        }
-    }
-    for (u32 t = 0; t < count; ++t) {
-        u32 number = templates[t].numbered ? 1 : 0;
-        while (number < 255 && (taken[t][number / 64] & (1ull << (number % 64)))) ++number;
-        char digits[16] = "";
-        if (number) snprintf(digits, sizeof(digits), "%u", number);
-        snprintf(g_gpu.item_defaults[t], sizeof(g_gpu.item_defaults[t]), "%.*s%s%.*s", (int)templates[t].stem.len,
-                 templates[t].stem.data, digits, (int)templates[t].extension.len, templates[t].extension.data);
-    }
-    ui_create_dialog_open(&g_gpu.create, str_cstr(g_gpu.item_defaults[0]), p->dir, 0);
+    // The dialog opens at once with the first names (Source.cpp,
+    // CodeFile1.cs); the item name finder looks at the disk for the ones
+    // that are free and they replace these when it answers.
     g_gpu.create_kind = SCAFFOLD_ITEM;
     g_gpu.item_project = project;
     g_gpu.item_kind = kind;
     g_gpu.item_choice = 0;
+    u32 count = 0;
+    const ItemNameTemplate* templates = gpu_item_templates(kind, &count);
+    for (u32 t = 0; t < count; ++t) {
+        snprintf(g_gpu.item_defaults[t], sizeof(g_gpu.item_defaults[t]), "%.*s%s%.*s", (int)templates[t].stem.len,
+                 templates[t].stem.data, templates[t].numbered ? "1" : "", (int)templates[t].extension.len,
+                 templates[t].extension.data);
+    }
+    ui_create_dialog_open(&g_gpu.create, str_cstr(g_gpu.item_defaults[0]), p->dir, 0);
+    g_gpu.item_folder[0] = 0;
+    g_gpu.item_request = 0;
+    gpu_item_names_post();
     gpu_dirty();
 }
 
@@ -2297,10 +2326,11 @@ static u32 gpu_add_item_frame(Ui* ui) {
         return 0;
     }
     const Project* p = &ws->sol.projects[g_gpu.item_project];
+    gpu_item_names_poll();
     u32 count = 0;
-    const GpuItemTemplate* templates = gpu_item_templates(g_gpu.item_kind, &count);
+    const ItemNameTemplate* templates = gpu_item_templates(g_gpu.item_kind, &count);
     if (d->choice >= count) d->choice = 0;
-    const GpuItemTemplate* chosen = &templates[d->choice];
+    const ItemNameTemplate* chosen = &templates[d->choice];
     String name = str_trim(ui_text_field_string(&d->name));
     String location = str_trim(ui_text_field_string(&d->location));
     const char* error = scaffold_check_name(name);
@@ -2329,13 +2359,8 @@ static u32 gpu_add_item_frame(Ui* ui) {
     u32 command = 0;
     u32 action = ui_create_dialog(ui, ui_id(ui, STR("create")), d, &text);
     if (action == UI_CREATE_OK) {
-        // The project's own files are checked here; the disk, when creating.
-        for (u32 i = 0; !error && i < p->item_count; ++i) {
-            u32 item = p->first_item + i;
-            if (item < ws->sol.item_count && path_eq(ws->sol.items[item].abs_path, path)) {
-                error = "The project already has a file with this name.";
-            }
-        }
+        // A file the disk or the project has is refused when creating, on
+        // the loader thread (the project can be too big to scan here).
         if (error) {
             snprintf(d->error, sizeof(d->error), "%s", error);
         } else {
@@ -2354,7 +2379,7 @@ static u32 gpu_add_item_frame(Ui* ui) {
     } else if (action == UI_CREATE_NONE && d->choice != g_gpu.item_choice && d->choice < count) {
         // Another template: its default name replaces the old one's, and a
         // typed name keeps its stem with the new extension.
-        const GpuItemTemplate* old = &templates[g_gpu.item_choice < count ? g_gpu.item_choice : 0];
+        const ItemNameTemplate* old = &templates[g_gpu.item_choice < count ? g_gpu.item_choice : 0];
         String typed = ui_text_field_string(&d->name);
         String replaced = str_make("", 0);
         if (str_eq_nocase(typed, str_cstr(g_gpu.item_defaults[g_gpu.item_choice % ARRAY_COUNT(g_gpu.item_defaults)]))) {
@@ -2366,6 +2391,9 @@ static u32 gpu_add_item_frame(Ui* ui) {
         g_gpu.item_choice = d->choice;
         gpu_dirty();
     }
+    // A new location asks for the names free there; the newest request
+    // replaces the one in flight.
+    if (d->open) gpu_item_names_post();
     arena_restore(mark);
     return command;
 }
@@ -3973,6 +4001,10 @@ static b32 gpu_hook(Win32Window* window, UINT message, WPARAM wparam, LPARAM lpa
         gpu_counterpart_poll();
         *result = 0;
         return 1;
+    case GPU_WM_ITEM_NAMES:
+        gpu_item_names_poll();
+        *result = 0;
+        return 1;
     case WM_TIMER:
         if (wparam == GPU_TIMER_BUILD) {
             gpu_build_poll();
@@ -4193,6 +4225,7 @@ static b32 gpu_init(HINSTANCE instance, b32 force_software, const wchar_t* path,
     arena_restore(temp_mark);
     g_gpu.debugger_sync_ready = debugger_sync_init(&g_gpu.debugger_sync, DEBUGGER_IPC_PORT);
     g_gpu.counterpart_ready = counterpart_finder_init(&g_gpu.counterpart, gpu_counterpart_notify, 0);
+    g_gpu.item_names_ready = item_name_finder_init(&g_gpu.item_names, gpu_item_names_notify, 0);
     gpu_debugger_find();
     gpu_layout_load();
     gpu_show_welcome();

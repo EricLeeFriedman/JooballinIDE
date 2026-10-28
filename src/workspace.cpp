@@ -514,6 +514,101 @@ b32 counterpart_finder_answer(CounterpartFinder* f, u32 request, char* out, u32 
     return ready;
 }
 
+// ---------------------------------------------------------------------------
+// Add New Item's default names.
+
+static void item_name_lock(ItemNameFinder* f) {
+    while (atomic_cas_u32(&f->lock, 0, 1) != 0) cpu_relax();
+}
+
+static void item_name_unlock(ItemNameFinder* f) {
+    atomic_store_u32(&f->lock, 0);
+}
+
+static void item_name_thread(void* data) {
+    ItemNameFinder* f = (ItemNameFinder*)data;
+    for (;;) {
+        platform_semaphore_wait(&f->wake);
+        if (atomic_load_u32(&f->quit)) break;
+        item_name_lock(f);
+        u32 request = f->posted;
+        u32 length = f->folder_length;
+        u32 count = f->template_count;
+        ItemNameTemplate templates[ITEM_NAME_MAX_TEMPLATES];
+        memcpy(templates, f->templates, sizeof(templates));
+        b32 fresh = request != f->answered;
+        memcpy(f->path, f->folder, length);
+        item_name_unlock(f);
+        if (!fresh) continue;
+        char names[ITEM_NAME_MAX_TEMPLATES][ITEM_NAME_CAPACITY];
+        memset(names, 0, sizeof(names));
+        for (u32 t = 0; t < count; ++t) {
+            // A newer request makes the rest of this one useless.
+            if (atomic_load_u32(&f->posted) != request) break;
+            if (!scaffold_free_item_name(&f->scratch, str_make(f->path, length), templates[t].stem,
+                                         templates[t].extension, templates[t].numbered, names[t], ITEM_NAME_CAPACITY)) {
+                names[t][0] = 0;
+            }
+        }
+        item_name_lock(f);
+        b32 newest = f->posted == request;
+        if (newest) {
+            memcpy(f->names, names, sizeof(names));
+            f->answered = request;
+        }
+        item_name_unlock(f);
+        arena_reset(&f->scratch);
+        if (newest && f->notify) f->notify(f->user);
+    }
+}
+
+b32 item_name_finder_init(ItemNameFinder* f, void (*notify)(void* user), void* user) {
+    memset(f, 0, sizeof(*f));
+    f->notify = notify;
+    f->user = user;
+    arena_init(&f->scratch, f->scratch_block, sizeof(f->scratch_block), "item names");
+    if (!platform_semaphore_init(&f->wake)) return 0;
+    if (!platform_thread_start(&f->thread, item_name_thread, f)) {
+        platform_semaphore_destroy(&f->wake);
+        return 0;
+    }
+    f->started = 1;
+    return 1;
+}
+
+void item_name_finder_shutdown(ItemNameFinder* f) {
+    if (!f->started) return;
+    atomic_store_u32(&f->quit, 1);
+    platform_semaphore_signal(&f->wake, 1);
+    platform_thread_join(&f->thread);
+    platform_semaphore_destroy(&f->wake);
+    f->started = 0;
+}
+
+u32 item_name_finder_post(ItemNameFinder* f, String folder, const ItemNameTemplate* templates, u32 count) {
+    if (!f->started || !count || count > ITEM_NAME_MAX_TEMPLATES || folder.len > COUNTERPART_PATH_CAPACITY) return 0;
+    item_name_lock(f);
+    memcpy(f->folder, folder.data, folder.len);
+    f->folder_length = folder.len;
+    memcpy(f->templates, templates, count * sizeof(ItemNameTemplate));
+    f->template_count = count;
+    u32 request = f->posted + 1;
+    if (!request) request = 1;   // 0 means "not posted"
+    atomic_store_u32(&f->posted, request);
+    item_name_unlock(f);
+    platform_semaphore_signal(&f->wake, 1);
+    return request;
+}
+
+b32 item_name_finder_answer(ItemNameFinder* f, u32 request, char (*names)[ITEM_NAME_CAPACITY], u32 count) {
+    if (!f->started || !request || count > ITEM_NAME_MAX_TEMPLATES) return 0;
+    item_name_lock(f);
+    b32 ready = f->posted == request && f->answered == request;
+    if (ready) memcpy(names, f->names, count * sizeof(f->names[0]));
+    item_name_unlock(f);
+    return ready;
+}
+
 // Whether `text` is well-formed UTF-8 (no overlong forms or surrogates).
 static b32 workspace_valid_utf8(const u8* s, u32 length) {
     u32 i = 0;

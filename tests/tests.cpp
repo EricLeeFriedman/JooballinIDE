@@ -2669,13 +2669,6 @@ static void test_scaffold_item_text(void) {
     CHECK_STR(scaffold_item_name(a, STR("Source"), STR(".cpp")), "Source.cpp");
     CHECK_STR(scaffold_item_name(a, STR("main.c"), STR(".cpp")), "main.c");
     CHECK_STR(scaffold_item_name(a, STR("My.Game"), STR(".cs")), "My.Game");
-    u32 number = 99;
-    CHECK(scaffold_numbered_name(STR("Source.cpp"), STR("Source"), STR(".cpp"), &number) && number == 0);
-    CHECK(scaffold_numbered_name(STR("source12.CPP"), STR("Source"), STR(".cpp"), &number) && number == 12);
-    CHECK(!scaffold_numbered_name(STR("SourceX.cpp"), STR("Source"), STR(".cpp"), &number));
-    CHECK(!scaffold_numbered_name(STR("Source1.h"), STR("Source"), STR(".cpp"), &number));
-    CHECK(!scaffold_numbered_name(STR("Sour.cpp"), STR("Source"), STR(".cpp"), &number));
-    CHECK(!scaffold_numbered_name(STR("Source12345678901.cpp"), STR("Source"), STR(".cpp"), &number));
 
     CHECK(strcmp(scaffold_item_type(SCAFFOLD_CPP_PROJECT, STR("a.cpp")), "ClCompile") == 0);
     CHECK(strcmp(scaffold_item_type(SCAFFOLD_CPP_PROJECT, STR("a.C")), "ClCompile") == 0);
@@ -2792,6 +2785,49 @@ static void test_scaffold_creates_items(void) {
     String before = text;
     CHECK(!scaffold_create_item(files, scratch, core, source, error, sizeof(error)));
     CHECK(strstr(error, "already exists") != 0);
+    CHECK(platform_read_file(&memory.permanent, scratch, core, &text) && text == before);
+    // Default names skip the files and folders the folder has.
+    char name[ITEM_NAME_CAPACITY];
+    CHECK(scaffold_free_item_name(scratch, core_dir, STR("Source"), STR(".cpp"), 0, name, sizeof(name)));
+    CHECK(strcmp(name, "Source1.cpp") == 0);
+    CHECK(scaffold_free_item_name(scratch, core_dir, STR("Header"), STR(".h"), 0, name, sizeof(name)));
+    CHECK(strcmp(name, "Header.h") == 0);
+    CHECK(scaffold_free_item_name(scratch, inc, STR("Header"), STR(".h"), 0, name, sizeof(name)));
+    CHECK(strcmp(name, "Header1.h") == 0);
+    CHECK(scaffold_free_item_name(scratch, str_concat(&memory.permanent, tools_dir, STR(PATH_SEP_STR)), STR("CodeFile"),
+                                  STR(".cs"), 1, name, sizeof(name)));
+    CHECK(strcmp(name, "CodeFile2.cs") == 0);
+    CHECK(scaffold_free_item_name(scratch, root, STR("Game"), STR(""), 0, name, sizeof(name)));
+    CHECK(strcmp(name, "Game1") == 0);   // the solution's folder
+    CHECK(!scaffold_free_item_name(scratch, core_dir, STR("Source"), STR(".cpp"), 0, name, 8));
+    CHECK(scratch->used == 0);
+
+    // The finder thread answers the same, newest request only.
+    ItemNameFinder finder;
+    memset(&finder, 0, sizeof(finder));
+    static const ItemNameTemplate cpp[] = { { STR("Source"), STR(".cpp"), 0 }, { STR("Header"), STR(".h"), 0 } };
+    CHECK(item_name_finder_post(&finder, core_dir, cpp, 2) == 0);   // not started
+    CHECK(item_name_finder_init(&finder, 0, 0));
+    char names[ITEM_NAME_MAX_TEMPLATES][ITEM_NAME_CAPACITY];
+    u32 older = item_name_finder_post(&finder, inc, cpp, 2);
+    u32 request = item_name_finder_post(&finder, core_dir, cpp, 2);
+    CHECK(older && request && older != request);
+    b32 answered = 0;
+    for (u32 i = 0; i < 5000 && !answered; ++i) {
+        answered = item_name_finder_answer(&finder, request, names, 2);
+        if (!answered) platform_sleep_ms(1);
+    }
+    CHECK(answered && strcmp(names[0], "Source1.cpp") == 0 && strcmp(names[1], "Header.h") == 0);
+    CHECK(!item_name_finder_answer(&finder, older, names, 2));
+    CHECK(item_name_finder_post(&finder, core_dir, cpp, 0) == 0);
+    CHECK(item_name_finder_post(&finder, core_dir, cpp, ITEM_NAME_MAX_TEMPLATES + 1) == 0);
+    item_name_finder_shutdown(&finder);
+    CHECK(item_name_finder_post(&finder, core_dir, cpp, 2) == 0);
+
+    // A file the project lists is refused even when it is missing on disk.
+    CHECK(platform_delete_file(scratch, header));
+    CHECK(!scaffold_create_item(files, scratch, core, header, error, sizeof(error)));
+    CHECK(strstr(error, "already in the project") != 0 && !platform_file_exists(scratch, header));
     CHECK(platform_read_file(&memory.permanent, scratch, core, &text) && text == before);
     String other = str_concat(&memory.permanent, root, STR(PATH_SEP_STR "Other.txt"));
     String not_project = str_concat(&memory.permanent, root, STR(PATH_SEP_STR "Game.vcxitems"));

@@ -61,9 +61,15 @@ software rasterizer.
   Solution Explorer's selection (else the startup project), like Visual
   Studio's Add New Item: a C++ file (`Source.cpp`) or header (`Header.h`)
   in a C++ project, a code file (`CodeFile1.cs`) in a C# project. The name
-  is the first one the project does not have yet (`Source1.cpp`, ...); a
-  name typed without an extension gets the template's, and the location is
-  the project's folder (a missing folder is created).
+  is the first one the location's folder does not have yet (`Source1.cpp`,
+  ...), as in Visual Studio: the dialog opens at once, a thread of its own
+  looks at the folder (a few file checks, whatever the project's size) and
+  the free names replace the first ones when it answers; typing another
+  location asks again, the newest request replacing the one in flight. A
+  name typed without an extension gets the template's, and the location
+  is the project's folder (a missing folder is created). A file that
+  exists or that the project lists is refused when creating, on the loader
+  thread.
   * A C++ file goes into the `.vcxproj` as `ClCompile` (sources), `ClInclude`
     (headers) or `None`, in a new `<ItemGroup>` before the import of
     `Microsoft.Cpp.targets`, and into the `.vcxproj.filters` under Source
@@ -234,9 +240,9 @@ software rasterizer.
     the `SolutionDir`, `SolutionPath`, `SolutionName`, ... properties Visual
     Studio passes, saving changed documents first. Like Visual Studio, it
     restores NuGet packages first (`-restore`) for SDK-style projects and
-    projects with `PackageReference` items; other projects skip it. Its output streams into the
-    **Output** panel (**View > Output**, `Ctrl+Alt+O`) with the errors and
-    warnings counted.
+    projects with `PackageReference` items; other projects skip it. Its
+    output streams into the **Output** panel (**View > Output**,
+    `Ctrl+Alt+O`) with the errors and warnings counted.
   * MSBuild is looked for when the IDE starts (the toolbar says "Finding
     MSBuild..." meanwhile): with `vswhere`, else in Visual Studio's default
     folders under Program Files and Program Files (x86) (Visual Studio 2026,

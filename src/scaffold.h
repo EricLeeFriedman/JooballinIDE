@@ -86,9 +86,13 @@ b32 scaffold_add_to_slnx(Arena* arena, String text, String relative_path, u32 ki
 // The file name for the name typed in Add New Item: `name` when it has an
 // extension, else `name` + `extension` (built in `arena`; empty when full).
 String scaffold_item_name(Arena* arena, String name, String extension);
-// Whether `file_name` is <stem><N><extension> (ignoring case), N being
-// empty (*number 0) or up to 9 digits.
-b32 scaffold_numbered_name(String file_name, String stem, String extension, u32* number);
+// Add New Item's default name in `folder`, as Visual Studio picks it: the
+// first of <stem><extension>, <stem>1<extension>, <stem>2<extension>, ...
+// (from <stem>1 when `numbered`) that no file or folder there has. Written
+// into `out` (zero terminated); 0 when it does not fit or names up to 999
+// are all taken. Reads the disk: call it off the UI thread.
+b32 scaffold_free_item_name(Arena* scratch, String folder, String stem, String extension, b32 numbered, char* out,
+                            u32 capacity);
 // The MSBuild item type Visual Studio gives a file of this name: ClCompile,
 // ClInclude or None in a C++ project, Compile or None in a C# project.
 const char* scaffold_item_type(u32 project_kind, String file_name);
@@ -117,8 +121,8 @@ b32 scaffold_create(Arena* arena, Arena* scratch, u32 kind, String solution_path
                     char* error, u32 error_capacity);
 // Creates the empty file `item_path` and adds it to the project at
 // `project_path` (a .vcxproj and its .filters, or a .csproj), whose files
-// are rewritten through temporary files. Refuses to overwrite anything and
-// leaves the project as it was on failure. Memory and errors as
+// are rewritten through temporary files. Refuses a file that exists or that
+// the project lists, and leaves the project as it was on failure. Memory and errors as
 // scaffold_create.
 b32 scaffold_create_item(Arena* arena, Arena* scratch, String project_path, String item_path, char* error,
                          u32 error_capacity);
