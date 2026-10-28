@@ -414,13 +414,6 @@ static b32 gpu_load_font(u32 id, const char* const* files, u32 count) {
     return 0;
 }
 
-// The main window's taskbar and Alt+Tab icons: the title bar's mark.
-static void gpu_set_icons(u32 dpi) {
-    const UiColors* c = &g_gpu.ui.colors;
-    win32_window_set_mark_icons(&g_gpu.window, dpi, &g_gpu.fonts[UI_FONT_UI], c->accent, c->accent_text,
-                                &g_gpu.ui_memory.temp);
-}
-
 static Win32Window* gpu_window(u32 index) {
     return index == 0 ? &g_gpu.window : &g_gpu.floats[index];
 }
@@ -3497,10 +3490,6 @@ static b32 gpu_hook(Win32Window* window, UINT message, WPARAM wparam, LPARAM lpa
     u32 index = (u32)(uintptr_t)user;
     if (index != 0) return gpu_float_hook(window, index, message, result);
     switch (message) {
-    case WM_DPICHANGED:
-        // Returning 0 lets the window rescale itself as well.
-        gpu_set_icons(HIWORD(wparam));
-        return 0;
     case GPU_WM_SYNC_WINDOWS:
         gpu_sync_windows();
         *result = 0;
@@ -3764,7 +3753,11 @@ static b32 gpu_init(HINSTANCE instance, b32 force_software, const wchar_t* path,
         return 0;
     }
     DragAcceptFiles(g_gpu.window.hwnd, TRUE);
-    gpu_set_icons(g_gpu.window.dpi);
+    // The taskbar and Alt+Tab show the title bar's mark. Made once, here at
+    // start-up (no GDI objects later): on a monitor of another DPI Windows
+    // scales these.
+    win32_window_set_mark_icons(&g_gpu.window, g_gpu.window.dpi, &g_gpu.fonts[UI_FONT_UI], g_gpu.ui.colors.accent,
+                                g_gpu.ui.colors.accent_text, &g_gpu.ui_memory.temp);
     g_gpu.ui.clipboard_get = win32_clipboard_get;
     g_gpu.ui.clipboard_set = win32_clipboard_set;
     g_gpu.ui.clipboard_user = &g_gpu.window;
