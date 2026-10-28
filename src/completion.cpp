@@ -1585,14 +1585,16 @@ b32 completion_files_init(CompletionFiles* files, Arena* arena) {
 static String cpl_read_file(CompletionFiles* f, SearchIndex* x, u32 file) {
     if (!x || file >= x->file_count) return str_make("", 0);
     u32 version = atomic_load_u32(&x->version);
-    u32 slot = 0;
+    u32 slot = INVALID_INDEX;
     for (u32 i = 0; i < COMPLETION_FILE_SLOTS; ++i) {
         if (f->slot_file[i] == file && f->slot_version[i] == version) {
             f->slot_used[i] = ++f->clock;
             return f->slot_text[i];
         }
-        if (f->slot_used[i] < f->slot_used[slot]) slot = i;
+        // A pinned text is still being read: it stays.
+        if (!f->slot_pins[i] && (slot == INVALID_INDEX || f->slot_used[i] < f->slot_used[slot])) slot = i;
     }
+    if (slot == INVALID_INDEX) return str_make("", 0);
     arena_reset(&f->slot_arena[slot]);
     f->slot_file[slot] = file;
     f->slot_version[slot] = version;
@@ -1606,6 +1608,20 @@ static String cpl_read_file(CompletionFiles* f, SearchIndex* x, u32 file) {
     }
     arena_restore(mark);
     return f->slot_text[slot];
+}
+
+// Keeps (delta 1) or releases (delta -1) the file slot holding `text` while
+// it is read across other reads. Texts that are not slots (the document) are
+// left alone.
+static void cpl_pin(CompletionFiles* f, String text, s32 delta) {
+    if (!f || !text.data) return;
+    for (u32 i = 0; i < COMPLETION_FILE_SLOTS; ++i) {
+        const char* base = (const char*)f->slot_arena[i].base;
+        if (base && text.data >= base && text.data < base + f->slot_arena[i].capacity) {
+            f->slot_pins[i] = (u32)((s32)f->slot_pins[i] + delta);
+            return;
+        }
+    }
 }
 
 // Where an index symbol is declared: its file's text and the name's offset.
@@ -1670,7 +1686,7 @@ static u32 cpl_locate(String text, u32 line, const char* name, u32 len) {
     for (u32 attempt = 0; attempt < 49; ++attempt) {
         if (attempt == 1 && fallback != INVALID_INDEX) return fallback;
         s32 delta = attempt == 0 ? 0 : (attempt & 1) ? (s32)((attempt + 1) / 2) : -(s32)(attempt / 2);
-        s32 l = (s32)line + delta;
+        s64 l = (s64)line + delta;
         if (l < 1) continue;
         u32 start = delta == 0 ? exact : cpl_line_start(text, (u32)l);
         if (start >= text.len) continue;
@@ -1823,7 +1839,10 @@ static b32 cpl_alias_target(CplResolver* r, u32 symbol, CplType* out) {
                 if (angle) --angle;
             } else if (t.type == CT_IDENT && !cpl_in(text.data, t.start, t.len, &k_qualifiers_set)) {
                 if (angle == 0) cpl_type_set(out, text.data + t.start, t.len, 0, 0);
-                else if (angle == 1 && !out->arg_len) cpl_type_set(out, out->name, out->len, text.data + t.start, t.len);
+                else if (angle == 1 && !out->arg_len) {
+                    out->arg_len = MIN(t.len, (u32)COMPLETION_NAME_CAP - 1);
+                    memcpy(out->arg, text.data + t.start, out->arg_len);
+                }
             }
         }
         return out->len > 0;
@@ -1984,7 +2003,11 @@ static b32 cpl_type_of_symbol(CplResolver* r, u32 symbol, CplType* out, u32 dept
     if (!cpl_type_before(text, pos, name.len, r->src->language, out, &init_start, &init_len)) return 0;
     if (out->len) return 1;
     if (!init_len) return 0;
-    return cpl_resolve_text(r, text, init_start, init_len, 0, out, depth + 1);
+    // Resolving reads other files: this one stays while its chain is read.
+    cpl_pin(r->src->files, text, 1);
+    b32 resolved = cpl_resolve_text(r, text, init_start, init_len, 0, out, depth + 1);
+    cpl_pin(r->src->files, text, -1);
+    return resolved;
 }
 
 static b32 cpl_name_is(const char* a, u32 alen, const char* b, u32 blen) {
@@ -2209,6 +2232,7 @@ static b32 cpl_resolve_text(CplResolver* r, String text, u32 start, u32 len, b32
         ++i;
     }
     while (i < n && cpl_punct(&t[i], '*')) ++i;   // *it
+    if (i >= n) return 0;                          // `new;`, `*;`: no expression
     // The primary expression: up to where the postfix chain ends.
     u32 end = i;
     u32 depth_p = 0;
@@ -2746,6 +2770,8 @@ static b32 cpl_set_prefix(CompletionSession* s) {
 b32 completion_begin(CompletionSession* s, SearchIndex* index, const CompletionSource* source) {
     s->index = index && index->initialized ? index : 0;
     s->source = *source;
+    s->source.caret = MIN(source->caret, source->length);
+    source = &s->source;
     s->scope_count = 0;
     s->resolved = 0;
     s->own_class = 0;
@@ -2831,6 +2857,7 @@ b32 completion_step(CompletionSession* s, u32 budget) {
     }
     b32 complete = atomic_load_u32(&x->state) == SEARCH_STATE_READY;
     u32 published = atomic_load_u32(&x->symbol_count);
+    if (s->scan_next > published) s->scan_next = 0;
     u32 end = published - s->scan_next > budget ? s->scan_next + budget : published;
     for (u32 sym = s->scan_next; sym < end; ++sym) cpl_consider(s, sym, published);
     s->scan_next = end;
@@ -3058,6 +3085,8 @@ static void cpl_signature_text(SearchIndex* x, const CompletionSource* source, C
     sig->param_start = sig->param_end = 0;
     if (!sig->overloads) return;
     u32 sym = sig->symbols[sig->overload % sig->overloads];
+    // Symbols found before the index changed may name something else now.
+    if (atomic_load_u32(&x->version) != sig->index_version || !search_symbol_alive(x, sym)) return;
     u32 name_offset = 0;
     sig->length = cpl_symbol_declaration(x, source, sym, 1, sig->text, sizeof(sig->text), &name_offset);
     cpl_signature_param(sig, name_offset);
@@ -3112,6 +3141,7 @@ b32 completion_signature(SearchIndex* index, const CompletionSource* source, Com
     String text = str_make(source->text, source->length);
     out->call_paren = ctx->call_paren;
     out->argument = ctx->call_argument;
+    out->index_version = atomic_load_u32(&x->version);
     if (ctx->call_constructs) {
         // new Type(...), Type name(...): its constructors.
         u32 t = cpl_find_type(&r, name, len, 0);
@@ -3317,9 +3347,13 @@ static void cpw_side(CompletionWorker* w) {
         out->description_len = 0;
         out->description[0] = 0;
         if (out->list_seq && w->analyzed == out->list_seq) {
-            cpw_enter(w, (r->flags & COMPLETION_REQUEST_INDEX) != 0);
+            // Index symbols are described only while the index may be read.
+            SearchIndex* x = cpw_enter(w, (r->flags & COMPLETION_REQUEST_INDEX) != 0);
+            SearchIndex* listed = w->session.index;
+            w->session.index = x;
             out->description_len = completion_declaration(&w->session, &item, &src, out->description,
                                                           sizeof(out->description));
+            w->session.index = listed;
             cpw_leave(w);
         }
     }
@@ -3367,7 +3401,7 @@ static void cpw_thread(void* data) {
             cpw_text(w, r);
             changed = 1;
         }
-        if (w->describe_seq || w->overload_seq) {
+        if (atomic_load_u32(&w->describe_seq) || atomic_load_u32(&w->overload_seq)) {
             cpw_side(w);
             w->current->seq = MAX(w->current->seq, w->seen);
             changed = 1;

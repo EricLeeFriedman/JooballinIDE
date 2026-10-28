@@ -4212,7 +4212,8 @@ static void test_completion_analyze(void) {
     CHECK(g_context.in_code && g_context.decl_count == COMPLETION_MAX_DECLS && g_context.decls_truncated);
 }
 
-static const char* const k_completion_files[] = { "Game.vcxproj", "Game.slnx", "Shapes.h", "Shapes.cpp", "Tools.cs" };
+static const char* const k_completion_files[] = { "Game.vcxproj", "Game.slnx", "Shapes.h", "Shapes.cpp", "Tools.cs",
+                                                   "ChainA.h", "ChainB.h", "ChainR.h" };
 
 static const char g_shapes_h[] =
     "#pragma once\n"
@@ -4264,7 +4265,12 @@ static b32 completion_fixture_create(CompletionFixture* f) {
     b32 ok = write_test_file(fx->dir, "Game.slnx", "<Solution><Project Path=\"Game.vcxproj\" /></Solution>");
     ok &= write_test_file(fx->dir, "Game.vcxproj",
                           "<Project><ItemGroup><ClInclude Include=\"Shapes.h\" /><ClCompile Include=\"Shapes.cpp\" />"
-                          "<None Include=\"Tools.cs\" /></ItemGroup></Project>");
+                          "<None Include=\"Tools.cs\" /><ClInclude Include=\"ChainA.h\" />"
+                          "<ClInclude Include=\"ChainB.h\" /><ClInclude Include=\"ChainR.h\" /></ItemGroup></Project>");
+    // A member chain whose types are declared across three files.
+    ok &= write_test_file(fx->dir, "ChainA.h", "auto g_obj = Handle::make().self;\n");
+    ok &= write_test_file(fx->dir, "ChainB.h", "using Handle = Mid;\ntypedef Real Mid;\n");
+    ok &= write_test_file(fx->dir, "ChainR.h", "struct Real { static Real* make(); Real* self; int zzzz; };\n");
     ok &= write_test_file(fx->dir, "Shapes.h", g_shapes_h);
     ok &= write_test_file(fx->dir, "Shapes.cpp", g_shapes_cpp);
     ok &= write_test_file(fx->dir, "Tools.cs",
@@ -4418,6 +4424,9 @@ static void test_completion_member_lists(void) {
         CHECK(first_item(s) == STR("radius"));
         s = complete(&f, "Shapes.cpp", "void f(geo::Round& r) {\n    r.|");
         CHECK(has_item(s, "radius"));
+        // Through an initializer in one file, an alias in another and the type in a third.
+        s = complete(&f, 0, "void f() {\n    g_obj.|");
+        CHECK(s->resolved && has_item(s, "zzzz") && has_item(s, "self"));
         // this-> in a member function.
         s = complete(&f, "Shapes.cpp", "void geo::Circle::resize(float factor) {\n    this->|");
         CHECK(has_item(s, "radius") && has_item(s, "shape_id") && !has_item(s, "factor"));
@@ -4543,15 +4552,24 @@ static void test_completion_survives_every_caret(void) {
             "  foreach (var (x, y) in pairs) x.ToString(); } }",
         };
         static CompletionSignature sig;
-        for (u32 i = 0; i < ARRAY_COUNT(sources); ++i) {
-            u32 len = (u32)strlen(sources[i]);
-            memcpy(g_completion_text, sources[i], len + 1);
+        // Initializers with nothing after `new` or `*` (256 of them fill a parse buffer).
+        static char stars[512];
+        u32 n = (u32)snprintf(stars, sizeof(stars), "void f() { auto p = new; p.x; auto q = *; q.y; auto r = ");
+        for (u32 k = 0; k < 256; ++k) stars[n++] = '*';
+        snprintf(stars + n, sizeof(stars) - n, "; r.z; }");
+        const char* all[ARRAY_COUNT(sources) + 1];
+        for (u32 i = 0; i < ARRAY_COUNT(sources); ++i) all[i] = sources[i];
+        all[ARRAY_COUNT(sources)] = stars;
+        for (u32 i = 0; i < ARRAY_COUNT(all); ++i) {
+            u32 len = (u32)strlen(all[i]);
+            memcpy(g_completion_text, all[i], len + 1);
             CompletionSource src;
             memset(&src, 0, sizeof(src));
             src.text = g_completion_text;
             src.length = len;
             src.language = i == 3 ? SOURCE_CSHARP : SOURCE_C_FAMILY;
             src.file = i == 0 ? completion_file(&f, "Shapes.h") : i == 1 ? completion_file(&f, "Shapes.cpp") : INVALID_INDEX;
+            CHECK(len < sizeof(g_completion_text));
             src.files = &f.files;
             for (u32 caret = 0; caret <= len; ++caret) {
                 src.caret = caret;
@@ -4568,6 +4586,17 @@ static void test_completion_survives_every_caret(void) {
                 }
             }
         }
+        // A caret past the text's end completes at its end.
+        CompletionSource src;
+        memset(&src, 0, sizeof(src));
+        memcpy(g_completion_text, "int abc; ab", 12);
+        src.text = g_completion_text;
+        src.length = 11;
+        src.caret = 1u << 30;
+        src.language = SOURCE_C_FAMILY;
+        src.file = INVALID_INDEX;
+        CHECK(completion_begin(&g_completion, 0, &src) && g_completion.context.caret == 11 &&
+              first_item(&g_completion) == STR("abc"));
     }
     completion_fixture_destroy(&f);
 }

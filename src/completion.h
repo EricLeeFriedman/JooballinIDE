@@ -154,7 +154,7 @@ struct CompletionContext {
     CompletionDecl members[COMPLETION_MAX_MEMBERS];
 };
 
-#define COMPLETION_FILE_SLOTS 2
+#define COMPLETION_FILE_SLOTS 4
 #define COMPLETION_FILE_BYTES (MB(1) + KB(64)) // larger files are not read
 
 // Indexed files read for declarations (a header's member types, a class's
@@ -164,6 +164,7 @@ struct CompletionFiles {
     u32   slot_file[COMPLETION_FILE_SLOTS];     // index file, or INVALID_INDEX
     u32   slot_version[COMPLETION_FILE_SLOTS];  // SearchIndex::version when read
     u64   slot_used[COMPLETION_FILE_SLOTS];
+    u32   slot_pins[COMPLETION_FILE_SLOTS];     // texts still read while others are read
     String slot_text[COMPLETION_FILE_SLOTS];
     u64   clock;
     Arena scratch;                              // path conversion
@@ -228,6 +229,7 @@ struct CompletionSignature {
     u32  symbols[COMPLETION_MAX_OVERLOADS];
     u32  call_paren;             // the call's '(' in the document
     u32  argument;
+    u32  index_version;          // SearchIndex::version the symbols were found under
 };
 
 void completion_analyze(String text, u32 caret, SourceLanguage language, CompletionContext* out);
