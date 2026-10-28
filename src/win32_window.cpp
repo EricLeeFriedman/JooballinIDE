@@ -151,6 +151,62 @@ b32 win32_window_create(Win32Window* window, HINSTANCE instance, Renderer* rende
     return 1;
 }
 
+// An icon of the app mark, or 0.
+static HICON win32_mark_icon(u32 size, const Font* font, u32 fill, u32 text, Arena* arena) {
+    ArenaMark mark = arena_mark(arena);
+    HICON icon = 0;
+    u32 mask_stride = (size + 15) / 16 * 2;   // 1 bpp rows are WORD aligned
+    u32* pixels = ARENA_PUSH_ARRAY(arena, u32, (u64)size * size);
+    u8* mask_bits = ARENA_PUSH_ARRAY(arena, u8, (u64)mask_stride * size);   // all opaque
+    if (pixels && mask_bits && ui_render_mark(font, size, fill, text, pixels, arena)) {
+        BITMAPINFO info;
+        ZeroMemory(&info, sizeof(info));
+        info.bmiHeader.biSize = sizeof(info.bmiHeader);
+        info.bmiHeader.biWidth = (LONG)size;
+        info.bmiHeader.biHeight = -(LONG)size;   // top down
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        void* bits = 0;
+        HBITMAP color = CreateDIBSection(0, &info, DIB_RGB_COLORS, &bits, 0, 0);
+        HBITMAP mask = CreateBitmap((int)size, (int)size, 1, 1, mask_bits);
+        if (color && bits && mask) {
+            // DRAW_RGBA to BGRA.
+            u32* out = (u32*)bits;
+            for (u32 i = 0; i < size * size; ++i) {
+                u32 p = pixels[i];
+                out[i] = (p & 0xFF00FF00u) | ((p & 0xFFu) << 16) | ((p >> 16) & 0xFFu);
+            }
+            GdiFlush();
+            ICONINFO icon_info;
+            ZeroMemory(&icon_info, sizeof(icon_info));
+            icon_info.fIcon = TRUE;
+            icon_info.hbmMask = mask;
+            icon_info.hbmColor = color;
+            icon = CreateIconIndirect(&icon_info);
+        }
+        if (color) DeleteObject(color);
+        if (mask) DeleteObject(mask);
+    }
+    arena_restore(mark);
+    return icon;
+}
+
+void win32_window_set_mark_icons(Win32Window* window, u32 dpi, const Font* font, u32 fill, u32 text, Arena* arena) {
+    if (!window->hwnd || !font) return;
+    const int metrics[2] = { SM_CXSMICON, SM_CXICON };
+    const WPARAM kinds[2] = { ICON_SMALL, ICON_BIG };
+    for (u32 i = 0; i < 2; ++i) {
+        int size = win32_metric(metrics[i], dpi ? dpi : 96);
+        if (size <= 0 || size > 256) continue;
+        HICON icon = win32_mark_icon((u32)size, font, fill, text, arena);
+        if (!icon) continue;
+        SendMessageW(window->hwnd, WM_SETICON, kinds[i], (LPARAM)icon);
+        if (window->icons[i]) DestroyIcon(window->icons[i]);
+        window->icons[i] = icon;
+    }
+}
+
 void win32_window_destroy(Win32Window* window) {
     if (window->surface && window->renderer) renderer_destroy_surface(window->renderer, window->surface);
     window->surface = 0;
@@ -159,6 +215,10 @@ void win32_window_destroy(Win32Window* window) {
         DestroyWindow(window->hwnd);
     }
     window->hwnd = 0;
+    for (u32 i = 0; i < ARRAY_COUNT(window->icons); ++i) {
+        if (window->icons[i]) DestroyIcon(window->icons[i]);
+        window->icons[i] = 0;
+    }
 }
 
 static void win32_window_set_cursor(Win32Window* window) {

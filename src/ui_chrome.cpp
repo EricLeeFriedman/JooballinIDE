@@ -3,6 +3,8 @@
 
 #include <math.h>
 
+#include "render_cpu.h"
+
 // ---------------------------------------------------------------------------
 // Title bar.
 
@@ -20,15 +22,11 @@ u32 ui_title_bar(Ui* ui, UiRect r, String title, const UiMenu* menus, u32 menu_c
     UiRect maximize = ui_cut_right(&rest, m->caption_button_width);
     UiRect minimize = ui_cut_right(&rest, m->caption_button_width);
 
-    // App mark: an accent square with the initial.
     UiRect mark_cell = ui_cut_left(&rest, m->title_height);
-    f32 mark = floorf(16.0f * m->scale + 0.5f);
-    UiRect mark_rect = ui_rect(floorf(mark_cell.x0 + (ui_width(mark_cell) - mark) * 0.5f),
-                               floorf(mark_cell.y0 + (ui_height(mark_cell) - mark) * 0.5f), 0.0f, 0.0f);
-    mark_rect.x1 = mark_rect.x0 + mark;
-    mark_rect.y1 = mark_rect.y0 + mark;
-    ui_fill(ui, mark_rect, c->accent);
-    ui_text(ui, UI_FONT_UI, mark_rect, STR("J"), c->accent_text, UI_ALIGN_CENTER);
+    f32 mark = floorf(UI_MARK_SIZE * m->scale + 0.5f);
+    f32 mark_x = floorf(mark_cell.x0 + (ui_width(mark_cell) - mark) * 0.5f);
+    f32 mark_y = floorf(mark_cell.y0 + (ui_height(mark_cell) - mark) * 0.5f);
+    ui_draw_mark(&ui->layers[ui->layer], &ui->font[UI_FONT_UI], mark_x, mark_y, mark, c->accent, c->accent_text);
 
     f32 menu_width = 0.0f;
     u32 chosen = ui_menu_bar(ui, rest, menus, menu_count, &menu_width);
@@ -78,6 +76,39 @@ u32 ui_title_bar(Ui* ui, UiRect r, String title, const UiMenu* menus, u32 menu_c
         if (resp.clicked) action = b->action;
     }
     return action;
+}
+
+void ui_draw_mark(DrawList* list, const DrawFont* font, f32 x, f32 y, f32 size, u32 fill, u32 text) {
+    draw_rect(list, x, y, x + size, y + size, fill);
+    if (!font->font) return;
+    // Centered like ui_text.
+    String initial = STR("J");
+    f32 text_x = floorf(x + (size - draw_text_width(font, initial)) * 0.5f + 0.5f);
+    f32 baseline = floorf(y + (size + font->ascent - font->descent) * 0.5f + 0.5f);
+    draw_text(list, font, text_x, baseline, initial, text);
+}
+
+b32 ui_render_mark(const Font* font, u32 size, u32 fill, u32 text, u32* pixels, Arena* arena) {
+    if (size == 0 || size > 1024) return 0;
+    ArenaMark mark = arena_mark(arena);
+    // Room for the initial (well under an em square) beside the solid corner.
+    u32 atlas_size = MAX(64u, size + size / 2);
+    GlyphAtlas atlas;
+    DrawList list;
+    b32 ok = glyph_atlas_init(&atlas, arena, atlas_size, atlas_size, 4) && draw_list_init(&list, arena, 8, 2);
+    if (ok) {
+        // The title bar's proportions: 12 pixel text in a 16 pixel square.
+        f32 scale = (f32)size / UI_MARK_SIZE;
+        DrawFont draw_font;
+        draw_font_init(&draw_font, font, 0, 12.0f * scale);
+        glyph_atlas_begin_frame(&atlas);
+        draw_begin(&list, &atlas, arena, size, size);
+        ui_draw_mark(&list, &draw_font, 0.0f, 0.0f, (f32)size, fill, text);
+        ok = !list.overflowed && atlas.stats.failures == 0;
+        render_cpu(&list, &atlas, pixels, size, size, fill);
+    }
+    arena_restore(mark);
+    return ok;
 }
 
 void ui_status_bar(Ui* ui, UiRect r, String left, String right) {
