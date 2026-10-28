@@ -643,6 +643,111 @@ void build_count_line(String line, u32* errors, u32* warnings) {
 }
 
 // ---------------------------------------------------------------------------
+// Finding MSBuild.
+
+// The major version a Visual Studio folder stands for: years up to 2022,
+// major versions from Visual Studio 2026 ("18"). 0 for other folders
+// ("Installer", "Shared").
+static u32 msbuild_folder_version(String name) {
+    u32 n = 0;
+    if (name.len == 0 || name.len > 4) return 0;
+    for (u32 i = 0; i < name.len; ++i) {
+        char c = name.data[i];
+        if (c < '0' || c > '9') return 0;
+        n = n * 10 + (u32)(c - '0');
+    }
+    if (n == 2017) return 15;
+    if (n == 2019) return 16;
+    if (n == 2022) return 17;
+    return n >= 15 && n < 100 ? n : 0;
+}
+
+static u32 msbuild_edition_rank(String name) {
+    static const char* const editions[] = { "BuildTools", "Community", "Professional", "Enterprise" };
+    for (u32 i = 0; i < ARRAY_COUNT(editions); ++i) {
+        if (str_eq_nocase(name, str_cstr(editions[i]))) return i + 2;
+    }
+    return 1;
+}
+
+struct MsbuildSearch {
+    Arena* arena;
+    Arena* scratch;
+    String folder;    // <root>/Microsoft Visual Studio, then a version folder in it
+    u32    version;   // the version folder's
+    u32    best_version;
+    u32    best_rank;
+    char   best[BUILD_PATH_CAPACITY];
+};
+
+static void msbuild_visit_edition(void* user, String name, b32 is_directory) {
+    MsbuildSearch* s = (MsbuildSearch*)user;
+    u32 rank = msbuild_edition_rank(name);
+    if (!is_directory || s->version < s->best_version || (s->version == s->best_version && rank <= s->best_rank)) {
+        return;
+    }
+    ArenaMark mark = arena_mark(s->arena);
+    String path = str_concat3(s->arena, s->folder, STR(PATH_SEP_STR), name);
+    path = str_concat(s->arena, path, STR(PATH_SEP_STR "MSBuild" PATH_SEP_STR "Current" PATH_SEP_STR "Bin"
+                                          PATH_SEP_STR "MSBuild.exe"));
+    if (path.len < sizeof(s->best) && platform_file_exists(s->scratch, path)) {
+        memcpy(s->best, path.data, path.len);
+        s->best[path.len] = 0;
+        s->best_version = s->version;
+        s->best_rank = rank;
+    }
+    arena_restore(mark);
+}
+
+static void msbuild_visit_version(void* user, String name, b32 is_directory) {
+    MsbuildSearch* s = (MsbuildSearch*)user;
+    u32 version = msbuild_folder_version(name);
+    if (!is_directory || version == 0 || version < s->best_version) return;
+    ArenaMark mark = arena_mark(s->arena);
+    String parent = s->folder;
+    s->folder = str_concat3(s->arena, parent, STR(PATH_SEP_STR), name);
+    s->version = version;
+    platform_list_directory(s->scratch, s->folder, msbuild_visit_edition, s);
+    s->folder = parent;
+    arena_restore(mark);
+}
+
+b32 build_find_msbuild_in(Arena* arena, Arena* scratch, const String* roots, u32 root_count, String* out) {
+    MsbuildSearch s;
+    memset(&s, 0, sizeof(s));
+    s.arena = arena;
+    s.scratch = scratch;
+    for (u32 i = 0; i < root_count; ++i) {
+        if (roots[i].len == 0) continue;
+        ArenaMark mark = arena_mark(arena);
+        s.folder = str_concat(arena, roots[i], STR(PATH_SEP_STR "Microsoft Visual Studio"));
+        platform_list_directory(scratch, s.folder, msbuild_visit_version, &s);
+        arena_restore(mark);
+    }
+    if (!s.best[0]) return 0;
+    *out = str_copy(arena, str_cstr(s.best));
+    return out->len != 0;
+}
+
+String build_toolchain_msbuild(String text) {
+    String line;
+    while (str_next_token(&text, '\n', &line)) {
+        line = str_trim(line);
+        u32 eq = str_find_char(line, '=', 0);
+        if (line.len == 0 || line.data[0] == '#' || eq == INVALID_INDEX) continue;
+        if (str_eq_nocase(str_trim(str_prefix(line, eq)), STR("msbuild"))) return str_trim(str_skip(line, eq + 1));
+    }
+    return str_make("", 0);
+}
+
+String build_toolchain_text(Arena* arena, String msbuild) {
+    String text = STR("# Jooballin IDE: the MSBuild that builds, found at start-up. Name another one here to use it\n"
+                      "# instead; when it no longer exists, Visual Studio is looked for again.\n");
+    text = str_concat3(arena, text, STR("msbuild="), msbuild);
+    return str_concat(arena, text, STR("\n"));
+}
+
+// ---------------------------------------------------------------------------
 // The runner.
 
 static void runner_lock(BuildRunner* r) {
@@ -757,15 +862,42 @@ static b32 runner_set_msbuild(BuildRunner* r, String path) {
     return 1;
 }
 
-// Finds MSBuild once: with vswhere (any Visual Studio 2017 or later, Build
-// Tools included), then in Visual Studio 2026's default folders.
+// Keeps the MSBuild found in the toolchain file. One that cannot be written
+// (a read-only folder) is simply looked for again on the next start.
+static void runner_keep_msbuild(BuildRunner* r, String path) {
+    String file_path = str_cstr(r->toolchain_file);
+    if (file_path.len == 0) return;
+    Arena* scratch = &r->scratch;
+    ArenaMark mark = arena_mark(scratch);
+    String text = build_toolchain_text(scratch, path);
+    PlatformFile file;
+    if (text.len && platform_file_create(scratch, file_path, &file)) {
+        platform_file_write(&file, text.data, text.len);
+        platform_file_close(&file);
+    }
+    arena_restore(mark);
+}
+
+// Finds MSBuild once: the one the toolchain file names while it exists, else
+// with vswhere (any Visual Studio 2017 or later, Build Tools included), else
+// in Visual Studio's default folders (Visual Studio 2026, 2022, ...). What is
+// found is kept in the toolchain file.
 static b32 runner_find_msbuild(BuildRunner* r) {
     if (r->msbuild_found) return 1;
     Arena* scratch = &r->scratch;
     ArenaMark mark = arena_mark(scratch);
-    String x86 = str_make("", 0), programs = str_make("", 0);
+    String text;
+    if (r->toolchain_file[0] && platform_read_file(scratch, scratch, str_cstr(r->toolchain_file), &text)) {
+        String path = build_toolchain_msbuild(text);
+        if (path.len && platform_file_exists(scratch, path)) runner_set_msbuild(r, path);
+    }
+    if (r->msbuild_found) {
+        arena_restore(mark);
+        return 1;
+    }
+    String x86 = str_make("", 0), programs = str_make("", 0), found = str_make("", 0);
     b32 has_x86 = platform_environment(scratch, scratch, "ProgramFiles(x86)", &x86);
-    b32 has_programs = platform_environment(scratch, scratch, "ProgramFiles", &programs);
+    platform_environment(scratch, scratch, "ProgramFiles", &programs);
     if (has_x86) {
         String vswhere = str_concat(scratch, x86, STR("\\Microsoft Visual Studio\\Installer\\vswhere.exe"));
         if (platform_file_exists(scratch, vswhere)) {
@@ -780,15 +912,14 @@ static b32 runner_find_msbuild(BuildRunner* r) {
             s32 code = 1;
             if (ok && runner_run(r, str_make(line, length), STR(""), 0, &output, &code) && code == 0) {
                 String path = runner_first_line(output);
-                if (path.len && platform_file_exists(scratch, path)) runner_set_msbuild(r, path);
+                if (path.len && platform_file_exists(scratch, path)) found = path;
             }
         }
     }
-    static const char* const editions[] = { "Enterprise", "Professional", "Community", "BuildTools", "Preview" };
-    for (u32 i = 0; !r->msbuild_found && has_programs && i < ARRAY_COUNT(editions); ++i) {
-        String path = str_concat3(scratch, programs, STR("\\Microsoft Visual Studio\\18\\"), str_cstr(editions[i]));
-        path = str_concat(scratch, path, STR("\\MSBuild\\Current\\Bin\\MSBuild.exe"));
-        if (platform_file_exists(scratch, path)) runner_set_msbuild(r, path);
+    // Build Tools install into Program Files (x86) by default.
+    String roots[2] = { programs, x86 };
+    if (found.len || build_find_msbuild_in(scratch, scratch, roots, ARRAY_COUNT(roots), &found)) {
+        if (runner_set_msbuild(r, found)) runner_keep_msbuild(r, found);
     }
     arena_restore(mark);
     return r->msbuild_found;
@@ -1053,6 +1184,12 @@ static void runner_execute(BuildRunner* r) {
 
 static void runner_thread(void* data) {
     BuildRunner* r = (BuildRunner*)data;
+    // MSBuild is looked for at start-up, so builds need not wait for it.
+    if (atomic_load_u32(&r->phase) == BUILD_PHASE_LOCATING) {
+        runner_find_msbuild(r);
+        arena_reset(&r->scratch);
+        runner_set_phase(r, BUILD_PHASE_IDLE);
+    }
     for (;;) {
         platform_semaphore_wait(&r->wake);
         if (atomic_load_u32(&r->quit)) break;
@@ -1067,7 +1204,8 @@ u64 build_runner_memory_required(void) {
            BUILD_EVAL_CAPACITY + 5 * 64;
 }
 
-b32 build_runner_init(BuildRunner* r, Arena* arena, String msbuild_override, BuildNotifyFn notify, void* user) {
+b32 build_runner_init(BuildRunner* r, Arena* arena, String msbuild_override, String toolchain_file,
+                      BuildNotifyFn notify, void* user) {
     memset(r, 0, sizeof(*r));
     r->notify = notify;
     r->user = user;
@@ -1085,8 +1223,14 @@ b32 build_runner_init(BuildRunner* r, Arena* arena, String msbuild_override, Bui
         r->msbuild[msbuild_override.len] = 0;
         r->msbuild_found = 1;
     }
+    if (toolchain_file.len >= sizeof(r->toolchain_file)) toolchain_file = str_make("", 0);
+    memcpy(r->toolchain_file, toolchain_file.data, toolchain_file.len);
+    r->toolchain_file[toolchain_file.len] = 0;
     if (!platform_semaphore_init(&r->wake)) return 0;
+    // Busy until the thread has looked for MSBuild.
+    if (!r->msbuild_found) r->phase = BUILD_PHASE_LOCATING;
     if (!platform_thread_start(&r->thread, runner_thread, r)) {
+        r->phase = BUILD_PHASE_IDLE;
         platform_semaphore_destroy(&r->wake);
         return 0;
     }

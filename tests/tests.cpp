@@ -4847,7 +4847,7 @@ static void test_build_runner(void) {
     u32 length = 0;
     CHECK(platform_append_argument(override_command, &length, sizeof(override_command), g_self));
     CHECK(platform_append_argument(override_command, &length, sizeof(override_command), STR("--fake-msbuild")));
-    if (!build_runner_init(&runner, &arena, str_make(override_command, length), runner_notified, 0)) {
+    if (!build_runner_init(&runner, &arena, str_make(override_command, length), STR(""), runner_notified, 0)) {
         CHECK(!"runner init");
         memory_shutdown(&memory);
         return;
@@ -5290,7 +5290,7 @@ static void test_build_runner_without_msbuild(void) {
     static u8 block[MB(36)];
     Arena arena;
     arena_init(&arena, block, sizeof(block), "runner");
-    if (!build_runner_init(&runner, &arena, STR(""), 0, 0)) {
+    if (!build_runner_init(&runner, &arena, STR(""), STR(""), 0, 0)) {
         CHECK(!"runner init");
         return;
     }
@@ -5301,6 +5301,8 @@ static void test_build_runner_without_msbuild(void) {
     strcpy(request.solution_path, "Test.sln");
     static RunnerOutput out;
     out.length = 0;
+    // MSBuild is looked for at start-up first.
+    CHECK(runner_wait(&runner, &out) && runner.phase == BUILD_PHASE_IDLE);
     CHECK(build_runner_start(&runner, &request));
     CHECK(runner_wait(&runner, &out));
 #if !defined(_WIN32)
@@ -5310,6 +5312,236 @@ static void test_build_runner_without_msbuild(void) {
     CHECK(runner.result != BUILD_RESULT_NONE);
 #endif
     build_runner_shutdown(&runner);
+}
+
+static void test_set_environment(const char* name, const char* value) {
+#if defined(_WIN32)
+    _putenv_s(name, value ? value : "");
+#else
+    if (value) setenv(name, value, 1);
+    else unsetenv(name);
+#endif
+}
+
+// One arena may hold both the value and the conversion: the value stays.
+static void test_platform_environment_one_arena(void) {
+    test_set_environment("JOOBALLIN_TEST_VALUE", "C:\\Program Files (x86)");
+    static u8 block[KB(4)];
+    Arena arena;
+    arena_init(&arena, block, sizeof(block), "environment");
+    String first = str_make("", 0), second = str_make("", 0);
+    CHECK(platform_environment(&arena, &arena, "JOOBALLIN_TEST_VALUE", &first));
+    CHECK(platform_environment(&arena, &arena, "JOOBALLIN_TEST_VALUE", &second));
+    String joined = str_concat(&arena, first, STR("\\vswhere.exe"));
+    CHECK(first == STR("C:\\Program Files (x86)") && second == first);
+    CHECK(joined == STR("C:\\Program Files (x86)\\vswhere.exe"));
+    test_set_environment("JOOBALLIN_TEST_VALUE", 0);
+    CHECK(!platform_environment(&arena, &arena, "JOOBALLIN_TEST_VALUE", &first));
+}
+
+// A fake Program Files folder with Visual Studio installs in it.
+struct TestInstalls {
+    char dirs[64][512];   // made, in order
+    u32  dir_count;
+};
+
+static void test_installs_directory(TestInstalls* t, const char* path) {
+    if (test_make_directory(path) && t->dir_count < ARRAY_COUNT(t->dirs)) {
+        snprintf(t->dirs[t->dir_count++], sizeof(t->dirs[0]), "%s", path);
+    }
+}
+
+// Makes <root>/Microsoft Visual Studio/<version>/<edition>, with
+// MSBuild/Current/Bin/MSBuild.exe in it when `msbuild` is set. `out` gets
+// the absolute path of MSBuild.exe as the search reports it.
+static void test_install(TestInstalls* t, String abs_root, const char* root, const char* version,
+                         const char* edition, b32 msbuild, char* out, u32 capacity) {
+    static const char* const parts[] = { "Microsoft Visual Studio", 0, 0, "MSBuild", "Current", "Bin" };
+    char path[512];
+    snprintf(path, sizeof(path), "%s", root);
+    test_installs_directory(t, path);
+    u32 count = msbuild ? ARRAY_COUNT(parts) : 3;
+    for (u32 i = 0; i < count; ++i) {
+        const char* part = i == 1 ? version : i == 2 ? edition : parts[i];
+        size_t used = strlen(path);
+        snprintf(path + used, sizeof(path) - used, "/%s", part);
+        test_installs_directory(t, path);
+    }
+    if (!msbuild) return;
+    size_t used = strlen(path);
+    snprintf(path + used, sizeof(path) - used, "/MSBuild.exe");
+    CHECK(test_write_file(path, "x"));
+    if (out) {
+        snprintf(out, capacity, "%.*s" PATH_SEP_STR "Microsoft Visual Studio" PATH_SEP_STR "%s" PATH_SEP_STR "%s"
+                 PATH_SEP_STR "MSBuild" PATH_SEP_STR "Current" PATH_SEP_STR "Bin" PATH_SEP_STR "MSBuild.exe",
+                 (int)abs_root.len, abs_root.data, version, edition);
+    }
+}
+
+static void test_installs_remove(TestInstalls* t) {
+    for (u32 i = t->dir_count; i > 0; --i) {
+        char file[600];
+        snprintf(file, sizeof(file), "%s/MSBuild.exe", t->dirs[i - 1]);
+        remove(file);
+        test_remove_directory(t->dirs[i - 1]);
+    }
+    t->dir_count = 0;
+}
+
+// Visual Studio's default folders: Visual Studio 2026 ("18") is newer than
+// 2022, and a full edition wins over Build Tools and previews.
+static void test_find_msbuild_folders(void) {
+    static TestInstalls t;
+    t.dir_count = 0;
+    char dir[160], programs[200], x86[200];
+    snprintf(dir, sizeof(dir), "jooballin msbuild test %llu", (unsigned long long)platform_ticks());
+    snprintf(programs, sizeof(programs), "%s/Program Files", dir);
+    snprintf(x86, sizeof(x86), "%s/Program Files (x86)", dir);
+    test_installs_directory(&t, dir);
+    static u8 block[KB(64)], scratch_block[KB(256)];
+    Arena arena, scratch;
+    arena_init(&arena, block, sizeof(block), "find");
+    arena_init(&scratch, scratch_block, sizeof(scratch_block), "scratch");
+    test_installs_directory(&t, programs);
+    test_installs_directory(&t, x86);
+    String roots[2] = { platform_absolute_path(&arena, &scratch, str_cstr(programs)),
+                        platform_absolute_path(&arena, &scratch, str_cstr(x86)) };
+    String found = str_make("", 0);
+    CHECK(!build_find_msbuild_in(&arena, &scratch, roots, 2, &found));
+
+    static char vs2022[600], community[600], insiders[600], build_tools[600];
+    test_install(&t, roots[0], programs, "2022", "Enterprise", 1, vs2022, sizeof(vs2022));
+    test_install(&t, roots[0], programs, "18", "Insiders", 1, insiders, sizeof(insiders));
+    test_install(&t, roots[0], programs, "18", "Professional", 0, 0, 0);   // without MSBuild
+    test_install(&t, roots[0], programs, "18", "Community", 1, community, sizeof(community));
+    test_install(&t, roots[1], x86, "18", "BuildTools", 1, build_tools, sizeof(build_tools));
+    test_install(&t, roots[0], programs, "Installer", "resources", 0, 0, 0);
+    CHECK(build_find_msbuild_in(&arena, &scratch, roots, 2, &found) && found == str_cstr(community));
+    CHECK(remove(community) == 0);
+    CHECK(build_find_msbuild_in(&arena, &scratch, roots, 2, &found) && found == str_cstr(build_tools));
+    CHECK(build_find_msbuild_in(&arena, &scratch, roots, 1, &found) && found == str_cstr(insiders));
+    CHECK(remove(insiders) == 0 && remove(build_tools) == 0);
+    CHECK(build_find_msbuild_in(&arena, &scratch, roots, 2, &found) && found == str_cstr(vs2022));
+
+    CHECK(build_toolchain_msbuild(build_toolchain_text(&arena, str_cstr(vs2022))) == str_cstr(vs2022));
+    CHECK(build_toolchain_msbuild(STR("# msbuild=a\r\n\r\n MSBuild = C:\\VS\\MSBuild.exe \r\n")) ==
+          STR("C:\\VS\\MSBuild.exe"));
+    CHECK(build_toolchain_msbuild(STR("other=1\n")).len == 0);
+    test_installs_remove(&t);
+}
+
+static b32 test_runner_located(BuildRunner* r) {
+    static RunnerOutput out;
+    out.length = 0;
+    return runner_wait(r, &out) && atomic_load_u32(&r->phase) == BUILD_PHASE_IDLE;
+}
+
+static String test_quoted(Arena* arena, const char* path) {
+    char line[1024];
+    u32 length = 0;
+    if (!platform_append_argument(line, &length, sizeof(line), str_cstr(path))) return str_make("", 0);
+    return str_copy(arena, str_make(line, length));
+}
+
+// MSBuild is looked for at start-up and kept in the toolchain file; later
+// starts use the one kept while it exists.
+static void test_build_runner_finds_msbuild(void) {
+    static TestInstalls t;
+    t.dir_count = 0;
+    char dir[160], programs[200], x86[200], toolchain[220];
+    snprintf(dir, sizeof(dir), "jooballin toolchain test %llu", (unsigned long long)platform_ticks());
+    snprintf(programs, sizeof(programs), "%s/Program Files", dir);
+    snprintf(x86, sizeof(x86), "%s/Program Files (x86)", dir);
+    snprintf(toolchain, sizeof(toolchain), "%s/toolchain.ini", dir);
+    test_installs_directory(&t, dir);
+    test_installs_directory(&t, programs);
+    test_installs_directory(&t, x86);
+    static u8 block[KB(64)], scratch_block[KB(64)];
+    Arena arena, scratch;
+    arena_init(&arena, block, sizeof(block), "toolchain");
+    arena_init(&scratch, scratch_block, sizeof(scratch_block), "scratch");
+    String abs_programs = platform_absolute_path(&arena, &scratch, str_cstr(programs));
+    String abs_x86 = platform_absolute_path(&arena, &scratch, str_cstr(x86));
+    String toolchain_path = platform_absolute_path(&arena, &scratch, str_cstr(toolchain));
+
+    // Visual Studio is found where the environment says Program Files is.
+    static char saved_programs[1024], saved_x86[1024];
+    const char* value = getenv("ProgramFiles");
+    b32 had_programs = value != 0;
+    snprintf(saved_programs, sizeof(saved_programs), "%s", value ? value : "");
+    value = getenv("ProgramFiles(x86)");
+    b32 had_x86 = value != 0;
+    snprintf(saved_x86, sizeof(saved_x86), "%s", value ? value : "");
+    char text[600];
+    snprintf(text, sizeof(text), "%.*s", (int)abs_programs.len, abs_programs.data);
+    test_set_environment("ProgramFiles", text);
+    snprintf(text, sizeof(text), "%.*s", (int)abs_x86.len, abs_x86.data);
+    test_set_environment("ProgramFiles(x86)", text);
+
+    static BuildRunner runner;
+    static u8 runner_block[MB(36)];
+    Arena runner_arena;
+    static char vs2022[600], vs2026[600];
+    test_install(&t, abs_programs, programs, "2022", "Community", 1, vs2022, sizeof(vs2022));
+    test_install(&t, abs_programs, programs, "18", "Community", 1, vs2026, sizeof(vs2026));
+
+    // Found at start-up, newest first, and kept.
+    arena_init(&runner_arena, runner_block, sizeof(runner_block), "runner");
+    if (build_runner_init(&runner, &runner_arena, STR(""), toolchain_path, 0, 0)) {
+        CHECK(test_runner_located(&runner));
+        CHECK(str_cstr(runner.msbuild) == test_quoted(&arena, vs2026));
+        String kept = str_make("", 0);
+        CHECK(platform_read_file(&arena, &scratch, toolchain_path, &kept));
+        CHECK(build_toolchain_msbuild(kept) == str_cstr(vs2026));
+        build_runner_shutdown(&runner);
+    } else {
+        CHECK(!"runner init");
+    }
+
+    // The one kept (here chosen by hand) is used while it exists.
+    String chosen = build_toolchain_text(&arena, str_cstr(vs2022));
+    snprintf(text, sizeof(text), "%.*s", (int)chosen.len, chosen.data);
+    CHECK(test_write_file(toolchain, text));
+    arena_init(&runner_arena, runner_block, sizeof(runner_block), "runner");
+    if (build_runner_init(&runner, &runner_arena, STR(""), toolchain_path, 0, 0)) {
+        CHECK(test_runner_located(&runner));
+        CHECK(str_cstr(runner.msbuild) == test_quoted(&arena, vs2022));
+        build_runner_shutdown(&runner);
+    } else {
+        CHECK(!"runner init");
+    }
+
+    // Gone, it is looked for again; with nothing installed, every build
+    // looks again, so an install made meanwhile is used.
+    CHECK(remove(vs2022) == 0 && remove(vs2026) == 0);
+    arena_init(&runner_arena, runner_block, sizeof(runner_block), "runner");
+    if (build_runner_init(&runner, &runner_arena, STR(""), toolchain_path, 0, 0)) {
+        CHECK(test_runner_located(&runner));
+        CHECK(!runner.msbuild_found);
+        static char build_tools[600];
+        test_install(&t, abs_x86, x86, "18", "BuildTools", 1, build_tools, sizeof(build_tools));
+        static BuildRequest request;
+        memset(&request, 0, sizeof(request));
+        strcpy(request.project_name, "Test");
+        strcpy(request.project_path, "Test.vcxproj");
+        strcpy(request.solution_path, "Test.sln");
+        CHECK(build_runner_start(&runner, &request));
+        static RunnerOutput out;
+        out.length = 0;
+        CHECK(runner_wait(&runner, &out) && runner.phase == BUILD_PHASE_DONE);
+        CHECK(str_cstr(runner.msbuild) == test_quoted(&arena, build_tools));
+        String kept = str_make("", 0);
+        CHECK(platform_read_file(&arena, &scratch, toolchain_path, &kept));
+        CHECK(build_toolchain_msbuild(kept) == str_cstr(build_tools));
+        build_runner_shutdown(&runner);
+    } else {
+        CHECK(!"runner init");
+    }
+
+    test_set_environment("ProgramFiles", had_programs ? saved_programs : 0);
+    test_set_environment("ProgramFiles(x86)", had_x86 ? saved_x86 : 0);
+    remove(toolchain);
+    test_installs_remove(&t);
 }
 
 static b32 test_write_text(const char* path, const char* text) {
@@ -5581,7 +5813,7 @@ static void test_build_runner_nmake(void) {
     CHECK(platform_append_argument(override_command, &length, sizeof(override_command), g_self));
     CHECK(platform_append_argument(override_command, &length, sizeof(override_command), STR("--fake-msbuild")));
 #endif
-    if (!build_runner_init(&runner, &arena, str_make(override_command, length), 0, 0)) {
+    if (!build_runner_init(&runner, &arena, str_make(override_command, length), STR(""), 0, 0)) {
         CHECK(!"runner init");
         memory_shutdown(&memory);
         return;
@@ -5590,6 +5822,7 @@ static void test_build_runner_nmake(void) {
     static RunnerOutput out;
     test_nmake_request(&request, project, solution, "Debug");
     out.length = 0;
+    CHECK(runner_wait(&runner, &out));   // looking for MSBuild at start-up
     CHECK(build_runner_start(&runner, &request));
     CHECK(runner_wait(&runner, &out));
     String text = str_make(out.text, out.length);
@@ -5773,6 +6006,9 @@ int main(int argc, char** argv) {
     }
     test_build_runner();
     test_build_runner_without_msbuild();
+    test_platform_environment_one_arena();
+    test_find_msbuild_folders();
+    test_build_runner_finds_msbuild();
     test_debugger_packets();
     test_debugger_find();
     test_debugger_sync();

@@ -236,6 +236,7 @@ struct GpuApp {
     Dock        dock;
     UiDock      ui_dock;
     wchar_t*    layout_file;     // %LOCALAPPDATA%\JooballinIDE\layout.txt, or empty
+    wchar_t*    toolchain_file;  // %LOCALAPPDATA%\JooballinIDE\toolchain.ini (the MSBuild found), or empty
     char*       layout_text;     // GPU_LAYOUT_BYTES
     u32         context_panel;   // the panel whose tab menu is open
 
@@ -472,6 +473,10 @@ static void gpu_recent_load(void) {
     swprintf(g_gpu.recent_file, MAX_PATH + 64, L"%ls\\JooballinIDE\\recent.ini", base);
     g_gpu.layout_file = ARENA_PUSH_ARRAY(&g_gpu.memory.permanent, wchar_t, MAX_PATH + 64);
     if (g_gpu.layout_file) swprintf(g_gpu.layout_file, MAX_PATH + 64, L"%ls\\JooballinIDE\\layout.txt", base);
+    g_gpu.toolchain_file = ARENA_PUSH_ARRAY(&g_gpu.memory.permanent, wchar_t, MAX_PATH + 64);
+    if (g_gpu.toolchain_file) {
+        swprintf(g_gpu.toolchain_file, MAX_PATH + 64, L"%ls\\JooballinIDE\\toolchain.ini", base);
+    }
     // Oldest first, so the newest ends up in front.
     for (u32 n = WORKSPACE_RECENT_CAPACITY; n > 0; --n) {
         wchar_t key[] = L"Recent0";
@@ -3606,16 +3611,20 @@ static b32 gpu_init(HINSTANCE instance, b32 force_software, const wchar_t* path,
         gpu_error(L"Unable to reserve the memory required to start.");
         return 0;
     }
-    // JOOBALLIN_MSBUILD replaces the MSBuild found with vswhere (a command
-    // line prefix). Without the runner the toolbar stays disabled.
+    gpu_recent_load();
+    // MSBuild is looked for now, on the build thread, and kept in the
+    // toolchain file. JOOBALLIN_MSBUILD replaces it (a command line prefix).
+    // Without the runner the toolbar stays disabled.
     ArenaMark temp_mark = arena_mark(&g_gpu.ui_memory.temp);
     String msbuild = str_make("", 0);
     platform_environment(&g_gpu.ui_memory.temp, &g_gpu.ui_memory.scratch, "JOOBALLIN_MSBUILD", &msbuild);
-    g_gpu.build_ready = build_runner_init(&g_gpu.build, &g_gpu.memory.permanent, msbuild, gpu_build_notify, 0);
+    String toolchain = g_gpu.toolchain_file && g_gpu.toolchain_file[0]
+                           ? gpu_to_utf8(&g_gpu.ui_memory.temp, g_gpu.toolchain_file) : str_make("", 0);
+    g_gpu.build_ready = build_runner_init(&g_gpu.build, &g_gpu.memory.permanent, msbuild, toolchain,
+                                          gpu_build_notify, 0);
     arena_restore(temp_mark);
     g_gpu.debugger_sync_ready = debugger_sync_init(&g_gpu.debugger_sync, DEBUGGER_IPC_PORT);
     gpu_debugger_find();
-    gpu_recent_load();
     gpu_layout_load();
     gpu_show_welcome();
 
