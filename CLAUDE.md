@@ -64,9 +64,11 @@ away for speed. Never crash, never read out of bounds, never corrupt state.
    - Disk I/O, parsing, scanning, searching, building and talking to other
      processes all run on background threads.
    - The UI posts a request and polls for the result.
-   - Any wait on the UI thread must be bounded and under 100 ms. The only one
-     today is the swap chain wait in `win32_window_render`. Work that could
-     take longer moves to a background thread.
+   - No waits on the UI thread, of any length: no disk, no process, no GPU, no
+     modal dialog. The only place it may block is the message loop waiting
+     for input or an event when there is nothing to do.
+   - Existing waits are tracked in issue #35. Don't add new ones; when you
+     touch code with one, move it off the UI thread.
    - Users never see a spinner that blocks input.
    - Requests work like this:
      - Results stream in and improve while the user keeps typing.
@@ -90,14 +92,17 @@ away for speed. Never crash, never read out of bounds, never corrupt state.
    - Capacities are fixed and chosen up front.
    - Tests check that the process heap doesn't grow while frames are built.
    - Allowed exceptions: heap use inside OS components the app cannot do
-     without, and never in the app's own code:
+     without, and never in the app's own code. There is no supported way to
+     make Direct3D or Windows allocate from our memory, so instead these must
+     happen at start-up wherever possible and never on the per-frame path:
      - Direct3D, DXGI and DWM, including their own threads.
      - Window creation and the native Open dialogs.
      - Shell file icons (`SHGetImageList`, `SHGetFileInfoW`).
      - Starting processes (MSBuild, the program, raddbg, the Defender
        exclusion prompt) and Winsock sockets for raddbg.
-     Keep these off the per-frame path; building a frame must never touch the
-     heap.
+   - Shrinking this list is tracked in issue #36. Don't add to it; prefer
+     replacing an OS component with our own code (as the renderer, fonts and
+     UI already do).
 
 5. **Full is not fatal.**
    - When a fixed capacity runs out, the app degrades visibly and keeps running.
