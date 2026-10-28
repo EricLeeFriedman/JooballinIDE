@@ -16,6 +16,7 @@
 #include "render_cpu.h"
 #include "ui.h"
 #include "ui_dock.h"
+#include "ui_completion.h"
 #include "ui_editor.h"
 
 #include "test_font.h"
@@ -1719,6 +1720,243 @@ static void test_goldens(void) {
 }
 
 // ---------------------------------------------------------------------------
+// Completion
+
+static UiCompletion g_completion;
+static CompletionWorker g_worker; // no solution: the document's own names
+
+static UiEditorResult build_frame(Rig* rig, UiEditorView* view) {
+    Ui* ui = rig_begin(rig);
+    UiEditorResult result;
+    ui_editor(ui, ui_id(ui, STR("editor")), ui_rect(0.0f, 0.0f, rig->vp.width, rig->vp.height), &g_editor, view, 0, 0,
+              &result);
+    ui_completion_frame(&g_completion, ui, &g_editor, &result);
+    rig_end(rig);
+    return result;
+}
+
+// A frame, then (as the IDE's timer does while results are expected) more
+// frames once the worker answered.
+static UiEditorResult build_completion(Rig* rig, UiEditorView* view) {
+    UiEditorResult result = build_frame(rig, view);
+    for (u32 i = 0; i < 4 && ui_completion_waiting(&g_completion); ++i) {
+        completion_worker_wait(&g_worker);
+        UiEditorResult more = build_frame(rig, view);
+        result.changed |= more.changed;
+    }
+    return result;
+}
+
+static String completion_choice(void) {
+    if (g_completion.selected >= g_completion.count) return str_make("", 0);
+    const CompletionItem* it = &g_completion.result->items[g_completion.order[g_completion.selected]];
+    return str_make(it->name, it->name_len);
+}
+
+static String caret_line(void) {
+    return editor_line(&g_editor, editor_line_of(&g_editor, g_editor.carets[0].head));
+}
+
+// Where row `row` of the list is on screen (from the last frame's hits).
+static b32 completion_row_point(Rig* rig, u32 row, f32* x, f32* y) {
+    UiId want = ui_part_id(ui_id(&rig->ui, STR("completion list")), 16 + (u64)row);
+    for (f32 py = 0.5f; py < rig->vp.height; py += 1.0f) {
+        for (f32 px = 0.5f; px < rig->vp.width; px += 8.0f) {
+            u8 flags, layer;
+            if (ui_hit_test(&rig->vp, px, py, &flags, &layer) == want) {
+                *x = px + 8.0f;
+                *y = py + 2.0f;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static void test_completion_view(void) {
+    ArenaMark mark = arena_mark(&g_arena);
+    Rig rig;
+    rig_init(&rig, 480.0f, 240.0f);
+    CHECK(editor_init(&g_editor, &g_arena, 65536, 4096, 1024, 65536));
+    CHECK(editor_set_text(&g_editor, STR("int alpha_value = 1;\nint alpha_other = 2;\nvoid f() {\n    \n}\n")));
+    u32 indented = editor_line_start(&g_editor, 3) + 4; // line 4, after the indentation
+    editor_set_caret(&g_editor, indented, indented);
+    CHECK(caret_line() == STR("    "));
+    UiEditorView view;
+    ui_editor_view_init(&view);
+    ui_completion_init(&g_completion, &g_worker);
+    view.completion = &g_completion;
+    g_completion.enabled = 1;
+    g_completion.language = SOURCE_C_FAMILY;
+    ui_set_focus(&rig.ui, ui_id(&rig.ui, STR("editor")));
+    build_completion(&rig, &view);
+    CHECK(!g_completion.open);
+
+    // Typing a word opens the list with the best match chosen; Down and
+    // Enter insert another one in place of the word.
+    type_text(&rig, "al");
+    build_completion(&rig, &view);
+    CHECK(g_completion.open && completion_choice() == STR("alpha_other"));
+    CHECK(g_completion.count >= 4); // both globals, alignas, alignof
+    rig_key(&rig, UI_KEY_DOWN, 0);
+    build_completion(&rig, &view);
+    CHECK(completion_choice() == STR("alpha_value"));
+    rig_key(&rig, UI_KEY_ENTER, 0);
+    UiEditorResult res = build_completion(&rig, &view);
+    CHECK(res.changed && caret_line() == STR("    alpha_value") && !g_completion.open);
+    CHECK(g_editor.line_count == 6);                      // Enter did not also break the line
+
+    // Other characters close the list; Tab inserts too.
+    type_text(&rig, ";");
+    rig_key(&rig, UI_KEY_ENTER, 0);
+    type_text(&rig, "alpha_o");
+    build_completion(&rig, &view);
+    CHECK(g_completion.open && g_completion.count == 1);
+    rig_key(&rig, UI_KEY_TAB, 0);
+    build_completion(&rig, &view);
+    CHECK(caret_line() == STR("    alpha_other") && !g_completion.open);
+    type_text(&rig, " ");
+    build_completion(&rig, &view);
+    CHECK(!g_completion.open && caret_line() == STR("    alpha_other "));
+
+    // Escape closes the list (and is used up); typing on does not reopen it.
+    type_text(&rig, "= al");
+    build_completion(&rig, &view);
+    CHECK(g_completion.open);
+    rig_key(&rig, UI_KEY_ESCAPE, 0);
+    Ui* ui = rig_begin(&rig);
+    UiEditorResult r;
+    ui_editor(ui, ui_id(ui, STR("editor")), ui_rect(0.0f, 0.0f, rig.vp.width, rig.vp.height), &g_editor, &view, 0, 0, &r);
+    ui_completion_frame(&g_completion, ui, &g_editor, &r);
+    CHECK(!ui_key(ui, UI_KEY_ESCAPE, 0) && !g_completion.open);
+    rig_end(&rig);
+    type_text(&rig, "p");
+    build_completion(&rig, &view);
+    CHECK(!g_completion.open && caret_line() == STR("    alpha_other = alp"));
+    // Backspace widens an open list; deleting the whole word closes it.
+    rig_key(&rig, UI_KEY_BACKSPACE, UI_MOD_CTRL);
+    rig_key(&rig, UI_KEY_END, 0);
+    type_text(&rig, "alpha_v");
+    build_completion(&rig, &view);
+    CHECK(g_completion.open && g_completion.count == 1);
+    rig_key(&rig, UI_KEY_BACKSPACE, 0);
+    build_completion(&rig, &view);
+    CHECK(g_completion.open && g_completion.count == 2);
+    for (u32 i = 0; i < 6; ++i) rig_key(&rig, UI_KEY_BACKSPACE, 0);
+    build_completion(&rig, &view);
+    CHECK(!g_completion.open && caret_line() == STR("    alpha_other = "));
+
+    // A word typed out in full: Enter breaks the line as usual.
+    type_text(&rig, "alpha_value");
+    build_completion(&rig, &view);
+    CHECK(g_completion.open);
+    u32 lines = g_editor.line_count;
+    rig_key(&rig, UI_KEY_ENTER, 0);
+    build_completion(&rig, &view);
+    CHECK(g_editor.line_count == lines + 1 && !g_completion.open);
+
+    // Typed ahead in one frame: the keys act on the list as the letters
+    // typed before them filter it, before the worker answers.
+    type_text(&rig, "alph");
+    build_completion(&rig, &view);
+    CHECK(g_completion.open && g_completion.count == 2);
+    type_text(&rig, "a_o");
+    rig_key(&rig, UI_KEY_TAB, 0);
+    build_frame(&rig, &view);
+    CHECK(caret_line() == STR("    alpha_other"));
+    build_completion(&rig, &view);
+
+    // Ctrl+Space completes a word with only one match at once and types no
+    // space; with more matches it shows them.
+    rig_key(&rig, UI_KEY_ENTER, 0);
+    type_text(&rig, "alpha_v");
+    rig_key(&rig, UI_KEY_ESCAPE, 0);
+    build_completion(&rig, &view);
+    CHECK(!g_completion.open);
+    rig_key(&rig, UI_KEY_SPACE, UI_MOD_CTRL);
+    ui_input_char(&rig.vp.input, ' ');
+    build_completion(&rig, &view);
+    CHECK(caret_line() == STR("    alpha_value") && !g_completion.open);
+    rig_key(&rig, UI_KEY_ENTER, 0);
+    type_text(&rig, "x");
+    rig_key(&rig, UI_KEY_BACKSPACE, 0);
+    rig_key(&rig, UI_KEY_SPACE, UI_MOD_CTRL);
+    ui_input_char(&rig.vp.input, ' ');
+    build_completion(&rig, &view);
+    CHECK(g_completion.open && g_completion.count > 20 && caret_line() == STR("    "));
+
+    // The mouse chooses with a click and inserts with a double click; a
+    // click in the text closes the list.
+    rig_key(&rig, UI_KEY_ESCAPE, 0);
+    type_text(&rig, "alpha");
+    build_completion(&rig, &view);
+    build_completion(&rig, &view);
+    f32 x = 0.0f, y = 0.0f;
+    CHECK(g_completion.open && completion_row_point(&rig, 1, &x, &y));
+    rig_move(&rig, x, y);
+    rig_press(&rig, UI_BUTTON_LEFT);
+    rig_release(&rig, UI_BUTTON_LEFT);
+    build_completion(&rig, &view);
+    CHECK(g_completion.open && completion_choice() == STR("alpha_value") && caret_line() == STR("    alpha"));
+    ui_input_button(&rig.vp.input, UI_BUTTON_LEFT, 1, 1);
+    rig_release(&rig, UI_BUTTON_LEFT);
+    build_completion(&rig, &view);
+    CHECK(!g_completion.open && caret_line() == STR("    alpha_value"));
+    type_text(&rig, " + alp");
+    build_completion(&rig, &view);
+    CHECK(g_completion.open);
+    rig_move(&rig, 400.0f, 10.0f);
+    rig_press(&rig, UI_BUTTON_LEFT);
+    rig_release(&rig, UI_BUTTON_LEFT);
+    build_completion(&rig, &view);
+    CHECK(!g_completion.open);
+
+    // Nothing opens in comments, with several carets, in read-only or
+    // disabled views.
+    rig_key(&rig, UI_KEY_END, UI_MOD_CTRL);
+    type_text(&rig, "// al");
+    build_completion(&rig, &view);
+    CHECK(!g_completion.open);
+    rig_key(&rig, UI_KEY_ENTER, 0);
+    g_completion.enabled = 0;
+    type_text(&rig, "al");
+    build_completion(&rig, &view);
+    CHECK(!g_completion.open);
+    g_completion.enabled = 1;
+    // Without a solution there is no parameter info.
+    type_text(&rig, "(");
+    build_completion(&rig, &view);
+    CHECK(!g_completion.signature_open);
+    arena_restore(mark);
+}
+
+static void test_completion_golden(void) {
+    ArenaMark mark = arena_mark(&g_arena);
+    Rig rig;
+    rig_init(&rig, 320.0f, 160.0f);
+    CHECK(editor_init(&g_editor, &g_arena, 4096, 256, 64, 4096));
+    CHECK(editor_set_text(&g_editor, STR("int beta;\nint bead = 1;\nvoid f(int bend) {\n  \n}")));
+    editor_set_caret(&g_editor, 45, 45);
+    UiEditorView view;
+    ui_editor_view_init(&view);
+    ui_completion_init(&g_completion, &g_worker);
+    view.completion = &g_completion;
+    g_completion.enabled = 1;
+    g_completion.language = SOURCE_C_FAMILY;
+    ui_set_focus(&rig.ui, ui_id(&rig.ui, STR("editor")));
+    rig_move(&rig, 315.0f, 155.0f);
+    build_completion(&rig, &view);
+    type_text(&rig, "be");
+    build_completion(&rig, &view);
+    rig_key(&rig, UI_KEY_DOWN, 0);
+    build_completion(&rig, &view);
+    build_completion(&rig, &view);
+    CHECK(g_completion.open && completion_choice() == STR("bead"));
+    render_golden(&rig, "ui_completion");
+    arena_restore(mark);
+}
+
+// ---------------------------------------------------------------------------
 // Docking
 
 enum DockTestKind {
@@ -2214,6 +2452,13 @@ int main(void) {
     test_code_colors();
     test_app_mark();
     test_goldens();
+    {
+        u64 worker_size = completion_worker_memory_required(65536);
+        CHECK(completion_worker_init(&g_worker, &g_arena, 0, 65536) && worker_size < MB(8));
+    }
+    test_completion_view();
+    test_completion_golden();
+    completion_worker_shutdown(&g_worker);
     test_dock_view();
     test_dock_locate();
     test_dock_golden();

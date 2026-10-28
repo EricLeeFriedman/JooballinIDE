@@ -42,6 +42,7 @@
 #include "symbol_colors.h"
 #include "syntax.h"
 #include "ui.h"
+#include "ui_completion.h"
 #include "ui_dock.h"
 #include "ui_editor.h"
 #include "ui_memory.h"
@@ -90,6 +91,8 @@
 #define GPU_OUTPUT_LINES 131072
 #define GPU_OUTPUT_CHUNK KB(64)                           // output moved into it per step
 #define GPU_BUILD_CONFIGS 1024                            // configuration names and platforms listed
+#define GPU_TIMER_COMPLETION 5
+#define GPU_COMPLETION_TIMER_MS 16                        // polls the completion worker while it works
 
 enum GpuCommand {
     GPU_CMD_NONE = 0,
@@ -151,6 +154,9 @@ enum GpuCommand {
     GPU_CMD_BUILD_STOP,           // cancel the build, or stop the program started (Shift+F5)
     GPU_CMD_SHOW_OUTPUT,          // Ctrl+Alt+O
     GPU_CMD_SHOW_FIND_RESULTS,
+    GPU_CMD_LIST_MEMBERS,         // Ctrl+J (the editor's keys)
+    GPU_CMD_PARAMETER_INFO,       // Ctrl+Shift+Space
+    GPU_CMD_COMPLETE_WORD,        // Ctrl+Space
     GPU_CMD_TOGGLE_HEADER_SOURCE, // the active C/C++ file's header or source file (Alt+O)
     GPU_CMD_RECENT_BASE = 100,   // + index into the recent list
     GPU_CMD_CLOSE_WINDOW_BASE = 200,   // + floating window: close it and its panels
@@ -258,6 +264,10 @@ struct GpuApp {
     u64         kinds_clock;
     u32         names_seen;      // the index's names_version last colored with
     u32         symbols_epoch;   // changes when the solution's declared names do
+    // IntelliSense in the document with the focus, worked out on its own thread.
+    UiCompletion completion;
+    CompletionWorker completion_worker;
+    b32         completion_timer;
     // Find in the active document (Ctrl+F).
     b32         find_open;
     UiTextField find_field;
@@ -928,6 +938,7 @@ static void gpu_request_close_panel(u32 panel) {
 }
 
 static void gpu_post_command(u32 command);
+static void gpu_intellisense(u32 command);
 
 // The answer to the unsaved changes question: 1 Save, 2 Don't Save, 3 Cancel.
 static void gpu_answer_unsaved(u32 answer) {
@@ -2166,6 +2177,9 @@ static void gpu_execute(u32 command) {
     case GPU_CMD_DELETE:
     case GPU_CMD_SELECT_ALL: gpu_edit(command); break;
     case GPU_CMD_FIND: gpu_open_find(); break;
+    case GPU_CMD_LIST_MEMBERS:
+    case GPU_CMD_PARAMETER_INFO:
+    case GPU_CMD_COMPLETE_WORD: gpu_intellisense(command); break;
     case GPU_CMD_FIND_NEXT: gpu_find_step(1); break;
     case GPU_CMD_FIND_PREVIOUS: gpu_find_step(0); break;
     case GPU_CMD_OPEN_PENDING:
@@ -2387,6 +2401,42 @@ static f32 gpu_button(Ui* ui, UiRect* row, const char* label, UiId id, b32* clic
     return w;
 }
 
+// Tells completion about the document drawn next (the one with the focus
+// uses it). Code gets symbol completion; other text the document's words.
+static void gpu_completion_configure(GpuDocument* doc) {
+    UiCompletion* c = &g_gpu.completion;
+    b32 editable = doc != &g_gpu.output && !gpu_read_only(doc);
+    u32 lang = doc->language;
+    c->enabled = editable && lang != SYNTAX_LANG_PLAIN && lang != SYNTAX_LANG_JSON && lang != SYNTAX_LANG_MARKUP;
+    c->language = lang == SYNTAX_LANG_C ? SOURCE_C_FAMILY : lang == SYNTAX_LANG_CSHARP ? SOURCE_CSHARP : SOURCE_NONE;
+    c->use_index = g_gpu.search_ready && workspace_ready(&g_gpu.workspace);
+    c->file = c->use_index ? search_file_index(&g_gpu.search, str_cstr(doc->path)) : INVALID_INDEX;
+    doc->view.completion = editable ? c : 0;
+}
+
+// Repaints while the completion worker still has results coming.
+static void gpu_completion_timer(b32 waiting) {
+    HWND hwnd = g_gpu.window.hwnd;
+    if (waiting && !g_gpu.completion_timer && hwnd) {
+        g_gpu.completion_timer = SetTimer(hwnd, GPU_TIMER_COMPLETION, GPU_COMPLETION_TIMER_MS, 0) != 0;
+    } else if (!waiting && g_gpu.completion_timer) {
+        KillTimer(hwnd, GPU_TIMER_COMPLETION);
+        g_gpu.completion_timer = 0;
+    }
+}
+
+// Edit > IntelliSense.
+static void gpu_intellisense(u32 command) {
+    GpuDocument* doc = gpu_active_document();
+    if (!doc) return;
+    gpu_completion_configure(doc);
+    if (command == GPU_CMD_LIST_MEMBERS) ui_completion_list_members(&g_gpu.completion, &doc->editor);
+    else if (command == GPU_CMD_COMPLETE_WORD) ui_completion_complete_word(&g_gpu.completion, &doc->editor);
+    else ui_completion_parameter_info(&g_gpu.completion, &doc->editor);
+    ui_set_focus(&g_gpu.ui, gpu_document_id(doc));
+    gpu_dirty();
+}
+
 // The find bar over the active document.
 static void gpu_find_bar(Ui* ui, UiRect r, GpuDocument* doc) {
     const UiColors* c = &ui->colors;
@@ -2446,8 +2496,16 @@ static u32 gpu_document_view(Ui* ui, UiRect r, GpuDocument* doc) {
     const GpuKinds* kinds = doc == &g_gpu.output ? 0 : gpu_classify(doc);
     doc->view.find = find ? ui_text_field_string(&g_gpu.find_field) : str_make("", 0);
     doc->view.read_only = read_only;
+    gpu_completion_configure(doc);
     UiEditorResult result;
     ui_editor(ui, id, r, &doc->editor, &doc->view, kinds ? kinds->kinds : 0, kinds ? kinds->length : 0, &result);
+    if (ui_has_focus(ui, id)) {
+        ui_completion_frame(&g_gpu.completion, ui, &doc->editor, &result);
+        gpu_completion_timer(ui_completion_waiting(&g_gpu.completion));
+    } else if (g_gpu.completion.editor == &doc->editor) {
+        ui_completion_close(&g_gpu.completion);
+        gpu_completion_timer(0);
+    }
     if (result.changed) gpu_dirty();
     if (result.context) ui_open_context_menu(ui, id, result.context_x, result.context_y, 0);
     if (ui_has_focus(ui, id) && ui_key(ui, UI_KEY_MENU, 0)) {
@@ -3228,6 +3286,11 @@ static u32 gpu_build_ui(Ui* ui, UiRect screen) {
     };
     u32 unless_undo = edited && edited->editor.undo_position > 0 ? 0u : (u32)UI_MENU_DISABLED;
     u32 unless_redo = edited && edited->editor.undo_position < edited->editor.undo_count ? 0u : (u32)UI_MENU_DISABLED;
+    const UiMenuItem intellisense_items[] = {
+        { STR("List &Members"), STR("Ctrl+J"), GPU_CMD_LIST_MEMBERS, unless_tab, 0, 0 },
+        { STR("&Parameter Info"), STR("Ctrl+Shift+Space"), GPU_CMD_PARAMETER_INFO, unless_tab, 0, 0 },
+        { STR("Complete &Word"), STR("Ctrl+Space"), GPU_CMD_COMPLETE_WORD, unless_tab, 0, 0 },
+    };
     const UiMenuItem edit_items[] = {
         { STR("&Undo"), STR("Ctrl+Z"), GPU_CMD_UNDO, unless_undo, 0, 0 },
         { STR("&Redo"), STR("Ctrl+Y"), GPU_CMD_REDO, unless_redo, 0, 0 },
@@ -3242,6 +3305,8 @@ static u32 gpu_build_ui(Ui* ui, UiRect screen) {
         { STR("Find Pre&vious"), STR("Shift+F3"), GPU_CMD_FIND_PREVIOUS, unless_tab, 0, 0 },
         { STR("Find in F&iles..."), STR("Ctrl+Shift+F"), GPU_CMD_FIND_IN_FILES, unless_search, 0, 0 },
         { STR("Find All Re&ferences"), STR("Alt+Shift+F"), GPU_CMD_FIND_REFERENCES_AT, unless_search, 0, 0 },
+        { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
+        { STR("I&ntelliSense"), STR(""), 0, 0, intellisense_items, ARRAY_COUNT(intellisense_items) },
     };
     b32 every_view = 1;
     for (u32 v = 0; v < GPU_EXPLORER_VIEWS; ++v) {
@@ -3526,6 +3591,12 @@ static b32 gpu_hook(Win32Window* window, UINT message, WPARAM wparam, LPARAM lpa
             *result = 0;
             return 1;
         }
+        if (wparam == GPU_TIMER_COMPLETION) {
+            // The frame takes the newest result and stops the timer when none are expected.
+            gpu_dirty();
+            *result = 0;
+            return 1;
+        }
         if (wparam == GPU_TIMER_FINDER) {
             // Results stream in from the search thread.
             if (g_gpu.finder_open && workspace_ready(&g_gpu.workspace) &&
@@ -3681,7 +3752,7 @@ static b32 gpu_init(HINSTANCE instance, b32 force_software, const wchar_t* path,
     budget.permanent += gpu_document_memory() + win32_icons_memory_required() +
                         (u64)WORKSPACE_RECENT_CAPACITY * WORKSPACE_PATH_CAPACITY + 4 * WORKSPACE_PATH_CAPACITY +
                         2 * ((u64)SEARCH_MAX_RESULTS * sizeof(SearchResult) + (u64)SEARCH_MAX_REFERENCES * sizeof(u64)) +
-                        GPU_DEFENDER_BYTES + MB(1);
+                        GPU_DEFENDER_BYTES + completion_worker_memory_required((u32)GPU_EDITOR_TEXT) + MB(1);
     if (!memory_init(&g_gpu.memory, budget) || !ui_memory_init(&g_gpu.ui_memory, &g_gpu.memory.ui, ui_budget) ||
         !glyph_atlas_init(&g_gpu.atlas, &g_gpu.ui_memory.glyphs, GPU_ATLAS_SIZE, GPU_ATLAS_SIZE, GPU_GLYPH_SLOTS) ||
         !glyph_atlas_init_images(&g_gpu.atlas, &g_gpu.ui_memory.glyphs, GPU_IMAGE_PAGE_SIZE, GPU_IMAGE_PAGE_SIZE) ||
@@ -3697,6 +3768,10 @@ static b32 gpu_init(HINSTANCE instance, b32 force_software, const wchar_t* path,
     SearchConfig search = search_default_config(cores);
     g_gpu.search_ready = search_memory_required(search) <= arena_remaining(&g_gpu.memory.search) &&
                          search_init(&g_gpu.search, &g_gpu.memory.search, search);
+    // Completion works on its own thread (without it nothing completes).
+    b32 completion = completion_worker_init(&g_gpu.completion_worker, &g_gpu.memory.permanent,
+                                            g_gpu.search_ready ? &g_gpu.search : 0, (u32)GPU_EDITOR_TEXT);
+    ui_completion_init(&g_gpu.completion, completion ? &g_gpu.completion_worker : 0);
     if (!workspace_init(&g_gpu.workspace, &g_gpu.memory, g_gpu.search_ready ? &g_gpu.search : 0,
                         gpu_workspace_worker, gpu_workspace_notify, 0)) {
         gpu_error(L"Unable to reserve the memory required to start.");

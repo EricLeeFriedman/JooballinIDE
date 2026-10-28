@@ -194,12 +194,12 @@ struct SearchIndex {
     volatile u32 symbol_count;   // published
     volatile u32 publish_lock;
 
-    // Declared names, for the editor's colors: open addressing over symbol
-    // indices with a slot per symbol the index can hold, so every name fits.
-    // A name maps to its strongest declaration (a type, then a function,
-    // macro or enumerator); other kinds are not entered. Index threads enter
-    // names as they publish symbols (under publish_lock); lookups are
-    // lock-free.
+    // Declared names, for the editor's colors and completion: open
+    // addressing over symbol indices with a slot per symbol the index can
+    // hold, so every name fits. A name maps to its strongest declaration (a
+    // type, then a function, macro, enumerator, namespace, variable or
+    // property); other kinds are not entered. Index threads enter names as
+    // they publish symbols (under publish_lock); lookups are lock-free.
     volatile u32* name_slots;    // symbol index or INVALID_INDEX
     u32           name_mask;     // slot count - 1 (a power of two)
     volatile u32  names_version; // bumped whenever a name is entered or retired
@@ -254,6 +254,8 @@ struct SearchIndex {
     u32          search_prefer;  // 1 / 2: answer the main / reference slot next (query_lock)
     volatile u32 search_busy;
     volatile u32 search_hold;    // index_begin asks the search thread to let go
+    volatile u32 reader_hold;    // ... and outside readers (search_read_begin)
+    volatile u32 readers;        // outside readers between search_read_begin and _end
     volatile u32 results_lock;
     SearchResult results[SEARCH_MAX_RESULTS];
     u32          result_count;
@@ -361,9 +363,19 @@ String search_file_project(SearchIndex* index, u32 file);
 String search_symbol_name(SearchIndex* index, u32 symbol);
 b32    search_symbol_alive(SearchIndex* index, u32 symbol);
 // The live symbol that declares `name` most strongly (a type, then a
-// function, macro or enumerator), or INVALID_INDEX. Lock-free: safe to call
-// while indexing; names appear as their files are published.
+// function, macro, enumerator, namespace, variable or property), or
+// INVALID_INDEX. Lock-free: safe to call while indexing; names appear as
+// their files are published.
 u32    search_declared_name(SearchIndex* index, const char* name, u32 len);
+// The index file of a path of the indexed solution, or INVALID_INDEX.
+u32    search_file_index(SearchIndex* index, String path);
+// Threads other than the index's own (completion) read the arrays between
+// these. search_read_begin returns 0 while the index is being replaced or
+// cleared (the arrays are rewritten then); readers keep each read short,
+// because replacing the index waits for them to leave. SearchIndex::version
+// changes when a replacement retired what they read before.
+b32    search_read_begin(SearchIndex* index);
+void   search_read_end(SearchIndex* index);
 
 // Toggle Header/Source: the file that pairs with the C/C++ file at `path`
 // (tree_counterpart_kind), a source file's header or a header's source file

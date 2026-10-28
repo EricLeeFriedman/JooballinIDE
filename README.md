@@ -64,6 +64,32 @@ software rasterizer.
   into a function). Lexical highlighting covers
   C/C++, C#, JS/TS/Java/Go/Rust, Python, JSON and XML/HTML/MSBuild markup;
   other files are plain text.
+* **IntelliSense** completes C/C++ and C# code from the solution's symbol
+  index and the document itself. Typing the first letter of a word, `.`,
+  `->` or `::` opens a list under the caret; more letters filter it (prefix
+  matches first, then word starts like `ad` in `gpu_active_document`,
+  initials like `gad` and substrings), `Up`/`Down`/`Page Up`/`Page Down`
+  choose, `Enter` or `Tab` insert the choice (a word already typed out in
+  full leaves them their usual work), `Escape` closes it, and a double click
+  inserts. Likely names come first: parameters and locals in scope, then
+  the members of the class whose member function holds the caret (inline in
+  its body or defined as `Type::name`) and its base classes' members, then
+  the file's own symbols, keywords, other words of the document and every
+  other symbol in scope (other classes' members only after a qualifier).
+  After `.`, `->` or `::` the list holds the members of the type before it:
+  locals' and members' declared types, `auto`/`var` initializers
+  (`new T`, calls' return types, casts), `this`, typedefs and `using`
+  aliases, smart pointers' targets after `->`, containers' elements in
+  range-based `for`, and chains such as `a.b()->c[0].`; namespaces and enums
+  list what they contain. Under the list the chosen item's declaration and
+  where it comes from are shown. Typing `(` after a function shows its
+  declaration above the caret with the current parameter highlighted (`Up`
+  and `Down` step through overloads; constructors too). **Edit >
+  IntelliSense** has **List Members** (`Ctrl+J`), **Parameter Info**
+  (`Ctrl+Shift+Space`) and **Complete Word** (`Ctrl+Space`, which inserts
+  at once when only one name matches). Class bodies the document declares
+  are used before the index has them (unsaved, or no solution open); other
+  text files complete the document's own words.
 * **Edit > Find...** (`Ctrl+F`) opens a find bar over the active document: it
   highlights and counts the matches as you type, `Enter`/`F3` and
   `Shift+Enter`/`Shift+F3` step through them (wrapping), and `Escape` closes
@@ -356,12 +382,36 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
   streamed file validated per file by size and modification time; a damaged
   or outdated cache is ignored and rebuilt.
   For the editor's colors, index threads also enter each declared type,
-  function, macro and enumerator name into an open-addressing table of
-  symbol indices (a slot per symbol the index can hold, so every name fits)
-  as they publish it, from a scan or the cache. A name keeps its strongest
-  declaration, a type before a function (a constructor), macro or
-  enumerator. The UI thread only looks names up, lock-free, and colors
-  again when the table changes; it never builds anything.
+  function, macro, enumerator, namespace and variable name into an
+  open-addressing table of symbol indices (a slot per symbol the index can
+  hold, so every name fits) as they publish it, from a scan or the cache. A
+  name keeps its strongest declaration, a type before a function (a
+  constructor), macro, enumerator, namespace or variable (which are only
+  looked up, not colored). The UI thread only looks names up, lock-free, and
+  colors again when the table changes; it never builds anything.
+* **Completion** (`src/completion.h`, `src/ui_completion.h`) is lexical
+  like the index and runs on a completion thread started with the program.
+  The editor posts a snapshot of the document and what it wants (the list,
+  parameter info, an item's declaration) and draws the newest result; it
+  never waits. Requests and results pass through lock-free triple buffers,
+  so a newer request replaces one not yet taken and the newest result is
+  the one read. Until the worker answers, the editor filters the newest
+  list by the word typed since (each item carries what its context adds to
+  the match), so the keys act on what is shown. On the worker, one forward
+  pass over the document up to the caret (no allocation, about a
+  millisecond per 200 KB) finds whether the caret is in code, the word
+  being typed, a member access before it, the enclosing class of an inline
+  or `Type::name` member function, the locals, parameters and members in
+  scope with their declared types, and the class bodies already closed;
+  typing on in the same word reuses that analysis. Member accesses are
+  resolved through those declarations, then through the index: a symbol's
+  declaration is read from its file on disk (two files are kept) and parsed
+  again to find its type, a function's return type, a class's bases or an
+  alias's target. Items are copies, ranked best-first in a fixed array of
+  256 (name hashes deduplicate). The worker reads the index in slices of
+  256 K symbols between `search_read_begin` and `search_read_end`;
+  replacing the index waits for the slice to end, so any solution size
+  works while the list improves.
   Content search has its own startup-created worker pool, separate from symbol
   indexing. Files are classified once into stable tier ranges. Workers claim
   files from those ranges and use disjoint fixed I/O, path and result buffers;
@@ -415,6 +465,7 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
 | `src/syntax.*` | allocation-free syntax classification for editor text |
 | `src/editor.*` | editor document model: gap buffer, line index, multiple carets, undo |
 | `src/symbol_colors.*` | colors identifiers the index declares (types, functions, macros, enumerators) |
+| `src/completion.*` | IntelliSense analysis: context at the caret, type resolution, ranked items, parameter info |
 | `src/search.*` | background file/symbol index, on-disk cache and search thread |
 | `src/platform_win32.cpp`, `src/platform_posix.cpp` | thin OS layer (POSIX is only for CI/tests) |
 | `src/font.*`, `src/glyph_atlas.*` | TrueType parser and rasterizer, glyph cache and atlas |
@@ -424,6 +475,7 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
 | `src/ui.*`, `src/ui_menu.cpp`, `src/ui_chrome.cpp` | immediate-mode UI: layout, input, hit testing, menus, dialogs, title bar |
 | `src/ui_widgets.cpp` | images, scroll bars, splitters, tab bars, text fields, virtualized tree and list views |
 | `src/ui_editor.*` | the code editor view: drawing, keys, mouse, carets and selections |
+| `src/ui_completion.*` | the completion list and parameter info popups of the editor |
 | `src/dock.*` | docking layout: split tree of tab groups per window, auto-hidden panels, saved layouts |
 | `src/ui_dock.*` | docking UI: tab groups, splitters, auto-hide strips and flyouts, drag and drop guides |
 | `src/finder.*` | search queries, streaming results and result text for the finder |

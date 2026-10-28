@@ -1,0 +1,3510 @@
+// completion.cpp - code completion and parameter info (see completion.h).
+#include "completion.h"
+#include "platform.h"
+
+// ---------------------------------------------------------------------------
+// Lexer
+//
+// Tokenizes C, C++ and C# (and roughly anything with C-like comments) up to
+// an end offset, skipping comments, string and character literals and
+// preprocessor lines, and says what the end offset fell into.
+
+enum CplTokType : u8 {
+    CT_EOF = 0,
+    CT_IDENT,
+    CT_NUMBER,
+    CT_STRING,
+    CT_PUNCT,
+};
+
+#define CPL_SCOPE '\x01' // "::"
+#define CPL_ARROW '\x02' // "->"
+
+struct CplTok {
+    u64  hash;           // identifiers: cpl_word_hash of the name
+    u32  start;
+    u32  len;
+    u32  line;
+    u8   type;
+    char c;              // punctuation
+};
+
+enum CplInside {
+    CPL_IN_CODE = 0,
+    CPL_IN_COMMENT,
+    CPL_IN_STRING,
+    CPL_IN_DIRECTIVE,
+};
+
+struct CplLex {
+    const char*    text;
+    u32            end;           // lexing stops here
+    u32            pos;
+    u32            line;
+    b32            line_start;    // only whitespace since the last line break
+    SourceLanguage lang;
+    u32            inside;        // CplInside: what `end` fell into
+    // The directive `end` fell into.
+    u32            directive_name_start;
+    u32            directive_name_len;
+    b32            directive_code; // `end` is in the code part of #if, #define, ...
+};
+
+static inline b32 cpl_ident_start(char c) {
+    u8 u = (u8)c;
+    return (u8)((u | 32) - 'a') < 26 || c == '_' || u >= 0x80;
+}
+
+static inline b32 cpl_ident_char(char c) {
+    return cpl_ident_start(c) || (u8)(c - '0') < 10;
+}
+
+static inline b32 cpl_digit(char c) {
+    return (u8)(c - '0') < 10;
+}
+
+static constexpr u64 cpl_word_hash(const char* text, u32 len) {
+    u64 h = 14695981039346656037ull; // FNV-1a with a finalizer, as the reference scanner
+    for (u32 i = 0; i < len; ++i) h = (h ^ (u8)text[i]) * 1099511628211ull;
+    h ^= h >> 32;
+    h *= 0xD6E8FEB86659FD93ull;
+    h ^= h >> 32;
+    return h;
+}
+
+#define CPL_WORD_SLOTS 256u
+
+// A set of words built at compile time: open addressing over their hashes.
+struct CplWordSet {
+    u64 slot[CPL_WORD_SLOTS];
+};
+
+static constexpr CplWordSet cpl_word_set(const char* const* words, u32 count) {
+    CplWordSet set = {};
+    for (u32 i = 0; i < count; ++i) {
+        u32 len = 0;
+        while (words[i][len]) ++len;
+        u64 h = cpl_word_hash(words[i], len);
+        u32 at = (u32)h & (CPL_WORD_SLOTS - 1);
+        while (set.slot[at]) at = (at + 1) & (CPL_WORD_SLOTS - 1);
+        set.slot[at] = h;
+    }
+    return set;
+}
+
+static inline b32 cpl_set_has(const CplWordSet* set, u64 h) {
+    u32 at = (u32)h & (CPL_WORD_SLOTS - 1);
+    while (set->slot[at]) {
+        if (set->slot[at] == h) return 1;
+        at = (at + 1) & (CPL_WORD_SLOTS - 1);
+    }
+    return 0;
+}
+
+static void cpl_lex_init(CplLex* lx, const char* text, u32 start, u32 end, SourceLanguage lang) {
+    memset(lx, 0, sizeof(*lx));
+    lx->text = text;
+    lx->pos = start;
+    lx->end = end;
+    lx->line = 1;
+    lx->line_start = 1;
+    lx->lang = lang;
+}
+
+static b32 cpl_word(const char* text, u32 start, u32 len, const char* word) {
+    for (u32 i = 0; i < len; ++i) {
+        if (word[i] != text[start + i]) return 0; // also stops at the word's end
+    }
+    return word[len] == 0;
+}
+
+static b32 cpl_tok_is(const CplLex* lx, const CplTok* t, const char* word) {
+    return t->type == CT_IDENT && cpl_word(lx->text, t->start, t->len, word);
+}
+
+static inline b32 cpl_punct(const CplTok* t, char c) {
+    return t->type == CT_PUNCT && t->c == c;
+}
+
+// Skips to the end of the line (a backslash continues it). Returns 0 when
+// `end` was reached first.
+static b32 cpl_skip_line(CplLex* lx) {
+    while (lx->pos < lx->end) {
+        char c = lx->text[lx->pos];
+        if (c == '\n') return 1;
+        if (c == '\\' && lx->pos + 1 < lx->end && lx->text[lx->pos + 1] == '\n') {
+            lx->pos += 2;
+            ++lx->line;
+            continue;
+        }
+        if (c == '\\' && lx->pos + 2 < lx->end && lx->text[lx->pos + 1] == '\r' && lx->text[lx->pos + 2] == '\n') {
+            lx->pos += 3;
+            ++lx->line;
+            continue;
+        }
+        ++lx->pos;
+    }
+    return 0;
+}
+
+static b32 cpl_skip_block_comment(CplLex* lx) {
+    lx->pos += 2;
+    while (lx->pos < lx->end) {
+        char c = lx->text[lx->pos];
+        if (c == '*' && lx->pos + 1 < lx->end && lx->text[lx->pos + 1] == '/') {
+            lx->pos += 2;
+            return 1;
+        }
+        if (c == '\n') ++lx->line;
+        ++lx->pos;
+    }
+    // "*/" may straddle the end.
+    return 0;
+}
+
+// A quoted literal with backslash escapes; stops at a line break.
+static b32 cpl_skip_quoted(CplLex* lx, char quote) {
+    ++lx->pos;
+    while (lx->pos < lx->end) {
+        char c = lx->text[lx->pos];
+        if (c == '\\') {
+            lx->pos += 2;
+            continue;
+        }
+        if (c == '\n') return 1;
+        ++lx->pos;
+        if (c == quote) return 1;
+    }
+    lx->pos = lx->end;
+    return 0;
+}
+
+// R"delim(...)delim" with lx->pos at the quote.
+static b32 cpl_skip_raw(CplLex* lx) {
+    u32 p = lx->pos + 1;
+    u32 d0 = p;
+    while (p < lx->end && lx->text[p] != '(' && lx->text[p] != '\n' && p - d0 < 16) ++p;
+    if (p >= lx->end || lx->text[p] != '(') return cpl_skip_quoted(lx, '"');
+    u32 dlen = p - d0;
+    ++p;
+    while (p < lx->end) {
+        if (lx->text[p] == ')' && p + 1 + dlen < lx->end &&
+            memcmp(lx->text + p + 1, lx->text + d0, dlen) == 0 && lx->text[p + 1 + dlen] == '"') {
+            lx->pos = p + dlen + 2;
+            return 1;
+        }
+        if (lx->text[p] == '\n') ++lx->line;
+        ++p;
+    }
+    lx->pos = lx->end;
+    return 0;
+}
+
+// C# @"..." ("" is a quote) with lx->pos at the quote.
+static b32 cpl_skip_verbatim(CplLex* lx) {
+    u32 p = lx->pos + 1;
+    while (p < lx->end) {
+        char c = lx->text[p];
+        if (c == '"') {
+            if (p + 1 < lx->end && lx->text[p + 1] == '"') {
+                p += 2;
+                continue;
+            }
+            lx->pos = p + 1;
+            return 1;
+        }
+        if (c == '\n') ++lx->line;
+        ++p;
+    }
+    lx->pos = lx->end;
+    return 0;
+}
+
+// C# """raw""" with lx->pos at the first of `quotes` quotes.
+static b32 cpl_skip_csharp_raw(CplLex* lx, u32 quotes) {
+    u32 p = lx->pos + quotes;
+    while (p < lx->end) {
+        if (lx->text[p] == '"') {
+            u32 n = 0;
+            while (p + n < lx->end && lx->text[p + n] == '"') ++n;
+            if (n >= quotes) {
+                lx->pos = p + n;
+                return 1;
+            }
+            p += n;
+            continue;
+        }
+        if (lx->text[p] == '\n') ++lx->line;
+        ++p;
+    }
+    lx->pos = lx->end;
+    return 0;
+}
+
+static b32 cpl_directive_has_code(const char* text, u32 start, u32 len) {
+    static const char* const k[] = { "if", "elif", "ifdef", "ifndef", "define", "undef", "elifdef", "elifndef" };
+    for (u32 i = 0; i < ARRAY_COUNT(k); ++i) {
+        if (cpl_word(text, start, len, k[i])) return 1;
+    }
+    return 0;
+}
+
+// A preprocessor line, lx->pos at '#'. Returns 0 when it holds `end`.
+static b32 cpl_skip_directive(CplLex* lx) {
+    u32 p = lx->pos + 1;
+    while (p < lx->end && (lx->text[p] == ' ' || lx->text[p] == '\t')) ++p;
+    u32 name = p;
+    while (p < lx->end && cpl_ident_char(lx->text[p])) ++p;
+    lx->directive_name_start = name;
+    lx->directive_name_len = p - name;
+    lx->pos = p;
+    if (p < lx->end && cpl_skip_line(lx)) return 1;
+    // `end` is on this line: in its code unless a comment or string holds it.
+    lx->pos = lx->end;
+    lx->inside = CPL_IN_DIRECTIVE;
+    lx->directive_code = p < lx->end && cpl_directive_has_code(lx->text, name, lx->directive_name_len);
+    for (u32 q = p; q < lx->end && lx->directive_code; ++q) {
+        char c = lx->text[q];
+        if (c == '/' && q + 1 < lx->end && (lx->text[q + 1] == '/' || lx->text[q + 1] == '*')) {
+            lx->directive_code = 0;
+        } else if (c == '"' || c == '\'') {
+            u32 r = q + 1;
+            while (r < lx->end && lx->text[r] != c) r += lx->text[r] == '\\' ? 2 : 1;
+            if (r >= lx->end) lx->directive_code = 0;
+            q = r;
+        }
+    }
+    return 0;
+}
+
+// The next token before `end`, or CT_EOF.
+static void cpl_next(CplLex* lx, CplTok* t) {
+    const char* s = lx->text;
+    for (;;) {
+        t->type = CT_EOF;
+        t->start = t->len = 0;
+        t->hash = 0;
+        t->c = 0;
+        if (lx->pos >= lx->end) return;
+        char c = s[lx->pos];
+        if (c == '\n') {
+            ++lx->line;
+            lx->line_start = 1;
+            ++lx->pos;
+            continue;
+        }
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\f' || c == '\v') {
+            ++lx->pos;
+            continue;
+        }
+        if (c == '/' && lx->pos + 1 < lx->end && s[lx->pos + 1] == '/') {
+            if (!cpl_skip_line(lx)) lx->inside = CPL_IN_COMMENT;
+            continue;
+        }
+        if (c == '/' && lx->pos + 1 < lx->end && s[lx->pos + 1] == '*') {
+            if (!cpl_skip_block_comment(lx)) {
+                lx->inside = CPL_IN_COMMENT;
+                lx->pos = lx->end;
+            }
+            continue;
+        }
+        b32 at_line_start = lx->line_start;
+        lx->line_start = 0;
+        if (c == '#' && at_line_start && lx->lang != SOURCE_NONE) {
+            if (!cpl_skip_directive(lx)) return;
+            continue;
+        }
+        t->start = lx->pos;
+        t->line = lx->line;
+        if (c == '"') {
+            if (lx->lang == SOURCE_CSHARP && lx->pos + 2 < lx->end && s[lx->pos + 1] == '"' && s[lx->pos + 2] == '"') {
+                u32 n = 0;
+                while (lx->pos + n < lx->end && s[lx->pos + n] == '"') ++n;
+                if (!cpl_skip_csharp_raw(lx, n)) lx->inside = CPL_IN_STRING;
+            } else if (!cpl_skip_quoted(lx, '"')) {
+                lx->inside = CPL_IN_STRING;
+            }
+            t->type = CT_STRING;
+            t->len = lx->pos - t->start;
+            return;
+        }
+        if (c == '\'') {
+            if (!cpl_skip_quoted(lx, '\'')) lx->inside = CPL_IN_STRING;
+            t->type = CT_STRING;
+            t->len = lx->pos - t->start;
+            return;
+        }
+        if (lx->lang == SOURCE_CSHARP && (c == '@' || c == '$')) {
+            u32 p = lx->pos + 1;
+            while (p < lx->end && (s[p] == '@' || s[p] == '$')) ++p;
+            if (p < lx->end && s[p] == '"') {
+                b32 verbatim = 0;
+                for (u32 q = lx->pos; q < p; ++q) verbatim |= s[q] == '@';
+                lx->pos = p;
+                b32 closed;
+                if (p + 2 < lx->end && s[p + 1] == '"' && s[p + 2] == '"') {
+                    u32 n = 0;
+                    while (p + n < lx->end && s[p + n] == '"') ++n;
+                    closed = cpl_skip_csharp_raw(lx, n);
+                } else {
+                    closed = verbatim ? cpl_skip_verbatim(lx) : cpl_skip_quoted(lx, '"');
+                }
+                if (!closed) lx->inside = CPL_IN_STRING;
+                t->type = CT_STRING;
+                t->len = lx->pos - t->start;
+                return;
+            }
+            if (c == '@' && p < lx->end && cpl_ident_start(s[p])) {
+                // @name is the identifier "name".
+                lx->pos = p;
+                t->start = p;
+                while (lx->pos < lx->end && cpl_ident_char(s[lx->pos])) ++lx->pos;
+                t->type = CT_IDENT;
+                t->len = lx->pos - t->start;
+                t->hash = cpl_word_hash(s + t->start, t->len);
+                return;
+            }
+        }
+        if (cpl_ident_start(c)) {
+            while (lx->pos < lx->end && cpl_ident_char(s[lx->pos])) ++lx->pos;
+            t->len = lx->pos - t->start;
+            if (lx->pos < lx->end && (s[lx->pos] == '"' || s[lx->pos] == '\'') && lx->lang == SOURCE_C_FAMILY) {
+                // Encoding prefixes and raw strings: L"", u8"", R"(...)", LR"(...)".
+                b32 raw = s[lx->pos - 1] == 'R' && s[lx->pos] == '"';
+                b32 prefix = cpl_word(s, t->start, t->len, "L") || cpl_word(s, t->start, t->len, "u") ||
+                             cpl_word(s, t->start, t->len, "U") || cpl_word(s, t->start, t->len, "u8");
+                b32 raw_prefix = cpl_word(s, t->start, t->len, "R") || cpl_word(s, t->start, t->len, "LR") ||
+                                 cpl_word(s, t->start, t->len, "uR") || cpl_word(s, t->start, t->len, "UR") ||
+                                 cpl_word(s, t->start, t->len, "u8R");
+                if (raw && raw_prefix) {
+                    if (!cpl_skip_raw(lx)) lx->inside = CPL_IN_STRING;
+                    t->type = CT_STRING;
+                    t->len = lx->pos - t->start;
+                    return;
+                }
+                if (prefix) {
+                    if (!cpl_skip_quoted(lx, s[lx->pos])) lx->inside = CPL_IN_STRING;
+                    t->type = CT_STRING;
+                    t->len = lx->pos - t->start;
+                    return;
+                }
+            }
+            t->type = CT_IDENT;
+            t->hash = cpl_word_hash(s + t->start, t->len);
+            return;
+        }
+        if (cpl_digit(c) || (c == '.' && lx->pos + 1 < lx->end && cpl_digit(s[lx->pos + 1]))) {
+            ++lx->pos;
+            while (lx->pos < lx->end) {
+                char d = s[lx->pos];
+                if (cpl_ident_char(d) || d == '.') {
+                    ++lx->pos;
+                } else if ((d == '+' || d == '-') && (s[lx->pos - 1] == 'e' || s[lx->pos - 1] == 'E' ||
+                                                      s[lx->pos - 1] == 'p' || s[lx->pos - 1] == 'P')) {
+                    ++lx->pos;
+                } else if (d == '\'' && lx->pos + 1 < lx->end && cpl_ident_char(s[lx->pos + 1])) {
+                    lx->pos += 2; // digit separator
+                } else {
+                    break;
+                }
+            }
+            t->type = CT_NUMBER;
+            t->len = lx->pos - t->start;
+            return;
+        }
+        t->type = CT_PUNCT;
+        t->c = c;
+        t->len = 1;
+        ++lx->pos;
+        if (c == ':' && lx->pos < lx->end && s[lx->pos] == ':') {
+            t->c = CPL_SCOPE;
+            t->len = 2;
+            ++lx->pos;
+        } else if (c == '-' && lx->pos < lx->end && s[lx->pos] == '>') {
+            t->c = CPL_ARROW;
+            t->len = 2;
+            ++lx->pos;
+        }
+        return;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Words
+
+static constexpr const char* const k_cpp_keywords[] = {
+    "alignas", "alignof", "asm", "auto", "bool", "break", "case", "catch", "char", "char8_t", "char16_t",
+    "char32_t", "class", "co_await", "co_return", "co_yield", "concept", "const", "consteval", "constexpr",
+    "constinit", "const_cast", "continue", "decltype", "default", "delete", "do", "double", "dynamic_cast", "else",
+    "enum", "explicit", "export", "extern", "false", "final", "float", "for", "friend", "goto", "if", "inline",
+    "int", "long", "mutable", "namespace", "new", "noexcept", "nullptr", "operator", "override", "private",
+    "protected", "public", "register", "reinterpret_cast", "requires", "return", "short", "signed", "sizeof",
+    "static", "static_assert", "static_cast", "struct", "switch", "template", "this", "thread_local", "throw",
+    "true", "try", "typedef", "typeid", "typename", "union", "unsigned", "using", "virtual", "void", "volatile",
+    "wchar_t", "while",
+};
+
+static constexpr const char* const k_csharp_keywords[] = {
+    "abstract", "as", "async", "await", "base", "bool", "break", "byte", "case", "catch", "char", "checked",
+    "class", "const", "continue", "decimal", "default", "delegate", "do", "double", "dynamic", "else", "enum",
+    "event", "explicit", "extern", "false", "finally", "fixed", "float", "for", "foreach", "get", "goto", "if",
+    "implicit", "in", "init", "int", "interface", "internal", "is", "lock", "long", "nameof", "namespace", "new",
+    "null", "object", "operator", "out", "override", "params", "partial", "private", "protected", "public",
+    "readonly", "record", "ref", "return", "sbyte", "sealed", "set", "short", "sizeof", "stackalloc", "static",
+    "string", "struct", "switch", "this", "throw", "true", "try", "typeof", "uint", "ulong", "unchecked",
+    "unsafe", "ushort", "using", "value", "var", "virtual", "void", "volatile", "where", "while", "yield",
+};
+
+static constexpr const char* const k_directives[] = {
+    "define", "elif", "else", "endif", "error", "if", "ifdef", "ifndef", "import", "include", "line", "pragma",
+    "region", "endregion", "undef", "warning",
+};
+
+// Words that start statements or expressions, never declarations.
+static constexpr const char* const k_not_types[] = {
+    "return", "if", "else", "while", "for", "foreach", "do", "switch", "case", "default", "break", "continue",
+    "goto", "throw", "delete", "new", "sizeof", "alignof", "typeid", "co_return", "co_await", "co_yield",
+    "using", "typedef", "friend", "namespace", "operator", "this", "base", "true", "false", "nullptr", "null",
+    "try", "catch", "finally", "lock", "await", "yield", "nameof", "typeof", "checked", "unchecked", "is", "as",
+    "static_assert", "_Static_assert", "template", "public", "private", "protected", "internal", "where",
+    "static_cast", "dynamic_cast", "reinterpret_cast", "const_cast", "decltype", "requires", "concept", "export",
+    "import", "module", "asm", "__asm", "void",
+};
+
+// Words before a declaration's type.
+static constexpr const char* const k_qualifiers[] = {
+    "const", "constexpr", "consteval", "constinit", "static", "inline", "extern", "volatile", "mutable",
+    "register", "thread_local", "virtual", "explicit", "typename", "struct", "class", "union", "enum",
+    "__forceinline", "__inline", "readonly", "sealed", "override", "abstract", "async", "unsafe", "partial",
+    "ref", "out", "in", "params", "fixed", "required", "scoped", "public", "private", "protected", "internal",
+    "new", "this", "__declspec",
+};
+
+// Words after a type and before the name.
+static constexpr const char* const k_declarator_words[] = {
+    "const", "volatile", "__restrict", "restrict", "__restrict__", "_Nonnull", "_Nullable",
+};
+
+static constexpr const char* const k_builtin_types[] = {
+    "void", "bool", "char", "short", "int", "long", "float", "double", "signed", "unsigned", "wchar_t",
+    "char8_t", "char16_t", "char32_t", "byte", "sbyte", "ushort", "uint", "ulong", "decimal", "string", "object",
+};
+
+static constexpr const char* const k_control[] = {
+    "for", "foreach", "if", "while", "using", "switch", "lock", "fixed",
+};
+
+#define CPL_SET(words) static constexpr CplWordSet words##_set = cpl_word_set(words, ARRAY_COUNT(words))
+CPL_SET(k_cpp_keywords);
+CPL_SET(k_csharp_keywords);
+CPL_SET(k_not_types);
+CPL_SET(k_qualifiers);
+CPL_SET(k_declarator_words);
+CPL_SET(k_builtin_types);
+CPL_SET(k_control);
+
+static b32 cpl_in(const char* text, u32 start, u32 len, const CplWordSet* set) {
+    return cpl_set_has(set, cpl_word_hash(text + start, len));
+}
+
+static b32 cpl_tok_in(const CplTok* t, const CplWordSet* set) {
+    return t->type == CT_IDENT && cpl_set_has(set, t->hash);
+}
+
+static b32 cpl_is_auto(const char* text, const CplTok* t) {
+    return t->type == CT_IDENT && (cpl_word(text, t->start, t->len, "auto") || cpl_word(text, t->start, t->len, "var"));
+}
+
+static b32 cpl_tok_keyword(const CplTok* t, SourceLanguage lang) {
+    return cpl_tok_in(t, lang == SOURCE_CSHARP ? &k_csharp_keywords_set : &k_cpp_keywords_set);
+}
+
+static u32 cpl_hash(const char* text, u32 len) {
+    u32 hash = 2166136261u;
+    for (u32 i = 0; i < len; ++i) hash = (hash ^ (u8)text[i]) * 16777619u;
+    return hash | 1u; // 0 marks an empty slot
+}
+
+static u32 cpl_char_bit(char c) {
+    c = char_lower(c);
+    if (c >= 'a' && c <= 'z') return 1u << (c - 'a');
+    if (c >= '0' && c <= '9') return 1u << 26;
+    if (c == '_') return 1u << 27;
+    if (c == '.') return 1u << 28;
+    if (c == '/') return 1u << 29;
+    if (c == ' ' || c == '\t') return 0;
+    return 1u << 30;
+}
+
+static u32 cpl_mask(const char* text, u32 len) {
+    u32 mask = 0;
+    for (u32 i = 0; i < len; ++i) mask |= cpl_char_bit(text[i]);
+    return mask;
+}
+
+static b32 cpl_plain_name(const char* text, u32 len) {
+    if (!len || !cpl_ident_start(text[0])) return 0;
+    for (u32 i = 1; i < len; ++i) {
+        if (!cpl_ident_char(text[i])) return 0;
+    }
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// Matching
+
+static b32 cpl_word_start(const char* c, u32 i) {
+    if (i == 0) return 1;
+    char p = c[i - 1];
+    char x = c[i];
+    if (!cpl_ident_char(p)) return 1;
+    if (p == '_' && x != '_') return 1;
+    if (p >= 'a' && p <= 'z' && x >= 'A' && x <= 'Z') return 1;
+    if (!cpl_digit(p) && cpl_digit(x)) return 1;
+    return 0;
+}
+
+s32 completion_match(const char* prefix, const char* lower, u32 n, const char* name, u32 len) {
+    if (n == 0) return 500;
+    if (n > len) return -1;
+    if (memcmp(prefix, name, n) == 0) return n == len ? 1000 : 900;
+    u32 k = 0;
+    while (k < n && char_lower(name[k]) == lower[k]) ++k;
+    if (k == n) return n == len ? 950 : 850;
+    // Contiguous at a word start, or anywhere.
+    u32 anywhere = INVALID_INDEX;
+    for (u32 i = 1; i + n <= len; ++i) {
+        if (char_lower(name[i]) != lower[0]) continue;
+        u32 j = 1;
+        while (j < n && char_lower(name[i + j]) == lower[j]) ++j;
+        if (j < n) continue;
+        if (cpl_word_start(name, i)) return 600;
+        if (anywhere == INVALID_INDEX) anywhere = i;
+    }
+    // Initials: each character at the next word start ("gad" in gpu_active_document).
+    if (char_lower(name[0]) == lower[0]) {
+        u32 at = 1;
+        u32 q = 1;
+        while (q < n && at < len) {
+            if (cpl_word_start(name, at) && char_lower(name[at]) == lower[q]) ++q;
+            ++at;
+        }
+        if (q == n) return 550;
+    }
+    if (anywhere != INVALID_INDEX && n >= 2) return 300;
+    return -1;
+}
+
+// ---------------------------------------------------------------------------
+// Analysis
+
+#define CPL_STMT_TOKENS 512
+#define CPL_MAX_DEPTH 64
+#define CPL_MAX_OPEN 64
+
+enum CplScopeKind : u8 {
+    SC_FILE = 0,
+    SC_NAMESPACE,
+    SC_CLASS,
+    SC_ENUM,
+    SC_FUNCTION,
+    SC_BLOCK,     // code inside a function
+    SC_INIT,      // a braced initializer outside functions
+    SC_PROPERTY,  // a C# property's accessors
+};
+
+struct CplScope {
+    u8  kind;
+    u8  expression;    // opened inside a statement (lambda, initializer): restores it when closed
+    u32 decl_mark;     // decls declared before it
+    u32 stmt_base;     // where its statements start in the token buffer
+    u32 open_base;
+    u32 class_start, class_len;  // CLASS: its name; FUNCTION: the class of `Class::name`
+    u32 function_start, function_len;
+    u32 base_count;
+    u32 base_start[COMPLETION_MAX_BASES];
+    u32 base_len[COMPLETION_MAX_BASES];
+};
+
+struct CplOpen {
+    u32 tok;       // index of the '(' or '[' token
+    u32 commas;
+    char c;
+};
+
+struct CplAnalyzer {
+    CplLex lx;
+    CompletionContext* out;
+    CplScope scopes[CPL_MAX_DEPTH];
+    u32 depth;            // scopes in use (scopes[0] is the file)
+    u32 overflow;         // braces beyond CPL_MAX_DEPTH
+    CplTok stmt[CPL_STMT_TOKENS];
+    u32 n;
+    b32 stmt_full;
+    CplOpen open[CPL_MAX_OPEN];
+    u32 open_n;
+    u32 open_lost;        // parentheses beyond CPL_MAX_OPEN
+};
+
+static CplScope* cpl_top(CplAnalyzer* an) {
+    return &an->scopes[an->depth - 1];
+}
+
+static b32 cpl_code_scope(u8 kind) {
+    return kind == SC_FUNCTION || kind == SC_BLOCK;
+}
+
+static void cpl_stmt_reset(CplAnalyzer* an) {
+    CplScope* top = cpl_top(an);
+    an->n = top->stmt_base;
+    an->open_n = top->open_base;
+    an->open_lost = 0;
+    an->stmt_full = 0;
+}
+
+// Finds the token matching the bracket at `i` (forward) within [i, end).
+static u32 cpl_match_forward(const CplTok* t, u32 i, u32 end, char open, char close) {
+    u32 depth = 0;
+    for (u32 k = i; k < end; ++k) {
+        if (cpl_punct(&t[k], open)) ++depth;
+        else if (cpl_punct(&t[k], close) && --depth == 0) return k;
+    }
+    return INVALID_INDEX;
+}
+
+static u32 cpl_match_backward(const CplTok* t, u32 i, u32 begin, char open, char close) {
+    u32 depth = 0;
+    for (u32 k = i + 1; k-- > begin;) {
+        if (cpl_punct(&t[k], close)) ++depth;
+        else if (cpl_punct(&t[k], open) && --depth == 0) return k;
+        if (k == begin) break;
+    }
+    return INVALID_INDEX;
+}
+
+static void cpl_add_decl(CplAnalyzer* an, const CompletionDecl* d) {
+    CompletionContext* out = an->out;
+    if (out->decl_count >= COMPLETION_MAX_DECLS) {
+        out->decls_truncated = 1;
+        return;
+    }
+    out->decls[out->decl_count++] = *d;
+}
+
+// Parses one declaration (a statement segment or a parameter) in tokens
+// [s, e). `previous` holds the type of the segment before a comma, for
+// `int a, b;`. Returns 1 and fills *d when it declares a name.
+static b32 cpl_parse_one(const CplLex* lx, const CplTok* t, u32 s, u32 e, b32 parameters,
+                         const CompletionDecl* previous, CompletionDecl* d) {
+    const char* text = lx->text;
+    memset(d, 0, sizeof(*d));
+    u32 i = s;
+    b32 continued = previous && previous->name_len;
+    if (!continued) {
+        u32 first = s;
+        for (u32 tries = 0; tries < 3; ++tries) {
+            // Attributes, annotation macros and qualifiers.
+            for (;;) {
+                if (i < e && cpl_punct(&t[i], '[')) {
+                    u32 close = cpl_match_forward(t, i, e, '[', ']');
+                    if (close == INVALID_INDEX) return 0;
+                    i = close + 1;
+                    continue;
+                }
+                if (i + 1 < e && t[i].type == CT_IDENT && cpl_punct(&t[i + 1], '(') && i == s) {
+                    // UPROPERTY(...) int x;  alignas(16) float v[4];
+                    u32 close = cpl_match_forward(t, i + 1, e, '(', ')');
+                    if (close == INVALID_INDEX || close + 1 >= e || t[close + 1].type != CT_IDENT) return 0;
+                    i = close + 1;
+                    s = first = i;
+                    continue;
+                }
+                if (i < e && cpl_tok_in(&t[i], &k_qualifiers_set)) {
+                    if (cpl_tok_is(lx, &t[i], "__declspec") && i + 1 < e && cpl_punct(&t[i + 1], '(')) {
+                        u32 close = cpl_match_forward(t, i + 1, e, '(', ')');
+                        if (close == INVALID_INDEX) return 0;
+                        i = close + 1;
+                        continue;
+                    }
+                    ++i;
+                    continue;
+                }
+                if (i < e && cpl_tok_is(lx, &t[i], "template") && i + 1 < e && cpl_punct(&t[i + 1], '<')) {
+                    u32 close = cpl_match_forward(t, i + 1, e, '<', '>');
+                    if (close == INVALID_INDEX) return 0;
+                    i = close + 1;
+                    continue;
+                }
+                break;
+            }
+            if (i < e && t[i].type == CT_PUNCT && t[i].c == CPL_SCOPE) ++i; // ::Type
+            if (i >= e || t[i].type != CT_IDENT) return 0;
+            if (cpl_tok_in(&t[i], &k_not_types_set) &&
+                !cpl_tok_is(lx, &t[i], "void")) {
+                return 0;
+            }
+            d->decl_start = t[first].start;
+            u32 type = i++;
+            // Qualified names, template arguments and multi-word builtin types.
+            for (;;) {
+                if (i + 1 < e && t[i].type == CT_PUNCT && t[i].c == CPL_SCOPE && t[i + 1].type == CT_IDENT) {
+                    type = i + 1;
+                    i += 2;
+                    continue;
+                }
+                if (i < e && cpl_punct(&t[i], '<')) {
+                    u32 close = cpl_match_forward(t, i, e, '<', '>');
+                    if (close == INVALID_INDEX) return 0;
+                    // The first argument's name (the last identifier before ',' or '>').
+                    u32 depth = 0;
+                    for (u32 k = i + 1; k < close; ++k) {
+                        if (cpl_punct(&t[k], '<') || cpl_punct(&t[k], '(')) ++depth;
+                        else if (cpl_punct(&t[k], '>') || cpl_punct(&t[k], ')')) --depth;
+                        else if (depth == 0 && cpl_punct(&t[k], ',')) break;
+                        else if (depth == 0 && t[k].type == CT_IDENT &&
+                                 !cpl_tok_in(&t[k], &k_qualifiers_set) &&
+                                 !cpl_tok_in(&t[k], &k_declarator_words_set)) {
+                            d->arg_start = t[k].start;
+                            d->arg_len = t[k].len;
+                        }
+                    }
+                    i = close + 1;
+                    continue;
+                }
+                if (i < e && cpl_tok_in(&t[type], &k_builtin_types_set) &&
+                    cpl_tok_in(&t[i], &k_builtin_types_set)) {
+                    type = i++;
+                    continue;
+                }
+                break;
+            }
+            if (cpl_is_auto(text, &t[type])) {
+                d->type_start = d->type_len = 0;
+            } else {
+                d->type_start = t[type].start;
+                d->type_len = t[type].len;
+            }
+            // Declarators.
+            while (i < e && (cpl_punct(&t[i], '*') || cpl_punct(&t[i], '&') || cpl_punct(&t[i], '^') ||
+                             cpl_punct(&t[i], '?') ||
+                             cpl_tok_in(&t[i], &k_declarator_words_set))) {
+                ++i;
+            }
+            while (i + 1 < e && cpl_punct(&t[i], '[') && cpl_punct(&t[i + 1], ']')) i += 2; // C# int[]
+            if (i < e && t[i].type == CT_IDENT && !cpl_tok_keyword(&t[i], lx->lang)) break;
+            // `MACRO Type name`: try again after the first word.
+            i = first = s + tries + 1;
+            if (i >= e) return 0;
+            memset(d, 0, sizeof(*d));
+        }
+    } else {
+        d->type_start = previous->type_start;
+        d->type_len = previous->type_len;
+        d->arg_start = previous->arg_start;
+        d->arg_len = previous->arg_len;
+        d->decl_start = previous->decl_start;
+        while (i < e && (cpl_punct(&t[i], '*') || cpl_punct(&t[i], '&') || cpl_punct(&t[i], '^') ||
+                         cpl_tok_in(&t[i], &k_declarator_words_set))) {
+            ++i;
+        }
+    }
+    if (i >= e || t[i].type != CT_IDENT || cpl_tok_keyword(&t[i], lx->lang)) return 0;
+    u32 name = i++;
+    if (i < e) {
+        const CplTok* after = &t[i];
+        b32 ok = cpl_punct(after, '=') || cpl_punct(after, ';') || cpl_punct(after, ',') || cpl_punct(after, '[') ||
+                 cpl_punct(after, '(') || cpl_punct(after, '{') || cpl_punct(after, ':') || cpl_punct(after, ')') ||
+                 cpl_tok_is(lx, after, "in");
+        if (!ok) return 0;
+        if (cpl_punct(after, '(')) {
+            d->kind = SYMBOL_FUNCTION; // the caller decides what a name with parentheses is
+        }
+        if (cpl_punct(after, '=') && !(i + 1 < e && cpl_punct(&t[i + 1], '>'))) {
+            if (i + 1 < e) {
+                d->init_start = t[i + 1].start;
+                d->init_len = t[e - 1].start + t[e - 1].len - d->init_start;
+            }
+        } else if ((cpl_punct(after, ':') && parameters) || cpl_tok_is(lx, after, "in")) {
+            if (i + 1 < e) {
+                d->init_start = t[i + 1].start;
+                d->init_len = t[e - 1].start + t[e - 1].len - d->init_start;
+                d->range_for = 1;
+            }
+        }
+    }
+    d->name_start = t[name].start;
+    d->name_len = t[name].len;
+    d->line = t[name].line;
+    if (!d->decl_start) d->decl_start = t[s < e ? s : name].start;
+    return 1;
+}
+
+// The end of the declaration segment starting at `s`: the next comma or
+// semicolon outside brackets and template arguments, or `e`.
+static u32 cpl_segment_end(const CplTok* t, u32 s, u32 e) {
+    u32 nest = 0;
+    u32 angle = 0;
+    for (u32 k = s; k < e; ++k) {
+        const CplTok* x = &t[k];
+        if (cpl_punct(x, '(') || cpl_punct(x, '[') || cpl_punct(x, '{')) ++nest;
+        else if ((cpl_punct(x, ')') || cpl_punct(x, ']') || cpl_punct(x, '}')) && nest) --nest;
+        else if (cpl_punct(x, '<') && k > s && t[k - 1].type == CT_IDENT) ++angle;
+        else if (cpl_punct(x, '>') && angle) --angle;
+        else if (nest == 0 && angle == 0 && (cpl_punct(x, ',') || cpl_punct(x, ';'))) return k;
+    }
+    return e;
+}
+
+enum CplDeclMode {
+    CPL_DECL_STATEMENT = 0,   // `int a = 1, *b;`
+    CPL_DECL_PARAMETERS,      // `(int a, Foo& b)`, `for (int i = 0; ...)`, `catch (E& e)`
+    CPL_DECL_CONDITION,       // `if (Foo* f = get())`: only names with initializers
+};
+
+// Adds the declarations of tokens [s, e).
+static void cpl_parse_declarations(CplAnalyzer* an, u32 s, u32 e, u32 mode, u8 kind, u16 depth) {
+    const CplTok* t = an->stmt;
+    b32 parameters = mode != CPL_DECL_STATEMENT;
+    CompletionDecl previous;
+    memset(&previous, 0, sizeof(previous));
+    for (u32 seg = s; seg < e;) {
+        u32 k = cpl_segment_end(t, seg, e);
+        if (k > seg) {
+            CompletionDecl d;
+            if (cpl_parse_one(&an->lx, t, seg, k, parameters, parameters ? 0 : &previous, &d) &&
+                (mode != CPL_DECL_CONDITION || (d.init_len && !d.range_for))) {
+                if (d.kind == SYMBOL_FUNCTION) {
+                    // In code `Foo f(1);` constructs a variable; elsewhere it declares a function.
+                    d.kind = cpl_code_scope(cpl_top(an)->kind) || parameters ? kind : (u8)SYMBOL_FUNCTION;
+                } else {
+                    d.kind = kind;
+                }
+                d.depth = depth;
+                cpl_add_decl(an, &d);
+                previous = d;
+            } else if (!parameters) {
+                if (seg == s) return; // not a declaration statement
+                memset(&previous, 0, sizeof(previous));
+            }
+        }
+        if (k < e && cpl_punct(&t[k], ';')) memset(&previous, 0, sizeof(previous));
+        seg = k + 1;
+    }
+}
+
+// How a control statement's group declares: `if (Foo* f = get())` only
+// with an initializer, `for (int i = 0; ...)`, `catch (E& e)` always.
+static u32 cpl_group_mode(const CplLex* lx, const CplTok* t, u32 open, u32 s) {
+    if (open > s && (cpl_tok_is(lx, &t[open - 1], "if") || cpl_tok_is(lx, &t[open - 1], "while") ||
+                     cpl_tok_is(lx, &t[open - 1], "switch"))) {
+        return CPL_DECL_CONDITION;
+    }
+    return CPL_DECL_PARAMETERS;
+}
+
+// Declarations at file or namespace scope have depth 0 (globals of the file).
+static u16 cpl_decl_depth(CplAnalyzer* an) {
+    u8 kind = cpl_top(an)->kind;
+    return (u16)(kind == SC_FILE || kind == SC_NAMESPACE ? 0u : an->depth);
+}
+
+// The class head `class-key [macros] Name [<...>] [final] [: bases]` in
+// tokens [s, e): returns the name token and records the bases.
+static u32 cpl_class_head(CplAnalyzer* an, u32 s, u32 e, CplScope* scope) {
+    const CplTok* t = an->stmt;
+    u32 key = INVALID_INDEX;
+    for (u32 k = s; k < e; ++k) {
+        if (cpl_tok_is(&an->lx, &t[k], "class") || cpl_tok_is(&an->lx, &t[k], "struct") ||
+            cpl_tok_is(&an->lx, &t[k], "union") || cpl_tok_is(&an->lx, &t[k], "enum") ||
+            cpl_tok_is(&an->lx, &t[k], "__interface") ||
+            (an->lx.lang == SOURCE_CSHARP &&
+             (cpl_tok_is(&an->lx, &t[k], "interface") || cpl_tok_is(&an->lx, &t[k], "record")))) {
+            key = k;
+            break;
+        }
+        if (cpl_punct(&t[k], '(') || cpl_punct(&t[k], '=')) return INVALID_INDEX;
+    }
+    if (key == INVALID_INDEX) return INVALID_INDEX;
+    u32 j = key + 1;
+    if (j < e && (cpl_tok_is(&an->lx, &t[j], "class") || cpl_tok_is(&an->lx, &t[j], "struct"))) ++j;
+    u32 name = INVALID_INDEX;
+    while (j < e) {
+        if (t[j].type == CT_IDENT) {
+            if (cpl_tok_is(&an->lx, &t[j], "final") || cpl_tok_is(&an->lx, &t[j], "sealed") ||
+                cpl_tok_is(&an->lx, &t[j], "where")) {
+                ++j;
+                continue;
+            }
+            name = j++;
+        } else if (cpl_punct(&t[j], '[')) {
+            u32 close = cpl_match_forward(t, j, e, '[', ']');
+            j = close == INVALID_INDEX ? e : close + 1;
+        } else if (cpl_punct(&t[j], '(')) {
+            if (name != INVALID_INDEX && an->lx.lang != SOURCE_CSHARP) return INVALID_INDEX; // struct Foo f() {
+            u32 close = cpl_match_forward(t, j, e, '(', ')');
+            j = close == INVALID_INDEX ? e : close + 1;
+        } else if (cpl_punct(&t[j], '<')) {
+            u32 close = cpl_match_forward(t, j, e, '<', '>');
+            j = close == INVALID_INDEX ? e : close + 1;
+        } else if (t[j].type == CT_PUNCT && t[j].c == CPL_SCOPE) {
+            ++j;
+        } else {
+            break;
+        }
+    }
+    if (name == INVALID_INDEX) return INVALID_INDEX;
+    if (j < e && cpl_punct(&t[j], ':')) {
+        // Bases: the last name of each, before its template arguments.
+        u32 last = INVALID_INDEX;
+        u32 angle = 0;
+        for (u32 k = j + 1; k <= e; ++k) {
+            b32 split = k == e || (angle == 0 && cpl_punct(&t[k], ','));
+            if (k < e && cpl_punct(&t[k], '<')) ++angle;
+            else if (k < e && cpl_punct(&t[k], '>') && angle) --angle;
+            else if (k < e && angle == 0 && t[k].type == CT_IDENT && !cpl_tok_is(&an->lx, &t[k], "public") &&
+                     !cpl_tok_is(&an->lx, &t[k], "protected") && !cpl_tok_is(&an->lx, &t[k], "private") &&
+                     !cpl_tok_is(&an->lx, &t[k], "virtual") && !cpl_tok_is(&an->lx, &t[k], "where")) {
+                last = k;
+            }
+            if (k < e && cpl_tok_is(&an->lx, &t[k], "where")) split = 1;
+            if (split) {
+                if (last != INVALID_INDEX && scope->base_count < COMPLETION_MAX_BASES) {
+                    scope->base_start[scope->base_count] = t[last].start;
+                    scope->base_len[scope->base_count] = t[last].len;
+                    ++scope->base_count;
+                }
+                last = INVALID_INDEX;
+                if (k < e && cpl_tok_is(&an->lx, &t[k], "where")) break;
+            }
+        }
+    }
+    return name;
+}
+
+static constexpr const char* const k_not_function_names[] = {
+    "if", "for", "foreach", "while", "switch", "catch", "return", "sizeof", "alignof", "alignas", "decltype",
+    "noexcept", "throw", "static_assert", "requires", "__declspec", "__attribute__", "__attribute", "typeof",
+    "nameof", "using", "lock", "fixed", "checked", "unchecked", "new", "delete", "typeid", "co_await",
+};
+CPL_SET(k_not_function_names);
+
+// The paren group of a function head in [s, e): its '(' or INVALID_INDEX.
+static u32 cpl_function_group(CplAnalyzer* an, u32 s, u32 e) {
+    const CplTok* t = an->stmt;
+    for (u32 k = s; k < e; ++k) {
+        if (cpl_punct(&t[k], '[')) {
+            u32 close = cpl_match_forward(t, k, e, '[', ']');
+            if (close == INVALID_INDEX) return INVALID_INDEX;
+            k = close;
+            continue;
+        }
+        if (!cpl_punct(&t[k], '(')) continue;
+        u32 close = cpl_match_forward(t, k, e, '(', ')');
+        if (close == INVALID_INDEX) return INVALID_INDEX;
+        b32 name = k > s && (t[k - 1].type == CT_IDENT || cpl_punct(&t[k - 1], '>'));
+        b32 annotation = k == s + 1 && close + 1 < e && t[close + 1].type == CT_IDENT;
+        if (name && !annotation && !cpl_tok_in(&t[k - 1], &k_not_function_names_set)) {
+            return k;
+        }
+        k = close;
+    }
+    return INVALID_INDEX;
+}
+
+static void cpl_push(CplAnalyzer* an, u8 kind, b32 expression) {
+    if (an->depth >= CPL_MAX_DEPTH) {
+        ++an->overflow;
+        return;
+    }
+    CplScope* outer = cpl_top(an);
+    CplScope* scope = &an->scopes[an->depth++];
+    memset(scope, 0, sizeof(*scope));
+    scope->kind = kind;
+    scope->expression = (u8)expression;
+    scope->decl_mark = an->out->decl_count;
+    scope->stmt_base = expression ? an->n : outer->stmt_base;
+    scope->open_base = expression ? an->open_n : outer->open_base;
+    // Inner functions and blocks keep the class they belong to.
+    if (kind != SC_CLASS && kind != SC_NAMESPACE) {
+        scope->class_start = outer->class_start;
+        scope->class_len = outer->class_len;
+        scope->base_count = outer->base_count;
+        memcpy(scope->base_start, outer->base_start, sizeof(scope->base_start));
+        memcpy(scope->base_len, outer->base_len, sizeof(scope->base_len));
+        scope->function_start = outer->function_start;
+        scope->function_len = outer->function_len;
+    }
+}
+
+// A '{': decides what it opens from the statement before it.
+static void cpl_open_brace(CplAnalyzer* an) {
+    CplScope* top = cpl_top(an);
+    const CplTok* t = an->stmt;
+    u32 s = top->stmt_base;
+    u32 e = an->n;
+    u16 depth = (u16)an->depth;
+    u16 decl_depth = cpl_decl_depth(an);
+    b32 has_equals = 0;
+    for (u32 k = s; k < e; ++k) {
+        if (cpl_punct(&t[k], '=')) has_equals = 1;
+    }
+    b32 nested = an->open_n > top->open_base;
+    b32 returning = e > s && cpl_tok_is(&an->lx, &t[s], "return");
+    if (nested || has_equals || returning) {
+        // A lambda body or an initializer inside an expression.
+        b32 code = cpl_code_scope(top->kind) || (e > s && cpl_punct(&t[e - 1], ')'));
+        cpl_push(an, code ? SC_BLOCK : SC_INIT, 1);
+        if (code && e > s && cpl_punct(&t[e - 1], ')')) {
+            u32 open = cpl_match_backward(t, e - 1, s, '(', ')');
+            if (open != INVALID_INDEX) {
+                cpl_parse_declarations(an, open + 1, e - 1, CPL_DECL_PARAMETERS, COMPLETION_KIND_PARAMETER, (u16)(depth + 1));
+            }
+        }
+        return;
+    }
+    // Namespaces and extern "C".
+    u32 first = s;
+    if (first + 1 < e && cpl_tok_is(&an->lx, &t[first], "inline") && cpl_tok_is(&an->lx, &t[first + 1], "namespace")) ++first;
+    if ((first < e && cpl_tok_is(&an->lx, &t[first], "namespace")) ||
+        (first + 1 < e && cpl_tok_is(&an->lx, &t[first], "extern") && t[first + 1].type == CT_STRING)) {
+        cpl_stmt_reset(an);
+        cpl_push(an, SC_NAMESPACE, 0);
+        return;
+    }
+    // Classes and enums.
+    CplScope head;
+    memset(&head, 0, sizeof(head));
+    u32 name = cpl_class_head(an, s, e, &head);
+    if (name != INVALID_INDEX) {
+        b32 is_enum = 0;
+        for (u32 k = s; k < name; ++k) is_enum |= cpl_tok_is(&an->lx, &t[k], "enum");
+        u32 name_start = t[name].start, name_len = t[name].len;
+        cpl_stmt_reset(an);
+        cpl_push(an, is_enum ? SC_ENUM : SC_CLASS, 0);
+        CplScope* scope = cpl_top(an);
+        if (!is_enum) {
+            scope->class_start = name_start;
+            scope->class_len = name_len;
+            scope->base_count = head.base_count;
+            memcpy(scope->base_start, head.base_start, sizeof(head.base_start));
+            memcpy(scope->base_len, head.base_len, sizeof(head.base_len));
+        }
+        return;
+    }
+    b32 declaration_level = top->kind == SC_FILE || top->kind == SC_NAMESPACE || top->kind == SC_CLASS;
+    u32 group = declaration_level ? cpl_function_group(an, s, e) : INVALID_INDEX;
+    if (group != INVALID_INDEX) {
+        // A function body: `Ret Class::name(params) qualifiers {` or inline in a class.
+        u32 close = cpl_match_forward(t, group, e, '(', ')');
+        u32 fn = group - 1;
+        if (cpl_punct(&t[fn], '>')) {
+            u32 open = cpl_match_backward(t, fn, s, '<', '>');
+            fn = open != INVALID_INDEX && open > s ? open - 1 : fn;
+        }
+        u32 class_start = 0, class_len = 0;
+        u32 q = fn;
+        if (q > s && cpl_punct(&t[q - 1], '~')) --q;
+        if (q >= s + 2 && t[q - 1].type == CT_PUNCT && t[q - 1].c == CPL_SCOPE) {
+            u32 owner = q - 2;
+            if (cpl_punct(&t[owner], '>')) {
+                u32 open = cpl_match_backward(t, owner, s, '<', '>');
+                owner = open != INVALID_INDEX && open > s ? open - 1 : owner;
+            }
+            if (t[owner].type == CT_IDENT) {
+                class_start = t[owner].start;
+                class_len = t[owner].len;
+            }
+        }
+        u32 fn_start = t[fn].start, fn_len = t[fn].len;
+        b32 member_in_body = top->kind == SC_CLASS;
+        // Declare the function itself as a member of a class body.
+        if (member_in_body && t[fn].type == CT_IDENT) {
+            CompletionDecl d;
+            if (cpl_parse_one(&an->lx, t, s, group + 1, 0, 0, &d)) {
+                d.kind = SYMBOL_FUNCTION;
+                d.depth = decl_depth;
+                cpl_add_decl(an, &d);
+            }
+        }
+        cpl_stmt_reset(an);
+        cpl_push(an, SC_FUNCTION, 0);
+        CplScope* scope = cpl_top(an);
+        scope->function_start = fn_start;
+        scope->function_len = fn_len;
+        if (class_len) {
+            scope->class_start = class_start;
+            scope->class_len = class_len;
+            scope->base_count = 0;
+        }
+        if (close != INVALID_INDEX) {
+            cpl_parse_declarations(an, group + 1, close, CPL_DECL_PARAMETERS, COMPLETION_KIND_PARAMETER, (u16)(depth + 1));
+        }
+        return;
+    }
+    if (cpl_code_scope(top->kind)) {
+        // if/for/while/catch/using (...) {: the last group declares its variables.
+        if (e > s && cpl_punct(&t[e - 1], ')')) {
+            u32 open = cpl_match_backward(t, e - 1, s, '(', ')');
+            cpl_push(an, SC_BLOCK, 0);
+            if (open != INVALID_INDEX) {
+                cpl_parse_declarations(an, open + 1, e - 1, cpl_group_mode(&an->lx, t, open, s),
+                                       COMPLETION_KIND_PARAMETER, (u16)(depth + 1));
+            }
+            an->n = cpl_top(an)->stmt_base;
+            an->open_n = cpl_top(an)->open_base;
+            return;
+        }
+        // `Foo f{...}` declares f; `do {`, `else {`, `try {` open blocks.
+        if (e > s + 1) cpl_parse_declarations(an, s, e, CPL_DECL_STATEMENT, COMPLETION_KIND_LOCAL, depth);
+        cpl_stmt_reset(an);
+        cpl_push(an, SC_BLOCK, 0);
+        return;
+    }
+    if (top->kind == SC_PROPERTY) {
+        // get { ... }
+        cpl_stmt_reset(an);
+        cpl_push(an, SC_FUNCTION, 0);
+        return;
+    }
+    if (top->kind == SC_CLASS && an->lx.lang == SOURCE_CSHARP && e > s) {
+        // A property: `public int Count { get; set; }`.
+        cpl_parse_declarations(an, s, e, CPL_DECL_STATEMENT, SYMBOL_PROPERTY, depth);
+        cpl_stmt_reset(an);
+        cpl_push(an, SC_PROPERTY, 0);
+        return;
+    }
+    // `int x{5};` and other initializers.
+    if (e > s + 1) cpl_parse_declarations(an, s, e, CPL_DECL_STATEMENT, SYMBOL_VARIABLE, cpl_decl_depth(an));
+    cpl_stmt_reset(an);
+    cpl_push(an, SC_INIT, 0);
+}
+
+// A class body closes: its members are kept for later uses of the class.
+static void cpl_record_class(CplAnalyzer* an, const CplScope* scope) {
+    CompletionContext* out = an->out;
+    if (out->class_count >= COMPLETION_MAX_CLASSES) return;
+    CompletionClass* c = &out->classes[out->class_count];
+    c->name_start = scope->class_start;
+    c->name_len = scope->class_len;
+    c->first = out->member_count;
+    c->count = 0;
+    c->base_count = scope->base_count;
+    memcpy(c->base_start, scope->base_start, sizeof(c->base_start));
+    memcpy(c->base_len, scope->base_len, sizeof(c->base_len));
+    for (u32 i = scope->decl_mark; i < out->decl_count && out->member_count < COMPLETION_MAX_MEMBERS; ++i) {
+        const CompletionDecl* d = &out->decls[i];
+        if (d->depth != an->depth) continue; // nested classes record themselves
+        out->members[out->member_count++] = *d;
+        ++c->count;
+    }
+    ++out->class_count;
+}
+
+static void cpl_close_brace(CplAnalyzer* an) {
+    if (an->overflow) {
+        --an->overflow;
+        return;
+    }
+    if (an->depth <= 1) {
+        cpl_stmt_reset(an);
+        return;
+    }
+    CplScope* scope = cpl_top(an);
+    if (scope->kind == SC_CLASS && scope->class_len) cpl_record_class(an, scope);
+    an->out->decl_count = MIN(an->out->decl_count, scope->decl_mark);
+    b32 expression = scope->expression;
+    u32 stmt_base = scope->stmt_base;
+    u32 open_base = scope->open_base;
+    --an->depth;
+    if (expression) {
+        // Back in the statement that opened it.
+        an->n = stmt_base;
+        an->open_n = open_base;
+    } else {
+        cpl_stmt_reset(an);
+    }
+}
+
+// A ';' ends a statement: what it declares stays in scope.
+static void cpl_semicolon(CplAnalyzer* an) {
+    CplScope* top = cpl_top(an);
+    u32 s = top->stmt_base;
+    u32 e = an->n;
+    if (top->kind != SC_ENUM && top->kind != SC_INIT && e > s && !an->stmt_full) {
+        u8 kind = cpl_code_scope(top->kind) ? (u8)COMPLETION_KIND_LOCAL
+                  : top->kind == SC_PROPERTY ? (u8)SYMBOL_PROPERTY : (u8)SYMBOL_VARIABLE;
+        if (top->kind != SC_PROPERTY) cpl_parse_declarations(an, s, e, CPL_DECL_STATEMENT, kind, cpl_decl_depth(an));
+    }
+    cpl_stmt_reset(an);
+}
+
+static void cpl_feed(CplAnalyzer* an, const CplTok* t) {
+    CplScope* top = cpl_top(an);
+    if (t->type == CT_PUNCT) {
+        char c = t->c;
+        b32 top_level = an->open_n == top->open_base && !an->open_lost;
+        if (c == '{') {
+            cpl_open_brace(an);
+            return;
+        }
+        if (c == '}') {
+            cpl_close_brace(an);
+            return;
+        }
+        if (c == ';' && top_level && !(top->kind == SC_ENUM)) {
+            cpl_semicolon(an);
+            return;
+        }
+        if (c == ':' && top_level && an->n > top->stmt_base) {
+            // public:  case X:  default:
+            const CplTok* first = &an->stmt[top->stmt_base];
+            b32 label = cpl_tok_is(&an->lx, first, "case") || cpl_tok_is(&an->lx, first, "default");
+            b32 access = 1;
+            for (u32 k = top->stmt_base; k < an->n; ++k) {
+                if (!cpl_tok_is(&an->lx, &an->stmt[k], "public") && !cpl_tok_is(&an->lx, &an->stmt[k], "private") &&
+                    !cpl_tok_is(&an->lx, &an->stmt[k], "protected") && !cpl_tok_is(&an->lx, &an->stmt[k], "slots") &&
+                    !cpl_tok_is(&an->lx, &an->stmt[k], "signals")) {
+                    access = 0;
+                }
+            }
+            if (label || access) {
+                cpl_stmt_reset(an);
+                return;
+            }
+        }
+        if (c == ',' && top->kind == SC_ENUM && top_level) {
+            cpl_stmt_reset(an);
+            return;
+        }
+    }
+    if (an->n >= CPL_STMT_TOKENS) {
+        an->stmt_full = 1;
+        return;
+    }
+    u32 index = an->n;
+    an->stmt[an->n++] = *t;
+    if (t->type == CT_PUNCT) {
+        if (t->c == '(' || t->c == '[') {
+            if (an->open_n < CPL_MAX_OPEN) {
+                an->open[an->open_n].tok = index;
+                an->open[an->open_n].commas = 0;
+                an->open[an->open_n].c = t->c;
+                ++an->open_n;
+            } else {
+                ++an->open_lost;
+            }
+        } else if (t->c == ')' || t->c == ']') {
+            if (an->open_lost) --an->open_lost;
+            else if (an->open_n > top->open_base) --an->open_n;
+        } else if (t->c == ',' && an->open_n > top->open_base && !an->open_lost) {
+            ++an->open[an->open_n - 1].commas;
+        }
+    }
+}
+
+// The postfix expression ending at token `last` (inclusive), parsed
+// backwards: `a.b->c(...)[i]::d`.
+static void cpl_chain_backward(const CplLex* lx, const CplTok* t, u32 begin, u32 last, CompletionChain* chain) {
+    memset(chain, 0, sizeof(*chain));
+    u32 names[COMPLETION_MAX_CHAIN];
+    u8 flags[COMPLETION_MAX_CHAIN];
+    u8 seps[COMPLETION_MAX_CHAIN];
+    u8 arrows[COMPLETION_MAX_CHAIN];
+    u32 args[COMPLETION_MAX_CHAIN];
+    u32 n = 0;
+    u32 k = last;
+    u8 sep = COMPLETION_ACCESS_NONE;
+    u8 arrow = 0;
+    for (;;) {
+        if (k == INVALID_INDEX || k < begin || n >= COMPLETION_MAX_CHAIN) break;
+        u8 f = 0;
+        u32 arg = INVALID_INDEX;
+        // Calls and subscripts after the name.
+        while (k != INVALID_INDEX && k > begin && (cpl_punct(&t[k], ')') || cpl_punct(&t[k], ']'))) {
+            b32 call = cpl_punct(&t[k], ')');
+            u32 open = call ? cpl_match_backward(t, k, begin, '(', ')') : cpl_match_backward(t, k, begin, '[', ']');
+            if (open == INVALID_INDEX || open == begin) {
+                k = INVALID_INDEX;
+                break;
+            }
+            f = (u8)(f | (call ? COMPLETION_CHAIN_CALL : COMPLETION_CHAIN_INDEX));
+            k = open - 1;
+        }
+        if (k == INVALID_INDEX) break;
+        if (cpl_punct(&t[k], '>') && ((f & COMPLETION_CHAIN_CALL) || sep == COMPLETION_ACCESS_SCOPE)) {
+            // Name<T>(...)
+            u32 open = cpl_match_backward(t, k, begin, '<', '>');
+            if (open == INVALID_INDEX || open == begin) break;
+            for (u32 q = open + 1; q < k; ++q) {
+                if (t[q].type == CT_IDENT && !cpl_tok_in(&t[q], &k_qualifiers_set)) {
+                    arg = q;
+                }
+                if (cpl_punct(&t[q], ',')) break;
+            }
+            k = open - 1;
+        }
+        if (t[k].type != CT_IDENT) break;
+        names[n] = k;
+        flags[n] = f;
+        seps[n] = sep;
+        arrows[n] = arrow;
+        args[n] = arg;
+        ++n;
+        if (k == begin) break;
+        const CplTok* p = &t[k - 1];
+        if (cpl_punct(p, '.') || (p->type == CT_PUNCT && p->c == CPL_ARROW)) {
+            sep = COMPLETION_ACCESS_MEMBER;
+            arrow = p->c == CPL_ARROW;
+            if (k - 1 == begin) break;
+            k -= 2;
+            // a?.b
+            if (k != INVALID_INDEX && k >= begin && cpl_punct(&t[k], '?') && k > begin) --k;
+        } else if (p->type == CT_PUNCT && p->c == CPL_SCOPE) {
+            sep = COMPLETION_ACCESS_SCOPE;
+            arrow = 0;
+            if (k - 1 == begin) break;
+            k -= 2;
+        } else {
+            if (cpl_tok_is(lx, p, "new") && n) chain->constructed = 1;
+            break;
+        }
+    }
+    // Reverse into source order. Each component's sep is what follows it.
+    chain->count = n;
+    for (u32 i = 0; i < n; ++i) {
+        u32 src = n - 1 - i;
+        const CplTok* name = &t[names[src]];
+        chain->start[i] = name->start;
+        chain->len[i] = name->len;
+        chain->flags[i] = flags[src];
+        chain->sep[i] = seps[src];
+        chain->arrow[i] = arrows[src];
+        chain->arg_start[i] = args[src] != INVALID_INDEX ? t[args[src]].start : 0;
+        chain->arg_len[i] = args[src] != INVALID_INDEX ? t[args[src]].len : 0;
+    }
+}
+
+void completion_analyze(String text, u32 caret, SourceLanguage language, CompletionContext* out) {
+    memset(out, 0, sizeof(*out));
+    caret = MIN(caret, text.len);
+    out->caret = caret;
+    out->word_start = caret;
+    // Analyzer state lives on the stack (~20 KB).
+    CplAnalyzer an;
+    memset(&an, 0, sizeof(an));
+    an.out = out;
+    an.depth = 1;
+    cpl_lex_init(&an.lx, text.data, 0, caret, language);
+    CplTok t;
+    CplTok last;
+    memset(&last, 0, sizeof(last));
+    for (;;) {
+        cpl_next(&an.lx, &t);
+        if (t.type == CT_EOF) break;
+        last = t;
+        cpl_feed(&an, &t);
+    }
+    // The identifier being typed ends at the caret.
+    u32 w = caret;
+    while (w > 0 && cpl_ident_char(text.data[w - 1])) --w;
+    if (w < caret && cpl_digit(text.data[w])) w = caret; // a number
+    if (an.lx.inside == CPL_IN_DIRECTIVE) {
+        out->in_code = an.lx.directive_code;
+        out->in_directive = an.lx.directive_code;
+        if (!an.lx.directive_code && caret == an.lx.directive_name_start + an.lx.directive_name_len) {
+            out->directive_name = 1;
+            out->word_start = an.lx.directive_name_start;
+            return;
+        }
+        out->word_start = w;
+        return;
+    }
+    out->in_code = an.lx.inside == CPL_IN_CODE;
+    if (!out->in_code) return;
+    out->word_start = w;
+    CplScope* top = cpl_top(&an);
+    out->class_start = top->class_start;
+    out->class_len = top->class_len;
+    out->base_count = top->base_count;
+    memcpy(out->base_start, top->base_start, sizeof(out->base_start));
+    memcpy(out->base_len, top->base_len, sizeof(out->base_len));
+    out->function_start = top->function_start;
+    out->function_len = top->function_len;
+    out->in_function = cpl_code_scope(top->kind);
+
+    // Statement tokens before the word: a member access?
+    u32 n = an.n;
+    u32 begin = top->stmt_base;
+    if (n > 0 && w < caret && an.stmt[n - 1].start == w) --n; // the word itself
+    if (n > begin) {
+        const CplTok* p = &an.stmt[n - 1];
+        b32 dot = cpl_punct(p, '.') && !(n - 1 > begin && cpl_punct(&an.stmt[n - 2], '.'));
+        if (dot || (p->type == CT_PUNCT && (p->c == CPL_ARROW || p->c == CPL_SCOPE))) {
+            out->access = p->c == CPL_SCOPE ? COMPLETION_ACCESS_SCOPE : COMPLETION_ACCESS_MEMBER;
+            out->access_pos = p->start;
+            u32 end = n - 1;
+            if (end > begin) {
+                u32 q = end - 1;
+                if (cpl_punct(&an.stmt[q], '?') && q > begin) --q; // a?.b
+                cpl_chain_backward(&an.lx, an.stmt, begin, q, &out->access_chain);
+                if (out->access_chain.count) {
+                    u32 i = out->access_chain.count - 1;
+                    out->access_chain.sep[i] = (u8)out->access;
+                    out->access_chain.arrow[i] = p->c == CPL_ARROW;
+                }
+            }
+            if (!out->access_chain.count && out->access == COMPLETION_ACCESS_SCOPE) {
+                out->access = COMPLETION_ACCESS_NONE; // ::name is global
+            }
+        }
+    }
+    // `for (Foo x : xs) x.` without braces: the group declares x.
+    u32 s = top->stmt_base;
+    if (an.n > s + 1 && cpl_code_scope(top->kind) && an.stmt[s].type == CT_IDENT && cpl_punct(&an.stmt[s + 1], '(')) {
+        u32 close = cpl_match_forward(an.stmt, s + 1, an.n, '(', ')');
+        if (close != INVALID_INDEX && cpl_tok_in(&an.stmt[s], &k_control_set)) {
+            cpl_parse_declarations(&an, s + 2, close, cpl_group_mode(&an.lx, an.stmt, s + 1, s),
+                                   COMPLETION_KIND_PARAMETER, (u16)(an.depth + 1));
+        }
+    }
+    // The innermost call around the caret.
+    for (u32 o = an.open_n; o-- > top->open_base;) {
+        const CplOpen* open = &an.open[o];
+        if (open->c != '(' || open->tok <= top->stmt_base) continue;
+        u32 k = open->tok - 1;
+        u32 name = k;
+        if (cpl_punct(&an.stmt[k], '>')) {
+            u32 lt = cpl_match_backward(an.stmt, k, top->stmt_base, '<', '>');
+            if (lt == INVALID_INDEX || lt == top->stmt_base) continue;
+            name = lt - 1;
+        }
+        const CplTok* nt = &an.stmt[name];
+        if (nt->type != CT_IDENT || cpl_tok_in(nt, &k_not_function_names_set)) {
+            continue;
+        }
+        // `Type name(`: a variable constructed with arguments.
+        if (name > top->stmt_base && an.stmt[name - 1].type == CT_IDENT &&
+            !cpl_tok_keyword(&an.stmt[name - 1], language)) {
+            --name;
+            nt = &an.stmt[name];
+            out->call_constructs = 1;
+        }
+        out->call_name_start = nt->start;
+        out->call_name_len = nt->len;
+        out->call_paren = an.stmt[open->tok].start;
+        out->call_argument = open->commas;
+        cpl_chain_backward(&an.lx, an.stmt, top->stmt_base, name, &out->call_chain);
+        if (out->call_chain.constructed) out->call_constructs = 1;
+        break;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The index
+
+static inline String cpl_symbol_name(SearchIndex* x, u32 s) {
+    return str_make(x->name_chars + x->symbol_name[s], x->symbol_name_len[s]);
+}
+
+static b32 cpl_type_kind(u32 kind) {
+    return kind == SYMBOL_CLASS || kind == SYMBOL_STRUCT || kind == SYMBOL_UNION || kind == SYMBOL_INTERFACE ||
+           kind == SYMBOL_ENUM;
+}
+
+static b32 cpl_class_kind(u32 kind) {
+    return kind == SYMBOL_CLASS || kind == SYMBOL_STRUCT || kind == SYMBOL_UNION || kind == SYMBOL_INTERFACE;
+}
+
+static u32 cpl_parent(SearchIndex* x, u32 s, u32 count) {
+    u32 p = x->symbol_parent[s];
+    return p < count ? p : INVALID_INDEX;
+}
+
+// The live symbols of a file: [*first, *first + *count).
+static b32 cpl_file_range(SearchIndex* x, u32 file, u32* first, u32* count) {
+    if (!x || file >= x->file_count) return 0;
+    u64 range = atomic_load_u64(&x->file_symbols[file]);
+    u32 published = atomic_load_u32(&x->symbol_count);
+    *first = (u32)(range >> 32);
+    *count = (u32)range;
+    if (*first > published) return 0;
+    *count = MIN(*count, published - *first);
+    return 1;
+}
+
+struct CplResolver {
+    CompletionSession* s;
+    SearchIndex*       x;
+    const CompletionSource* src;
+    const CompletionContext* ctx;
+    u32 steps;           // work done, bounded so a resolution never runs long
+};
+
+#define CPL_MAX_STEPS 64
+
+struct CplType {
+    char name[COMPLETION_NAME_CAP];
+    u32  len;
+    char arg[COMPLETION_NAME_CAP];
+    u32  arg_len;
+};
+
+static void cpl_type_set(CplType* t, const char* name, u32 len, const char* arg, u32 arg_len) {
+    t->len = MIN(len, (u32)COMPLETION_NAME_CAP - 1);
+    memcpy(t->name, name, t->len);
+    t->arg_len = arg ? MIN(arg_len, (u32)COMPLETION_NAME_CAP - 1) : 0;
+    if (t->arg_len) memcpy(t->arg, arg, t->arg_len);
+}
+
+static b32 cpl_name_is_raw(const char* a, u32 alen, const char* b, u32 blen) {
+    return alen == blen && memcmp(a, b, alen) == 0;
+}
+
+static u32 cpl_locate(String text, u32 line, const char* name, u32 len);
+
+u64 completion_files_memory_required(void) {
+    return COMPLETION_FILE_SLOTS * (COMPLETION_FILE_BYTES + 64) + KB(64) + 64;
+}
+
+b32 completion_files_init(CompletionFiles* files, Arena* arena) {
+    memset(files, 0, sizeof(*files));
+    for (u32 i = 0; i < COMPLETION_FILE_SLOTS; ++i) {
+        void* block = arena_push(arena, COMPLETION_FILE_BYTES, 64);
+        if (!block) return 0;
+        arena_init(&files->slot_arena[i], block, COMPLETION_FILE_BYTES, "completion file");
+        files->slot_file[i] = INVALID_INDEX;
+    }
+    void* scratch = arena_push(arena, KB(64), 64);
+    if (!scratch) return 0;
+    arena_init(&files->scratch, scratch, KB(64), "completion scratch");
+    return 1;
+}
+
+// The text of an indexed file from disk (kept while the index version
+// stays). Files that do not fit read as empty.
+static String cpl_read_file(CompletionFiles* f, SearchIndex* x, u32 file) {
+    if (!x || file >= x->file_count) return str_make("", 0);
+    u32 version = atomic_load_u32(&x->version);
+    u32 slot = INVALID_INDEX;
+    for (u32 i = 0; i < COMPLETION_FILE_SLOTS; ++i) {
+        if (f->slot_file[i] == file && f->slot_version[i] == version) {
+            f->slot_used[i] = ++f->clock;
+            return f->slot_text[i];
+        }
+        // A pinned text is still being read: it stays.
+        if (!f->slot_pins[i] && (slot == INVALID_INDEX || f->slot_used[i] < f->slot_used[slot])) slot = i;
+    }
+    if (slot == INVALID_INDEX) return str_make("", 0);
+    arena_reset(&f->slot_arena[slot]);
+    f->slot_file[slot] = file;
+    f->slot_version[slot] = version;
+    f->slot_used[slot] = ++f->clock;
+    f->slot_text[slot] = str_make("", 0);
+    ArenaMark mark = arena_mark(&f->scratch);
+    String text;
+    if (platform_read_file(&f->slot_arena[slot], &f->scratch, search_file_path(x, file), &text)) {
+        u32 start = text.len >= 3 && (u8)text.data[0] == 0xEF && (u8)text.data[1] == 0xBB && (u8)text.data[2] == 0xBF ? 3 : 0;
+        f->slot_text[slot] = str_make(text.data + start, text.len - start);
+    }
+    arena_restore(mark);
+    return f->slot_text[slot];
+}
+
+// Keeps (delta 1) or releases (delta -1) the file slot holding `text` while
+// it is read across other reads. Texts that are not slots (the document) are
+// left alone.
+static void cpl_pin(CompletionFiles* f, String text, s32 delta) {
+    if (!f || !text.data) return;
+    for (u32 i = 0; i < COMPLETION_FILE_SLOTS; ++i) {
+        const char* base = (const char*)f->slot_arena[i].base;
+        if (base && text.data >= base && text.data < base + f->slot_arena[i].capacity) {
+            f->slot_pins[i] = (u32)((s32)f->slot_pins[i] + delta);
+            return;
+        }
+    }
+}
+
+// Where an index symbol is declared: its file's text and the name's offset.
+// The document stands for its own file; when it no longer has the
+// declaration there, the file the index read is asked for.
+static b32 cpl_symbol_text(SearchIndex* x, const CompletionSource* src, u32 symbol, String* text, u32* pos) {
+    String name = str_make(x->name_chars + x->symbol_name[symbol], x->symbol_name_len[symbol]);
+    u32 file = x->symbol_file[symbol];
+    u32 line = x->symbol_line[symbol];
+    if (file == src->file && src->text) {
+        *text = str_make(src->text, src->length);
+        *pos = cpl_locate(*text, line, name.data, name.len);
+        if (*pos != INVALID_INDEX) return 1;
+    }
+    if (!src->files || file == INVALID_INDEX) return 0;
+    *text = cpl_read_file(src->files, x, file);
+    *pos = cpl_locate(*text, line, name.data, name.len);
+    return *pos != INVALID_INDEX;
+}
+
+static u32 cpl_line_start(String text, u32 line) {
+    u32 at = 0;
+    for (u32 l = 1; l < line; ++l) {
+        const char* nl = (const char*)memchr(text.data + at, '\n', text.len - at);
+        if (!nl) return text.len;
+        at = (u32)(nl - text.data) + 1;
+    }
+    return at;
+}
+
+static u32 cpl_find_word(String text, u32 from, u32 to, const char* name, u32 len) {
+    for (u32 p = from; p + len <= to; ++p) {
+        if (text.data[p] != name[0] || memcmp(text.data + p, name, len) != 0) continue;
+        if (p > 0 && cpl_ident_char(text.data[p - 1])) continue;
+        if (p + len < text.len && cpl_ident_char(text.data[p + len])) continue;
+        return p;
+    }
+    return INVALID_INDEX;
+}
+
+// Whether the name at `p` reads like the subject of a declaration (after
+// a type, `struct`, `#define`, `Type::` or `~`, also on the line before)
+// rather than a use (after '.', '(', '=', ',', ';', '{' ...).
+static b32 cpl_declaration_like(String text, u32 p) {
+    // First on its line: the return type may end the line before.
+    u32 q = p;
+    while (q > 0 && char_is_space(text.data[q - 1])) --q;
+    if (q == 0) return 1;
+    char c = text.data[q - 1];
+    if (c == ':') return q >= 2 && text.data[q - 2] == ':'; // Type::name, not `case x:` or `? a : b`
+    return cpl_ident_char(c) || c == '*' || c == '&' || c == '>' || c == '~' || c == ']' || c == '^';
+}
+
+// Where `name` is declared on (or near) `line` of `text`: on the line
+// itself (preferring an occurrence that looks like a declaration), else on
+// a line around it that declares it (the file changed since it was indexed).
+static u32 cpl_locate(String text, u32 line, const char* name, u32 len) {
+    if (!text.len || !len) return INVALID_INDEX;
+    if (line == 0) line = 1;
+    u32 exact = cpl_line_start(text, line);
+    u32 fallback = INVALID_INDEX;
+    for (u32 attempt = 0; attempt < 49; ++attempt) {
+        if (attempt == 1 && fallback != INVALID_INDEX) return fallback;
+        s32 delta = attempt == 0 ? 0 : (attempt & 1) ? (s32)((attempt + 1) / 2) : -(s32)(attempt / 2);
+        s64 l = (s64)line + delta;
+        if (l < 1) continue;
+        u32 start = delta == 0 ? exact : cpl_line_start(text, (u32)l);
+        if (start >= text.len) continue;
+        const char* nl = (const char*)memchr(text.data + start, '\n', text.len - start);
+        u32 end = nl ? (u32)(nl - text.data) : text.len;
+        for (u32 from = start;;) {
+            u32 p = cpl_find_word(text, from, end, name, len);
+            if (p == INVALID_INDEX) break;
+            if (cpl_declaration_like(text, p)) return p;
+            if (delta == 0 && fallback == INVALID_INDEX) fallback = p;
+            from = p + len;
+        }
+    }
+    return fallback;
+}
+
+// The start of the statement that holds `pos` (after the previous ';', '{'
+// or '}' within a bounded distance).
+static u32 cpl_statement_start(String text, u32 pos) {
+    u32 limit = pos > 2048 ? pos - 2048 : 0;
+    u32 p = pos;
+    while (p > limit) {
+        char c = text.data[p - 1];
+        if (c == ';' || c == '{' || c == '}') break;
+        if (c == '\n' && p < text.len && text.data[p] == '#') break;
+        --p;
+    }
+    // A preprocessor line before the declaration is not part of it.
+    for (;;) {
+        u32 q = p;
+        while (q < pos && char_is_space(text.data[q])) ++q;
+        if (q < pos && text.data[q] == '#') {
+            const char* nl = (const char*)memchr(text.data + q, '\n', pos - q);
+            if (!nl) break;
+            p = (u32)(nl - text.data) + 1;
+            continue;
+        }
+        break;
+    }
+    return p;
+}
+
+#define CPL_DECL_TOKENS 256
+
+// Parses the declaration that names `pos` (an identifier of `len` bytes) in
+// an indexed file's text: `int a, *b;`, `virtual Foo* get() const;`,
+// `UPROPERTY() TArray<FItem> Items;`, `typedef Foo Bar;`.
+static b32 cpl_decl_at(String text, u32 pos, u32 len, SourceLanguage lang, CompletionDecl* out) {
+    u32 start = cpl_statement_start(text, pos);
+    CplLex lx;
+    cpl_lex_init(&lx, text.data, start, MIN(text.len, pos + len + 4096), lang);
+    CplTok t[CPL_DECL_TOKENS];
+    u32 n = 0;
+    u32 target = INVALID_INDEX;
+    u32 depth = 0;
+    CplTok tok;
+    for (;;) {
+        cpl_next(&lx, &tok);
+        if (tok.type == CT_EOF) break;
+        if (target != INVALID_INDEX && depth == 0 && (cpl_punct(&tok, ';') || cpl_punct(&tok, '{'))) break;
+        if (cpl_punct(&tok, '(') || cpl_punct(&tok, '[')) ++depth;
+        else if ((cpl_punct(&tok, ')') || cpl_punct(&tok, ']')) && depth) --depth;
+        if (n == CPL_DECL_TOKENS) {
+            if (target != INVALID_INDEX) break;
+            memmove(t, t + 1, sizeof(t[0]) * (CPL_DECL_TOKENS - 1));
+            --n;
+        }
+        if (tok.start == pos) target = n;
+        t[n++] = tok;
+        if (tok.start > pos && depth == 0 && target == INVALID_INDEX) break;
+    }
+    if (target == INVALID_INDEX) return 0;
+    // Access labels and `typedef` before the declaration.
+    u32 s = 0;
+    for (;;) {
+        if (s + 1 < target && (cpl_tok_is(&lx, &t[s], "public") || cpl_tok_is(&lx, &t[s], "private") ||
+                               cpl_tok_is(&lx, &t[s], "protected")) && cpl_punct(&t[s + 1], ':')) {
+            s += 2;
+            continue;
+        }
+        if (s < target && cpl_tok_is(&lx, &t[s], "typedef")) {
+            ++s;
+            continue;
+        }
+        break;
+    }
+    CompletionDecl previous;
+    memset(&previous, 0, sizeof(previous));
+    for (u32 seg = s; seg < n;) {
+        u32 k = cpl_segment_end(t, seg, n);
+        CompletionDecl d;
+        b32 ok = k > seg && cpl_parse_one(&lx, t, seg, k, 0, &previous, &d);
+        if (ok && d.name_start == pos) {
+            *out = d;
+            return 1;
+        }
+        if (seg <= target && target < k) return 0;
+        if (ok) previous = d;
+        else memset(&previous, 0, sizeof(previous));
+        seg = k + 1;
+    }
+    return 0;
+}
+
+// The type of the declaration that names `pos`. For auto/var, *init
+// receives its initializer and out->len is 0.
+static b32 cpl_type_before(String text, u32 pos, u32 len, SourceLanguage lang, CplType* out, u32* init_start,
+                           u32* init_len) {
+    *init_start = *init_len = 0;
+    out->len = out->arg_len = 0;
+    CompletionDecl d;
+    if (!cpl_decl_at(text, pos, len, lang, &d)) return 0;
+    if (d.type_len) {
+        if (cpl_word(text.data, d.type_start, d.type_len, "void")) return 0;
+        cpl_type_set(out, text.data + d.type_start, d.type_len, text.data + d.arg_start, d.arg_len);
+        return 1;
+    }
+    if (!d.init_len) return 0;
+    *init_start = d.init_start;
+    *init_len = d.init_len;
+    return 1;
+}
+
+static u32 cpl_find_type(CplResolver* r, const char* name, u32 len, u32 depth);
+static b32 cpl_resolve_text(CplResolver* r, String text, u32 start, u32 len, b32 document, CplType* out, u32 depth);
+static b32 cpl_type_of_symbol(CplResolver* r, u32 symbol, CplType* out, u32 depth);
+
+// The target of a typedef or using alias symbol, or 0.
+static b32 cpl_alias_target(CplResolver* r, u32 symbol, CplType* out) {
+    SearchIndex* x = r->x;
+    String name = cpl_symbol_name(x, symbol);
+    String text;
+    u32 pos;
+    if (!cpl_symbol_text(x, r->src, symbol, &text, &pos)) return 0;
+    CplLex lx;
+    cpl_lex_init(&lx, text.data, pos + name.len, MIN(text.len, pos + name.len + 512), r->src->language);
+    lx.line_start = 0;
+    CplTok t;
+    cpl_next(&lx, &t);
+    if (cpl_punct(&t, '=')) {
+        // using Name = ns::Target<Arg>;  the last top-level name and its first argument.
+        out->len = out->arg_len = 0;
+        u32 angle = 0;
+        for (;;) {
+            cpl_next(&lx, &t);
+            if (t.type == CT_EOF || cpl_punct(&t, ';')) break;
+            if (cpl_punct(&t, '<')) {
+                ++angle;
+            } else if (cpl_punct(&t, '>')) {
+                if (angle) --angle;
+            } else if (t.type == CT_IDENT && !cpl_in(text.data, t.start, t.len, &k_qualifiers_set)) {
+                if (angle == 0) cpl_type_set(out, text.data + t.start, t.len, 0, 0);
+                else if (angle == 1 && !out->arg_len) {
+                    out->arg_len = MIN(t.len, (u32)COMPLETION_NAME_CAP - 1);
+                    memcpy(out->arg, text.data + t.start, out->arg_len);
+                }
+            }
+        }
+        return out->len > 0;
+    }
+    // typedef Target Name;
+    u32 init_start, init_len;
+    return cpl_type_before(text, pos, name.len, r->src->language, out, &init_start, &init_len) && out->len &&
+           !cpl_name_is_raw(out->name, out->len, name.data, name.len);
+}
+
+static b32 cpl_symbol_is(SearchIndex* x, u32 s, const char* name, u32 len) {
+    return x->symbol_name_len[s] == len && memcmp(x->name_chars + x->symbol_name[s], name, len) == 0;
+}
+
+// A type (or namespace) symbol named `name`: the document's file first,
+// then the index's declared names. Aliases are followed.
+static u32 cpl_find_type(CplResolver* r, const char* name, u32 len, u32 depth) {
+    SearchIndex* x = r->x;
+    if (!x || !len || depth > 4 || ++r->steps > CPL_MAX_STEPS) return INVALID_INDEX;
+    u32 found = INVALID_INDEX;
+    u32 first, count;
+    if (cpl_file_range(x, r->src->file, &first, &count)) {
+        for (u32 s = first; s < first + count; ++s) {
+            u32 kind = x->symbol_kind[s];
+            if ((cpl_type_kind(kind) || kind == SYMBOL_TYPEDEF) && cpl_symbol_is(x, s, name, len)) {
+                found = s;
+                if (cpl_type_kind(kind)) break;
+            }
+        }
+    }
+    if (found == INVALID_INDEX) {
+        u32 s = search_declared_name(x, name, len);
+        if (s != INVALID_INDEX) {
+            u32 kind = x->symbol_kind[s];
+            if (cpl_type_kind(kind) || kind == SYMBOL_TYPEDEF || kind == SYMBOL_NAMESPACE) found = s;
+        }
+    }
+    if (found != INVALID_INDEX && x->symbol_kind[found] == SYMBOL_TYPEDEF) {
+        CplType target;
+        memset(&target, 0, sizeof(target));
+        if (cpl_alias_target(r, found, &target)) {
+            u32 t = cpl_find_type(r, target.name, target.len, depth + 1);
+            if (t != INVALID_INDEX) return t;
+        }
+    }
+    return found;
+}
+
+// A member named `name` of the type symbol (declared in its body), or
+// INVALID_INDEX. Functions are preferred for calls.
+static u32 cpl_direct_member(SearchIndex* x, u32 type, const char* name, u32 len, b32 call) {
+    u32 first, count;
+    if (!cpl_file_range(x, x->symbol_file[type], &first, &count)) return INVALID_INDEX;
+    u32 found = INVALID_INDEX;
+    for (u32 s = type + 1; s < first + count; ++s) {
+        if (x->symbol_parent[s] != type || !cpl_symbol_is(x, s, name, len)) continue;
+        u32 kind = x->symbol_kind[s];
+        b32 function = kind == SYMBOL_FUNCTION;
+        if (found == INVALID_INDEX || (call && function && x->symbol_kind[found] != SYMBOL_FUNCTION) ||
+            (!call && !function && x->symbol_kind[found] == SYMBOL_FUNCTION)) {
+            found = s;
+        }
+    }
+    return found;
+}
+
+// The bases of a class symbol, read from its declaration.
+static u32 cpl_bases(CplResolver* r, u32 type, CplType* out, u32 capacity) {
+    SearchIndex* x = r->x;
+    if (!cpl_class_kind(x->symbol_kind[type])) return 0;
+    String name = cpl_symbol_name(x, type);
+    String text;
+    u32 pos;
+    if (!cpl_symbol_text(x, r->src, type, &text, &pos)) return 0;
+    CplLex lx;
+    cpl_lex_init(&lx, text.data, pos + name.len, MIN(text.len, pos + name.len + 2048), r->src->language);
+    CplTok t;
+    cpl_next(&lx, &t);
+    if (cpl_punct(&t, '<')) {
+        u32 depth = 1;
+        while (depth) {
+            cpl_next(&lx, &t);
+            if (t.type == CT_EOF) return 0;
+            if (cpl_punct(&t, '<')) ++depth;
+            else if (cpl_punct(&t, '>')) --depth;
+        }
+        cpl_next(&lx, &t);
+    }
+    while (t.type == CT_IDENT && (cpl_word(text.data, t.start, t.len, "final") || cpl_word(text.data, t.start, t.len, "sealed"))) {
+        cpl_next(&lx, &t);
+    }
+    if (!cpl_punct(&t, ':')) return 0;
+    u32 n = 0;
+    u32 angle = 0;
+    u32 last_start = 0, last_len = 0;
+    for (;;) {
+        cpl_next(&lx, &t);
+        b32 end = t.type == CT_EOF || cpl_punct(&t, '{') || cpl_punct(&t, ';') ||
+                  (t.type == CT_IDENT && cpl_word(text.data, t.start, t.len, "where"));
+        if (end || (angle == 0 && cpl_punct(&t, ','))) {
+            if (last_len && n < capacity) {
+                cpl_type_set(&out[n], text.data + last_start, last_len, 0, 0);
+                ++n;
+            }
+            last_len = 0;
+            if (end) break;
+            continue;
+        }
+        if (cpl_punct(&t, '<')) ++angle;
+        else if (cpl_punct(&t, '>') && angle) --angle;
+        else if (angle == 0 && t.type == CT_IDENT && !cpl_word(text.data, t.start, t.len, "public") &&
+                 !cpl_word(text.data, t.start, t.len, "protected") && !cpl_word(text.data, t.start, t.len, "private") &&
+                 !cpl_word(text.data, t.start, t.len, "virtual")) {
+            last_start = t.start;
+            last_len = t.len;
+        }
+    }
+    return n;
+}
+
+// A member of a type (or one of its bases) by name.
+static u32 cpl_member(CplResolver* r, const char* type, u32 type_len, const char* name, u32 len, b32 call, u32 depth) {
+    if (depth > 4 || ++r->steps > CPL_MAX_STEPS) return INVALID_INDEX;
+    u32 t = cpl_find_type(r, type, type_len, 0);
+    if (t == INVALID_INDEX) return INVALID_INDEX;
+    u32 m = cpl_direct_member(r->x, t, name, len, call);
+    if (m != INVALID_INDEX) return m;
+    CplType bases[COMPLETION_MAX_BASES];
+    u32 n = cpl_bases(r, t, bases, COMPLETION_MAX_BASES);
+    for (u32 i = 0; i < n; ++i) {
+        m = cpl_member(r, bases[i].name, bases[i].len, name, len, call, depth + 1);
+        if (m != INVALID_INDEX) return m;
+    }
+    return INVALID_INDEX;
+}
+
+static b32 cpl_type_of_symbol(CplResolver* r, u32 symbol, CplType* out, u32 depth) {
+    SearchIndex* x = r->x;
+    if (depth > 6 || ++r->steps > CPL_MAX_STEPS) return 0;
+    u32 kind = x->symbol_kind[symbol];
+    String name = cpl_symbol_name(x, symbol);
+    if (cpl_type_kind(kind) || kind == SYMBOL_NAMESPACE || kind == SYMBOL_TYPEDEF) {
+        cpl_type_set(out, name.data, name.len, 0, 0);
+        return 1;
+    }
+    if (kind == SYMBOL_ENUMERATOR) {
+        u32 p = cpl_parent(x, symbol, atomic_load_u32(&x->symbol_count));
+        if (p == INVALID_INDEX) return 0;
+        String parent = cpl_symbol_name(x, p);
+        cpl_type_set(out, parent.data, parent.len, 0, 0);
+        return 1;
+    }
+    if (kind != SYMBOL_VARIABLE && kind != SYMBOL_PROPERTY && kind != SYMBOL_FUNCTION) return 0;
+    String text;
+    u32 pos;
+    if (!cpl_symbol_text(x, r->src, symbol, &text, &pos)) return 0;
+    u32 init_start, init_len;
+    if (!cpl_type_before(text, pos, name.len, r->src->language, out, &init_start, &init_len)) return 0;
+    if (out->len) return 1;
+    if (!init_len) return 0;
+    // Resolving reads other files: this one stays while its chain is read.
+    cpl_pin(r->src->files, text, 1);
+    b32 resolved = cpl_resolve_text(r, text, init_start, init_len, 0, out, depth + 1);
+    cpl_pin(r->src->files, text, -1);
+    return resolved;
+}
+
+static b32 cpl_name_is(const char* a, u32 alen, const char* b, u32 blen) {
+    return alen == blen && memcmp(a, b, alen) == 0;
+}
+
+static const CompletionDecl* cpl_find_decl(const CompletionContext* ctx, const char* text, const char* name, u32 len) {
+    for (u32 i = ctx->decl_count; i-- > 0;) {
+        const CompletionDecl* d = &ctx->decls[i];
+        if (cpl_name_is(text + d->name_start, d->name_len, name, len)) return d;
+    }
+    return 0;
+}
+
+static b32 cpl_resolve_chain(CplResolver* r, String text, const CompletionChain* chain, b32 document, CplType* out,
+                             u32 depth);
+
+// Whether the document declares a class body named `name` before the caret.
+static b32 cpl_doc_class(const CompletionContext* ctx, const char* text, const char* name, u32 len) {
+    for (u32 i = 0; i < ctx->class_count; ++i) {
+        if (cpl_name_is(text + ctx->classes[i].name_start, ctx->classes[i].name_len, name, len)) return 1;
+    }
+    return 0;
+}
+
+// A member `name` of a class body the document declares (or of its bases).
+static const CompletionDecl* cpl_doc_member(const CompletionContext* ctx, const char* text, const char* type,
+                                            u32 type_len, const char* name, u32 len, u32 depth) {
+    if (depth > 4) return 0;
+    for (u32 i = 0; i < ctx->class_count; ++i) {
+        const CompletionClass* c = &ctx->classes[i];
+        if (!cpl_name_is(text + c->name_start, c->name_len, type, type_len)) continue;
+        for (u32 m = c->first; m < c->first + c->count; ++m) {
+            const CompletionDecl* d = &ctx->members[m];
+            if (cpl_name_is(text + d->name_start, d->name_len, name, len)) return d;
+        }
+        for (u32 b = 0; b < c->base_count; ++b) {
+            const CompletionDecl* d = cpl_doc_member(ctx, text, text + c->base_start[b], c->base_len[b], name, len,
+                                                     depth + 1);
+            if (d) return d;
+        }
+    }
+    return 0;
+}
+
+static b32 cpl_type_of_decl(CplResolver* r, const CompletionDecl* d, CplType* out, u32 depth);
+
+// The type of member `name` of `type`: the document's class bodies first,
+// then the index.
+static b32 cpl_member_type(CplResolver* r, const char* type, u32 type_len, const char* name, u32 len, b32 call,
+                           CplType* out, u32 depth) {
+    const CompletionDecl* d = cpl_doc_member(r->ctx, r->src->text, type, type_len, name, len, 0);
+    if (d) return cpl_type_of_decl(r, d, out, depth + 1);
+    if (!r->x) return 0;
+    u32 m = cpl_member(r, type, type_len, name, len, call, 0);
+    return m != INVALID_INDEX && cpl_type_of_symbol(r, m, out, depth + 1);
+}
+
+static b32 cpl_type_of_decl(CplResolver* r, const CompletionDecl* d, CplType* out, u32 depth) {
+    const char* text = r->src->text;
+    if (depth > 6 || ++r->steps > CPL_MAX_STEPS) return 0;
+    if (d->type_len) {
+        cpl_type_set(out, text + d->type_start, d->type_len, text + d->arg_start, d->arg_len);
+        return 1;
+    }
+    if (!d->init_len) return 0;
+    CplType range;
+    memset(&range, 0, sizeof(range));
+    if (!cpl_resolve_text(r, str_make(text, r->src->length), d->init_start, d->init_len, 1, &range, depth + 1)) return 0;
+    if (d->range_for) {
+        // The element of a container (its template argument) or of an array.
+        if (range.arg_len) cpl_type_set(out, range.arg, range.arg_len, 0, 0);
+        else cpl_type_set(out, range.name, range.len, 0, 0);
+        return 1;
+    }
+    *out = range;
+    return 1;
+}
+
+static b32 cpl_smart_pointer(const CplType* t) {
+    if (!t->arg_len) return 0;
+    for (u32 i = 0; i + 3 <= t->len; ++i) {
+        char a = char_lower(t->name[i]), b = char_lower(t->name[i + 1]), c = char_lower(t->name[i + 2]);
+        if ((a == 'p' && b == 't' && c == 'r') || (a == 'r' && b == 'e' && c == 'f')) return 1;
+    }
+    return 0;
+}
+
+// The type of a component that starts a chain.
+static b32 cpl_resolve_first(CplResolver* r, String text, const CompletionChain* chain, b32 document, CplType* out,
+                             u32 depth) {
+    const char* name = text.data + chain->start[0];
+    u32 len = chain->len[0];
+    b32 call = (chain->flags[0] & COMPLETION_CHAIN_CALL) != 0;
+    const CompletionContext* ctx = r->ctx;
+    const char* doc = r->src->text;
+    if (chain->constructed) {
+        cpl_type_set(out, name, len, 0, 0);
+        return 1;
+    }
+    if (document && (cpl_word(name, 0, len, "this") || cpl_word(name, 0, len, "base"))) {
+        if (!ctx->class_len) return 0;
+        if (cpl_word(name, 0, len, "base")) {
+            if (ctx->base_count) {
+                cpl_type_set(out, doc + ctx->base_start[0], ctx->base_len[0], 0, 0);
+                return 1;
+            }
+            u32 t = cpl_find_type(r, doc + ctx->class_start, ctx->class_len, 0);
+            CplType bases[COMPLETION_MAX_BASES];
+            if (t == INVALID_INDEX || !cpl_bases(r, t, bases, COMPLETION_MAX_BASES)) return 0;
+            *out = bases[0];
+            return 1;
+        }
+        cpl_type_set(out, doc + ctx->class_start, ctx->class_len, 0, 0);
+        return 1;
+    }
+    if (document) {
+        const CompletionDecl* d = cpl_find_decl(ctx, doc, name, len);
+        if (d) return cpl_type_of_decl(r, d, out, depth + 1);
+    }
+    if (document && ctx->class_len &&
+        cpl_member_type(r, doc + ctx->class_start, ctx->class_len, name, len, call, out, depth)) {
+        return 1;
+    }
+    if ((!call || chain->sep[0] == COMPLETION_ACCESS_SCOPE || chain->constructed) && cpl_doc_class(ctx, doc, name, len)) {
+        cpl_type_set(out, name, len, 0, 0);
+        return 1;
+    }
+    if (!r->x) return 0;
+    if (!call || chain->sep[0] == COMPLETION_ACCESS_SCOPE) {
+        u32 t = cpl_find_type(r, name, len, 0);
+        if (t != INVALID_INDEX) {
+            String n = cpl_symbol_name(r->x, t);
+            cpl_type_set(out, n.data, n.len, 0, 0);
+            return 1;
+        }
+    }
+    // Variables of the document's own file, then any declared name.
+    u32 first, count;
+    if (cpl_file_range(r->x, r->src->file, &first, &count)) {
+        for (u32 s = first; s < first + count; ++s) {
+            u32 kind = r->x->symbol_kind[s];
+            if ((kind == SYMBOL_VARIABLE || kind == SYMBOL_FUNCTION || kind == SYMBOL_PROPERTY) &&
+                cpl_symbol_is(r->x, s, name, len) && cpl_parent(r->x, s, atomic_load_u32(&r->x->symbol_count)) == INVALID_INDEX) {
+                if (cpl_type_of_symbol(r, s, out, depth + 1)) return 1;
+            }
+        }
+    }
+    // Any declared name: a function's return type, a variable's type, Type(...).
+    u32 s = search_declared_name(r->x, name, len);
+    if (s != INVALID_INDEX && cpl_type_of_symbol(r, s, out, depth + 1)) return 1;
+    // Cast<T>(x), make_unique<T>(), static_cast<T*>(p): a T.
+    if (call && chain->arg_len[0]) {
+        cpl_type_set(out, text.data + chain->arg_start[0], chain->arg_len[0], 0, 0);
+        return 1;
+    }
+    return 0;
+}
+
+static b32 cpl_resolve_chain(CplResolver* r, String text, const CompletionChain* chain, b32 document, CplType* out,
+                             u32 depth) {
+    if (!chain->count || depth > 8) return 0;
+    CplType type;
+    memset(&type, 0, sizeof(type));
+    if (!cpl_resolve_first(r, text, chain, document, &type, depth)) return 0;
+    for (u32 i = 0;; ++i) {
+        if (chain->flags[i] & COMPLETION_CHAIN_INDEX) {
+            if (type.arg_len) cpl_type_set(&type, type.arg, type.arg_len, 0, 0);
+            else type.arg_len = 0;
+        }
+        if (chain->arrow[i] && cpl_smart_pointer(&type)) cpl_type_set(&type, type.arg, type.arg_len, 0, 0);
+        if (i + 1 >= chain->count) break;
+        const char* name = text.data + chain->start[i + 1];
+        u32 len = chain->len[i + 1];
+        b32 call = (chain->flags[i + 1] & COMPLETION_CHAIN_CALL) != 0;
+        CplType next;
+        memset(&next, 0, sizeof(next));
+        b32 found = cpl_member_type(r, type.name, type.len, name, len, call, &next, depth);
+        if (!found && chain->sep[i] == COMPLETION_ACCESS_SCOPE) {
+            // Namespace::Type
+            u32 t = r->x ? cpl_find_type(r, name, len, 0) : INVALID_INDEX;
+            if (t != INVALID_INDEX) {
+                String n = cpl_symbol_name(r->x, t);
+                cpl_type_set(&next, n.data, n.len, 0, 0);
+                found = 1;
+            } else if (cpl_doc_class(r->ctx, r->src->text, name, len)) {
+                cpl_type_set(&next, name, len, 0, 0);
+                found = 1;
+            }
+        }
+        if (!found && call && chain->arg_len[i + 1]) {
+            // ...->Get<T>(): a T.
+            cpl_type_set(&next, text.data + chain->arg_start[i + 1], chain->arg_len[i + 1], 0, 0);
+            found = 1;
+        }
+        if (!found) return 0;
+        type = next;
+    }
+    *out = type;
+    return 1;
+}
+
+// Resolves an expression like an initializer: `new Foo(...)`, `make()`,
+// `a.b->c`, `static_cast<T*>(p)`.
+static b32 cpl_resolve_text(CplResolver* r, String text, u32 start, u32 len, b32 document, CplType* out, u32 depth) {
+    if (depth > 8 || ++r->steps > CPL_MAX_STEPS) return 0;
+    CplLex lx;
+    cpl_lex_init(&lx, text.data, start, MIN(start + len, text.len), r->src->language);
+    CplTok t[CPL_DECL_TOKENS];
+    u32 n = 0;
+    CplTok tok;
+    while (n < CPL_DECL_TOKENS) {
+        cpl_next(&lx, &tok);
+        if (tok.type == CT_EOF) break;
+        t[n++] = tok;
+    }
+    if (!n) return 0;
+    u32 i = 0;
+    b32 constructed = 0;
+    if (cpl_tok_is(&lx, &t[0], "new")) {
+        constructed = 1;
+        ++i;
+    }
+    while (i < n && cpl_punct(&t[i], '*')) ++i;   // *it
+    if (i >= n) return 0;                          // `new;`, `*;`: no expression
+    // The primary expression: up to where the postfix chain ends.
+    u32 end = i;
+    u32 depth_p = 0;
+    for (u32 k = i; k < n; ++k) {
+        const CplTok* x = &t[k];
+        if (cpl_punct(x, '(') || cpl_punct(x, '[') || cpl_punct(x, '<')) {
+            char open = x->c;
+            char close = open == '(' ? ')' : open == '[' ? ']' : '>';
+            u32 m = cpl_match_forward(t, k, n, open, close);
+            if (m == INVALID_INDEX) break;
+            k = m;
+            end = k;
+            (void)depth_p;
+            continue;
+        }
+        if (x->type == CT_IDENT || cpl_punct(x, '.') || (x->type == CT_PUNCT && (x->c == CPL_ARROW || x->c == CPL_SCOPE))) {
+            end = k;
+            continue;
+        }
+        break;
+    }
+    CompletionChain chain;
+    cpl_chain_backward(&lx, t, i, end, &chain);
+    if (!chain.count) return 0;
+    if (constructed) chain.constructed = chain.count == 1;
+    if (constructed && chain.count > 1) {
+        // new ns::Foo(...)
+        cpl_type_set(out, text.data + chain.start[chain.count - 1], chain.len[chain.count - 1], 0, 0);
+        return 1;
+    }
+    // static_cast<T>(x), dynamic_cast<T>(x): a T.
+    if (chain.count == 1 && chain.arg_len[0] &&
+        (cpl_word(text.data, chain.start[0], chain.len[0], "static_cast") ||
+         cpl_word(text.data, chain.start[0], chain.len[0], "dynamic_cast") ||
+         cpl_word(text.data, chain.start[0], chain.len[0], "reinterpret_cast") ||
+         cpl_word(text.data, chain.start[0], chain.len[0], "const_cast"))) {
+        cpl_type_set(out, text.data + chain.arg_start[0], chain.arg_len[0], 0, 0);
+        return 1;
+    }
+    return cpl_resolve_chain(r, text, &chain, document, out, depth + 1);
+}
+
+// ---------------------------------------------------------------------------
+// Items
+
+#define CPL_BONUS_LOCAL 300
+#define CPL_BONUS_MEMBER 250
+#define CPL_BONUS_BASE_MEMBER 230
+#define CPL_BONUS_FILE 100
+#define CPL_BONUS_KEYWORD 80
+#define CPL_BONUS_WORD 60
+
+static s32 cpl_compare(const CompletionItem* a, const CompletionItem* b) {
+    if (a->score != b->score) return a->score > b->score ? -1 : 1;
+    s32 c = str_cmp_nocase(str_make(a->name, a->name_len), str_make(b->name, b->name_len));
+    if (c) return c;
+    u32 n = MIN(a->name_len, b->name_len);
+    s32 d = memcmp(a->name, b->name, n);
+    if (d) return d;
+    return a->name_len < b->name_len ? -1 : a->name_len > b->name_len ? 1 : 0;
+}
+
+static void cpl_find_worst(CompletionSession* s) {
+    u32 worst = 0;
+    for (u32 i = 1; i < s->count; ++i) {
+        if (cpl_compare(&s->items[i], &s->items[worst]) > 0) worst = i;
+    }
+    s->worst = worst;
+}
+
+struct CplCandidate {
+    const char* name;
+    u32 len;
+    s32 score;
+    u8  kind;
+    u32 symbol;
+    u32 file;
+    u32 line;
+    u32 decl;
+    const char* detail;
+    u32 detail_len;
+};
+
+// Adds a candidate (the best of equally named ones stays). Returns the item
+// or 0.
+static CompletionItem* cpl_insert(CompletionSession* s, const CplCandidate* c) {
+    if (c->len == 0 || c->len >= COMPLETION_NAME_CAP) return 0;
+    CompletionItem probe;
+    probe.score = c->score;
+    memcpy(probe.name, c->name, c->len);
+    probe.name_len = c->len;
+    b32 full = s->count == COMPLETION_MAX_ITEMS;
+    u32 hash = cpl_hash(c->name, c->len);
+    for (u32 i = 0; i < s->count; ++i) {
+        CompletionItem* it = &s->items[i];
+        if (it->hash != hash || it->name_len != c->len || memcmp(it->name, c->name, c->len) != 0) continue;
+        // The same name: the better declaration describes it; a document
+        // word only adds its score to a symbol.
+        b32 better = c->score > it->score;
+        b32 described = it->kind == COMPLETION_KIND_WORD && c->kind != COMPLETION_KIND_WORD;
+        if (!better && !described) return it;
+        if (better) {
+            it->score = c->score;
+            it->bonus = c->score - completion_match(s->prefix, s->lower, s->prefix_len, c->name, c->len);
+        }
+        if (c->kind != COMPLETION_KIND_WORD && (described || better)) {
+            it->kind = c->kind;
+            it->symbol = c->symbol;
+            it->file = c->file;
+            it->line = c->line;
+            it->decl = c->decl;
+            it->detail_len = MIN(c->detail_len, (u32)COMPLETION_DETAIL_CAP - 1);
+            if (it->detail_len) memcpy(it->detail, c->detail, it->detail_len);
+        }
+        s->sorted = 0;
+        ++s->version;
+        if (full) cpl_find_worst(s);
+        return it;
+    }
+    u32 slot;
+    if (full) {
+        if (cpl_compare(&probe, &s->items[s->worst]) >= 0) return 0;
+        slot = s->worst;
+    } else {
+        slot = s->count++;
+    }
+    CompletionItem* it = &s->items[slot];
+    memcpy(it->name, c->name, c->len);
+    it->name[c->len] = 0;
+    it->name_len = c->len;
+    it->detail_len = MIN(c->detail_len, (u32)COMPLETION_DETAIL_CAP - 1);
+    if (it->detail_len) memcpy(it->detail, c->detail, it->detail_len);
+    it->detail[it->detail_len] = 0;
+    it->score = c->score;
+    it->bonus = c->score - completion_match(s->prefix, s->lower, s->prefix_len, c->name, c->len);
+    it->hash = hash;
+    it->symbol = c->symbol;
+    it->file = c->file;
+    it->line = c->line;
+    it->decl = c->decl;
+    it->kind = c->kind;
+    s->sorted = 0;
+    ++s->version;
+    if (s->count == COMPLETION_MAX_ITEMS) cpl_find_worst(s);
+    return it;
+}
+
+// Cheap rejection before a candidate is built: it cannot beat the worst item.
+static b32 cpl_hopeless(const CompletionSession* s, s32 score) {
+    return s->count == COMPLETION_MAX_ITEMS && score < s->items[s->worst].score;
+}
+
+static void cpl_sort(CompletionSession* s) {
+    if (s->sorted) return;
+    for (u32 i = 0; i < s->count; ++i) s->order[i] = i;
+    for (u32 i = 1; i < s->count; ++i) {
+        u32 v = s->order[i];
+        u32 j = i;
+        while (j > 0 && cpl_compare(&s->items[v], &s->items[s->order[j - 1]]) < 0) {
+            s->order[j] = s->order[j - 1];
+            --j;
+        }
+        s->order[j] = v;
+    }
+    s->sorted = 1;
+}
+
+const CompletionItem* completion_item(CompletionSession* s, u32 i) {
+    cpl_sort(s);
+    return i < s->count ? &s->items[s->order[i]] : 0;
+}
+
+static s32 cpl_score(const CompletionSession* s, const char* name, u32 len) {
+    return completion_match(s->prefix, s->lower, s->prefix_len, name, len);
+}
+
+static b32 cpl_quick_reject(const CompletionSession* s, const char* name, u32 len) {
+    if (!s->prefix_len) return 0;
+    if (len < s->prefix_len) return 1;
+    return (s->prefix_mask & ~cpl_mask(name, len)) != 0;
+}
+
+// Which listed scope a parent name is, or -1.
+static s32 cpl_scope_of(const CompletionSession* s, const char* name, u32 len) {
+    if (!s->scope_count) return -1;
+    u32 hash = cpl_hash(name, len);
+    for (u32 i = 0; i < s->scope_count; ++i) {
+        if (s->scope_hash[i] == hash && cpl_name_is(s->scope[i], s->scope_len[i], name, len)) return (s32)i;
+    }
+    return -1;
+}
+
+static void cpl_add_scope(CompletionSession* s, const char* name, u32 len, u32 symbol) {
+    if (!len || len >= COMPLETION_NAME_CAP || s->scope_count >= COMPLETION_MAX_SCOPES) return;
+    if (cpl_scope_of(s, name, len) >= 0) return;
+    u32 i = s->scope_count++;
+    memcpy(s->scope[i], name, len);
+    s->scope_len[i] = len;
+    s->scope_hash[i] = cpl_hash(name, len);
+    s->scope_symbol[i] = symbol;
+}
+
+// Adds a type (by the name it is declared with, through aliases), then its
+// bases breadth first.
+static void cpl_add_type_scopes(CplResolver* r, const char* name, u32 len) {
+    CompletionSession* s = r->s;
+    u32 begin = s->scope_count;
+    u32 t = r->x ? cpl_find_type(r, name, len, 0) : INVALID_INDEX;
+    if (t != INVALID_INDEX) {
+        String real = cpl_symbol_name(r->x, t);
+        cpl_add_scope(s, real.data, real.len, t);
+    } else {
+        cpl_add_scope(s, name, len, INVALID_INDEX);
+    }
+    if (s->scope_count == begin) return;
+    const CompletionContext* ctx = r->ctx;
+    const char* text = r->src->text;
+    for (u32 i = begin; i < s->scope_count; ++i) {
+        // Bases of the class bodies the document declares ...
+        for (u32 k = 0; k < ctx->class_count; ++k) {
+            const CompletionClass* c = &ctx->classes[k];
+            if (!cpl_name_is(text + c->name_start, c->name_len, s->scope[i], s->scope_len[i])) continue;
+            for (u32 b = 0; b < c->base_count; ++b) {
+                cpl_add_scope(s, text + c->base_start[b], c->base_len[b], INVALID_INDEX);
+            }
+        }
+        // ... and of the index's.
+        if (!r->x) continue;
+        u32 scope = s->scope_symbol[i];
+        if (scope == INVALID_INDEX) scope = s->scope_symbol[i] = cpl_find_type(r, s->scope[i], s->scope_len[i], 0);
+        if (scope == INVALID_INDEX) continue;
+        CplType bases[COMPLETION_MAX_BASES];
+        u32 n = cpl_bases(r, scope, bases, COMPLETION_MAX_BASES);
+        for (u32 b = 0; b < n; ++b) cpl_add_scope(s, bases[b].name, bases[b].len, INVALID_INDEX);
+    }
+}
+
+static String cpl_kind_detail(u32 kind) {
+    switch (kind) {
+    case COMPLETION_KIND_KEYWORD: return STR("keyword");
+    case COMPLETION_KIND_PARAMETER: return STR("parameter");
+    case COMPLETION_KIND_LOCAL: return STR("local");
+    default: return str_make("", 0);
+    }
+}
+
+// Considers index symbol `sym` (published and live).
+static void cpl_consider(CompletionSession* s, u32 sym, u32 published) {
+    SearchIndex* x = s->index;
+    u32 len = x->symbol_name_len[sym];
+    if (len == 0 || len >= COMPLETION_NAME_CAP) return;
+    if (s->prefix_len && (s->prefix_mask & ~x->symbol_mask[sym])) return;
+    const char* name = x->name_chars + x->symbol_name[sym];
+    s32 score = cpl_score(s, name, len);
+    if (score < 0) return;
+    // Only the most each could reach: rejected before any lookups.
+    if (cpl_hopeless(s, score + CPL_BONUS_MEMBER + CPL_BONUS_FILE)) return;
+    if (!cpl_plain_name(name, len) || !search_symbol_alive(x, sym)) return;
+    u32 kind = x->symbol_kind[sym];
+    u32 parent = cpl_parent(x, sym, published);
+    u32 pkind = parent != INVALID_INDEX ? (u32)x->symbol_kind[parent] : (u32)SYMBOL_KIND_COUNT;
+    String pname = parent != INVALID_INDEX ? cpl_symbol_name(x, parent) : str_make("", 0);
+    s32 scope = parent != INVALID_INDEX ? cpl_scope_of(s, pname.data, pname.len) : -1;
+    if (s->access != COMPLETION_ACCESS_NONE) {
+        if (s->resolved) {
+            if (scope < 0) return;
+            if (s->access == COMPLETION_ACCESS_MEMBER) {
+                // Members of a value: not its constructors.
+                if (kind == SYMBOL_FUNCTION && cpl_name_is(name, len, pname.data, pname.len)) return;
+            }
+        } else if (!cpl_type_kind(pkind) && pkind != SYMBOL_NAMESPACE) {
+            return;
+        }
+    } else if (scope < 0 && parent != INVALID_INDEX && cpl_class_kind(pkind) && !cpl_type_kind(kind)) {
+        return; // a member of another class needs qualifying
+    } else if (kind == SYMBOL_FUNCTION && scope >= 0 && cpl_name_is(name, len, pname.data, pname.len)) {
+        return; // a constructor
+    }
+    s32 bonus = 0;
+    if (s->access == COMPLETION_ACCESS_NONE) {
+        if (scope == 0) bonus += CPL_BONUS_MEMBER;
+        else if (scope > 0) bonus += CPL_BONUS_BASE_MEMBER;
+        if (x->symbol_file[sym] == s->source.file) bonus += CPL_BONUS_FILE;
+        if (kind == SYMBOL_MACRO) bonus += s->context.in_directive ? CPL_BONUS_LOCAL : -20;
+    }
+    score += bonus;
+    if (cpl_hopeless(s, score)) return;
+    CplCandidate c;
+    c.name = name;
+    c.len = len;
+    c.score = score;
+    c.kind = (u8)kind;
+    c.symbol = sym;
+    c.file = x->symbol_file[sym];
+    c.line = x->symbol_line[sym];
+    c.decl = INVALID_INDEX;
+    if (parent != INVALID_INDEX) {
+        c.detail = pname.data;
+        c.detail_len = pname.len;
+    } else {
+        String file = search_file_name(x, c.file);
+        c.detail = file.data;
+        c.detail_len = file.len;
+    }
+    cpl_insert(s, &c);
+}
+
+static void cpl_add_decl_items(CompletionSession* s) {
+    const CompletionContext* ctx = &s->context;
+    const char* text = s->source.text;
+    for (u32 i = ctx->decl_count; i-- > 0;) {
+        const CompletionDecl* d = &ctx->decls[i];
+        const char* name = text + d->name_start;
+        if (d->name_start + d->name_len == ctx->caret && d->name_start == ctx->word_start) continue; // being typed
+        if (cpl_quick_reject(s, name, d->name_len)) continue;
+        s32 score = cpl_score(s, name, d->name_len);
+        if (score < 0) continue;
+        b32 local = d->kind == COMPLETION_KIND_LOCAL || d->kind == COMPLETION_KIND_PARAMETER;
+        b32 member = d->kind == SYMBOL_VARIABLE || d->kind == SYMBOL_FUNCTION || d->kind == SYMBOL_PROPERTY;
+        // Declarations at file or namespace scope are globals of this file.
+        b32 global = member && d->depth == 0;
+        score += local ? CPL_BONUS_LOCAL : global ? CPL_BONUS_FILE : CPL_BONUS_MEMBER;
+        CplCandidate c;
+        c.name = name;
+        c.len = d->name_len;
+        c.score = score;
+        c.kind = d->kind;
+        c.symbol = INVALID_INDEX;
+        c.file = INVALID_INDEX;
+        c.line = d->line;
+        c.decl = (u32)i;
+        if (d->type_len) {
+            c.detail = text + d->type_start;
+            c.detail_len = d->type_len;
+        } else {
+            String k = cpl_kind_detail(d->kind);
+            c.detail = k.data;
+            c.detail_len = k.len;
+        }
+        cpl_insert(s, &c);
+    }
+}
+
+// Members of the listed scopes that the index declares in their bodies.
+static void cpl_add_scope_members(CompletionSession* s) {
+    SearchIndex* x = s->index;
+    if (!x) return;
+    u32 published = atomic_load_u32(&x->symbol_count);
+    for (u32 i = 0; i < s->scope_count; ++i) {
+        u32 t = s->scope_symbol[i];
+        if (t == INVALID_INDEX || t >= published || !search_symbol_alive(x, t)) continue;
+        u32 first, count;
+        if (!cpl_file_range(x, x->symbol_file[t], &first, &count)) continue;
+        for (u32 m = t + 1; m < first + count; ++m) {
+            if (x->symbol_parent[m] == t) cpl_consider(s, m, published);
+        }
+    }
+}
+
+static void cpl_add_keywords(CompletionSession* s, const char* const* words, u32 count) {
+    for (u32 i = 0; i < count; ++i) {
+        u32 len = (u32)strlen(words[i]);
+        if (cpl_quick_reject(s, words[i], len)) continue;
+        s32 score = cpl_score(s, words[i], len);
+        if (score < 0) continue;
+        CplCandidate c;
+        c.name = words[i];
+        c.len = len;
+        c.score = score + CPL_BONUS_KEYWORD;
+        c.kind = COMPLETION_KIND_KEYWORD;
+        c.symbol = c.file = c.decl = INVALID_INDEX;
+        c.line = 0;
+        String detail = cpl_kind_detail(COMPLETION_KIND_KEYWORD);
+        c.detail = detail.data;
+        c.detail_len = detail.len;
+        cpl_insert(s, &c);
+    }
+}
+
+#define CPL_WORD_WINDOW (128u * 1024u)
+
+// Identifiers of the document near the caret.
+static void cpl_add_words(CompletionSession* s) {
+    const CompletionSource* src = &s->source;
+    if (!s->prefix_len) return;
+    u32 from = src->caret > CPL_WORD_WINDOW ? src->caret - CPL_WORD_WINDOW : 0;
+    u32 to = MIN(src->length, src->caret + CPL_WORD_WINDOW);
+    // Start on a line.
+    while (from > 0 && src->text[from - 1] != '\n') --from;
+    CplLex lx;
+    cpl_lex_init(&lx, src->text, from, to, src->language);
+    CplTok t;
+    for (;;) {
+        cpl_next(&lx, &t);
+        if (t.type == CT_EOF) break;
+        if (t.type != CT_IDENT || t.start == s->context.word_start) continue;
+        const char* name = src->text + t.start;
+        if (cpl_quick_reject(s, name, t.len)) continue;
+        if (src->language != SOURCE_NONE && cpl_tok_keyword(&t, src->language)) continue;
+        s32 score = cpl_score(s, name, t.len);
+        if (score < 0 || cpl_hopeless(s, score + CPL_BONUS_WORD)) continue;
+        CplCandidate c;
+        c.name = name;
+        c.len = t.len;
+        c.score = score + CPL_BONUS_WORD;
+        c.kind = COMPLETION_KIND_WORD;
+        c.symbol = c.file = c.decl = INVALID_INDEX;
+        c.line = t.line;
+        c.detail = 0;
+        c.detail_len = 0;
+        cpl_insert(s, &c);
+    }
+}
+
+// Members of class bodies the document declares, for the listed scopes.
+static void cpl_add_doc_scope_members(CompletionSession* s) {
+    const CompletionContext* ctx = &s->context;
+    const char* text = s->source.text;
+    for (u32 i = 0; i < s->scope_count; ++i) {
+        for (u32 k = 0; k < ctx->class_count; ++k) {
+            const CompletionClass* c = &ctx->classes[k];
+            if (!cpl_name_is(text + c->name_start, c->name_len, s->scope[i], s->scope_len[i])) continue;
+            for (u32 m = c->first; m < c->first + c->count; ++m) {
+                const CompletionDecl* d = &ctx->members[m];
+                const char* name = text + d->name_start;
+                if (cpl_quick_reject(s, name, d->name_len)) continue;
+                if (d->kind == SYMBOL_FUNCTION && cpl_name_is(name, d->name_len, s->scope[i], s->scope_len[i])) {
+                    continue; // a constructor
+                }
+                s32 score = cpl_score(s, name, d->name_len);
+                if (score < 0) continue;
+                if (s->access == COMPLETION_ACCESS_NONE) score += i == 0 ? CPL_BONUS_MEMBER : CPL_BONUS_BASE_MEMBER;
+                CplCandidate cand;
+                cand.name = name;
+                cand.len = d->name_len;
+                cand.score = score;
+                cand.kind = d->kind;
+                cand.symbol = cand.file = INVALID_INDEX;
+                cand.line = d->line;
+                cand.decl = COMPLETION_DECL_MEMBER | m;
+                cand.detail = s->scope[i];
+                cand.detail_len = s->scope_len[i];
+                cpl_insert(s, &cand);
+            }
+        }
+    }
+}
+
+// Members the document declares in the open body of the class being
+// accessed (`this->` in an inline member function).
+static void cpl_add_own_class_members(CompletionSession* s) {
+    const CompletionContext* ctx = &s->context;
+    const char* text = s->source.text;
+    for (u32 i = 0; i < ctx->decl_count; ++i) {
+        const CompletionDecl* d = &ctx->decls[i];
+        b32 member = d->kind == SYMBOL_VARIABLE || d->kind == SYMBOL_FUNCTION || d->kind == SYMBOL_PROPERTY;
+        if (!member || d->depth == 0) continue;
+        const char* name = text + d->name_start;
+        if (cpl_quick_reject(s, name, d->name_len)) continue;
+        s32 score = cpl_score(s, name, d->name_len);
+        if (score < 0) continue;
+        CplCandidate c;
+        c.name = name;
+        c.len = d->name_len;
+        c.score = score;
+        c.kind = d->kind;
+        c.symbol = c.file = INVALID_INDEX;
+        c.line = d->line;
+        c.decl = i;
+        c.detail = text + ctx->class_start;
+        c.detail_len = ctx->class_len;
+        cpl_insert(s, &c);
+    }
+}
+
+// Fills the items for the analysis and scopes the session has.
+static void cpl_gather(CompletionSession* s) {
+    const CompletionContext* ctx = &s->context;
+    SourceLanguage language = s->source.language;
+    if (ctx->directive_name) {
+        s->scan_done = 1;
+        cpl_add_keywords(s, k_directives, ARRAY_COUNT(k_directives));
+        return;
+    }
+    if (language == SOURCE_NONE) {
+        s->scan_done = 1;
+        cpl_add_words(s);
+        return;
+    }
+    if (s->access != COMPLETION_ACCESS_NONE) {
+        if (s->own_class) cpl_add_own_class_members(s);
+        cpl_add_doc_scope_members(s);
+        if (s->resolved) cpl_add_scope_members(s);
+        else cpl_add_words(s);
+        return;
+    }
+    if (!ctx->in_directive) cpl_add_decl_items(s);
+    cpl_add_doc_scope_members(s);
+    cpl_add_scope_members(s);
+    if (!ctx->in_directive) {
+        if (language == SOURCE_CSHARP) cpl_add_keywords(s, k_csharp_keywords, ARRAY_COUNT(k_csharp_keywords));
+        else cpl_add_keywords(s, k_cpp_keywords, ARRAY_COUNT(k_cpp_keywords));
+    }
+    cpl_add_words(s);
+}
+
+// Empties the items and restarts the index scan.
+static void cpl_reset(CompletionSession* s) {
+    s->count = 0;
+    s->worst = 0;
+    s->sorted = 1;
+    s->scan_next = 0;
+    s->scan_done = s->index == 0;
+    s->scan_version = s->index ? atomic_load_u32(&s->index->version) : 0;
+    ++s->version;
+}
+
+// The word being typed becomes the prefix. Returns 0 when it is too long.
+static b32 cpl_set_prefix(CompletionSession* s) {
+    const CompletionContext* ctx = &s->context;
+    u32 len = ctx->caret - ctx->word_start;
+    s->prefix_len = 0;
+    s->prefix[0] = s->lower[0] = 0;
+    s->prefix_mask = 0;
+    if (len >= COMPLETION_NAME_CAP) return 0;
+    memcpy(s->prefix, s->source.text + ctx->word_start, len);
+    s->prefix[len] = 0;
+    for (u32 i = 0; i < len; ++i) s->lower[i] = char_lower(s->prefix[i]);
+    s->lower[len] = 0;
+    s->prefix_len = len;
+    s->prefix_mask = cpl_mask(s->prefix, len);
+    return 1;
+}
+
+b32 completion_begin(CompletionSession* s, SearchIndex* index, const CompletionSource* source) {
+    s->index = index && index->initialized ? index : 0;
+    s->source = *source;
+    s->source.caret = MIN(source->caret, source->length);
+    source = &s->source;
+    s->scope_count = 0;
+    s->resolved = 0;
+    s->own_class = 0;
+    s->active = 0;
+    cpl_reset(s);
+    CompletionContext* ctx = &s->context;
+    completion_analyze(str_make(source->text, source->length), source->caret, source->language, ctx);
+    s->access = ctx->access;
+    if ((!ctx->in_code && !ctx->directive_name) || !cpl_set_prefix(s)) {
+        s->scan_done = 1;
+        return 0;
+    }
+    s->active = 1;
+    if (!ctx->directive_name && source->language != SOURCE_NONE) {
+        CplResolver r;
+        memset(&r, 0, sizeof(r));
+        r.s = s;
+        r.x = s->index;
+        r.src = &s->source;
+        r.ctx = ctx;
+        const char* text = source->text;
+        if (s->access != COMPLETION_ACCESS_NONE) {
+            // The members of the type before '.', '->' or '::' (and of its bases).
+            CplType type;
+            memset(&type, 0, sizeof(type));
+            if (cpl_resolve_chain(&r, str_make(text, source->length), &ctx->access_chain, 1, &type, 0)) {
+                r.steps = 0;
+                cpl_add_type_scopes(&r, type.name, type.len);
+                s->own_class = ctx->class_len && s->scope_count &&
+                               cpl_name_is(s->scope[0], s->scope_len[0], text + ctx->class_start, ctx->class_len);
+                if (s->own_class) {
+                    for (u32 b = 0; b < ctx->base_count; ++b) {
+                        r.steps = 0;
+                        cpl_add_type_scopes(&r, text + ctx->base_start[b], ctx->base_len[b]);
+                    }
+                }
+                s->resolved = s->scope_count > 0 &&
+                              (s->scope_symbol[0] != INVALID_INDEX || s->own_class ||
+                               cpl_doc_class(ctx, text, s->scope[0], s->scope_len[0]));
+            }
+        } else if (ctx->class_len) {
+            // In a member function: its class's members (and its bases') first.
+            cpl_add_type_scopes(&r, text + ctx->class_start, ctx->class_len);
+            for (u32 b = 0; b < ctx->base_count; ++b) {
+                r.steps = 0;
+                cpl_add_type_scopes(&r, text + ctx->base_start[b], ctx->base_len[b]);
+            }
+        }
+    }
+    cpl_gather(s);
+    cpl_sort(s);
+    return 1;
+}
+
+b32 completion_refine(CompletionSession* s, SearchIndex* index, const CompletionSource* source) {
+    CompletionContext* ctx = &s->context;
+    SearchIndex* x = index && index->initialized ? index : 0;
+    b32 same = s->active && x == s->index && !ctx->directive_name && source->caret >= ctx->word_start &&
+               source->caret <= source->length && source->caret - ctx->word_start < COMPLETION_NAME_CAP;
+    for (u32 i = ctx->word_start; same && i < source->caret; ++i) same = cpl_ident_char(source->text[i]);
+    if (same && source->caret > ctx->word_start && cpl_digit(source->text[ctx->word_start])) same = 0;
+    if (!same) return completion_begin(s, index, source);
+    // The text before the word is what was analyzed: only the word changed.
+    s->source = *source;
+    ctx->caret = source->caret;
+    cpl_reset(s);
+    cpl_set_prefix(s);
+    cpl_gather(s);
+    cpl_sort(s);
+    return 1;
+}
+
+b32 completion_step(CompletionSession* s, u32 budget) {
+    SearchIndex* x = s->index;
+    if (s->scan_done || !x || !s->active) return 1;
+    u32 version = atomic_load_u32(&x->version);
+    if (version != s->scan_version) {
+        // Symbols were retired or the solution changed: scan again. Items
+        // keep their copies, but their symbol numbers may be stale.
+        s->scan_version = version;
+        s->scan_next = 0;
+        for (u32 i = 0; i < s->count; ++i) s->items[i].symbol = INVALID_INDEX;
+    }
+    b32 complete = atomic_load_u32(&x->state) == SEARCH_STATE_READY;
+    u32 published = atomic_load_u32(&x->symbol_count);
+    if (s->scan_next > published) s->scan_next = 0;
+    u32 end = published - s->scan_next > budget ? s->scan_next + budget : published;
+    for (u32 sym = s->scan_next; sym < end; ++sym) cpl_consider(s, sym, published);
+    s->scan_next = end;
+    if (end >= published && complete && atomic_load_u32(&x->version) == s->scan_version) s->scan_done = 1;
+    cpl_sort(s);
+    return s->scan_done;
+}
+
+// ---------------------------------------------------------------------------
+// Declarations
+
+// Copies tokens [from, to) of `text` with single spaces where there was
+// space or a comment between them.
+static u32 cpl_copy_tokens(String text, u32 from, u32 to, SourceLanguage lang, char* out, u32 capacity) {
+    if (!capacity) return 0;
+    CplLex lx;
+    cpl_lex_init(&lx, text.data, from, MIN(to, text.len), lang);
+    lx.line_start = 0;
+    CplTok t;
+    u32 n = 0;
+    u32 prev_end = INVALID_INDEX;
+    for (;;) {
+        cpl_next(&lx, &t);
+        if (t.type == CT_EOF) break;
+        b32 space = prev_end != INVALID_INDEX && t.start > prev_end;
+        u32 need = t.len + (space ? 1 : 0);
+        if (n + need >= capacity) {
+            u32 room = capacity - 1 - n;
+            if (space && room) {
+                out[n++] = ' ';
+                --room;
+            }
+            u32 part = MIN(room, t.len);
+            memcpy(out + n, text.data + t.start, part);
+            n += part;
+            break;
+        }
+        if (space) out[n++] = ' ';
+        memcpy(out + n, text.data + t.start, t.len);
+        n += t.len;
+        prev_end = t.start + t.len;
+    }
+    out[n] = 0;
+    return n;
+}
+
+// The end of the declaration that names `pos`: ';', '{' or (enumerators)
+// ',' or '}' at depth 0; for functions, after the parameter list.
+static u32 cpl_declaration_end(String text, u32 pos, SourceLanguage lang, b32 function_only) {
+    CplLex lx;
+    cpl_lex_init(&lx, text.data, pos, MIN(text.len, pos + 2048), lang);
+    lx.line_start = 0;
+    CplTok t;
+    u32 depth = 0;
+    u32 end = pos;
+    b32 params_done = 0;
+    for (;;) {
+        cpl_next(&lx, &t);
+        if (t.type == CT_EOF) break;
+        if (depth == 0 && (cpl_punct(&t, ';') || cpl_punct(&t, '{') || cpl_punct(&t, '}') ||
+                           (cpl_punct(&t, ',') && !params_done) || (cpl_punct(&t, '=') && params_done) ||
+                           (cpl_punct(&t, ':') && params_done))) {
+            break;
+        }
+        if (cpl_punct(&t, '(') || cpl_punct(&t, '[')) ++depth;
+        else if ((cpl_punct(&t, ')') || cpl_punct(&t, ']')) && depth) {
+            --depth;
+            if (depth == 0 && cpl_punct(&t, ')')) params_done = 1;
+        }
+        end = t.start + t.len;
+        if (function_only && params_done && depth == 0) {
+            // Keep qualifiers like const and noexcept after the parameters.
+            CplLex peek = lx;
+            CplTok q;
+            cpl_next(&peek, &q);
+            if (!(q.type == CT_IDENT && (cpl_word(text.data, q.start, q.len, "const") ||
+                                        cpl_word(text.data, q.start, q.len, "noexcept") ||
+                                        cpl_word(text.data, q.start, q.len, "override") ||
+                                        cpl_word(text.data, q.start, q.len, "final")))) {
+                break;
+            }
+        }
+    }
+    return end;
+}
+
+static u32 cpl_symbol_declaration(SearchIndex* x, const CompletionSource* source, u32 symbol, b32 function_only,
+                                  char* out, u32 capacity, u32* name_offset) {
+    String text;
+    u32 pos;
+    if (!cpl_symbol_text(x, source, symbol, &text, &pos)) return 0;
+    u32 start;
+    u32 end;
+    if (x->symbol_kind[symbol] == SYMBOL_MACRO) {
+        // #define NAME(params) body: up to the line's end.
+        start = pos;
+        while (start > 0 && text.data[start - 1] != '\n') --start;
+        const char* nl = (const char*)memchr(text.data + pos, '\n', text.len - pos);
+        end = nl ? (u32)(nl - text.data) : text.len;
+        u32 n = MIN(end - start, capacity - 1);
+        u32 k = 0;
+        b32 space = 0;
+        for (u32 i = 0; i < n; ++i) {
+            char c = text.data[start + i];
+            if (char_is_space(c)) {
+                space = k > 0;
+                continue;
+            }
+            if (space && k + 1 < capacity - 1) out[k++] = ' ';
+            space = 0;
+            if (start + i == pos && name_offset) *name_offset = k;
+            out[k++] = c;
+        }
+        out[k] = 0;
+        return k;
+    }
+    start = cpl_statement_start(text, pos);
+    // Skip comments and access labels before the declaration.
+    CplLex lx;
+    cpl_lex_init(&lx, text.data, start, pos + 1, source->language);
+    CplTok t;
+    for (;;) {
+        cpl_next(&lx, &t);
+        if (t.type == CT_EOF) break;
+        start = t.start;
+        if (t.type == CT_IDENT && (cpl_word(text.data, t.start, t.len, "public") ||
+                                   cpl_word(text.data, t.start, t.len, "private") ||
+                                   cpl_word(text.data, t.start, t.len, "protected"))) {
+            CplLex peek = lx;
+            CplTok colon;
+            cpl_next(&peek, &colon);
+            if (cpl_punct(&colon, ':')) {
+                lx = peek;
+                start = pos;
+                continue;
+            }
+        }
+        break;
+    }
+    end = cpl_declaration_end(text, pos, source->language, function_only);
+    u32 n = cpl_copy_tokens(text, start, end, source->language, out, capacity);
+    if (name_offset) {
+        char before[COMPLETION_SIGNATURE_CAP];
+        *name_offset = cpl_copy_tokens(text, start, pos, source->language, before, sizeof(before));
+        if (*name_offset && *name_offset < n && out[*name_offset] == ' ') ++*name_offset;
+    }
+    return n;
+}
+
+u32 completion_declaration(CompletionSession* s, const CompletionItem* item, const CompletionSource* source,
+                           char* out, u32 capacity) {
+    if (!capacity) return 0;
+    out[0] = 0;
+    u32 at = item->decl & ~COMPLETION_DECL_MEMBER;
+    b32 member = item->decl != INVALID_INDEX && (item->decl & COMPLETION_DECL_MEMBER);
+    if (item->decl != INVALID_INDEX && source->text && at < (member ? s->context.member_count : s->context.decl_count)) {
+        const CompletionDecl* d = member ? &s->context.members[at] : &s->context.decls[at];
+        if (d->name_start + d->name_len > source->length || !cpl_name_is(source->text + d->name_start, d->name_len,
+                                                                         item->name, item->name_len)) {
+            return 0;
+        }
+        String text = str_make(source->text, source->length);
+        b32 function = d->kind == SYMBOL_FUNCTION;
+        u32 end = function ? cpl_declaration_end(text, d->name_start, source->language, 1) : d->name_start + d->name_len;
+        return cpl_copy_tokens(text, d->decl_start, end, source->language, out, capacity);
+    }
+    if (item->kind == COMPLETION_KIND_KEYWORD || item->kind == COMPLETION_KIND_WORD) return 0;
+    SearchIndex* x = s->index;
+    u32 sym = item->symbol;
+    if (!x || sym == INVALID_INDEX || !search_symbol_alive(x, sym) ||
+        !cpl_symbol_is(x, sym, item->name, item->name_len)) {
+        return 0;
+    }
+    return cpl_symbol_declaration(x, source, sym, x->symbol_kind[sym] == SYMBOL_FUNCTION, out, capacity, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Parameter info
+
+// Finds parameter `argument` in a signature: the range inside the first
+// parenthesis after the name.
+static void cpl_signature_param(CompletionSignature* sig, u32 name_offset) {
+    sig->param_start = sig->param_end = 0;
+    const char* t = sig->text;
+    u32 n = sig->length;
+    u32 p = name_offset;
+    while (p < n && t[p] != '(') ++p;
+    if (p >= n) return;
+    u32 depth = 0;
+    u32 index = 0;
+    u32 start = p + 1;
+    for (u32 i = p; i < n; ++i) {
+        char c = t[i];
+        if (c == '(' || c == '<' || c == '[' || c == '{') {
+            ++depth;
+            continue;
+        }
+        if (c == ')' || c == '>' || c == ']' || c == '}') {
+            if (--depth == 0) {
+                if (index == sig->argument || (index < sig->argument && i > start && i - start >= 3 &&
+                                               memcmp(t + i - 3, "...", 3) == 0)) {
+                    while (start < i && t[start] == ' ') ++start;
+                    sig->param_start = start;
+                    sig->param_end = i;
+                }
+                return;
+            }
+            continue;
+        }
+        if (c == ',' && depth == 1) {
+            if (index == sig->argument) {
+                while (start < i && t[start] == ' ') ++start;
+                sig->param_start = start;
+                sig->param_end = i;
+                return;
+            }
+            ++index;
+            start = i + 1;
+        }
+    }
+}
+
+static void cpl_signature_text(SearchIndex* x, const CompletionSource* source, CompletionSignature* sig) {
+    sig->length = 0;
+    sig->param_start = sig->param_end = 0;
+    if (!sig->overloads) return;
+    u32 sym = sig->symbols[sig->overload % sig->overloads];
+    // Symbols found before the index changed may name something else now.
+    if (atomic_load_u32(&x->version) != sig->index_version || !search_symbol_alive(x, sym)) return;
+    u32 name_offset = 0;
+    sig->length = cpl_symbol_declaration(x, source, sym, 1, sig->text, sizeof(sig->text), &name_offset);
+    cpl_signature_param(sig, name_offset);
+}
+
+static void cpl_add_overload(CompletionSignature* sig, u32 sym) {
+    for (u32 i = 0; i < sig->overloads; ++i) {
+        if (sig->symbols[i] == sym) return;
+    }
+    if (sig->overloads < COMPLETION_MAX_OVERLOADS) sig->symbols[sig->overloads++] = sym;
+}
+
+// Every function named `name` declared in the body of type symbol `t`
+// (and its bases).
+static void cpl_member_overloads(CplResolver* r, const char* type, u32 type_len, const char* name, u32 len,
+                                 CompletionSignature* sig, u32 depth) {
+    if (depth > 4 || ++r->steps > CPL_MAX_STEPS) return;
+    SearchIndex* x = r->x;
+    u32 t = cpl_find_type(r, type, type_len, 0);
+    if (t == INVALID_INDEX) return;
+    u32 first, count;
+    if (cpl_file_range(x, x->symbol_file[t], &first, &count)) {
+        for (u32 s = t + 1; s < first + count; ++s) {
+            if (x->symbol_parent[s] == t && x->symbol_kind[s] == SYMBOL_FUNCTION && cpl_symbol_is(x, s, name, len)) {
+                cpl_add_overload(sig, s);
+            }
+        }
+    }
+    if (sig->overloads) return;
+    CplType bases[COMPLETION_MAX_BASES];
+    u32 n = cpl_bases(r, t, bases, COMPLETION_MAX_BASES);
+    for (u32 i = 0; i < n && !sig->overloads; ++i) {
+        cpl_member_overloads(r, bases[i].name, bases[i].len, name, len, sig, depth + 1);
+    }
+}
+
+b32 completion_signature(SearchIndex* index, const CompletionSource* source, CompletionContext* ctx,
+                         CompletionSignature* out) {
+    memset(out, 0, sizeof(*out));
+    SearchIndex* x = index && index->initialized ? index : 0;
+    if (!x || source->language == SOURCE_NONE) return 0;
+    completion_analyze(str_make(source->text, source->length), source->caret, source->language, ctx);
+    if (!ctx->in_code || !ctx->call_name_len || !ctx->call_chain.count) return 0;
+    CplResolver r;
+    memset(&r, 0, sizeof(r));
+    r.x = x;
+    r.src = source;
+    r.ctx = ctx;
+    const char* name = source->text + ctx->call_name_start;
+    u32 len = ctx->call_name_len;
+    const CompletionChain* chain = &ctx->call_chain;
+    String text = str_make(source->text, source->length);
+    out->call_paren = ctx->call_paren;
+    out->argument = ctx->call_argument;
+    out->index_version = atomic_load_u32(&x->version);
+    if (ctx->call_constructs) {
+        // new Type(...), Type name(...): its constructors.
+        u32 t = cpl_find_type(&r, name, len, 0);
+        if (t != INVALID_INDEX && cpl_class_kind(x->symbol_kind[t])) {
+            String tn = cpl_symbol_name(x, t);
+            r.steps = 0;
+            cpl_member_overloads(&r, tn.data, tn.len, tn.data, tn.len, out, 0);
+        }
+    } else if (chain->count > 1) {
+        // obj.method( / Type::method(
+        CompletionChain head = *chain;
+        --head.count;
+        CplType type;
+        memset(&type, 0, sizeof(type));
+        if (cpl_resolve_chain(&r, text, &head, 1, &type, 0)) {
+            r.steps = 0;
+            cpl_member_overloads(&r, type.name, type.len, name, len, out, 0);
+        }
+    } else {
+        if (ctx->class_len) cpl_member_overloads(&r, source->text + ctx->class_start, ctx->class_len, name, len, out, 0);
+        if (!out->overloads) {
+            // Type(...) and new Type(...): its constructors.
+            r.steps = 0;
+            u32 t = cpl_find_type(&r, name, len, 0);
+            if (t != INVALID_INDEX && cpl_class_kind(x->symbol_kind[t])) {
+                String tn = cpl_symbol_name(x, t);
+                cpl_member_overloads(&r, tn.data, tn.len, tn.data, tn.len, out, 0);
+            }
+        }
+        if (!out->overloads) {
+            u32 s = search_declared_name(x, name, len);
+            if (s != INVALID_INDEX && (x->symbol_kind[s] == SYMBOL_FUNCTION || x->symbol_kind[s] == SYMBOL_MACRO)) {
+                cpl_add_overload(out, s);
+                // Overloads declared next to it.
+                u32 first, count;
+                if (x->symbol_kind[s] == SYMBOL_FUNCTION && cpl_file_range(x, x->symbol_file[s], &first, &count)) {
+                    for (u32 k = first; k < first + count; ++k) {
+                        if (x->symbol_kind[k] == SYMBOL_FUNCTION && x->symbol_parent[k] == x->symbol_parent[s] &&
+                            cpl_symbol_is(x, k, name, len)) {
+                            cpl_add_overload(out, k);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (!out->overloads) return 0;
+    // The first overload with enough parameters for the arguments so far.
+    out->overload = 0;
+    for (u32 i = 0; i < out->overloads; ++i) {
+        out->overload = i;
+        cpl_signature_text(x, source, out);
+        if (out->param_end > out->param_start) break;
+    }
+    if (!out->length) {
+        out->overload = 0;
+        cpl_signature_text(x, source, out);
+    }
+    return out->length > 0;
+}
+
+void completion_signature_select(SearchIndex* index, const CompletionSource* source, CompletionSignature* sig,
+                                 s32 delta) {
+    if (!sig->overloads || !index) return;
+    s32 n = (s32)sig->overloads;
+    sig->overload = (u32)((((s32)sig->overload + delta) % n + n) % n);
+    cpl_signature_text(index, source, sig);
+}
+
+const char* completion_kind_name(u32 kind) {
+    switch (kind) {
+    case COMPLETION_KIND_LOCAL: return "local";
+    case COMPLETION_KIND_PARAMETER: return "parameter";
+    case COMPLETION_KIND_KEYWORD: return "keyword";
+    case COMPLETION_KIND_WORD: return "word";
+    default: return kind < SYMBOL_KIND_COUNT ? symbol_kind_name(kind) : "";
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The completion worker
+
+#define CPW_FRESH 4u                    // the middle buffer was not taken yet
+#define CPW_BUDGET (256u * 1024u)       // index symbols per slice
+#define CPW_PUBLISH_MS 16.0
+#define CPW_IDLE_MS 20u                 // the scan caught up with an index still growing
+
+static void cpw_lock(volatile u32* lock) {
+    while (atomic_cas_u32(lock, 0, 1) != 0) cpu_relax();
+}
+
+static void cpw_unlock(volatile u32* lock) {
+    atomic_store_u32(lock, 0);
+}
+
+// Swaps `mine` in as the newest buffer; returns the one that comes back.
+static u32 cpw_swap_in(volatile u32* middle, u32 mine) {
+    u32 old;
+    do {
+        old = atomic_load_u32(middle);
+    } while (atomic_cas_u32(middle, old, mine | CPW_FRESH) != old);
+    return old & 3u;
+}
+
+// Swaps the newest buffer out for `mine` when there is a fresh one.
+static b32 cpw_swap_out(volatile u32* middle, u32* mine) {
+    u32 old = atomic_load_u32(middle);
+    if (!(old & CPW_FRESH)) return 0;
+    do {
+        old = atomic_load_u32(middle);
+    } while (atomic_cas_u32(middle, old, *mine) != old);
+    *mine = old & 3u;
+    return 1;
+}
+
+static void cpw_publish(CompletionWorker* w) {
+    memcpy(&w->results[w->result_back], w->current, sizeof(CompletionResult));
+    w->result_back = cpw_swap_in(&w->result_middle, w->result_back);
+    w->published_ticks = platform_ticks();
+}
+
+// The list of the session into the result.
+static void cpw_fill_list(CompletionWorker* w, u32 seq) {
+    CompletionSession* s = &w->session;
+    CompletionResult* out = w->current;
+    out->list_seq = seq;
+    out->active = s->active;
+    out->resolved = s->resolved;
+    out->access = s->access;
+    out->word_start = s->context.word_start;
+    out->caret = s->context.caret;
+    out->prefix_len = s->prefix_len;
+    memcpy(out->prefix, s->prefix, sizeof(out->prefix));
+    out->count = s->count;
+    for (u32 i = 0; i < s->count; ++i) out->items[i] = *completion_item(s, i);
+    out->searching = w->scanning;
+}
+
+static CompletionSource cpw_source(CompletionWorker* w, const CompletionRequest* r) {
+    CompletionSource src;
+    src.text = r->text;
+    src.length = r->length;
+    src.caret = r->caret;
+    src.language = (SourceLanguage)r->language;
+    src.file = r->file;
+    src.files = &w->files;
+    return src;
+}
+
+static SearchIndex* cpw_enter(CompletionWorker* w, b32 wanted) {
+    w->reading = wanted && w->index && search_read_begin(w->index);
+    return w->reading ? w->index : 0;
+}
+
+static void cpw_leave(CompletionWorker* w) {
+    if (w->reading) search_read_end(w->index);
+    w->reading = 0;
+}
+
+static void cpw_text(CompletionWorker* w, const CompletionRequest* r) {
+    CompletionResult* out = w->current;
+    CompletionSource src = cpw_source(w, r);
+    SearchIndex* x = cpw_enter(w, (r->flags & COMPLETION_REQUEST_INDEX) != 0);
+    if (r->flags & COMPLETION_REQUEST_LIST) {
+        if (r->refine_base && r->refine_base == w->analyzed) completion_refine(&w->session, x, &src);
+        else completion_begin(&w->session, x, &src);
+        w->analyzed = r->seq;
+        w->scanning = !completion_step(&w->session, CPW_BUDGET);
+        cpw_fill_list(w, r->seq);
+    } else {
+        // The session's text is gone with the request it came with.
+        w->analyzed = 0;
+        w->scanning = 0;
+        out->list_seq = 0;
+        out->count = 0;
+        out->active = 0;
+        out->searching = 0;
+    }
+    out->signature_seq = 0;
+    if ((r->flags & COMPLETION_REQUEST_SIGNATURE) && completion_signature(x, &src, &w->scratch, &out->signature)) {
+        out->signature_seq = r->seq;
+    }
+    cpw_leave(w);
+    out->described = 0;
+    out->description_len = 0;
+}
+
+static void cpw_side(CompletionWorker* w) {
+    cpw_lock(&w->side_lock);
+    u32 describe = w->describe_seq;
+    CompletionItem item = w->describe_item;
+    u32 overload_seq = w->overload_seq;
+    u32 overload = w->overload;
+    w->describe_seq = 0;
+    w->overload_seq = 0;
+    cpw_unlock(&w->side_lock);
+    CompletionResult* out = w->current;
+    const CompletionRequest* r = &w->requests[w->request_front];
+    CompletionSource src = cpw_source(w, r);
+    if (describe) {
+        w->seen = MAX(w->seen, describe);
+        out->described = describe;
+        out->description_len = 0;
+        out->description[0] = 0;
+        if (out->list_seq && w->analyzed == out->list_seq) {
+            // Index symbols are described only while the index may be read.
+            SearchIndex* x = cpw_enter(w, (r->flags & COMPLETION_REQUEST_INDEX) != 0);
+            SearchIndex* listed = w->session.index;
+            w->session.index = x;
+            out->description_len = completion_declaration(&w->session, &item, &src, out->description,
+                                                          sizeof(out->description));
+            w->session.index = listed;
+            cpw_leave(w);
+        }
+    }
+    if (overload_seq) {
+        w->seen = MAX(w->seen, overload_seq);
+        if (out->signature_seq && out->signature.overloads) {
+            SearchIndex* x = cpw_enter(w, (r->flags & COMPLETION_REQUEST_INDEX) != 0);
+            if (x) {
+                s32 delta = (s32)(overload % out->signature.overloads) - (s32)out->signature.overload;
+                completion_signature_select(x, &src, &out->signature, delta);
+            }
+            cpw_leave(w);
+        }
+    }
+}
+
+// More of the index for the list. Returns 1 when something was scanned.
+static b32 cpw_scan(CompletionWorker* w) {
+    if (!w->session.index || !search_read_begin(w->index)) {
+        // The index is being replaced: the list stays as it is.
+        w->scanning = 0;
+        w->current->searching = 0;
+        return 0;
+    }
+    u32 before = w->session.scan_next;
+    u32 version = w->session.version;
+    b32 done = completion_step(&w->session, CPW_BUDGET);
+    b32 moved = w->session.scan_next != before;
+    search_read_end(w->index);
+    w->scanning = !done;
+    if (w->session.version != version || done) cpw_fill_list(w, w->current->list_seq);
+    w->current->searching = w->scanning;
+    return moved || done;
+}
+
+static void cpw_thread(void* data) {
+    CompletionWorker* w = (CompletionWorker*)data;
+    for (;;) {
+        if (atomic_load_u32(&w->shutdown)) return;
+        b32 changed = 0;
+        if (cpw_swap_out(&w->request_middle, &w->request_front)) {
+            const CompletionRequest* r = &w->requests[w->request_front];
+            w->seen = MAX(w->seen, r->seq);
+            w->current->seq = r->seq;
+            cpw_text(w, r);
+            changed = 1;
+        }
+        if (atomic_load_u32(&w->describe_seq) || atomic_load_u32(&w->overload_seq)) {
+            cpw_side(w);
+            w->current->seq = MAX(w->current->seq, w->seen);
+            changed = 1;
+        }
+        if (changed) {
+            cpw_publish(w);
+            continue;
+        }
+        if (w->scanning) {
+            b32 moved = cpw_scan(w);
+            if (!w->scanning || platform_ticks_to_ms(platform_ticks() - w->published_ticks) >= CPW_PUBLISH_MS) {
+                cpw_publish(w);
+            }
+            if (!moved && w->scanning) platform_sleep_ms(CPW_IDLE_MS);
+            continue;
+        }
+        atomic_store_u32(&w->answered, w->seen);
+        if (atomic_load_u32(&w->posted) != w->seen) continue;
+        platform_semaphore_wait(&w->wake);
+    }
+}
+
+u64 completion_worker_memory_required(u32 text_capacity) {
+    return COMPLETION_BUFFERS * ((u64)text_capacity + 64) + (COMPLETION_BUFFERS + 1) * (sizeof(CompletionResult) + 64) +
+           completion_files_memory_required() + 64;
+}
+
+b32 completion_worker_init(CompletionWorker* w, Arena* arena, SearchIndex* index, u32 text_capacity) {
+    memset(w, 0, sizeof(*w));
+    w->index = index && index->initialized ? index : 0;
+    w->text_capacity = text_capacity;
+    for (u32 i = 0; i < COMPLETION_BUFFERS; ++i) {
+        w->requests[i].text = (char*)arena_push(arena, text_capacity, 64);
+        if (!w->requests[i].text) return 0;
+    }
+    w->results = (CompletionResult*)arena_push_zero(arena, COMPLETION_BUFFERS * sizeof(CompletionResult), 64);
+    w->current = (CompletionResult*)arena_push_zero(arena, sizeof(CompletionResult), 64);
+    if (!w->results || !w->current || !completion_files_init(&w->files, arena)) return 0;
+    w->request_back = 0;
+    w->request_middle = 1;
+    w->request_front = 2;
+    w->result_back = 0;
+    w->result_middle = 1;
+    w->result_front = 2;
+    if (!platform_semaphore_init(&w->wake)) return 0;
+    return platform_thread_start(&w->thread, cpw_thread, w);
+}
+
+void completion_worker_shutdown(CompletionWorker* w) {
+    if (!w->thread.handle) return;
+    atomic_store_u32(&w->shutdown, 1);
+    platform_semaphore_signal(&w->wake, 1);
+    platform_thread_join(&w->thread);
+    platform_semaphore_destroy(&w->wake);
+    w->thread.handle = 0;
+}
+
+CompletionRequest* completion_worker_request(CompletionWorker* w) {
+    return &w->requests[w->request_back];
+}
+
+u32 completion_worker_post(CompletionWorker* w) {
+    CompletionRequest* r = &w->requests[w->request_back];
+    r->seq = ++w->next_seq;
+    r->length = MIN(r->length, w->text_capacity);
+    r->caret = MIN(r->caret, r->length);
+    w->request_back = cpw_swap_in(&w->request_middle, w->request_back);
+    atomic_store_u32(&w->posted, r->seq);
+    platform_semaphore_signal(&w->wake, 1);
+    return r->seq;
+}
+
+u32 completion_worker_describe(CompletionWorker* w, const CompletionItem* item) {
+    u32 seq = ++w->next_seq;
+    cpw_lock(&w->side_lock);
+    w->describe_item = *item;
+    w->describe_seq = seq;
+    cpw_unlock(&w->side_lock);
+    atomic_store_u32(&w->posted, seq);
+    platform_semaphore_signal(&w->wake, 1);
+    return seq;
+}
+
+u32 completion_worker_overload(CompletionWorker* w, u32 overload) {
+    u32 seq = ++w->next_seq;
+    cpw_lock(&w->side_lock);
+    w->overload = overload;
+    w->overload_seq = seq;
+    cpw_unlock(&w->side_lock);
+    atomic_store_u32(&w->posted, seq);
+    platform_semaphore_signal(&w->wake, 1);
+    return seq;
+}
+
+const CompletionResult* completion_worker_take(CompletionWorker* w) {
+    if (!cpw_swap_out(&w->result_middle, &w->result_front)) return 0;
+    return &w->results[w->result_front];
+}
+
+b32 completion_worker_busy(CompletionWorker* w) {
+    return atomic_load_u32(&w->posted) != atomic_load_u32(&w->answered);
+}
+
+void completion_worker_wait(CompletionWorker* w) {
+    while (completion_worker_busy(w)) platform_sleep_ms(1);
+}

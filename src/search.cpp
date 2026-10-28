@@ -334,7 +334,8 @@ void search_shutdown(SearchIndex* x) {
     search_index_cancel(x);
     search_index_wait(x);
     atomic_store_u32(&x->search_hold, 1);
-    while (atomic_load_u32(&x->search_busy)) platform_yield();
+    atomic_store_u32(&x->reader_hold, 1);
+    while (atomic_load_u32(&x->search_busy) || atomic_load_u32(&x->readers)) platform_yield();
     atomic_store_u32(&x->shutdown, 1);
     u32 threads = x->config.threads;
     if (threads) {
@@ -405,14 +406,17 @@ static u32 name_hash(const char* text, u32 len) {
 }
 
 // How strongly a kind declares its name (0: not entered). A constructor is a
-// function named like its class, so types outrank functions.
+// function named like its class, so types outrank functions. Namespaces and
+// variables rank lowest: completion looks them up, colors leave them alone.
 static u32 name_rank(u32 kind) {
     switch (kind) {
     case SYMBOL_CLASS: case SYMBOL_STRUCT: case SYMBOL_UNION: case SYMBOL_INTERFACE: case SYMBOL_ENUM:
-    case SYMBOL_TYPEDEF: return 4;
-    case SYMBOL_FUNCTION: return 3;
-    case SYMBOL_MACRO: return 2;
-    case SYMBOL_ENUMERATOR: return 1;
+    case SYMBOL_TYPEDEF: return 6;
+    case SYMBOL_FUNCTION: return 5;
+    case SYMBOL_MACRO: return 4;
+    case SYMBOL_ENUMERATOR: return 3;
+    case SYMBOL_NAMESPACE: return 2;
+    case SYMBOL_VARIABLE: case SYMBOL_PROPERTY: return 1;
     default: return 0;
     }
 }
@@ -466,6 +470,26 @@ u32 search_declared_name(SearchIndex* x, const char* name, u32 len) {
         slot = (slot + 1) & x->name_mask;
     }
     return INVALID_INDEX;
+}
+
+b32 search_read_begin(SearchIndex* x) {
+    if (!x || !x->initialized || atomic_load_u32(&x->reader_hold)) return 0;
+    atomic_add_u32(&x->readers, 1);
+    // The holder sets reader_hold before it waits for readers to leave.
+    if (atomic_load_u32(&x->reader_hold)) {
+        atomic_add_u32(&x->readers, (u32)-1);
+        return 0;
+    }
+    return 1;
+}
+
+void search_read_end(SearchIndex* x) {
+    atomic_add_u32(&x->readers, (u32)-1);
+}
+
+u32 search_file_index(SearchIndex* x, String path) {
+    if (!x->initialized || !path.len) return INVALID_INDEX;
+    return strmap_get(&x->file_map, path);
 }
 
 // ---------------------------------------------------------------------------
@@ -1080,9 +1104,11 @@ void search_index_wait(SearchIndex* x) {
     while (atomic_load_u32(&x->busy)) platform_sleep_ms(1);
 }
 
+// Also holds outside readers (search_read_begin): they leave within a slice.
 static void hold_search_thread(SearchIndex* x) {
     atomic_store_u32(&x->search_hold, 1);
-    while (atomic_load_u32(&x->search_busy)) platform_yield();
+    atomic_store_u32(&x->reader_hold, 1);
+    while (atomic_load_u32(&x->search_busy) || atomic_load_u32(&x->readers)) platform_yield();
 }
 
 static void reset_index(SearchIndex* x, u32 state) {
@@ -1155,6 +1181,7 @@ static void replace_reference_results(SearchIndex* x) {
 }
 
 static void release_search_thread(SearchIndex* x) {
+    atomic_store_u32(&x->reader_hold, 0);
     atomic_store_u32(&x->search_hold, 0);
     spin_lock(&x->query_lock);
     b32 rerun = x->query_len > 0;
