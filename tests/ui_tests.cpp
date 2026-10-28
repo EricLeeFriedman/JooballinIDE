@@ -1244,6 +1244,7 @@ struct CreateResult {
 static CreateResult build_create(Rig* rig, UiCreateDialog* d) {
     static const String choices[] = { STR("Empty Project (C++)"), STR("Empty Project (C#)") };
     UiCreateText text;
+    memset(&text, 0, sizeof(text));
     text.title = STR("Add New Project");
     text.choice_label = STR("Template");
     text.choices = choices;

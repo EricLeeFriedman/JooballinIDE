@@ -1,17 +1,21 @@
-// scaffold.h - new solutions, projects and files: File > New > Blank
-// Solution, Add > New Project and Add > New Item.
+// scaffold.h - new solutions, projects, files and references: File > New >
+// Blank Solution, Add > New Project, Add > New Item and Add > Reference.
 //
 // Like Visual Studio, a blank solution named N is created as
 // <location>\N\N.slnx (or .sln) and an empty project as
 // <location>\N\N.vcxproj (with its .vcxproj.filters) or <location>\N\N.csproj;
 // adding a project also adds it to the solution file, with a configuration
 // mapping for every solution configuration (.sln) or the platforms C++ needs
-// (.slnx). A C# project also gets a NuGet.Config without package sources in
-// its folder (unless the folder has one), so building it never downloads
-// packages. A new item is an empty file added to a C++ project (and to the
-// filter for its kind in the .filters) or to a C# project (SDK-style
-// projects include .cs files by themselves). Nothing that exists is ever
-// overwritten.
+// (.slnx). A C# project is a console application, like Visual Studio's
+// Console App, and can get its Program.cs (a top-level statement that prints
+// Hello, World!). It also gets a NuGet.Config without package sources in its
+// folder (unless the folder has one), so building it never downloads
+// packages; adding a package reference turns nuget.org on in that file, when
+// it is still the one written here. A new item is an empty file added to a
+// C++ project (and to the filter for its kind in the .filters) or to a C#
+// project (SDK-style projects include .cs files by themselves). A reference
+// is a NuGet package (PackageReference) or an assembly file (Reference with
+// a HintPath) added to a C# project. Nothing that exists is ever overwritten.
 //
 // The text generators and the solution edits are pure functions of their
 // inputs (tests compare their output); scaffold_create does the disk work and
@@ -24,10 +28,22 @@ enum ScaffoldKind {
     SCAFFOLD_NONE = 0,
     SCAFFOLD_SOLUTION,         // a blank solution
     SCAFFOLD_CPP_PROJECT,      // an empty C++ project (.vcxproj)
-    SCAFFOLD_CSHARP_PROJECT,   // an empty SDK-style C# class library (.csproj)
+    SCAFFOLD_CSHARP_PROJECT,   // an SDK-style C# console application (.csproj)
     SCAFFOLD_ITEM,             // an empty file added to a project
+    SCAFFOLD_PACKAGE_REFERENCE,  // a NuGet package added to a C# project
+    SCAFFOLD_ASSEMBLY_REFERENCE, // an assembly file (.dll) added to a C# project
     SCAFFOLD_KIND_COUNT,
 };
+
+enum ScaffoldFlags {
+    SCAFFOLD_PROGRAM = 1,      // a new C# project gets its Program.cs
+};
+
+// The file SCAFFOLD_PROGRAM writes next to the project.
+#define SCAFFOLD_PROGRAM_FILE "Program.cs"
+// The version a package reference gets when none is typed: NuGet's newest
+// stable version.
+#define SCAFFOLD_PACKAGE_LATEST "*"
 
 // Longest solution or project name accepted (UTF-8 bytes).
 #define SCAFFOLD_NAME_MAX 100
@@ -69,7 +85,15 @@ String scaffold_solution_text(Arena* arena, b32 slnx, ScaffoldGuid solution_guid
 String scaffold_vcxproj_text(Arena* arena, String name, ScaffoldGuid project_guid);
 String scaffold_filters_text(Arena* arena);
 String scaffold_csproj_text(Arena* arena);
+// Program.cs: Console.WriteLine("Hello, World!"); as a top-level statement.
+String scaffold_program_text(Arena* arena);
+// The NuGet.Config of a new C# project: without package sources, or (once a
+// package is added) with nuget.org alone.
 String scaffold_nuget_config_text(Arena* arena);
+String scaffold_nuget_online_text(Arena* arena);
+// Whether a NuGet.Config's text is the one scaffold_nuget_config_text
+// writes (ignoring a byte order mark and carriage returns).
+b32    scaffold_is_offline_nuget_config(String text);
 
 // Adds a project to the text of a solution (decoded, without a byte order
 // mark). `relative_path` is the project file relative to the solution's
@@ -111,14 +135,36 @@ b32 scaffold_is_sdk_project(String text);
 b32 scaffold_add_item(Arena* arena, String text, String item_type, String include, String filter, String* out,
                       const char** error);
 
+// References. `kind` is SCAFFOLD_PACKAGE_REFERENCE or
+// SCAFFOLD_ASSEMBLY_REFERENCE.
+//
+// Why `id` cannot name a NuGet package (letters, digits, '.', '_' and '-',
+// at most 100 bytes, not starting or ending with '.' or '-'), or null.
+const char* scaffold_check_package(String id);
+// Why `version` is not a NuGet version, floating version ("1.*", "*") or
+// range ("[1.0,2.0)"), or null. Empty is fine: SCAFFOLD_PACKAGE_LATEST.
+const char* scaffold_check_package_version(String version);
+// Why `path` cannot name an assembly file to reference (an absolute path to
+// a .dll), or null.
+const char* scaffold_check_assembly(String path);
+// Adds <PackageReference Include="name" Version="value" /> or
+// <Reference Include="name"><HintPath>value</HintPath></Reference> the way
+// scaffold_add_item adds an item. Returns 0 (and why in *error) like it.
+b32 scaffold_add_reference(Arena* arena, String text, u32 kind, String name, String value, String* out,
+                           const char** error);
+// Whether a project's text has a reference of `kind` to `name` (ignoring
+// case; a Reference's Include is compared up to its first comma).
+b32 scaffold_has_reference(Arena* arena, String text, u32 kind, String name);
+
 // Creates what `kind` names on disk. A solution is created at
 // `solution_path` (with its directory); a project at `project_path` (with
-// its directory) and added to the solution at `solution_path`, whose file is
+// its directory, and with SCAFFOLD_PROGRAM in `flags` a C# project's
+// Program.cs) and added to the solution at `solution_path`, whose file is
 // rewritten through a temporary file. Refuses to overwrite anything. All
 // memory comes from `arena` and `scratch` (restored). On failure returns 0
 // and writes a sentence into `error`; files it created are deleted again.
-b32 scaffold_create(Arena* arena, Arena* scratch, u32 kind, String solution_path, String project_path, u64 seed,
-                    char* error, u32 error_capacity);
+b32 scaffold_create(Arena* arena, Arena* scratch, u32 kind, String solution_path, String project_path, u32 flags,
+                    u64 seed, char* error, u32 error_capacity);
 // Creates the empty file `item_path` and adds it to the project at
 // `project_path` (a .vcxproj and its .filters, or a .csproj), whose files
 // are rewritten through temporary files. Refuses a file that exists or that
@@ -126,3 +172,12 @@ b32 scaffold_create(Arena* arena, Arena* scratch, u32 kind, String solution_path
 // scaffold_create.
 b32 scaffold_create_item(Arena* arena, Arena* scratch, String project_path, String item_path, char* error,
                          u32 error_capacity);
+// Adds a reference of `kind` to the C# project at `project_path`: the
+// package `name` at `version` (SCAFFOLD_PACKAGE_LATEST when empty), or the
+// assembly file at the absolute path `name` (its HintPath relative to the
+// project). The project is rewritten through a temporary file; a package
+// also turns nuget.org on in the project folder's NuGet.Config when it is
+// the one scaffold_create wrote. Refuses a reference the project has.
+// Memory and errors as scaffold_create.
+b32 scaffold_create_reference(Arena* arena, Arena* scratch, String project_path, u32 kind, String name,
+                              String version, char* error, u32 error_capacity);

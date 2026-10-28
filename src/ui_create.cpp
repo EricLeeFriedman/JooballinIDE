@@ -5,6 +5,7 @@
 
 void ui_create_dialog_open(UiCreateDialog* d, String name, String location, u32 choice) {
     d->open = 1;
+    d->option = 1;
     d->choice = choice;
     d->error[0] = 0;
     ui_text_field_init(&d->name, d->name_text, sizeof(d->name_text));
@@ -40,6 +41,27 @@ static f32 ui_create_button_width(Ui* ui, String label) {
     return MAX(floorf(88.0f * ui->m.scale), ui_text_width(ui, UI_FONT_UI, label) + 2.0f * ui->m.padding);
 }
 
+// A check box and its label in `r`. Returns 1 when it was clicked.
+static b32 ui_create_check_box(Ui* ui, UiId id, UiRect r, String label, b32 checked, b32 enabled, b32 focused) {
+    const UiMetrics* m = &ui->m;
+    const UiColors* c = &ui->colors;
+    f32 side = floorf(MIN(ui_height(r), 16.0f * m->scale));
+    f32 y = floorf(r.y0 + (ui_height(r) - side) * 0.5f);
+    UiRect box = ui_rect(r.x0, y, r.x0 + side, y + side);
+    f32 label_x = box.x1 + m->padding;
+    UiRect hit = ui_rect(r.x0, r.y0, MIN(r.x1, label_x + ui_text_width(ui, UI_FONT_UI, label)), r.y1);
+    UiResponse resp;
+    memset(&resp, 0, sizeof(resp));
+    if (enabled) resp = ui_interact(ui, id, hit, 0);
+    ui_fill(ui, box, focused ? c->focus : c->button_border);
+    ui_fill(ui, ui_shrink(box, focused ? 2.0f * m->border : m->border),
+            resp.held ? c->pressed : resp.hovered ? c->hover : c->background);
+    u32 color = enabled ? c->text : c->text_disabled;
+    if (checked) ui_icon(ui, box, UI_ICON_CHECK, color);
+    ui_text(ui, UI_FONT_UI, ui_rect(label_x, r.y0, r.x1, r.y1), label, color, UI_ALIGN_LEFT);
+    return resp.clicked;
+}
+
 u32 ui_create_dialog(Ui* ui, UiId id, UiCreateDialog* d, const UiCreateText* text) {
     UiViewport* vp = ui->vp;
     const UiMetrics* m = &ui->m;
@@ -48,6 +70,12 @@ u32 ui_create_dialog(Ui* ui, UiId id, UiCreateDialog* d, const UiCreateText* tex
     if (d->choice >= choice_count) d->choice = 0;
     UiId ids[UI_CREATE_CONTROL_COUNT];
     for (u32 i = 0; i < UI_CREATE_CONTROL_COUNT; ++i) ids[i] = ui_part_id(id, i + 1);
+    // Controls that are not shown (or cannot change) cannot have the focus.
+    b32 has_option = text->option.len != 0;
+    b32 usable[UI_CREATE_CONTROL_COUNT];
+    for (u32 i = 0; i < UI_CREATE_CONTROL_COUNT; ++i) usable[i] = 1;
+    usable[UI_CREATE_LOCATION] = !text->no_location;
+    usable[UI_CREATE_OPTION] = has_option && !text->option_disabled;
 
     if (vp->modal != id) {
         // Shown now: menus close and the name takes the keys.
@@ -61,7 +89,7 @@ u32 ui_create_dialog(Ui* ui, UiId id, UiCreateDialog* d, const UiCreateText* tex
     vp->modal_seen = 1;
     s32 focus = -1;
     for (u32 i = 0; i < UI_CREATE_CONTROL_COUNT; ++i) {
-        if (ui_has_focus(ui, ids[i])) focus = (s32)i;
+        if (ui_has_focus(ui, ids[i]) && usable[i]) focus = (s32)i;
     }
     if (focus < 0) {
         focus = UI_CREATE_NAME;
@@ -80,7 +108,8 @@ u32 ui_create_dialog(Ui* ui, UiId id, UiCreateDialog* d, const UiCreateText* tex
     f32 line_h = ceilf(ui->font[UI_FONT_UI].line_height);
     f32 list_h = (f32)MAX(choice_count, 1u) * m->row_height + 2.0f * m->border;
     f32 width = MIN(floorf(560.0f * m->scale), vp->width - 2.0f * gap);
-    f32 height = m->title_height + 2.0f * gap + list_h + gap + 2.0f * (m->button_height + gap) + 2.0f * line_h + gap +
+    f32 rows = has_option ? 3.0f : 2.0f;
+    f32 height = m->title_height + 2.0f * gap + list_h + gap + rows * (m->button_height + gap) + 2.0f * line_h + gap +
                  m->button_height + 2.0f * gap;
     f32 x = floorf((vp->width - width) * 0.5f);
     f32 y = floorf(MAX(0.0f, (vp->height - height) * 0.5f));
@@ -93,7 +122,8 @@ u32 ui_create_dialog(Ui* ui, UiId id, UiCreateDialog* d, const UiCreateText* tex
     ui_fill(ui, title_rect, c->title_bar);
     ui_text(ui, UI_FONT_UI, ui_shrink(title_rect, gap), text->title, c->title_text, UI_ALIGN_LEFT);
     UiRect body = ui_shrink(inner, 2.0f * gap);
-    static const String labels[] = { STR("Name"), STR("Location") };
+    const String labels[] = { text->name_label.len ? text->name_label : STR("Name"),
+                              text->location_label.len ? text->location_label : STR("Location") };
     f32 label_w = ui_text_width(ui, UI_FONT_UI, text->choice_label);
     for (u32 i = 0; i < ARRAY_COUNT(labels); ++i) label_w = MAX(label_w, ui_text_width(ui, UI_FONT_UI, labels[i]));
     label_w = ceilf(label_w + 2.0f * gap);
@@ -133,9 +163,23 @@ u32 ui_create_dialog(Ui* ui, UiId id, UiCreateDialog* d, const UiCreateText* tex
     u32 name_result = ui_text_field(ui, ids[UI_CREATE_NAME], row, &d->name, STR(""));
     ui_cut_top(&body, gap);
     row = ui_cut_top(&body, m->button_height);
-    ui_text(ui, UI_FONT_UI, ui_cut_left(&row, label_w), labels[1], c->text, UI_ALIGN_LEFT);
-    u32 location_result = ui_text_field(ui, ids[UI_CREATE_LOCATION], row, &d->location, STR(""));
+    u32 location_result = 0;
+    if (usable[UI_CREATE_LOCATION]) {
+        ui_text(ui, UI_FONT_UI, ui_cut_left(&row, label_w), labels[1], c->text, UI_ALIGN_LEFT);
+        location_result = ui_text_field(ui, ids[UI_CREATE_LOCATION], row, &d->location, text->location_hint);
+    }
     ui_cut_top(&body, gap);
+    if (has_option) {
+        row = ui_cut_top(&body, m->button_height);
+        ui_cut_left(&row, label_w);
+        if (ui_create_check_box(ui, ids[UI_CREATE_OPTION], row, text->option, d->option, usable[UI_CREATE_OPTION],
+                                focus == UI_CREATE_OPTION)) {
+            d->option = !d->option;
+            focus = UI_CREATE_OPTION;
+            changed = 1;
+        }
+        ui_cut_top(&body, gap);
+    }
     if ((name_result | location_result) & UI_TEXT_CHANGED) d->error[0] = 0;
     if ((name_result | location_result) & UI_TEXT_SUBMITTED) action = UI_CREATE_OK;
     if ((name_result | location_result) & UI_TEXT_CANCELLED) action = UI_CREATE_CANCEL;
@@ -171,7 +215,9 @@ u32 ui_create_dialog(Ui* ui, UiId id, UiCreateDialog* d, const UiCreateText* tex
         u8 mods = e->modifiers;
         if (key == UI_KEY_TAB && (mods & ~UI_MOD_SHIFT) == 0) {
             s32 step = (mods & UI_MOD_SHIFT) ? UI_CREATE_CONTROL_COUNT - 1 : 1;
-            focus = (focus + step) % UI_CREATE_CONTROL_COUNT;
+            do {
+                focus = (focus + step) % UI_CREATE_CONTROL_COUNT;
+            } while (!usable[focus]);
             // Like Windows, a field reached with Tab has its text selected.
             if (focus == UI_CREATE_NAME) ui_text_field_set(&d->name, ui_text_field_string(&d->name));
             if (focus == UI_CREATE_LOCATION) ui_text_field_set(&d->location, ui_text_field_string(&d->location));
@@ -184,6 +230,9 @@ u32 ui_create_dialog(Ui* ui, UiId id, UiCreateDialog* d, const UiCreateText* tex
             if (key == UI_KEY_DOWN && d->choice + 1 < choice_count) ++d->choice;
             if (key == UI_KEY_HOME) d->choice = 0;
             if (key == UI_KEY_END) d->choice = choice_count - 1;
+            changed = 1;
+        } else if (key == UI_KEY_SPACE && focus == UI_CREATE_OPTION) {
+            d->option = !d->option;
             changed = 1;
         } else if (key == UI_KEY_ENTER || (key == UI_KEY_SPACE && focus >= UI_CREATE_CREATE_BUTTON)) {
             action = focus == UI_CREATE_CANCEL_BUTTON ? UI_CREATE_CANCEL : UI_CREATE_OK;

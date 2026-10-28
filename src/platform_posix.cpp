@@ -151,6 +151,11 @@ b32 platform_file_read(PlatformFile* file, void* dest, u64 size) {
     return 1;
 }
 
+b32 platform_file_read_at(PlatformFile* file, u64 offset, void* dest, u64 size) {
+    if (!file->handle || lseek((int)(file->handle - 1), (off_t)offset, SEEK_SET) == (off_t)-1) return 0;
+    return platform_file_read(file, dest, size);
+}
+
 b32 platform_file_write(PlatformFile* file, const void* data, u64 size) {
     if (!file->handle) return 0;
     const u8* at = (const u8*)data;

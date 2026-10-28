@@ -126,7 +126,18 @@ static b32 win32_nt_name(Arena* scratch, String path, UNICODE_STRING* name) {
     if (!win32_nt_resolve()) return 0;
     WCHAR* wpath = win32_wide_path(scratch, path, 0);
     if (!wpath) return 0;
-    const u32 full_cap = 32768;
+    // Room for the absolute path, sized by the path (callers' scratch arenas
+    // can be small): an absolute path only shrinks, a relative one grows by
+    // the current directory. A drive-relative one ("C:a") can grow by any
+    // drive's current directory.
+    u32 length = (u32)wcslen(wpath);
+    b32 absolute = (length >= 3 && wpath[1] == L':' && (wpath[2] == L'\\' || wpath[2] == L'/')) ||
+                   (length >= 2 && (wpath[0] == L'\\' || wpath[0] == L'/') && (wpath[1] == L'\\' || wpath[1] == L'/'));
+    b32 drive_relative = !absolute && length >= 2 && wpath[1] == L':';
+    u32 full_cap = absolute         ? length + 1
+                   : drive_relative ? 32768u
+                                    : length + 2 + (u32)GetCurrentDirectoryW(0, 0);
+    full_cap = MIN(full_cap, 32768u);
     WCHAR* full = ARENA_PUSH_ARRAY_NOZERO(scratch, WCHAR, full_cap + 8);
     if (!full) return 0;
     WCHAR* body = full + 8;
@@ -298,6 +309,13 @@ b32 platform_file_read(PlatformFile* file, void* dest, u64 size) {
     return 1;
 }
 
+b32 platform_file_read_at(PlatformFile* file, u64 offset, void* dest, u64 size) {
+    LARGE_INTEGER to;
+    to.QuadPart = (LONGLONG)offset;
+    if (!file->handle || !SetFilePointerEx((HANDLE)(uintptr_t)file->handle, to, 0, FILE_BEGIN)) return 0;
+    return platform_file_read(file, dest, size);
+}
+
 b32 platform_file_write(PlatformFile* file, const void* data, u64 size) {
     if (!file->handle) return 0;
     const u8* at = (const u8*)data;
@@ -359,11 +377,18 @@ b32 platform_delete_file(Arena* scratch, String path) {
 b32 platform_list_directory(Arena* scratch, String dir, PlatformDirVisitFn visit, void* user) {
     // NtQueryDirectoryFile fills a caller supplied buffer, unlike
     // FindFirstFileEx which allocates its buffer on the process heap.
+    // The name is not needed once the directory is open, so listings inside
+    // `visit` (nested folders) find the scratch they need.
     ArenaMark mark = arena_mark(scratch);
+    HANDLE handle = win32_nt_open(scratch, dir, 1);
+    arena_restore(mark);
+    if (!handle) return 0;
     const u32 buffer_size = KB(64);
     u8* buffer = (u8*)arena_push(scratch, buffer_size, 8);
-    HANDLE handle = buffer ? win32_nt_open(scratch, dir, 1) : 0;
-    if (!handle) { arena_restore(mark); return 0; }
+    if (!buffer) {
+        CloseHandle(handle);
+        return 0;
+    }
     char name[MAX_PATH * 4];
     BOOLEAN restart = TRUE;
     for (;;) {
@@ -737,7 +762,13 @@ b32 platform_process_start(PlatformProcess* p, Arena* scratch, String command_li
     DWORD creation = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
     creation |= capture ? (DWORD)(CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT) : (DWORD)CREATE_NEW_CONSOLE;
     if (ok) {
+        // A file that is not a Windows program (no MZ header) fails here
+        // instead of raising a hard-error box ("Unsupported 16-Bit
+        // Application") this thread would wait on until someone closed it.
+        DWORD old_mode = 0;
+        b32 moded = SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &old_mode);
         ok = CreateProcessW(0, command, 0, 0, capture ? TRUE : FALSE, creation, 0, dir, &info.StartupInfo, &pi);
+        if (moded) SetThreadErrorMode(old_mode, 0);
     }
     if (info.lpAttributeList) DeleteProcThreadAttributeList(info.lpAttributeList);
     if (write_end) CloseHandle(write_end);

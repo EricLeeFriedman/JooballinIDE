@@ -21,9 +21,11 @@
 #include "search.h"
 #include "platform.h"
 #include "scaffold.h"
+#include "dotnet.h"
 
 #define WORKSPACE_PATH_CAPACITY 32768
 #define WORKSPACE_ERROR_CAPACITY 1024
+#define WORKSPACE_VERSION_CAPACITY 128
 #define WORKSPACE_RECENT_CAPACITY 8
 #define WORKSPACE_PREVIEW_MAX_BYTES MB(1)
 
@@ -71,12 +73,21 @@ struct Workspace {
     char*        create_path;     // the project it creates (UTF-8)
     u32          worker_create;   // owned by the loader while it runs
     char*        worker_create_path;
-    char*        create_item_path;        // the file it adds (SCAFFOLD_ITEM)
+    char*        create_item_path;        // the file it adds (SCAFFOLD_ITEM), the package or assembly it references
     char*        worker_create_item_path;
+    u32          create_flags;            // ScaffoldFlags
+    u32          worker_create_flags;
+    char         create_version[WORKSPACE_VERSION_CAPACITY];        // the package's version (may be empty)
+    char         worker_create_version[WORKSPACE_VERSION_CAPACITY];
     b32          create_ok;       // written by the loader
     u32          created;         // what the last finished load created (or failed to), until taken
     u32          created_node;    // the tree node of the project created (loader), or INVALID_INDEX
     char         create_error[WORKSPACE_ERROR_CAPACITY];   // why it failed (written by the loader)
+
+    // What the C# projects compile against (dotnet_solution_spec), written
+    // by the loader for C# completion's namespaces.
+    char*        dotnet_spec;     // DOTNET_SPEC_CAPACITY
+    u32          dotnet_spec_len;
 
     WorkspaceHookFn worker;       // loader thread, after the tree is built
     WorkspaceHookFn notify;       // loader thread, when it is done
@@ -95,18 +106,24 @@ b32  workspace_open(Workspace* ws, String path);
 b32  workspace_reload(Workspace* ws, b32 rebuild_index);
 // Requests creating a blank solution at `solution_path` (kind
 // SCAFFOLD_SOLUTION), a project at `project_path` added to the solution at
-// `solution_path`, or an empty file at `item_path` added to the project at
-// `project_path` (SCAFFOLD_ITEM; scaffold.h), then loading that solution. It
-// replaces any request in flight, like workspace_open. When a project or
-// file cannot be created the solution loads as it is; when a solution
-// cannot be created nothing is loaded (WORKSPACE_EMPTY). Returns 0 when the
-// paths cannot be used.
-b32  workspace_create(Workspace* ws, u32 kind, String solution_path, String project_path, String item_path);
+// `solution_path` (with `flags`, ScaffoldFlags), an empty file at
+// `item_path` added to the project at `project_path` (SCAFFOLD_ITEM;
+// scaffold.h), or a reference of the project at `project_path` to the
+// package `item_path` at `version` (SCAFFOLD_PACKAGE_REFERENCE) or the
+// assembly file `item_path` (SCAFFOLD_ASSEMBLY_REFERENCE), then loading
+// that solution. It replaces any request in flight, like workspace_open.
+// When a project, file or reference cannot be created the solution loads as
+// it is; when a solution cannot be created nothing is loaded
+// (WORKSPACE_EMPTY). Returns 0 when the paths cannot be used.
+b32  workspace_create(Workspace* ws, u32 kind, String solution_path, String project_path, String item_path,
+                      u32 flags, String version);
 // What the last finished load created: 1 once (and never for a load that
 // was superseded or closed) with its ScaffoldKind and, when it failed, a
 // sentence saying why in *error (null when it worked). *node is the tree
-// node of the project or file created, found by the loader (INVALID_INDEX
-// for a solution, a failure or a project or file the tree does not show).
+// node of the project or file created (a C# project created with its
+// Program.cs: that file), found by the loader (INVALID_INDEX for a
+// solution, a reference, a failure or a project or file the tree does not
+// show).
 b32  workspace_take_creation(Workspace* ws, u32* kind, const char** error, u32* node);
 void workspace_close(Workspace* ws);
 // Finishes a load whose thread is done and starts a queued one. Call it on
