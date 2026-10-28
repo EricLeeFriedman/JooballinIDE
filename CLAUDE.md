@@ -192,9 +192,30 @@ away for speed. Never crash, never read out of bounds, never corrupt state.
   description and explain why it won't slow anything down.
 - Add the label `needs-perf` to the PR so it gets profiled locally.
 
+### Branch names
+- Every branch starts with `claude/`, followed by a type and a short summary
+  of what the change does: `claude/<type>-<short-kebab-summary>`.
+  - Types: `feat`, `fix`, `perf`, `refactor`, `test`, `docs`, `build`, `ci`.
+  - Examples: `claude/perf-solution-load-arena-reuse`,
+    `claude/fix-editor-undo-crash`, `claude/test-frame-heap-growth`.
+  - Under 60 characters including the prefix. Describe the change, not the
+    files. No random suffix.
+- If the task names a branch, use exactly that name.
+- Cloud sessions are assigned a branch like `claude/<adjective>-<name>-<id>`.
+  That suffix is a placeholder, not a description. Unless the task names a
+  branch, rename it to the format above before the first push:
+  `git branch -m <new-name>`, then `git push -u origin <new-name>`. This is
+  explicit permission to push to the renamed branch instead of the assigned
+  one.
+- Pick the name once you know what the change is, and rename before the first
+  push. Never rename after a push or after a PR is open: that orphans the PR.
+  If the scope changes after the first push, keep the name and say so in the
+  PR description.
+- Never push to `main`.
+
 ### Finishing work
-- When a task is done: commit, push your branch, and open a pull request into
-  `main`.
+- When a task is done: commit, push your branch (named per "Branch names"),
+  and open a pull request into `main`.
 - Never finish a task without an open PR.
 - Never push directly to `main`.
 - PR description must include:
