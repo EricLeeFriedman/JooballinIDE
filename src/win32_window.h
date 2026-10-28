@@ -43,7 +43,6 @@ struct Win32Window {
     b32            nc_button_down;   // a caption button holds the mouse
     b32            moving;           // the modal move loop is moving the window
     u32            frames;
-    HICON          icons[2];         // ICON_SMALL, ICON_BIG set by win32_window_set_mark_icons
 };
 
 // Carves the window's UI viewport (hit lists) from `arena`: done once, so
@@ -57,9 +56,10 @@ b32  win32_window_create(Win32Window* window, HINSTANCE instance, Renderer* rend
                          Win32MessageFn hook, void* user);
 void win32_window_destroy(Win32Window* window);
 // Gives the window the app mark (ui_render_mark) as its small and big icons
-// (taskbar, Alt+Tab) at the sizes Windows uses at `dpi`; call it again when
-// the DPI changes. `font` is the UI font; temporaries come from `arena`.
-// Icons that cannot be made keep the window's previous ones.
+// (taskbar, Alt+Tab) at the sizes Windows uses at `dpi`. `font` is the UI
+// font; temporaries come from `arena`. It creates GDI objects: call it at
+// start-up only. The icons live as long as the process. An icon that cannot
+// be made leaves the window's previous one.
 void win32_window_set_mark_icons(Win32Window* window, u32 dpi, const Font* font, u32 fill, u32 text, Arena* arena);
 // Builds and presents a frame now (also used while Windows runs a modal
 // size/move loop).
