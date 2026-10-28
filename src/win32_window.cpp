@@ -202,8 +202,6 @@ void win32_window_set_mark_icons(Win32Window* window, u32 dpi, const Font* font,
         HICON icon = win32_mark_icon((u32)size, font, fill, text, arena);
         if (!icon) continue;
         SendMessageW(window->hwnd, WM_SETICON, kinds[i], (LPARAM)icon);
-        if (window->icons[i]) DestroyIcon(window->icons[i]);
-        window->icons[i] = icon;
     }
 }
 
@@ -215,10 +213,6 @@ void win32_window_destroy(Win32Window* window) {
         DestroyWindow(window->hwnd);
     }
     window->hwnd = 0;
-    for (u32 i = 0; i < ARRAY_COUNT(window->icons); ++i) {
-        if (window->icons[i]) DestroyIcon(window->icons[i]);
-        window->icons[i] = 0;
-    }
 }
 
 static void win32_window_set_cursor(Win32Window* window) {

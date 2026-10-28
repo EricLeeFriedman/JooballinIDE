@@ -57,5 +57,17 @@ b32    tree_build(Tree* tree, Solution* sol, Memory* memory);
 u32    tree_find_child(Tree* tree, u32 parent, String label);
 // Absolute path of the file/project/solution a node stands for, or "".
 String tree_node_path(Tree* tree, Solution* sol, u32 node);
+// Toggle Header/Source: whether `path` is a header (.h), a source file (.cpp
+// or .c) or neither, by extension, ignoring case. Other C/C++ extensions
+// (.hpp, .cc, ...) do not take part.
+enum CounterpartKind {
+    COUNTERPART_NONE = 0,
+    COUNTERPART_HEADER,     // .h
+    COUNTERPART_SOURCE,     // .cpp, .c
+};
+u32    tree_counterpart_kind(String path);
+// The extensions that pair with a kind, preferred first: .cpp then .c for a
+// header, .h for a source file. Returns how many (0 for COUNTERPART_NONE).
+u32    tree_counterpart_extensions(u32 kind, const char* const** out);
 // Natural ("logical") case-insensitive comparison: "file2" < "file10".
 s32    str_cmp_natural(String a, String b);

@@ -98,6 +98,19 @@ software rasterizer.
 * **File > Open Any File...** (`Alt+Shift+O`) finds any file in the solution
   (source files, projects, solution items, the solution itself) by name, or by
   path when the query contains `/` or `\`.
+* **File > Toggle Header/Source File** (`Alt+O`, also in the editor's context
+  menu) switches between a header (`.h`) and its source file (`.cpp` or `.c`)
+  of the same name, ignoring case; other extensions (`.hpp`, `.cc`, ...) do
+  not take part.
+  A solution file in the same folder comes first, then one next to it on disk
+  (even when the solution does not list it, or no solution is open), then the
+  solution's file whose folder is nearest (so `Public\Widget.h` and
+  `Private\Widget.cpp` pair up). `.cpp` is preferred to `.c`. When nothing
+  pairs with the file, it beeps. Solution files are
+  looked up by name in a table the indexer builds in the background moments
+  after a solution loads, so a lookup costs the same on any solution size;
+  the disk is checked on a background thread and the file opens when the
+  answer arrives, so the window never waits.
 * **File > Go To Symbol...** (`Alt+Shift+S`) finds classes, structs, unions,
   enums and enumerators, interfaces, namespaces, functions and methods,
   global and member variables, properties, typedefs/aliases and macros in
@@ -255,7 +268,8 @@ software rasterizer.
   themes. The window keeps Windows snap layouts, resizing and moving although
   it draws its own caption, and follows each monitor's DPI. Its taskbar and
   Alt+Tab icon is the title bar's mark (the accent square with the J),
-  rendered by the reference renderer at the icon sizes for that DPI.
+  rendered by the reference renderer at start-up at the icon sizes for the
+  window's DPI.
 
 `jooballin_dump [--kinds] [--quiet] [--profile] [--repeat N] [--threads N]
 [--search-threads N] [--index] [--reindex] [--find-file TEXT]

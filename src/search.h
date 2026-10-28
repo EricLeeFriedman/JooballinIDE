@@ -172,6 +172,14 @@ struct SearchIndex {
     u32   file_count;
     u32   source_file_count;
     StrMap file_map;        // path -> file
+    // Files by name without extension, ignoring case (Toggle Header/Source):
+    // open addressing over stem_heads, the first file of each name, the
+    // others chained through stem_next. Index thread 0 fills it at the start
+    // of each run, then sets stems_ready (cleared when the files change).
+    u32*  stem_heads;       // stem_mask + 1 slots, INVALID_INDEX when empty
+    u32*  stem_next;        // per file
+    u32   stem_mask;
+    volatile u32 stems_ready;
 
     // Symbols (append only).
     u32*  symbol_name;      // offset into name_chars
@@ -368,6 +376,17 @@ u32    search_file_index(SearchIndex* index, String path);
 // changes when a replacement retired what they read before.
 b32    search_read_begin(SearchIndex* index);
 void   search_read_end(SearchIndex* index);
+
+// Toggle Header/Source: the file that pairs with the C/C++ file at `path`
+// (tree_counterpart_kind), a source file's header or a header's source file
+// of the same name, ignoring case. The one in `path`'s folder wins, then the
+// one whose folder shares the most of it and is the fewest folders away
+// (Public/Foo.h and Private/Foo.cpp), then the more usual extension, then
+// solution order. Only the files of that name are looked at, whatever the
+// solution's size. INVALID_INDEX when none, or until the indexing run has
+// entered the file names (moments after search_index_begin). Lock-free, but
+// not while search_index_begin replaces the files.
+u32    search_find_counterpart(SearchIndex* index, String path);
 
 // Fuzzy match score of `candidate` for a lower-case query, or -1.
 s32 search_score(const char* query, u32 query_len, const char* candidate, u32 candidate_len);
