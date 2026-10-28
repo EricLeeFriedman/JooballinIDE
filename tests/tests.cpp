@@ -4250,8 +4250,9 @@ static const char g_shapes_cpp[] =
 struct CompletionFixture {
     SearchFixture fx;
     SearchSession s;
-    char file_text[8192];
-    u32  file_text_file;
+    u8* block;              // the file cache's memory
+    Arena arena;
+    CompletionFiles files;  // files as they are on disk, as the IDE reads them
 };
 
 static b32 completion_fixture_create(CompletionFixture* f) {
@@ -4272,7 +4273,11 @@ static b32 completion_fixture_create(CompletionFixture* f) {
                           "public class Runner { public Job Current; public static Runner Make() { return null; } }\n"
                           "}\n");
     if (!ok) return 0;
-    f->file_text_file = INVALID_INDEX;
+    u64 size = completion_files_memory_required();
+    f->block = (u8*)malloc(size);
+    if (!f->block) return 0;
+    arena_init(&f->arena, f->block, size, "completion files");
+    if (!completion_files_init(&f->files, &f->arena)) return 0;
     search_session_open(&f->s, fx);
     if (!f->s.ok) return 0;
     search_index_begin(&f->s.index, &f->s.tree, &f->s.sol, str_cstr(fx->cache));
@@ -4282,32 +4287,13 @@ static b32 completion_fixture_create(CompletionFixture* f) {
 
 static void completion_fixture_destroy(CompletionFixture* f) {
     search_session_close(&f->s);
+    free(f->block);
     for (u32 i = 0; i < ARRAY_COUNT(k_completion_files); ++i) remove_test_file(f->fx.dir, k_completion_files[i]);
     remove(f->fx.cache);
     char path[512];
     snprintf(path, sizeof(path), "%s/.jooballin", f->fx.dir);
     test_remove_directory(path);
     test_remove_directory(f->fx.dir);
-}
-
-// Files as they are on disk, the way the IDE reads files that are not open.
-static String completion_file_text(void* user, u32 file) {
-    CompletionFixture* f = (CompletionFixture*)user;
-    if (f->file_text_file == file) return str_cstr(f->file_text);
-    f->file_text[0] = 0;
-    f->file_text_file = INVALID_INDEX;
-    String path = search_file_path(&f->s.index, file);
-    char cpath[1024];
-    if (!path.len || path.len >= sizeof(cpath)) return str_make("", 0);
-    memcpy(cpath, path.data, path.len);
-    cpath[path.len] = 0;
-    FILE* in = fopen(cpath, "rb");
-    if (!in) return str_make("", 0);
-    size_t n = fread(f->file_text, 1, sizeof(f->file_text) - 1, in);
-    fclose(in);
-    f->file_text[n] = 0;
-    f->file_text_file = file;
-    return str_make(f->file_text, (u32)n);
 }
 
 static u32 completion_file(CompletionFixture* f, const char* name) {
@@ -4330,8 +4316,7 @@ static CompletionSession* complete(CompletionFixture* f, const char* file, const
     src.length = (u32)strlen(g_completion_text);
     src.language = language;
     src.file = file ? completion_file(f, file) : INVALID_INDEX;
-    src.file_text = completion_file_text;
-    src.user = f;
+    src.files = &f->files;
     completion_begin(&g_completion, &f->s.index, &src);
     while (!completion_step(&g_completion, 1 << 20)) {}
     return &g_completion;
@@ -4567,8 +4552,7 @@ static void test_completion_survives_every_caret(void) {
             src.length = len;
             src.language = i == 3 ? SOURCE_CSHARP : SOURCE_C_FAMILY;
             src.file = i == 0 ? completion_file(&f, "Shapes.h") : i == 1 ? completion_file(&f, "Shapes.cpp") : INVALID_INDEX;
-            src.file_text = completion_file_text;
-            src.user = &f;
+            src.files = &f.files;
             for (u32 caret = 0; caret <= len; ++caret) {
                 src.caret = caret;
                 if (caret % 3 == 1) completion_refine(&g_completion, &f.s.index, &src);
@@ -4588,6 +4572,109 @@ static void test_completion_survives_every_caret(void) {
     completion_fixture_destroy(&f);
 }
 
+static u32 worker_post(CompletionWorker* w, CompletionFixture* f, const char* file, const char* marked, u32 flags,
+                       u32 refine_base = 0) {
+    CompletionRequest* r = completion_worker_request(w);
+    char text[4096];
+    r->caret = caret_text(marked, text, sizeof(text));
+    r->length = (u32)strlen(text);
+    memcpy(r->text, text, r->length);
+    r->language = SOURCE_C_FAMILY;
+    r->file = file ? completion_file(f, file) : INVALID_INDEX;
+    r->flags = flags;
+    r->refine_base = refine_base;
+    return completion_worker_post(w);
+}
+
+static const CompletionResult* worker_result(CompletionWorker* w, const CompletionResult* last) {
+    completion_worker_wait(w);
+    const CompletionResult* r = completion_worker_take(w);
+    return r ? r : last;
+}
+
+static String result_item(const CompletionResult* r, u32 i) {
+    return r && i < r->count ? str_make(r->items[i].name, r->items[i].name_len) : str_make("", 0);
+}
+
+// Completion off the UI thread: requests are answered on the worker, the
+// newest one wins, and replacing the index under it is safe.
+static void test_completion_worker(void) {
+    CompletionFixture f;
+    CHECK(completion_fixture_create(&f));
+    if (f.s.ok) {
+        static CompletionWorker worker;
+        u64 size = completion_worker_memory_required(4096);
+        u8* block = (u8*)malloc(size);
+        Arena arena;
+        arena_init(&arena, block, size, "worker");
+        CHECK(block && completion_worker_init(&worker, &arena, &f.s.index, 4096));
+        CompletionWorker* w = &worker;
+        const u32 list = COMPLETION_REQUEST_LIST | COMPLETION_REQUEST_INDEX;
+        CHECK(completion_worker_take(w) == 0);                 // nothing yet
+        const CompletionResult* r = 0;
+
+        // A list, ranked like completion_begin's.
+        u32 seq = worker_post(w, &f, "Shapes.cpp", "void geo::Circle::resize(float factor) {\n    c|", list);
+        r = worker_result(w, r);
+        CHECK(r && r->list_seq == seq && r->active && !r->searching && result_item(r, 0) == STR("center_point") &&
+              result_item(r, 1) == STR("color") && r->word_start + 1 == r->caret);
+        CHECK(completion_worker_take(w) == 0);                 // nothing newer
+
+        // Requests posted faster than answered: the newest wins.
+        worker_post(w, &f, "Shapes.cpp", "void geo::Circle::resize(float factor) {\n    r|", list);
+        worker_post(w, &f, "Shapes.cpp", "void geo::Circle::resize(float factor) {\n    ra|", list);
+        seq = worker_post(w, &f, "Shapes.cpp", "void geo::Circle::resize(float factor) {\n    rad|", list);
+        r = worker_result(w, r);
+        CHECK(r->list_seq == seq && r->count == 1 && result_item(r, 0) == STR("radius"));
+        // Typing on in the word refines that analysis to the same answer.
+        u32 base = worker_post(w, &f, "Shapes.cpp", "void geo::Circle::resize(float factor) {\n    re|", list);
+        r = worker_result(w, r);
+        seq = worker_post(w, &f, "Shapes.cpp", "void geo::Circle::resize(float factor) {\n    res|", list, base);
+        r = worker_result(w, r);
+        CHECK(r->list_seq == seq && result_item(r, 0) == STR("resize"));
+        // A stale base (the analysis is of another request) analyzes again.
+        seq = worker_post(w, &f, "Shapes.cpp", "void f() {\n    geo::Circle c(1);\n    c.sh|", list, base);
+        r = worker_result(w, r);
+        CHECK(r->list_seq == seq && r->resolved && r->count == 1 && result_item(r, 0) == STR("shape_id"));
+        // Each item says what its context added, to rank it for a longer word.
+        CHECK(r->items[0].score == completion_match("sh", "sh", 2, "shape_id", 8) + r->items[0].bonus);
+
+        // Describing an item of the newest list.
+        u32 described = completion_worker_describe(w, &r->items[0]);
+        r = worker_result(w, r);
+        CHECK(r->described == described && str_make(r->description, r->description_len) == STR("int shape_id"));
+
+        // Parameter info, and another overload on request.
+        seq = worker_post(w, &f, "Shapes.cpp", "void f() {\n    geo::Circle c(1);\n    c.resize(2.0f, |",
+                          COMPLETION_REQUEST_SIGNATURE | COMPLETION_REQUEST_INDEX);
+        r = worker_result(w, r);
+        CHECK(r->signature_seq == seq && r->list_seq == 0 && r->signature.overloads == 2 &&
+              str_make(r->signature.text, r->signature.length) == STR("void resize(float factor, bool keep_center)"));
+        completion_worker_overload(w, 1);
+        r = worker_result(w, r);
+        CHECK(r->signature_seq == seq && str_make(r->signature.text, r->signature.length) == STR("void resize(float factor)"));
+
+        // Without the index flag the index is not read.
+        seq = worker_post(w, &f, "Shapes.cpp", "void f() {\n    comp|", COMPLETION_REQUEST_LIST);
+        r = worker_result(w, r);
+        CHECK(r->list_seq == seq && result_item(r, 0) != STR("compute_total"));
+
+        // Replacing the index while requests come: answers stay sound.
+        for (u32 round = 0; round < 6; ++round) {
+            worker_post(w, &f, "Shapes.cpp", "void geo::Circle::resize(float factor) {\n    c|", list);
+            search_index_begin(&f.s.index, &f.s.tree, &f.s.sol, str_cstr(f.fx.cache));
+            worker_post(w, &f, "Shapes.cpp", "void f() {\n    geo::Circle c(1);\n    c.|", list);
+            search_index_wait(&f.s.index);
+        }
+        seq = worker_post(w, &f, "Shapes.cpp", "void f() {\n    geo::Circle c(1);\n    c.|", list);
+        r = worker_result(w, r);
+        CHECK(r->list_seq == seq && r->resolved && r->count == 7);
+        completion_worker_shutdown(w);
+        free(block);
+    }
+    completion_fixture_destroy(&f);
+}
+
 static void test_completion_parameter_info(void) {
     CompletionFixture f;
     CHECK(completion_fixture_create(&f));
@@ -4597,8 +4684,7 @@ static void test_completion_parameter_info(void) {
         memset(&src, 0, sizeof(src));
         src.language = SOURCE_C_FAMILY;
         src.file = completion_file(&f, "Shapes.cpp");
-        src.file_text = completion_file_text;
-        src.user = &f;
+        src.files = &f.files;
         src.text = g_completion_text;
         // A member function's overloads: the first that takes the argument.
         src.caret = caret_text("void f() {\n    geo::Circle c(1);\n    c.resize(2.0f, |", g_completion_text,
@@ -6613,6 +6699,7 @@ int main(int argc, char** argv) {
     test_completion_parameter_info();
     test_completion_document_classes();
     test_completion_survives_every_caret();
+    test_completion_worker();
     test_dock_layout_and_moves();
     test_dock_hide_and_float();
     test_dock_save_load();

@@ -1,5 +1,6 @@
 // completion.cpp - code completion and parameter info (see completion.h).
 #include "completion.h"
+#include "platform.h"
 
 // ---------------------------------------------------------------------------
 // Lexer
@@ -1561,6 +1562,52 @@ static b32 cpl_name_is_raw(const char* a, u32 alen, const char* b, u32 blen) {
 
 static u32 cpl_locate(String text, u32 line, const char* name, u32 len);
 
+u64 completion_files_memory_required(void) {
+    return COMPLETION_FILE_SLOTS * (COMPLETION_FILE_BYTES + 64) + KB(64) + 64;
+}
+
+b32 completion_files_init(CompletionFiles* files, Arena* arena) {
+    memset(files, 0, sizeof(*files));
+    for (u32 i = 0; i < COMPLETION_FILE_SLOTS; ++i) {
+        void* block = arena_push(arena, COMPLETION_FILE_BYTES, 64);
+        if (!block) return 0;
+        arena_init(&files->slot_arena[i], block, COMPLETION_FILE_BYTES, "completion file");
+        files->slot_file[i] = INVALID_INDEX;
+    }
+    void* scratch = arena_push(arena, KB(64), 64);
+    if (!scratch) return 0;
+    arena_init(&files->scratch, scratch, KB(64), "completion scratch");
+    return 1;
+}
+
+// The text of an indexed file from disk (kept while the index version
+// stays). Files that do not fit read as empty.
+static String cpl_read_file(CompletionFiles* f, SearchIndex* x, u32 file) {
+    if (!x || file >= x->file_count) return str_make("", 0);
+    u32 version = atomic_load_u32(&x->version);
+    u32 slot = 0;
+    for (u32 i = 0; i < COMPLETION_FILE_SLOTS; ++i) {
+        if (f->slot_file[i] == file && f->slot_version[i] == version) {
+            f->slot_used[i] = ++f->clock;
+            return f->slot_text[i];
+        }
+        if (f->slot_used[i] < f->slot_used[slot]) slot = i;
+    }
+    arena_reset(&f->slot_arena[slot]);
+    f->slot_file[slot] = file;
+    f->slot_version[slot] = version;
+    f->slot_used[slot] = ++f->clock;
+    f->slot_text[slot] = str_make("", 0);
+    ArenaMark mark = arena_mark(&f->scratch);
+    String text;
+    if (platform_read_file(&f->slot_arena[slot], &f->scratch, search_file_path(x, file), &text)) {
+        u32 start = text.len >= 3 && (u8)text.data[0] == 0xEF && (u8)text.data[1] == 0xBB && (u8)text.data[2] == 0xBF ? 3 : 0;
+        f->slot_text[slot] = str_make(text.data + start, text.len - start);
+    }
+    arena_restore(mark);
+    return f->slot_text[slot];
+}
+
 // Where an index symbol is declared: its file's text and the name's offset.
 // The document stands for its own file; when it no longer has the
 // declaration there, the file the index read is asked for.
@@ -1573,8 +1620,8 @@ static b32 cpl_symbol_text(SearchIndex* x, const CompletionSource* src, u32 symb
         *pos = cpl_locate(*text, line, name.data, name.len);
         if (*pos != INVALID_INDEX) return 1;
     }
-    if (!src->file_text || file == INVALID_INDEX) return 0;
-    *text = src->file_text(src->user, file);
+    if (!src->files || file == INVALID_INDEX) return 0;
+    *text = cpl_read_file(src->files, x, file);
     *pos = cpl_locate(*text, line, name.data, name.len);
     return *pos != INVALID_INDEX;
 }
@@ -2263,7 +2310,10 @@ static CompletionItem* cpl_insert(CompletionSession* s, const CplCandidate* c) {
         b32 better = c->score > it->score;
         b32 described = it->kind == COMPLETION_KIND_WORD && c->kind != COMPLETION_KIND_WORD;
         if (!better && !described) return it;
-        if (better) it->score = c->score;
+        if (better) {
+            it->score = c->score;
+            it->bonus = c->score - completion_match(s->prefix, s->lower, s->prefix_len, c->name, c->len);
+        }
         if (c->kind != COMPLETION_KIND_WORD && (described || better)) {
             it->kind = c->kind;
             it->symbol = c->symbol;
@@ -2293,6 +2343,7 @@ static CompletionItem* cpl_insert(CompletionSession* s, const CplCandidate* c) {
     if (it->detail_len) memcpy(it->detail, c->detail, it->detail_len);
     it->detail[it->detail_len] = 0;
     it->score = c->score;
+    it->bonus = c->score - completion_match(s->prefix, s->lower, s->prefix_len, c->name, c->len);
     it->hash = hash;
     it->symbol = c->symbol;
     it->file = c->file;
@@ -3138,4 +3189,288 @@ const char* completion_kind_name(u32 kind) {
     case COMPLETION_KIND_WORD: return "word";
     default: return kind < SYMBOL_KIND_COUNT ? symbol_kind_name(kind) : "";
     }
+}
+
+// ---------------------------------------------------------------------------
+// The completion worker
+
+#define CPW_FRESH 4u                    // the middle buffer was not taken yet
+#define CPW_BUDGET (256u * 1024u)       // index symbols per slice
+#define CPW_PUBLISH_MS 16.0
+#define CPW_IDLE_MS 20u                 // the scan caught up with an index still growing
+
+static void cpw_lock(volatile u32* lock) {
+    while (atomic_cas_u32(lock, 0, 1) != 0) cpu_relax();
+}
+
+static void cpw_unlock(volatile u32* lock) {
+    atomic_store_u32(lock, 0);
+}
+
+// Swaps `mine` in as the newest buffer; returns the one that comes back.
+static u32 cpw_swap_in(volatile u32* middle, u32 mine) {
+    u32 old;
+    do {
+        old = atomic_load_u32(middle);
+    } while (atomic_cas_u32(middle, old, mine | CPW_FRESH) != old);
+    return old & 3u;
+}
+
+// Swaps the newest buffer out for `mine` when there is a fresh one.
+static b32 cpw_swap_out(volatile u32* middle, u32* mine) {
+    u32 old = atomic_load_u32(middle);
+    if (!(old & CPW_FRESH)) return 0;
+    do {
+        old = atomic_load_u32(middle);
+    } while (atomic_cas_u32(middle, old, *mine) != old);
+    *mine = old & 3u;
+    return 1;
+}
+
+static void cpw_publish(CompletionWorker* w) {
+    memcpy(&w->results[w->result_back], w->current, sizeof(CompletionResult));
+    w->result_back = cpw_swap_in(&w->result_middle, w->result_back);
+    w->published_ticks = platform_ticks();
+}
+
+// The list of the session into the result.
+static void cpw_fill_list(CompletionWorker* w, u32 seq) {
+    CompletionSession* s = &w->session;
+    CompletionResult* out = w->current;
+    out->list_seq = seq;
+    out->active = s->active;
+    out->resolved = s->resolved;
+    out->access = s->access;
+    out->word_start = s->context.word_start;
+    out->caret = s->context.caret;
+    out->prefix_len = s->prefix_len;
+    memcpy(out->prefix, s->prefix, sizeof(out->prefix));
+    out->count = s->count;
+    for (u32 i = 0; i < s->count; ++i) out->items[i] = *completion_item(s, i);
+    out->searching = w->scanning;
+}
+
+static CompletionSource cpw_source(CompletionWorker* w, const CompletionRequest* r) {
+    CompletionSource src;
+    src.text = r->text;
+    src.length = r->length;
+    src.caret = r->caret;
+    src.language = (SourceLanguage)r->language;
+    src.file = r->file;
+    src.files = &w->files;
+    return src;
+}
+
+static SearchIndex* cpw_enter(CompletionWorker* w, b32 wanted) {
+    w->reading = wanted && w->index && search_read_begin(w->index);
+    return w->reading ? w->index : 0;
+}
+
+static void cpw_leave(CompletionWorker* w) {
+    if (w->reading) search_read_end(w->index);
+    w->reading = 0;
+}
+
+static void cpw_text(CompletionWorker* w, const CompletionRequest* r) {
+    CompletionResult* out = w->current;
+    CompletionSource src = cpw_source(w, r);
+    SearchIndex* x = cpw_enter(w, (r->flags & COMPLETION_REQUEST_INDEX) != 0);
+    if (r->flags & COMPLETION_REQUEST_LIST) {
+        if (r->refine_base && r->refine_base == w->analyzed) completion_refine(&w->session, x, &src);
+        else completion_begin(&w->session, x, &src);
+        w->analyzed = r->seq;
+        w->scanning = !completion_step(&w->session, CPW_BUDGET);
+        cpw_fill_list(w, r->seq);
+    } else {
+        // The session's text is gone with the request it came with.
+        w->analyzed = 0;
+        w->scanning = 0;
+        out->list_seq = 0;
+        out->count = 0;
+        out->active = 0;
+        out->searching = 0;
+    }
+    out->signature_seq = 0;
+    if ((r->flags & COMPLETION_REQUEST_SIGNATURE) && completion_signature(x, &src, &w->scratch, &out->signature)) {
+        out->signature_seq = r->seq;
+    }
+    cpw_leave(w);
+    out->described = 0;
+    out->description_len = 0;
+}
+
+static void cpw_side(CompletionWorker* w) {
+    cpw_lock(&w->side_lock);
+    u32 describe = w->describe_seq;
+    CompletionItem item = w->describe_item;
+    u32 overload_seq = w->overload_seq;
+    u32 overload = w->overload;
+    w->describe_seq = 0;
+    w->overload_seq = 0;
+    cpw_unlock(&w->side_lock);
+    CompletionResult* out = w->current;
+    const CompletionRequest* r = &w->requests[w->request_front];
+    CompletionSource src = cpw_source(w, r);
+    if (describe) {
+        w->seen = MAX(w->seen, describe);
+        out->described = describe;
+        out->description_len = 0;
+        out->description[0] = 0;
+        if (out->list_seq && w->analyzed == out->list_seq) {
+            cpw_enter(w, (r->flags & COMPLETION_REQUEST_INDEX) != 0);
+            out->description_len = completion_declaration(&w->session, &item, &src, out->description,
+                                                          sizeof(out->description));
+            cpw_leave(w);
+        }
+    }
+    if (overload_seq) {
+        w->seen = MAX(w->seen, overload_seq);
+        if (out->signature_seq && out->signature.overloads) {
+            SearchIndex* x = cpw_enter(w, (r->flags & COMPLETION_REQUEST_INDEX) != 0);
+            if (x) {
+                s32 delta = (s32)(overload % out->signature.overloads) - (s32)out->signature.overload;
+                completion_signature_select(x, &src, &out->signature, delta);
+            }
+            cpw_leave(w);
+        }
+    }
+}
+
+// More of the index for the list. Returns 1 when something was scanned.
+static b32 cpw_scan(CompletionWorker* w) {
+    if (!w->session.index || !search_read_begin(w->index)) {
+        // The index is being replaced: the list stays as it is.
+        w->scanning = 0;
+        w->current->searching = 0;
+        return 0;
+    }
+    u32 before = w->session.scan_next;
+    u32 version = w->session.version;
+    b32 done = completion_step(&w->session, CPW_BUDGET);
+    b32 moved = w->session.scan_next != before;
+    search_read_end(w->index);
+    w->scanning = !done;
+    if (w->session.version != version || done) cpw_fill_list(w, w->current->list_seq);
+    w->current->searching = w->scanning;
+    return moved || done;
+}
+
+static void cpw_thread(void* data) {
+    CompletionWorker* w = (CompletionWorker*)data;
+    for (;;) {
+        if (atomic_load_u32(&w->shutdown)) return;
+        b32 changed = 0;
+        if (cpw_swap_out(&w->request_middle, &w->request_front)) {
+            const CompletionRequest* r = &w->requests[w->request_front];
+            w->seen = MAX(w->seen, r->seq);
+            w->current->seq = r->seq;
+            cpw_text(w, r);
+            changed = 1;
+        }
+        if (w->describe_seq || w->overload_seq) {
+            cpw_side(w);
+            w->current->seq = MAX(w->current->seq, w->seen);
+            changed = 1;
+        }
+        if (changed) {
+            cpw_publish(w);
+            continue;
+        }
+        if (w->scanning) {
+            b32 moved = cpw_scan(w);
+            if (!w->scanning || platform_ticks_to_ms(platform_ticks() - w->published_ticks) >= CPW_PUBLISH_MS) {
+                cpw_publish(w);
+            }
+            if (!moved && w->scanning) platform_sleep_ms(CPW_IDLE_MS);
+            continue;
+        }
+        atomic_store_u32(&w->answered, w->seen);
+        if (atomic_load_u32(&w->posted) != w->seen) continue;
+        platform_semaphore_wait(&w->wake);
+    }
+}
+
+u64 completion_worker_memory_required(u32 text_capacity) {
+    return COMPLETION_BUFFERS * ((u64)text_capacity + 64) + (COMPLETION_BUFFERS + 1) * (sizeof(CompletionResult) + 64) +
+           completion_files_memory_required() + 64;
+}
+
+b32 completion_worker_init(CompletionWorker* w, Arena* arena, SearchIndex* index, u32 text_capacity) {
+    memset(w, 0, sizeof(*w));
+    w->index = index && index->initialized ? index : 0;
+    w->text_capacity = text_capacity;
+    for (u32 i = 0; i < COMPLETION_BUFFERS; ++i) {
+        w->requests[i].text = (char*)arena_push(arena, text_capacity, 64);
+        if (!w->requests[i].text) return 0;
+    }
+    w->results = (CompletionResult*)arena_push_zero(arena, COMPLETION_BUFFERS * sizeof(CompletionResult), 64);
+    w->current = (CompletionResult*)arena_push_zero(arena, sizeof(CompletionResult), 64);
+    if (!w->results || !w->current || !completion_files_init(&w->files, arena)) return 0;
+    w->request_back = 0;
+    w->request_middle = 1;
+    w->request_front = 2;
+    w->result_back = 0;
+    w->result_middle = 1;
+    w->result_front = 2;
+    if (!platform_semaphore_init(&w->wake)) return 0;
+    return platform_thread_start(&w->thread, cpw_thread, w);
+}
+
+void completion_worker_shutdown(CompletionWorker* w) {
+    if (!w->thread.handle) return;
+    atomic_store_u32(&w->shutdown, 1);
+    platform_semaphore_signal(&w->wake, 1);
+    platform_thread_join(&w->thread);
+    platform_semaphore_destroy(&w->wake);
+    w->thread.handle = 0;
+}
+
+CompletionRequest* completion_worker_request(CompletionWorker* w) {
+    return &w->requests[w->request_back];
+}
+
+u32 completion_worker_post(CompletionWorker* w) {
+    CompletionRequest* r = &w->requests[w->request_back];
+    r->seq = ++w->next_seq;
+    r->length = MIN(r->length, w->text_capacity);
+    r->caret = MIN(r->caret, r->length);
+    w->request_back = cpw_swap_in(&w->request_middle, w->request_back);
+    atomic_store_u32(&w->posted, r->seq);
+    platform_semaphore_signal(&w->wake, 1);
+    return r->seq;
+}
+
+u32 completion_worker_describe(CompletionWorker* w, const CompletionItem* item) {
+    u32 seq = ++w->next_seq;
+    cpw_lock(&w->side_lock);
+    w->describe_item = *item;
+    w->describe_seq = seq;
+    cpw_unlock(&w->side_lock);
+    atomic_store_u32(&w->posted, seq);
+    platform_semaphore_signal(&w->wake, 1);
+    return seq;
+}
+
+u32 completion_worker_overload(CompletionWorker* w, u32 overload) {
+    u32 seq = ++w->next_seq;
+    cpw_lock(&w->side_lock);
+    w->overload = overload;
+    w->overload_seq = seq;
+    cpw_unlock(&w->side_lock);
+    atomic_store_u32(&w->posted, seq);
+    platform_semaphore_signal(&w->wake, 1);
+    return seq;
+}
+
+const CompletionResult* completion_worker_take(CompletionWorker* w) {
+    if (!cpw_swap_out(&w->result_middle, &w->result_front)) return 0;
+    return &w->results[w->result_front];
+}
+
+b32 completion_worker_busy(CompletionWorker* w) {
+    return atomic_load_u32(&w->posted) != atomic_load_u32(&w->answered);
+}
+
+void completion_worker_wait(CompletionWorker* w) {
+    while (completion_worker_busy(w)) platform_sleep_ms(1);
 }

@@ -20,17 +20,20 @@
 //     bases, then symbols of the document's own file, keywords, other words
 //     of the document and every other symbol in scope. Within that order
 //     prefix matches rank above word-start and substring matches.
-//   * completion_step scans the index for symbols in budgeted slices, so a
-//     solution with millions of symbols never blocks a frame; items improve
-//     while it runs and while the index grows.
+//   * completion_step scans the index for symbols in budgeted slices; items
+//     improve while it runs and while the index grows.
+//   * The completion worker (at the end of this file) runs all of this on
+//     its own thread for the editor, which only posts requests and reads
+//     results.
 //
 // Items copy what they show, so they stay valid when the index changes.
 // Declaration text (a symbol's declaration line, a function's parameters)
-// comes from the file the index names, read through a caller callback (an
-// open document's unsaved text, or the file on disk). Nothing allocates.
+// comes from the document itself or from the file the index names, read
+// from disk (CompletionFiles). Nothing allocates.
 #pragma once
 
 #include "search.h"
+#include "platform.h"
 
 #define COMPLETION_MAX_ITEMS 256
 #define COMPLETION_NAME_CAP 128    // longer names are not offered
@@ -65,6 +68,8 @@ struct CompletionItem {
     u32  name_len;
     u32  detail_len;
     s32  score;
+    s32  bonus;    // what the context adds to the match (the score for another prefix:
+                   // completion_match(prefix, name) + bonus)
     u32  hash;
     u32  symbol;   // index symbol, or INVALID_INDEX
     u32  file;     // index file declaring it, or INVALID_INDEX (the document's own declarations)
@@ -149,9 +154,23 @@ struct CompletionContext {
     CompletionDecl members[COMPLETION_MAX_MEMBERS];
 };
 
-// Text of an indexed file (UTF-8), or an empty string. The text must stay
-// valid until the next call.
-typedef String (*CompletionTextFn)(void* user, u32 file);
+#define COMPLETION_FILE_SLOTS 2
+#define COMPLETION_FILE_BYTES (MB(1) + KB(64)) // larger files are not read
+
+// Indexed files read for declarations (a header's member types, a class's
+// bases), kept until the index changes. Owned by one thread.
+struct CompletionFiles {
+    Arena slot_arena[COMPLETION_FILE_SLOTS];
+    u32   slot_file[COMPLETION_FILE_SLOTS];     // index file, or INVALID_INDEX
+    u32   slot_version[COMPLETION_FILE_SLOTS];  // SearchIndex::version when read
+    u64   slot_used[COMPLETION_FILE_SLOTS];
+    String slot_text[COMPLETION_FILE_SLOTS];
+    u64   clock;
+    Arena scratch;                              // path conversion
+};
+
+u64  completion_files_memory_required(void);
+b32  completion_files_init(CompletionFiles* files, Arena* arena);
 
 // The document completion works in.
 struct CompletionSource {
@@ -160,8 +179,7 @@ struct CompletionSource {
     u32              caret;
     SourceLanguage   language;   // SOURCE_NONE offers the document's words only
     u32              file;       // the document's index file, or INVALID_INDEX
-    CompletionTextFn file_text;  // may be null
-    void*            user;
+    CompletionFiles* files;      // other indexed files are read through it; may be null
 };
 
 struct CompletionSession {
@@ -247,3 +265,118 @@ void completion_signature_select(SearchIndex* index, const CompletionSource* sou
 // starts ("ad" in "gpu_active_document"), initials ("gad") and substrings.
 s32  completion_match(const char* prefix, const char* lower, u32 prefix_len, const char* name, u32 name_len);
 const char* completion_kind_name(u32 kind);
+
+// ---------------------------------------------------------------------------
+// The completion worker: completion off the UI thread.
+//
+// The UI posts requests (a snapshot of the document and what it wants) and
+// takes results; neither ever waits for the other. Text requests and
+// results pass through triple buffers: the writer fills a buffer it owns
+// and swaps it in as the newest, the reader swaps the newest out, so a
+// newer request replaces one not yet taken and the newest result is always
+// the one read. A request taken replaces the work in flight. Describing an
+// item and choosing an overload are small requests of their own. The
+// worker reads the index a slice at a time between search_read_begin and
+// search_read_end, and reads the files it needs from disk itself.
+
+enum CompletionRequestFlags {
+    COMPLETION_REQUEST_LIST = 1,       // complete at the caret
+    COMPLETION_REQUEST_SIGNATURE = 2,  // parameter info at the caret
+    COMPLETION_REQUEST_INDEX = 4,      // the solution's index may be read
+};
+
+#define COMPLETION_BUFFERS 3
+
+// A document snapshot and what to do with it.
+struct CompletionRequest {
+    u32   seq;
+    u32   flags;          // CompletionRequestFlags
+    u32   caret;
+    u32   length;
+    u32   language;       // SourceLanguage
+    u32   file;           // the document's index file, or INVALID_INDEX
+    u32   refine_base;    // only the word at the caret changed since request
+                          // `refine_base` (0: unknown): filter that analysis again
+    char* text;           // CompletionWorker::text_capacity bytes
+};
+
+// What the worker knows, newest first. Read only by the UI.
+struct CompletionResult {
+    u32  seq;             // the newest request taken
+    u32  list_seq;        // the text request the list answers (0: no list)
+    b32  searching;       // the list may still improve (the index is being scanned)
+    b32  active;          // completion applies at that caret
+    b32  resolved;        // a member access whose type was found
+    u32  access;          // CompletionAccess
+    u32  word_start;
+    u32  caret;
+    u32  prefix_len;
+    char prefix[COMPLETION_NAME_CAP];
+    u32  count;
+    CompletionItem items[COMPLETION_MAX_ITEMS]; // best first
+    u32  signature_seq;   // the text request the parameter info answers (0: none)
+    CompletionSignature signature;
+    u32  described;       // the describe request answered (0: none)
+    u32  description_len;
+    char description[COMPLETION_SIGNATURE_CAP];
+};
+
+struct CompletionWorker {
+    SearchIndex*      index;          // may be null
+    u32               text_capacity;
+    PlatformThread    thread;
+    PlatformSemaphore wake;
+    volatile u32      shutdown;
+
+    // Text requests: the UI writes requests[request_back], the worker reads
+    // requests[request_front]; request_middle is the newest (+ 4 when not yet taken).
+    CompletionRequest requests[COMPLETION_BUFFERS];
+    volatile u32      request_middle;
+    u32               request_back;
+    u32               request_front;
+    // Small requests, under side_lock.
+    volatile u32      side_lock;
+    volatile u32      describe_seq;   // 0: none
+    CompletionItem    describe_item;
+    volatile u32      overload_seq;
+    u32               overload;
+    u32               next_seq;       // the UI's numbering
+    volatile u32      posted;         // newest request posted
+    volatile u32      answered;       // newest request answered in full (tests)
+
+    // Results, the same way.
+    CompletionResult* results;        // COMPLETION_BUFFERS
+    volatile u32      result_middle;
+    u32               result_back;
+    u32               result_front;
+
+    // The worker's own state.
+    CompletionSession   session;
+    CompletionContext   scratch;
+    CompletionFiles     files;
+    CompletionResult*   current;      // what it publishes next
+    u32                 analyzed;     // the text request the session analyzed
+    u32                 seen;         // the newest request handled
+    b32                 scanning;
+    b32                 reading;      // inside search_read_begin
+    u64                 published_ticks;
+};
+
+u64  completion_worker_memory_required(u32 text_capacity);
+// Carves every buffer from `arena` and starts the thread. `index` may be null.
+b32  completion_worker_init(CompletionWorker* w, Arena* arena, SearchIndex* index, u32 text_capacity);
+// Stops and joins the thread (tests and tools; the IDE leaves it to the OS).
+void completion_worker_shutdown(CompletionWorker* w);
+// The request to fill; completion_worker_post sends it and returns its number.
+CompletionRequest* completion_worker_request(CompletionWorker* w);
+u32  completion_worker_post(CompletionWorker* w);
+// Describe `item` of the newest list / show overload `overload`. Return the request number.
+u32  completion_worker_describe(CompletionWorker* w, const CompletionItem* item);
+u32  completion_worker_overload(CompletionWorker* w, u32 overload);
+// The newest result when it changed since the last call (else null). It
+// stays valid until the next call that returns another one.
+const CompletionResult* completion_worker_take(CompletionWorker* w);
+// Whether requests posted are not yet answered in full.
+b32  completion_worker_busy(CompletionWorker* w);
+// Blocks until everything posted is answered (tests and tools only).
+void completion_worker_wait(CompletionWorker* w);

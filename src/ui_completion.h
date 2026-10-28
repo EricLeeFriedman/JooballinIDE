@@ -1,10 +1,15 @@
 // ui_completion.h - IntelliSense for the code editor view: the completion
-// list and parameter info (completion.h does the thinking).
+// list and parameter info. The thinking happens on the completion worker
+// (completion.h): the view posts a snapshot of the document when the text
+// changes and draws what the newest result says, never waiting for it.
 //
-// Attached to an editor view (ui_completion_attach) it follows the typing:
+// Attached to an editor view (UiEditorView::completion) it follows the
+// typing:
 //   * typing the first letter of a word, '.', '->' or '::' opens the list
 //     (after a member access only when the type is known); further letters
-//     filter it, Backspace widens it, other characters close it;
+//     filter it, Backspace widens it, other characters close it. Until the
+//     worker answers, the newest list is filtered by the word as typed so
+//     far, so what is shown is what the keys act on;
 //   * Up, Down, Page Up and Page Down choose, Enter or Tab inserts the
 //     choice (or, when the word is already complete, close the list and do
 //     their usual work), Escape closes it; the mouse chooses with a click and
@@ -23,59 +28,68 @@
 #include "ui_editor.h"
 
 #define UI_COMPLETION_ROWS 10
-#define UI_COMPLETION_BUDGET (256u * 1024u) // index symbols scanned per frame
 
 struct UiCompletion {
-    CompletionSession   session;
-    CompletionSignature signature;
-    CompletionContext   scratch;           // parameter info's analysis
+    CompletionWorker* worker;              // set once; null: nothing completes
 
     // Set before each frame of the view with the focus.
-    b32              enabled;              // an editable code (or text) document
-    SearchIndex*     index;                // null without a solution
-    SourceLanguage   language;             // SOURCE_NONE completes the document's words
-    u32              file;                 // the document's index file, or INVALID_INDEX
-    CompletionTextFn file_text;
-    void*            user;
+    b32            enabled;                // an editable code (or text) document
+    b32            use_index;              // the solution's index is ready to be read
+    SourceLanguage language;               // SOURCE_NONE completes the document's words
+    u32            file;                   // the document's index file, or INVALID_INDEX
 
     EditorBuffer* editor;                  // the document it shows things for (0: none)
-    b32  open;                             // the list shows
-    b32  pending;                          // the text changed: complete again before showing or choosing
-    b32  narrow;                           // ... only within the word: filter again (completion_refine)
+    // The list.
+    b32  list_wanted;                      // the list shows, or will when the worker answers
+    b32  open;                             // it shows
     b32  explicit_open;                    // Ctrl+Space / Ctrl+J: open even with nothing typed
     b32  complete_word;                    // Ctrl+Space: insert at once when one item matches
+    b32  in_word;                          // since the last list request only the word changed
+    u32  list_seq;                         // the newest list request
+    u32  posted_word_start;                // the word it was posted for
     b32  navigated;                        // the selection was moved by keys or the mouse
     b32  reveal;                           // scroll the selection into view
-    u32  selected;
+    u32  selected;                         // row of `order`
     u32  selected_hash;
     f32  scroll;                           // pixels
-    u32  caret;                            // where it completed last
-    u32  text_version;                     // the editor's version then
     b32  commit_pending;                   // a double click chose an item
-
+    // Parameter info.
+    b32  signature_wanted;
     b32  signature_open;
-    b32  signature_pending;
-    u32  signature_caret;
-    u32  signature_version;
+    u32  signature_seq;                    // the newest request asking for it
+    u32  overload_seq;
+    // Something changed: post at the end of the frame.
+    b32  pending;
+    u32  text_version;                     // the editor's version and caret at the last post
+    u32  caret;
+    u32  posted;                           // the newest request of any kind
 
-    // The chosen item's declaration and origin.
-    char description[COMPLETION_SIGNATURE_CAP];
-    u32  description_len;
-    char origin[192];
-    u32  origin_len;
+    // The newest result and the list shown from it: its items for the word
+    // at the caret now, best first.
+    const CompletionResult* result;
+    u32  count;
+    u32  order[COMPLETION_MAX_ITEMS];
+    s32  rank[COMPLETION_MAX_ITEMS];
+    char word[COMPLETION_NAME_CAP];
+    char lower[COMPLETION_NAME_CAP];
+    u32  word_len;
+    u32  describe_seq;                     // the describe request of the chosen item
     u32  described_hash;
-    u32  described_version;
 };
 
-void ui_completion_init(UiCompletion* c);
-// Lets `view` hand its keys and typing to the completion first.
-void ui_completion_attach(UiCompletion* c, UiEditorView* view);
-// After ui_editor of the view with the focus: completes again when the text
-// changed, scans more of the index and draws the list and parameter info at
-// the caret (in the popup layer).
+void ui_completion_init(UiCompletion* c, CompletionWorker* worker);
+// After ui_editor of the view with the focus: posts what changed, takes the
+// newest result and draws the list and parameter info at the caret (in the
+// popup layer).
 void ui_completion_frame(UiCompletion* c, Ui* ui, EditorBuffer* e, const UiEditorResult* result);
 void ui_completion_close(UiCompletion* c);
-inline b32 ui_completion_showing(const UiCompletion* c) { return c->open || c->signature_open; }
+// Whether results are still expected (the caller polls again soon: a timer).
+b32  ui_completion_waiting(const UiCompletion* c);
+
+// The view hands keys to it first (1: used) and tells it what it edited:
+// the typed `codepoint`, or a `key` it handled.
+b32  ui_completion_key(UiCompletion* c, Ui* ui, EditorBuffer* e, const UiKeyEvent* key);
+void ui_completion_edited(UiCompletion* c, EditorBuffer* e, u16 key, u32 codepoint);
 
 // Edit > IntelliSense commands, also Ctrl+J, Ctrl+Space and Ctrl+Shift+Space.
 void ui_completion_list_members(UiCompletion* c, EditorBuffer* e);

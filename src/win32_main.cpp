@@ -89,8 +89,8 @@
 #define GPU_OUTPUT_LINES 131072
 #define GPU_OUTPUT_CHUNK KB(64)                           // output moved into it per step
 #define GPU_BUILD_CONFIGS 1024                            // configuration names and platforms listed
-#define GPU_COMPLETION_FILES 2                            // files completion read from disk, kept
-#define GPU_COMPLETION_FILE_BYTES (GPU_DOCUMENT_BYTES + KB(64))
+#define GPU_TIMER_COMPLETION 5
+#define GPU_COMPLETION_TIMER_MS 16                        // polls the completion worker while it works
 
 enum GpuCommand {
     GPU_CMD_NONE = 0,
@@ -211,16 +211,6 @@ struct GpuDocument {
     UiEditorView view;
 };
 
-// A file completion read from disk (files open in documents are read from
-// their editors), kept until the index changes.
-struct GpuCompletionFile {
-    Arena  arena;        // GPU_COMPLETION_FILE_BYTES
-    u32    file;         // index file, or INVALID_INDEX
-    u32    version;      // SearchIndex::version when it was read
-    u64    used;
-    String text;
-};
-
 struct GpuApp {
     Memory      memory;
     UiMemory    ui_memory;
@@ -271,10 +261,10 @@ struct GpuApp {
     u64         kinds_clock;
     u32         names_seen;      // the index's names_version last colored with
     u32         symbols_epoch;   // changes when the solution's declared names do
-    // IntelliSense in the document with the focus.
+    // IntelliSense in the document with the focus, worked out on its own thread.
     UiCompletion completion;
-    GpuCompletionFile completion_files[GPU_COMPLETION_FILES];
-    u64         completion_clock;
+    CompletionWorker completion_worker;
+    b32         completion_timer;
     // Find in the active document (Ctrl+F).
     b32         find_open;
     UiTextField find_field;
@@ -2324,41 +2314,6 @@ static f32 gpu_button(Ui* ui, UiRect* row, const char* label, UiId id, b32* clic
     return w;
 }
 
-// Text of an indexed file for completion: an open document's (with its
-// unsaved changes), else the file on disk.
-static String gpu_completion_text(void* user, u32 file) {
-    (void)user;
-    SearchIndex* index = &g_gpu.search;
-    String path = search_file_path(index, file);
-    if (!path.len) return str_make("", 0);
-    for (u32 i = 0; i < GPU_DOCUMENT_SLOTS; ++i) {
-        GpuDocument* doc = &g_gpu.documents[i];
-        if (doc->used && str_eq_nocase(str_cstr(doc->path), path)) return editor_text(&doc->editor);
-    }
-    u32 version = atomic_load_u32(&index->version);
-    GpuCompletionFile* slot = &g_gpu.completion_files[0];
-    for (u32 i = 0; i < GPU_COMPLETION_FILES; ++i) {
-        GpuCompletionFile* f = &g_gpu.completion_files[i];
-        if (f->file == file && f->version == version) {
-            f->used = ++g_gpu.completion_clock;
-            return f->text;
-        }
-        if (f->used < slot->used) slot = f;
-    }
-    if (!slot->arena.base) return str_make("", 0);
-    arena_reset(&slot->arena);
-    slot->file = file;
-    slot->version = version;
-    slot->used = ++g_gpu.completion_clock;
-    const char* error = 0;
-    ArenaMark mark = arena_mark(&g_gpu.ui_memory.scratch);
-    if (!workspace_read_text(&slot->arena, &g_gpu.ui_memory.scratch, path, GPU_DOCUMENT_BYTES, &slot->text, &error)) {
-        slot->text = str_make("", 0);
-    }
-    arena_restore(mark);
-    return slot->text;
-}
-
 // Tells completion about the document drawn next (the one with the focus
 // uses it). Code gets symbol completion; other text the document's words.
 static void gpu_completion_configure(GpuDocument* doc) {
@@ -2367,12 +2322,20 @@ static void gpu_completion_configure(GpuDocument* doc) {
     u32 lang = doc->language;
     c->enabled = editable && lang != SYNTAX_LANG_PLAIN && lang != SYNTAX_LANG_JSON && lang != SYNTAX_LANG_MARKUP;
     c->language = lang == SYNTAX_LANG_C ? SOURCE_C_FAMILY : lang == SYNTAX_LANG_CSHARP ? SOURCE_CSHARP : SOURCE_NONE;
-    b32 indexed = g_gpu.search_ready && workspace_ready(&g_gpu.workspace);
-    c->index = indexed ? &g_gpu.search : 0;
-    c->file = indexed ? search_file_index(&g_gpu.search, str_cstr(doc->path)) : INVALID_INDEX;
-    c->file_text = gpu_completion_text;
-    c->user = 0;
-    if (editable) ui_completion_attach(c, &doc->view);
+    c->use_index = g_gpu.search_ready && workspace_ready(&g_gpu.workspace);
+    c->file = c->use_index ? search_file_index(&g_gpu.search, str_cstr(doc->path)) : INVALID_INDEX;
+    doc->view.completion = editable ? c : 0;
+}
+
+// Repaints while the completion worker still has results coming.
+static void gpu_completion_timer(b32 waiting) {
+    HWND hwnd = g_gpu.window.hwnd;
+    if (waiting && !g_gpu.completion_timer && hwnd) {
+        g_gpu.completion_timer = SetTimer(hwnd, GPU_TIMER_COMPLETION, GPU_COMPLETION_TIMER_MS, 0) != 0;
+    } else if (!waiting && g_gpu.completion_timer) {
+        KillTimer(hwnd, GPU_TIMER_COMPLETION);
+        g_gpu.completion_timer = 0;
+    }
 }
 
 // Edit > IntelliSense.
@@ -2449,8 +2412,13 @@ static u32 gpu_document_view(Ui* ui, UiRect r, GpuDocument* doc) {
     gpu_completion_configure(doc);
     UiEditorResult result;
     ui_editor(ui, id, r, &doc->editor, &doc->view, kinds ? kinds->kinds : 0, kinds ? kinds->length : 0, &result);
-    if (ui_has_focus(ui, id)) ui_completion_frame(&g_gpu.completion, ui, &doc->editor, &result);
-    else if (g_gpu.completion.editor == &doc->editor) ui_completion_close(&g_gpu.completion);
+    if (ui_has_focus(ui, id)) {
+        ui_completion_frame(&g_gpu.completion, ui, &doc->editor, &result);
+        gpu_completion_timer(ui_completion_waiting(&g_gpu.completion));
+    } else if (g_gpu.completion.editor == &doc->editor) {
+        ui_completion_close(&g_gpu.completion);
+        gpu_completion_timer(0);
+    }
     if (result.changed) gpu_dirty();
     if (result.context) ui_open_context_menu(ui, id, result.context_x, result.context_y, 0);
     if (ui_has_focus(ui, id) && ui_key(ui, UI_KEY_MENU, 0)) {
@@ -3532,6 +3500,12 @@ static b32 gpu_hook(Win32Window* window, UINT message, WPARAM wparam, LPARAM lpa
             *result = 0;
             return 1;
         }
+        if (wparam == GPU_TIMER_COMPLETION) {
+            // The frame takes the newest result and stops the timer when none are expected.
+            gpu_dirty();
+            *result = 0;
+            return 1;
+        }
         if (wparam == GPU_TIMER_FINDER) {
             // Results stream in from the search thread.
             if (g_gpu.finder_open && workspace_ready(&g_gpu.workspace) &&
@@ -3650,21 +3624,12 @@ static b32 gpu_init_documents(void) {
     g_gpu.wide = ARENA_PUSH_ARRAY(arena, wchar_t, WORKSPACE_PATH_CAPACITY);
     g_gpu.pending_path = ARENA_PUSH_ARRAY(arena, wchar_t, WORKSPACE_PATH_CAPACITY);
     g_gpu.defender_text = (char*)arena_push_zero(arena, GPU_DEFENDER_BYTES, 64);
-    ui_completion_init(&g_gpu.completion);
-    b32 completion_ok = 1;
-    for (u32 i = 0; i < GPU_COMPLETION_FILES; ++i) {
-        GpuCompletionFile* f = &g_gpu.completion_files[i];
-        void* block = arena_push(arena, GPU_COMPLETION_FILE_BYTES, 64);
-        if (block) arena_init(&f->arena, block, GPU_COMPLETION_FILE_BYTES, "completion file");
-        f->file = INVALID_INDEX;
-        completion_ok = completion_ok && block;
-    }
     ui_text_field_init(&g_gpu.finder_field, g_gpu.finder_text, sizeof(g_gpu.finder_text));
     ui_text_field_init(&g_gpu.refs_field, g_gpu.refs_text, sizeof(g_gpu.refs_text));
     ui_list_view_init(&g_gpu.refs_list);
     ui_text_field_init(&g_gpu.find_field, g_gpu.find_text, sizeof(g_gpu.find_text));
     ui_list_view_init(&g_gpu.finder_list);
-    return kinds_ok && completion_ok && g_gpu.layout_text && g_gpu.kinds_wide && g_gpu.kinds_scratch && g_gpu.details && g_gpu.wide && g_gpu.pending_path &&
+    return kinds_ok && g_gpu.layout_text && g_gpu.kinds_wide && g_gpu.kinds_scratch && g_gpu.details && g_gpu.wide && g_gpu.pending_path &&
            g_gpu.defender_text && finder_init(&g_gpu.finder, arena) && finder_init(&g_gpu.refs, arena);
 }
 
@@ -3696,7 +3661,7 @@ static b32 gpu_init(HINSTANCE instance, b32 force_software, const wchar_t* path,
     budget.permanent += gpu_document_memory() + win32_icons_memory_required() +
                         (u64)WORKSPACE_RECENT_CAPACITY * WORKSPACE_PATH_CAPACITY + 4 * WORKSPACE_PATH_CAPACITY +
                         2 * ((u64)SEARCH_MAX_RESULTS * sizeof(SearchResult) + (u64)SEARCH_MAX_REFERENCES * sizeof(u64)) +
-                        GPU_DEFENDER_BYTES + GPU_COMPLETION_FILES * (GPU_COMPLETION_FILE_BYTES + 64) + MB(1);
+                        GPU_DEFENDER_BYTES + completion_worker_memory_required((u32)GPU_EDITOR_TEXT) + MB(1);
     if (!memory_init(&g_gpu.memory, budget) || !ui_memory_init(&g_gpu.ui_memory, &g_gpu.memory.ui, ui_budget) ||
         !glyph_atlas_init(&g_gpu.atlas, &g_gpu.ui_memory.glyphs, GPU_ATLAS_SIZE, GPU_ATLAS_SIZE, GPU_GLYPH_SLOTS) ||
         !glyph_atlas_init_images(&g_gpu.atlas, &g_gpu.ui_memory.glyphs, GPU_IMAGE_PAGE_SIZE, GPU_IMAGE_PAGE_SIZE) ||
@@ -3712,6 +3677,10 @@ static b32 gpu_init(HINSTANCE instance, b32 force_software, const wchar_t* path,
     SearchConfig search = search_default_config(cores);
     g_gpu.search_ready = search_memory_required(search) <= arena_remaining(&g_gpu.memory.search) &&
                          search_init(&g_gpu.search, &g_gpu.memory.search, search);
+    // Completion works on its own thread (without it nothing completes).
+    b32 completion = completion_worker_init(&g_gpu.completion_worker, &g_gpu.memory.permanent,
+                                            g_gpu.search_ready ? &g_gpu.search : 0, (u32)GPU_EDITOR_TEXT);
+    ui_completion_init(&g_gpu.completion, completion ? &g_gpu.completion_worker : 0);
     if (!workspace_init(&g_gpu.workspace, &g_gpu.memory, g_gpu.search_ready ? &g_gpu.search : 0,
                         gpu_workspace_worker, gpu_workspace_notify, 0)) {
         gpu_error(L"Unable to reserve the memory required to start.");

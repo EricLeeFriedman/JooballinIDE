@@ -1723,8 +1723,9 @@ static void test_goldens(void) {
 // Completion
 
 static UiCompletion g_completion;
+static CompletionWorker g_worker; // no solution: the document's own names
 
-static UiEditorResult build_completion(Rig* rig, UiEditorView* view) {
+static UiEditorResult build_frame(Rig* rig, UiEditorView* view) {
     Ui* ui = rig_begin(rig);
     UiEditorResult result;
     ui_editor(ui, ui_id(ui, STR("editor")), ui_rect(0.0f, 0.0f, rig->vp.width, rig->vp.height), &g_editor, view, 0, 0,
@@ -1734,9 +1735,22 @@ static UiEditorResult build_completion(Rig* rig, UiEditorView* view) {
     return result;
 }
 
+// A frame, then (as the IDE's timer does while results are expected) more
+// frames once the worker answered.
+static UiEditorResult build_completion(Rig* rig, UiEditorView* view) {
+    UiEditorResult result = build_frame(rig, view);
+    for (u32 i = 0; i < 4 && ui_completion_waiting(&g_completion); ++i) {
+        completion_worker_wait(&g_worker);
+        UiEditorResult more = build_frame(rig, view);
+        result.changed |= more.changed;
+    }
+    return result;
+}
+
 static String completion_choice(void) {
-    const CompletionItem* it = completion_item(&g_completion.session, g_completion.selected);
-    return it ? str_make(it->name, it->name_len) : str_make("", 0);
+    if (g_completion.selected >= g_completion.count) return str_make("", 0);
+    const CompletionItem* it = &g_completion.result->items[g_completion.order[g_completion.selected]];
+    return str_make(it->name, it->name_len);
 }
 
 static String caret_line(void) {
@@ -1770,8 +1784,8 @@ static void test_completion_view(void) {
     CHECK(caret_line() == STR("    "));
     UiEditorView view;
     ui_editor_view_init(&view);
-    ui_completion_init(&g_completion);
-    ui_completion_attach(&g_completion, &view);
+    ui_completion_init(&g_completion, &g_worker);
+    view.completion = &g_completion;
     g_completion.enabled = 1;
     g_completion.language = SOURCE_C_FAMILY;
     ui_set_focus(&rig.ui, ui_id(&rig.ui, STR("editor")));
@@ -1783,7 +1797,7 @@ static void test_completion_view(void) {
     type_text(&rig, "al");
     build_completion(&rig, &view);
     CHECK(g_completion.open && completion_choice() == STR("alpha_other"));
-    CHECK(g_completion.session.count >= 4); // both globals, alignas, alignof
+    CHECK(g_completion.count >= 4); // both globals, alignas, alignof
     rig_key(&rig, UI_KEY_DOWN, 0);
     build_completion(&rig, &view);
     CHECK(completion_choice() == STR("alpha_value"));
@@ -1797,7 +1811,7 @@ static void test_completion_view(void) {
     rig_key(&rig, UI_KEY_ENTER, 0);
     type_text(&rig, "alpha_o");
     build_completion(&rig, &view);
-    CHECK(g_completion.open && g_completion.session.count == 1);
+    CHECK(g_completion.open && g_completion.count == 1);
     rig_key(&rig, UI_KEY_TAB, 0);
     build_completion(&rig, &view);
     CHECK(caret_line() == STR("    alpha_other") && !g_completion.open);
@@ -1824,10 +1838,10 @@ static void test_completion_view(void) {
     rig_key(&rig, UI_KEY_END, 0);
     type_text(&rig, "alpha_v");
     build_completion(&rig, &view);
-    CHECK(g_completion.open && g_completion.session.count == 1);
+    CHECK(g_completion.open && g_completion.count == 1);
     rig_key(&rig, UI_KEY_BACKSPACE, 0);
     build_completion(&rig, &view);
-    CHECK(g_completion.open && g_completion.session.count == 2);
+    CHECK(g_completion.open && g_completion.count == 2);
     for (u32 i = 0; i < 6; ++i) rig_key(&rig, UI_KEY_BACKSPACE, 0);
     build_completion(&rig, &view);
     CHECK(!g_completion.open && caret_line() == STR("    alpha_other = "));
@@ -1841,11 +1855,16 @@ static void test_completion_view(void) {
     build_completion(&rig, &view);
     CHECK(g_editor.line_count == lines + 1 && !g_completion.open);
 
-    // Typed ahead in one frame: the keys see the letters typed before them.
-    type_text(&rig, "alpha_o");
-    rig_key(&rig, UI_KEY_TAB, 0);
+    // Typed ahead in one frame: the keys act on the list as the letters
+    // typed before them filter it, before the worker answers.
+    type_text(&rig, "alph");
     build_completion(&rig, &view);
+    CHECK(g_completion.open && g_completion.count == 2);
+    type_text(&rig, "a_o");
+    rig_key(&rig, UI_KEY_TAB, 0);
+    build_frame(&rig, &view);
     CHECK(caret_line() == STR("    alpha_other"));
+    build_completion(&rig, &view);
 
     // Ctrl+Space completes a word with only one match at once and types no
     // space; with more matches it shows them.
@@ -1864,7 +1883,7 @@ static void test_completion_view(void) {
     rig_key(&rig, UI_KEY_SPACE, UI_MOD_CTRL);
     ui_input_char(&rig.vp.input, ' ');
     build_completion(&rig, &view);
-    CHECK(g_completion.open && g_completion.session.count > 20 && caret_line() == STR("    "));
+    CHECK(g_completion.open && g_completion.count > 20 && caret_line() == STR("    "));
 
     // The mouse chooses with a click and inserts with a double click; a
     // click in the text closes the list.
@@ -1872,7 +1891,7 @@ static void test_completion_view(void) {
     type_text(&rig, "alpha");
     build_completion(&rig, &view);
     build_completion(&rig, &view);
-    f32 x, y;
+    f32 x = 0.0f, y = 0.0f;
     CHECK(g_completion.open && completion_row_point(&rig, 1, &x, &y));
     rig_move(&rig, x, y);
     rig_press(&rig, UI_BUTTON_LEFT);
@@ -1920,8 +1939,8 @@ static void test_completion_golden(void) {
     editor_set_caret(&g_editor, 45, 45);
     UiEditorView view;
     ui_editor_view_init(&view);
-    ui_completion_init(&g_completion);
-    ui_completion_attach(&g_completion, &view);
+    ui_completion_init(&g_completion, &g_worker);
+    view.completion = &g_completion;
     g_completion.enabled = 1;
     g_completion.language = SOURCE_C_FAMILY;
     ui_set_focus(&rig.ui, ui_id(&rig.ui, STR("editor")));
@@ -2433,8 +2452,13 @@ int main(void) {
     test_code_colors();
     test_app_mark();
     test_goldens();
+    {
+        u64 worker_size = completion_worker_memory_required(65536);
+        CHECK(completion_worker_init(&g_worker, &g_arena, 0, 65536) && worker_size < MB(8));
+    }
     test_completion_view();
     test_completion_golden();
+    completion_worker_shutdown(&g_worker);
     test_dock_view();
     test_dock_locate();
     test_dock_golden();

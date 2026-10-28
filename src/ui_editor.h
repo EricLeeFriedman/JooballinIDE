@@ -14,20 +14,14 @@
 // words on double click and adds carets with Ctrl+Alt+click. The wheel
 // scrolls (Shift+wheel sideways). Ctrl+Space never types a space.
 //
-// Hooks let an assistant such as code completion (ui_completion.h) see the
-// keys first and follow the typing, in typing order.
+// With code completion attached (ui_completion.h) the view hands it the keys
+// first and tells it what was typed, in typing order.
 #pragma once
 
 #include "editor.h"
 #include "ui.h"
 
-struct UiEditorHooks {
-    void* user;
-    // A key before the view handles it; returns 1 when it was used.
-    b32 (*key)(void* user, Ui* ui, EditorBuffer* e, const UiKeyEvent* key);
-    // After the view handled `key`, or inserted the typed `codepoint` (key 0).
-    void (*after)(void* user, Ui* ui, EditorBuffer* e, u16 key, u32 codepoint);
-};
+struct UiCompletion;
 
 struct UiEditorView {
     f32 scroll_x;          // pixels
@@ -47,7 +41,7 @@ struct UiEditorView {
     u32 visible_lines;     // from the last frame
     String find;           // matches of this text are highlighted
     b32 read_only;         // carets move and copy, nothing edits
-    UiEditorHooks hooks;   // optional (zeroed by ui_editor_view_init)
+    UiCompletion* completion; // optional (null after ui_editor_view_init)
 };
 
 struct UiEditorResult {

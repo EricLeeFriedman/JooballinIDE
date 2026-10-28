@@ -376,20 +376,28 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
   looked up, not colored). The UI thread only looks names up, lock-free, and
   colors again when the table changes; it never builds anything.
 * **Completion** (`src/completion.h`, `src/ui_completion.h`) is lexical
-  like the index. One forward pass over the document up to the caret (no
-  allocation, about a millisecond per 200 KB) finds whether the caret is in
-  code, the word being typed, a member access before it, the enclosing
-  class of an inline or `Type::name` member function, the locals,
-  parameters and members in scope with their declared types, and the class
-  bodies already closed; typing on in the same word reuses that analysis.
-  Member accesses are resolved through those declarations, then through the
-  index: a symbol's declaration is read from its file (an open document's
-  unsaved text, else a small cache of files read from disk) and parsed
+  like the index and runs on a completion thread started with the program.
+  The editor posts a snapshot of the document and what it wants (the list,
+  parameter info, an item's declaration) and draws the newest result; it
+  never waits. Requests and results pass through lock-free triple buffers,
+  so a newer request replaces one not yet taken and the newest result is
+  the one read. Until the worker answers, the editor filters the newest
+  list by the word typed since (each item carries what its context adds to
+  the match), so the keys act on what is shown. On the worker, one forward
+  pass over the document up to the caret (no allocation, about a
+  millisecond per 200 KB) finds whether the caret is in code, the word
+  being typed, a member access before it, the enclosing class of an inline
+  or `Type::name` member function, the locals, parameters and members in
+  scope with their declared types, and the class bodies already closed;
+  typing on in the same word reuses that analysis. Member accesses are
+  resolved through those declarations, then through the index: a symbol's
+  declaration is read from its file on disk (two files are kept) and parsed
   again to find its type, a function's return type, a class's bases or an
   alias's target. Items are copies, ranked best-first in a fixed array of
-  256 (name hashes deduplicate); the index is scanned for more in slices of
-  256 K symbols per frame, so any solution size keeps frames short while
-  the list improves.
+  256 (name hashes deduplicate). The worker reads the index in slices of
+  256 K symbols between `search_read_begin` and `search_read_end`;
+  replacing the index waits for the slice to end, so any solution size
+  works while the list improves.
   Content search has its own startup-created worker pool, separate from symbol
   indexing. Files are classified once into stable tier ranges. Workers claim
   files from those ranges and use disjoint fixed I/O, path and result buffers;

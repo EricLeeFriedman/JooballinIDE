@@ -1,5 +1,6 @@
 // ui_editor.cpp - drawing and editing an EditorBuffer.
 #include "ui_editor.h"
+#include "ui_completion.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -366,7 +367,7 @@ void ui_editor(Ui* ui, UiId id, UiRect r, EditorBuffer* e, UiEditorView* view, c
     // Keys and typed text, in typing order.
     b32 focused = ui_has_focus(ui, id);
     if (focused && ui_keys_available(ui)) {
-        const UiEditorHooks* hooks = &view->hooks;
+        UiCompletion* completion = view->read_only ? 0 : view->completion;
         u32 next_text = 0;
         b32 acted = 0;
         u32 ctrl_space = INVALID_INDEX; // Windows types a space after Ctrl+Space
@@ -381,14 +382,14 @@ void ui_editor(Ui* ui, UiId id, UiRect r, EditorBuffer* e, UiEditorView* view, c
                 ued_utf8(cp, utf8, &n);
                 view->column_keys = 0;
                 editor_insert(e, str_make(utf8, n));
-                if (hooks->after) hooks->after(hooks->user, ui, e, 0, cp);
+                if (completion) ui_completion_edited(completion, e, 0, cp);
                 acted = 1;
             }
             if (k == input->key_count) break;
             UiKeyEvent* key = &input->keys[k];
             if (key->key == UI_KEY_SPACE && (key->modifiers & UI_MOD_CTRL)) ctrl_space = k + 1;
             if (key->consumed) continue;
-            if (hooks->key && !view->read_only && hooks->key(hooks->user, ui, e, key)) {
+            if (completion && ui_completion_key(completion, ui, e, key)) {
                 key->consumed = 1;
                 acted = 1;
                 continue;
@@ -396,7 +397,7 @@ void ui_editor(Ui* ui, UiId id, UiRect r, EditorBuffer* e, UiEditorView* view, c
             if (ued_key(ui, e, view, &layout, key)) {
                 key->consumed = 1;
                 acted = 1;
-                if (hooks->after) hooks->after(hooks->user, ui, e, key->key, 0);
+                if (completion) ui_completion_edited(completion, e, key->key, 0);
             }
         }
         input->text_count = 0;

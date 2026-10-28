@@ -320,7 +320,8 @@ void search_shutdown(SearchIndex* x) {
     search_index_cancel(x);
     search_index_wait(x);
     atomic_store_u32(&x->search_hold, 1);
-    while (atomic_load_u32(&x->search_busy)) platform_yield();
+    atomic_store_u32(&x->reader_hold, 1);
+    while (atomic_load_u32(&x->search_busy) || atomic_load_u32(&x->readers)) platform_yield();
     atomic_store_u32(&x->shutdown, 1);
     u32 threads = x->config.threads;
     if (threads) {
@@ -455,6 +456,21 @@ u32 search_declared_name(SearchIndex* x, const char* name, u32 len) {
         slot = (slot + 1) & x->name_mask;
     }
     return INVALID_INDEX;
+}
+
+b32 search_read_begin(SearchIndex* x) {
+    if (!x || !x->initialized || atomic_load_u32(&x->reader_hold)) return 0;
+    atomic_add_u32(&x->readers, 1);
+    // The holder sets reader_hold before it waits for readers to leave.
+    if (atomic_load_u32(&x->reader_hold)) {
+        atomic_add_u32(&x->readers, (u32)-1);
+        return 0;
+    }
+    return 1;
+}
+
+void search_read_end(SearchIndex* x) {
+    atomic_add_u32(&x->readers, (u32)-1);
 }
 
 u32 search_file_index(SearchIndex* x, String path) {
@@ -973,9 +989,11 @@ void search_index_wait(SearchIndex* x) {
     while (atomic_load_u32(&x->busy)) platform_sleep_ms(1);
 }
 
+// Also holds outside readers (search_read_begin): they leave within a slice.
 static void hold_search_thread(SearchIndex* x) {
     atomic_store_u32(&x->search_hold, 1);
-    while (atomic_load_u32(&x->search_busy)) platform_yield();
+    atomic_store_u32(&x->reader_hold, 1);
+    while (atomic_load_u32(&x->search_busy) || atomic_load_u32(&x->readers)) platform_yield();
 }
 
 static void reset_index(SearchIndex* x, u32 state) {
@@ -1047,6 +1065,7 @@ static void replace_reference_results(SearchIndex* x) {
 }
 
 static void release_search_thread(SearchIndex* x) {
+    atomic_store_u32(&x->reader_hold, 0);
     atomic_store_u32(&x->search_hold, 0);
     spin_lock(&x->query_lock);
     b32 rerun = x->query_len > 0;

@@ -246,6 +246,8 @@ struct SearchIndex {
     u32          search_prefer;  // 1 / 2: answer the main / reference slot next (query_lock)
     volatile u32 search_busy;
     volatile u32 search_hold;    // index_begin asks the search thread to let go
+    volatile u32 reader_hold;    // ... and outside readers (search_read_begin)
+    volatile u32 readers;        // outside readers between search_read_begin and _end
     volatile u32 results_lock;
     SearchResult results[SEARCH_MAX_RESULTS];
     u32          result_count;
@@ -359,6 +361,13 @@ b32    search_symbol_alive(SearchIndex* index, u32 symbol);
 u32    search_declared_name(SearchIndex* index, const char* name, u32 len);
 // The index file of a path of the indexed solution, or INVALID_INDEX.
 u32    search_file_index(SearchIndex* index, String path);
+// Threads other than the index's own (completion) read the arrays between
+// these. search_read_begin returns 0 while the index is being replaced or
+// cleared (the arrays are rewritten then); readers keep each read short,
+// because replacing the index waits for them to leave. SearchIndex::version
+// changes when a replacement retired what they read before.
+b32    search_read_begin(SearchIndex* index);
+void   search_read_end(SearchIndex* index);
 
 // Fuzzy match score of `candidate` for a lower-case query, or -1.
 s32 search_score(const char* query, u32 query_len, const char* candidate, u32 candidate_len);
