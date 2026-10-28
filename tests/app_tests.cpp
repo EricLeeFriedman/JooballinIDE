@@ -452,6 +452,18 @@ static b32 shell_wait_finder(u32 count) {
     return shell_wait_results(&g_gpu.finder, count);
 }
 
+// Pumps messages until no Toggle Header/Source request waits and `documents`
+// are open (or 5 seconds pass).
+static b32 shell_wait_counterpart(u32 documents) {
+    for (u32 i = 0; i < 5000; ++i) {
+        pump_messages();
+        settle_shell();
+        if (!g_gpu.counterpart_request && gpu_document_count() == documents) return 1;
+        Sleep(1);
+    }
+    return 0;
+}
+
 static u32 shell_panels_of_kind(u32 kind) {
     u32 count = 0;
     for (u32 p = 0; p < g_gpu.dock.panel_count; ++p) {
@@ -480,6 +492,8 @@ static void test_shell_solution(void) {
     CHECK(shell_write_file(dir, L"Game.vcxproj", project));
     CHECK(shell_write_file(dir, L"Game.slnx", "<Solution><Project Path=\"Game.vcxproj\" /></Solution>"));
     CHECK(shell_write_file(dir, L"Widget.h", "#pragma once\nstruct Widget {\n    int width;\n};\n"));
+    // Next to the header but not in the project: Toggle Header/Source finds it on disk.
+    CHECK(shell_write_file(dir, L"Widget.cpp", "#include \"Widget.h\"\n"));
     CHECK(shell_write_file(dir, L"notes.txt", "notes\n"));
     CHECK(shell_write_file(dir, L"logo.png", "not really a png"));
     wchar_t sln[MAX_PATH];
@@ -536,6 +550,34 @@ static void test_shell_solution(void) {
     CHECK(doc && editor_text(&doc->editor) == STR("#pragma once\nstruct Widget {\n    int width;\n};\n"));
     // Selecting it again keeps the one tab.
     shell_click(rx, ry);
+    CHECK(gpu_document_count() == 1);
+    // Alt+O (Toggle Header/Source) opens the source file next to the header:
+    // it is not in the solution, so the counterpart finder's thread looks on
+    // disk and the UI opens it when the answer comes.
+    set_key_down(VK_MENU, 1);
+    SendMessageW(hwnd, WM_SYSKEYDOWN, 'O', 0);
+    set_key_down(VK_MENU, 0);
+    CHECK(shell_wait_counterpart(2));
+    GpuDocument* source = gpu_active_document();
+    CHECK(gpu_document_count() == 2 && source && source != doc && source->node == INVALID_INDEX);
+    CHECK(source && path_file_name(str_cstr(source->path)) == STR("Widget.cpp"));
+    CHECK(source && editor_text(&source->editor) == STR("#include \"Widget.h\"\n"));
+    CHECK(source && ui_has_focus(&g_gpu.ui, gpu_document_id(source)) && w->viewport.menu_bar_focus < 0);
+    // Back: the header is the solution's file in the same folder, which the
+    // index's file names give at once, without the disk.
+    for (u32 i = 0; i < 5000 && !atomic_load_u32(&g_gpu.search.stems_ready); ++i) Sleep(1);
+    CHECK(atomic_load_u32(&g_gpu.search.stems_ready));
+    set_key_down(VK_MENU, 1);
+    SendMessageW(hwnd, WM_SYSKEYDOWN, 'O', 0);
+    set_key_down(VK_MENU, 0);
+    settle_shell();
+    pump_messages();
+    settle_shell();
+    CHECK(g_gpu.counterpart_request == 0);
+    CHECK(gpu_document_count() == 2 && gpu_active_document() == doc);
+    CHECK(doc && ui_has_focus(&g_gpu.ui, gpu_document_id(doc)));
+    if (source) gpu_close_document(source);
+    settle_shell();
     CHECK(gpu_document_count() == 1);
     // A file that is not text shows its details instead.
     u32 logo = shell_find_node("logo.png");
@@ -778,7 +820,7 @@ static void test_shell_solution(void) {
     settle_shell();
     CHECK(ws->state == WORKSPACE_EMPTY && gpu_edit_document() == &g_gpu.welcome);
 
-    const wchar_t* files[] = { L"Game.vcxproj", L"Game.slnx", L"Widget.h", L"notes.txt", L"logo.png" };
+    const wchar_t* files[] = { L"Game.vcxproj", L"Game.slnx", L"Widget.h", L"Widget.cpp", L"notes.txt", L"logo.png" };
     for (u32 i = 0; i < ARRAY_COUNT(files); ++i) {
         wchar_t path[MAX_PATH];
         swprintf(path, MAX_PATH, L"%ls\\%ls", dir, files[i]);

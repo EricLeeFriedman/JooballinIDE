@@ -312,6 +312,114 @@ b32 workspace_is_text_file(String path) {
     return 0;
 }
 
+b32 workspace_counterpart_on_disk(Arena* arena, Arena* scratch, String path, String* out) {
+    *out = str_make("", 0);
+    const char* const* extensions;
+    u32 extension_count = tree_counterpart_extensions(tree_counterpart_kind(path), &extensions);
+    String name = path_file_name(path);
+    String folder = str_prefix(path, path.len - name.len);   // with its separator
+    String stem = path_stem(path);
+    for (u32 i = 0; i < extension_count; ++i) {
+        ArenaMark mark = arena_mark(arena);
+        String candidate = str_concat3(arena, folder, stem, str_cstr(extensions[i]));
+        if (candidate.len && platform_file_exists(scratch, candidate)) {
+            *out = candidate;
+            return 1;
+        }
+        arena_restore(mark);
+    }
+    return 0;
+}
+
+static void counterpart_lock(CounterpartFinder* f) {
+    while (atomic_cas_u32(&f->lock, 0, 1) != 0) cpu_relax();
+}
+
+static void counterpart_unlock(CounterpartFinder* f) {
+    atomic_store_u32(&f->lock, 0);
+}
+
+static void counterpart_thread(void* data) {
+    CounterpartFinder* f = (CounterpartFinder*)data;
+    for (;;) {
+        platform_semaphore_wait(&f->wake);
+        if (atomic_load_u32(&f->quit)) break;
+        counterpart_lock(f);
+        u32 request = f->posted;
+        u32 length = f->request_length;
+        b32 fresh = request != f->answered;
+        memcpy(f->path, f->request, length);
+        counterpart_unlock(f);
+        if (!fresh) continue;
+        ArenaMark mark = arena_mark(&f->scratch);
+        String found;
+        if (!workspace_counterpart_on_disk(&f->scratch, &f->scratch, str_make(f->path, length), &found) ||
+            found.len >= COUNTERPART_PATH_CAPACITY) {
+            found = str_make("", 0);
+        }
+        counterpart_lock(f);
+        // A newer request replaced this one: only its answer is wanted.
+        b32 newest = f->posted == request;
+        if (newest) {
+            memcpy(f->answer, found.data, found.len);
+            f->answer_length = found.len;
+            f->answered = request;
+        }
+        counterpart_unlock(f);
+        arena_restore(mark);
+        if (newest && f->notify) f->notify(f->user);
+    }
+}
+
+b32 counterpart_finder_init(CounterpartFinder* f, void (*notify)(void* user), void* user) {
+    memset(f, 0, sizeof(*f));
+    f->notify = notify;
+    f->user = user;
+    arena_init(&f->scratch, f->scratch_block, sizeof(f->scratch_block), "counterpart");
+    if (!platform_semaphore_init(&f->wake)) return 0;
+    if (!platform_thread_start(&f->thread, counterpart_thread, f)) {
+        platform_semaphore_destroy(&f->wake);
+        return 0;
+    }
+    f->started = 1;
+    return 1;
+}
+
+void counterpart_finder_shutdown(CounterpartFinder* f) {
+    if (!f->started) return;
+    atomic_store_u32(&f->quit, 1);
+    platform_semaphore_signal(&f->wake, 1);
+    platform_thread_join(&f->thread);
+    platform_semaphore_destroy(&f->wake);
+    f->started = 0;
+}
+
+u32 counterpart_finder_post(CounterpartFinder* f, String path) {
+    if (!f->started || path.len == 0 || path.len > COUNTERPART_PATH_CAPACITY) return 0;
+    counterpart_lock(f);
+    memcpy(f->request, path.data, path.len);
+    f->request_length = path.len;
+    u32 request = ++f->posted;
+    if (!request) request = ++f->posted;   // 0 means "not posted"
+    counterpart_unlock(f);
+    platform_semaphore_signal(&f->wake, 1);
+    return request;
+}
+
+b32 counterpart_finder_answer(CounterpartFinder* f, u32 request, char* out, u32 capacity, u32* length) {
+    *length = 0;
+    if (!f->started || !request) return 0;
+    counterpart_lock(f);
+    b32 ready = f->posted == request && f->answered == request && f->answer_length < capacity;
+    if (ready) {
+        memcpy(out, f->answer, f->answer_length);
+        out[f->answer_length] = 0;
+        *length = f->answer_length;
+    }
+    counterpart_unlock(f);
+    return ready;
+}
+
 // Whether `text` is well-formed UTF-8 (no overlong forms or surrogates).
 static b32 workspace_valid_utf8(const u8* s, u32 length) {
     u32 i = 0;

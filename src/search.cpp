@@ -175,6 +175,14 @@ static u32 name_slot_count(u32 max_symbols) {
     return count;
 }
 
+// The file name table has at least two slots per file, so it is at most
+// half full and every probe ends.
+static u32 stem_slot_count(u32 max_files) {
+    u32 count = 16;
+    while (count < max_files * 2u) count <<= 1;
+    return count;
+}
+
 static u64 map_bytes(u32 entries) {
     u64 cap = 16;
     while (cap < (u64)entries * 2) cap <<= 1;
@@ -191,6 +199,7 @@ u64 search_memory_required(SearchConfig c) {
     u64 per_reference = 2 * sizeof(u32) + sizeof(u16);
     u64 per_result = sizeof(u64) + SEARCH_REFERENCE_PREVIEW + 2 * sizeof(u32);
     u64 fixed = (u64)c.max_files * per_file + map_bytes(c.max_files) + c.file_chars +
+                ((u64)stem_slot_count(c.max_files) + c.max_files) * sizeof(u32) +
                 (u64)c.max_symbols * per_symbol + c.name_chars + (u64)name_slot_count(c.max_symbols) * sizeof(u32) +
                 64 * 64 + 64 +
                 (u64)c.max_references * per_reference + 64 * 8 +
@@ -236,6 +245,10 @@ b32 search_init(SearchIndex* x, Arena* arena, SearchConfig config) {
     x->file_modified = ARENA_PUSH_ARRAY_NOZERO(arena, u64, nf);
     x->file_chars = (char*)arena_push(arena, config.file_chars, 1);
     b32 map_ok = strmap_init(&x->file_map, arena, nf);
+    u32 stem_slots = stem_slot_count(nf);
+    x->stem_heads = ARENA_PUSH_ARRAY_NOZERO(arena, u32, stem_slots);
+    x->stem_next = ARENA_PUSH_ARRAY_NOZERO(arena, u32, nf);
+    x->stem_mask = stem_slots - 1;
     x->symbol_name = ARENA_PUSH_ARRAY_NOZERO(arena, u32, ns);
     x->symbol_name_len = ARENA_PUSH_ARRAY_NOZERO(arena, u8, ns);
     x->symbol_kind = ARENA_PUSH_ARRAY_NOZERO(arena, u8, ns);
@@ -256,6 +269,7 @@ b32 search_init(SearchIndex* x, Arena* arena, SearchConfig config) {
     x->ref_preview_ready = ARENA_PUSH_ARRAY(arena, u32, SEARCH_MAX_REFERENCES);
     x->ref_runs = ARENA_PUSH_ARRAY_NOZERO(arena, u32, SEARCH_MAX_REFERENCES + 1);
     b32 ok = (nr == 0 || (x->ref_key && x->ref_pos && x->ref_check)) && x->file_refs && x->ref_results &&
+             x->stem_heads && x->stem_next &&
              x->ref_previews && x->ref_preview_ready && x->ref_runs && map_ok && x->file_path && x->file_path_len && x->file_name && x->file_project && x->file_project_len &&
              x->file_node && x->file_name_mask && x->file_path_mask && x->file_lang && x->file_state &&
              x->file_symbols && x->file_size && x->file_modified && x->file_chars && x->symbol_name &&
@@ -452,6 +466,106 @@ u32 search_declared_name(SearchIndex* x, const char* name, u32 len) {
         slot = (slot + 1) & x->name_mask;
     }
     return INVALID_INDEX;
+}
+
+// ---------------------------------------------------------------------------
+// File names (Toggle Header/Source)
+
+static String file_stem(SearchIndex* x, u32 f) {
+    return path_stem(search_file_name(x, f));
+}
+
+// The slot of `stem`: the one holding its files, else the empty one where
+// they go.
+static u32 stem_slot(SearchIndex* x, String stem) {
+    u32 slot = (u32)str_hash_nocase(stem) & x->stem_mask;
+    while (x->stem_heads[slot] != INVALID_INDEX && !str_eq_nocase(file_stem(x, x->stem_heads[slot]), stem)) {
+        slot = (slot + 1) & x->stem_mask;
+    }
+    return slot;
+}
+
+// Enters every file by name (index thread 0, while nothing reads the table).
+static void index_stems(SearchIndex* x) {
+    memset(x->stem_heads, 0xFF, ((u64)x->stem_mask + 1) * sizeof(u32));
+    for (u32 f = 0; f < x->file_count; ++f) {
+        x->stem_next[f] = INVALID_INDEX;
+        String stem = file_stem(x, f);
+        if (!stem.len) continue;
+        u32 slot = stem_slot(x, stem);
+        u32 head = x->stem_heads[slot];
+        if (head == INVALID_INDEX) {
+            x->stem_heads[slot] = f;
+        } else {
+            x->stem_next[f] = x->stem_next[head];
+            x->stem_next[head] = f;
+        }
+    }
+    atomic_store_u32(&x->stems_ready, 1);
+}
+
+// Splits off the next folder name of `path` (separators skipped); 0 when
+// none is left.
+static b32 next_folder(String* path, String* name) {
+    u32 i = 0;
+    while (i < path->len && char_is_sep(path->data[i])) ++i;
+    u32 start = i;
+    while (i < path->len && !char_is_sep(path->data[i])) ++i;
+    *name = str_make(path->data + start, i - start);
+    *path = str_skip(*path, i);
+    return name->len > 0;
+}
+
+// How far apart folders `a` and `b` are: *shared is how many names they share
+// from the root (ignoring case); returns how many names either has past them.
+static u32 folder_distance(String a, String b, u32* shared) {
+    String name_a, name_b;
+    b32 more_a = next_folder(&a, &name_a);
+    b32 more_b = next_folder(&b, &name_b);
+    u32 same = 0;
+    while (more_a && more_b && str_eq_nocase(name_a, name_b)) {
+        ++same;
+        more_a = next_folder(&a, &name_a);
+        more_b = next_folder(&b, &name_b);
+    }
+    u32 rest = 0;
+    for (; more_a; more_a = next_folder(&a, &name_a)) ++rest;
+    for (; more_b; more_b = next_folder(&b, &name_b)) ++rest;
+    *shared = same;
+    return rest;
+}
+
+u32 search_find_counterpart(SearchIndex* x, String path) {
+    if (!x->initialized || !atomic_load_u32(&x->stems_ready)) return INVALID_INDEX;
+    const char* const* extensions;
+    u32 extension_count = tree_counterpart_extensions(tree_counterpart_kind(path), &extensions);
+    String stem = path_stem(path);
+    if (!extension_count || !stem.len) return INVALID_INDEX;
+    String folder = path_directory(path);
+    u32 best = INVALID_INDEX, best_shared = 0, best_distance = 0, best_rank = 0;
+    for (u32 f = x->stem_heads[stem_slot(x, stem)]; f != INVALID_INDEX; f = x->stem_next[f]) {
+        String candidate = search_file_path(x, f);
+        String extension = path_extension(candidate);
+        u32 rank = 0;
+        while (rank < extension_count && !str_eq_nocase(extension, str_cstr(extensions[rank]))) ++rank;
+        if (rank == extension_count) continue;
+        u32 shared;
+        u32 distance = folder_distance(folder, path_directory(candidate), &shared);
+        // The most folders shared, then the fewest apart (the same folder
+        // has both), then the more usual extension, then solution order
+        // (the chain's order is not).
+        b32 better = best == INVALID_INDEX || shared > best_shared ||
+                     (shared == best_shared &&
+                      (distance < best_distance ||
+                       (distance == best_distance && (rank < best_rank || (rank == best_rank && f < best)))));
+        if (better) {
+            best = f;
+            best_shared = shared;
+            best_distance = distance;
+            best_rank = rank;
+        }
+    }
+    return best;
 }
 
 void search_progress(SearchIndex* x, SearchProgress* out) {
@@ -939,6 +1053,7 @@ static void index_thread(void* data) {
         platform_semaphore_wait(w->id == 0 ? &x->start_main : &x->start_others);
         if (atomic_load_u32(&x->shutdown)) break;
         if (w->id == 0) {
+            index_stems(x);
             if (x->discard_cache) {
                 if (x->cache_path_len) platform_delete_file(&path_arena, str_make(x->cache_path, x->cache_path_len));
             } else if (!atomic_load_u32(&x->cancel)) {
@@ -971,6 +1086,7 @@ static void hold_search_thread(SearchIndex* x) {
 }
 
 static void reset_index(SearchIndex* x, u32 state) {
+    atomic_store_u32(&x->stems_ready, 0);
     x->file_count = 0;
     x->source_file_count = 0;
     memset(x->find_tier_begin, 0, sizeof(x->find_tier_begin));
@@ -1157,6 +1273,7 @@ static void index_begin(SearchIndex* x, Tree* tree, Solution* sol, String cache_
         atomic_store_u32(&x->active, x->config.threads);
         platform_semaphore_signal(&x->start_main, 1);
     } else {
+        index_stems(x);
         atomic_store_u32(&x->state, SEARCH_STATE_READY);
     }
     release_search_thread(x);

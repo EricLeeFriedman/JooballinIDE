@@ -81,6 +81,8 @@
 #define GPU_FLOAT_HITS 2048
 #define GPU_WM_SYNC_WINDOWS (WM_APP + 3)
 #define GPU_WM_BUILD (WM_APP + 4)
+// The counterpart finder answered a Toggle Header/Source request.
+#define GPU_WM_COUNTERPART (WM_APP + 5)
 #define GPU_TIMER_BUILD 3
 #define GPU_TIMER_REFERENCES 4
 #define GPU_BUILD_TIMER_MS 50
@@ -149,6 +151,7 @@ enum GpuCommand {
     GPU_CMD_BUILD_STOP,           // cancel the build, or stop the program started (Shift+F5)
     GPU_CMD_SHOW_OUTPUT,          // Ctrl+Alt+O
     GPU_CMD_SHOW_FIND_RESULTS,
+    GPU_CMD_TOGGLE_HEADER_SOURCE, // the active C/C++ file's header or source file (Alt+O)
     GPU_CMD_RECENT_BASE = 100,   // + index into the recent list
     GPU_CMD_CLOSE_WINDOW_BASE = 200,   // + floating window: close it and its panels
 };
@@ -326,6 +329,13 @@ struct GpuApp {
     b32         debugger_sync_ready;
     b32         debugger_following;  // the sync is enabled (the debugger Start Debugging ran runs)
 
+    // Toggle Header/Source: the thread that looks on disk, the request
+    // waiting for its answer (0 when none) and the file it is for.
+    CounterpartFinder counterpart;
+    b32         counterpart_ready;
+    u32         counterpart_request;
+    char        counterpart_file[GPU_DOCUMENT_PATH];
+
     // Microsoft Defender exclusion offer.
     char*       defender_text;   // GPU_DEFENDER_BYTES
     b32         defender_open;
@@ -350,6 +360,7 @@ static const char g_welcome_text[] =
     "\n"
     "  File > Open Solution (Ctrl+O), or drop a .sln/.slnx on the window\n"
     "  Alt+Shift+O, Alt+Shift+S, Ctrl+Shift+F         open any file, go to symbol, find in files\n"
+    "  Alt+O                                          toggle between a C/C++ header and its source file\n"
     "  F5, Ctrl+F5, Ctrl+Shift+B                      debug, start or build the toolbar's startup project\n"
     "  Arrows, Home, End, Page Up/Down, Left/Right    navigate the Solution Explorer\n"
     "  Ctrl+Alt+click, Alt+drag                       more carets, column selection\n"
@@ -756,6 +767,87 @@ static b32 gpu_open_file(String path, u32 node, const char** error) {
              gpu_open_text(path, node, text, error);
     arena_restore(mark);
     return ok;
+}
+
+// Toggle Header/Source opens the header of the active C/C++ source file, or
+// the source file of the active header: a solution file in the same folder
+// at once, else (after the counterpart finder looked on disk) the file next
+// to it on disk, else the solution's nearest one.
+static void gpu_open_counterpart(String path, u32 node) {
+    const char* error = 0;
+    if (gpu_open_file(path, node, &error)) {
+        gpu_focus_panel(g_gpu.dock.active_document);
+    } else {
+        char first[160];
+        snprintf(first, sizeof(first), "%s\n", error ? error : "Unable to open this file.");
+        gpu_show_error(first, path);
+    }
+    gpu_dirty();
+}
+
+// The solution's file that pairs with `path`, or INVALID_INDEX.
+static u32 gpu_solution_counterpart(String path) {
+    if (!workspace_ready(&g_gpu.workspace) || !g_gpu.search_ready) return INVALID_INDEX;
+    return search_find_counterpart(&g_gpu.search, path);
+}
+
+// Opens the solution's file that pairs with `path`; beeps when there is none.
+static void gpu_open_solution_counterpart(String path) {
+    u32 file = gpu_solution_counterpart(path);
+    if (file == INVALID_INDEX) {
+        MessageBeep(MB_OK);
+        return;
+    }
+    gpu_open_counterpart(search_file_path(&g_gpu.search, file), g_gpu.search.file_node[file]);
+}
+
+static void gpu_toggle_header_source(void) {
+    GpuDocument* doc = gpu_active_document();
+    if (!doc) return;
+    String path = str_cstr(doc->path);
+    if (!tree_counterpart_kind(path)) {
+        MessageBeep(MB_OK);
+        return;
+    }
+    u32 file = gpu_solution_counterpart(path);
+    String found = file != INVALID_INDEX ? search_file_path(&g_gpu.search, file) : str_make("", 0);
+    if (file != INVALID_INDEX && path_eq(path_directory(found), path_directory(path))) {
+        g_gpu.counterpart_request = 0;
+        gpu_open_counterpart(found, g_gpu.search.file_node[file]);
+        return;
+    }
+    u32 request = g_gpu.counterpart_ready ? counterpart_finder_post(&g_gpu.counterpart, path) : 0;
+    if (request && path.len < sizeof(g_gpu.counterpart_file)) {
+        g_gpu.counterpart_request = request;
+        memcpy(g_gpu.counterpart_file, path.data, path.len);
+        g_gpu.counterpart_file[path.len] = 0;
+        return;
+    }
+    g_gpu.counterpart_request = 0;
+    gpu_open_solution_counterpart(path);
+}
+
+// Runs on the counterpart finder's thread when it has an answer.
+static void gpu_counterpart_notify(void* user) {
+    (void)user;
+    HWND hwnd = g_gpu.window.hwnd;
+    if (hwnd) PostMessageW(hwnd, GPU_WM_COUNTERPART, 0, 0);
+}
+
+// The answer to the waiting request, for the file it was asked for while it
+// is still the active one.
+static void gpu_counterpart_poll(void) {
+    if (!g_gpu.counterpart_request) return;
+    char found[GPU_DOCUMENT_PATH];
+    u32 length = 0;
+    if (!counterpart_finder_answer(&g_gpu.counterpart, g_gpu.counterpart_request, found, sizeof(found), &length)) {
+        return;
+    }
+    g_gpu.counterpart_request = 0;
+    GpuDocument* doc = gpu_active_document();
+    if (!doc || strcmp(doc->path, g_gpu.counterpart_file) != 0) return;
+    if (length) gpu_open_counterpart(str_make(found, length), INVALID_INDEX);
+    else gpu_open_solution_counterpart(str_cstr(doc->path));
 }
 
 // Opens a file chosen outside the solution (dialog, drop, command line).
@@ -2150,6 +2242,7 @@ static void gpu_execute(u32 command) {
         gpu_show_references(gpu_caret_word(word, sizeof(word)) ? word : 0);
         break;
     }
+    case GPU_CMD_TOGGLE_HEADER_SOURCE: gpu_toggle_header_source(); break;
     case GPU_CMD_BUILD_START: gpu_build_run(BUILD_ACTION_RUN); break;
     case GPU_CMD_BUILD_DEBUG: gpu_build_run(BUILD_ACTION_DEBUG); break;
     case GPU_CMD_TOGGLE_BREAKPOINT: gpu_toggle_breakpoint(); break;
@@ -2245,6 +2338,7 @@ static void gpu_stats_panel(Ui* ui, UiRect r) {
 
 static const UiMenuItem g_document_context[] = {
     { STR("Find All &References"), STR("Alt+Shift+F"), GPU_CMD_FIND_REFERENCES_AT, 0, 0, 0 },
+    { STR("Toggle &Header/Source File"), STR("Alt+O"), GPU_CMD_TOGGLE_HEADER_SOURCE, 0, 0, 0 },
     { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
     { STR("&Undo"), STR("Ctrl+Z"), GPU_CMD_UNDO, 0, 0, 0 },
     { STR("&Redo"), STR("Ctrl+Y"), GPU_CMD_REDO, 0, 0, 0 },
@@ -2372,8 +2466,9 @@ static u32 gpu_document_view(Ui* ui, UiRect r, GpuDocument* doc) {
     if (read_only || !workspace_ready(&g_gpu.workspace) || !gpu_caret_word(word, sizeof(word))) {
         items[0].flags = UI_MENU_DISABLED;
     }
+    if (read_only || !tree_counterpart_kind(str_cstr(doc->path))) items[1].flags = UI_MENU_DISABLED;
     if (read_only) {
-        for (u32 i = 2; i < ARRAY_COUNT(items); ++i) {
+        for (u32 i = 3; i < ARRAY_COUNT(items); ++i) {
             u32 command = items[i].command;
             if (command && command != GPU_CMD_COPY && command != GPU_CMD_SELECT_ALL) items[i].flags = UI_MENU_DISABLED;
         }
@@ -3109,6 +3204,8 @@ static u32 gpu_build_ui(Ui* ui, UiRect screen) {
     u32 unless_tab = gpu_active_document() ? 0u : (u32)UI_MENU_DISABLED;
     u32 unless_panel = dock_panel_used(&g_gpu.dock, g_gpu.dock.active_document) ? 0u : (u32)UI_MENU_DISABLED;
     u32 unless_search = g_gpu.search_ready ? 0u : (u32)UI_MENU_DISABLED;
+    GpuDocument* edited = gpu_active_document();
+    u32 unless_cpp = edited && tree_counterpart_kind(str_cstr(edited->path)) ? 0u : (u32)UI_MENU_DISABLED;
 
     UiMenuItem recent_items[WORKSPACE_RECENT_CAPACITY];
     u32 recent_count = 0;
@@ -3132,10 +3229,10 @@ static u32 gpu_build_ui(Ui* ui, UiRect screen) {
         { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
         { STR("Open &Any File..."), STR("Alt+Shift+O"), GPU_CMD_OPEN_ANY_FILE, unless_search, 0, 0 },
         { STR("Go To &Symbol..."), STR("Alt+Shift+S"), GPU_CMD_GOTO_SYMBOL, unless_search, 0, 0 },
+        { STR("Toggle &Header/Source File"), STR("Alt+O"), GPU_CMD_TOGGLE_HEADER_SOURCE, unless_cpp, 0, 0 },
         { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
         { STR("E&xit"), STR("Alt+F4"), GPU_CMD_EXIT, 0, 0, 0 },
     };
-    GpuDocument* edited = gpu_active_document();
     u32 unless_undo = edited && edited->editor.undo_position > 0 ? 0u : (u32)UI_MENU_DISABLED;
     u32 unless_redo = edited && edited->editor.undo_position < edited->editor.undo_count ? 0u : (u32)UI_MENU_DISABLED;
     const UiMenuItem edit_items[] = {
@@ -3282,6 +3379,7 @@ static u32 gpu_shortcuts(Ui* ui) {
     if (ui_key(ui, 'O', UI_MOD_CTRL)) command = GPU_CMD_OPEN_SOLUTION;
     if (ui_key(ui, 'W', UI_MOD_CTRL)) command = GPU_CMD_CLOSE_TAB;
     if (ui_key(ui, 'O', UI_MOD_ALT | UI_MOD_SHIFT)) command = GPU_CMD_OPEN_ANY_FILE;
+    if (ui_key(ui, 'O', UI_MOD_ALT)) command = GPU_CMD_TOGGLE_HEADER_SOURCE;
     if (ui_key(ui, 'S', UI_MOD_ALT | UI_MOD_SHIFT)) command = GPU_CMD_GOTO_SYMBOL;
     if (ui_key(ui, 'F', UI_MOD_CTRL | UI_MOD_SHIFT)) command = GPU_CMD_FIND_IN_FILES;
     if (ui_key(ui, 'F', UI_MOD_ALT | UI_MOD_SHIFT)) command = GPU_CMD_FIND_REFERENCES_AT;
@@ -3417,6 +3515,10 @@ static b32 gpu_hook(Win32Window* window, UINT message, WPARAM wparam, LPARAM lpa
         return 1;
     case GPU_WM_BUILD:
         gpu_build_poll();
+        *result = 0;
+        return 1;
+    case GPU_WM_COUNTERPART:
+        gpu_counterpart_poll();
         *result = 0;
         return 1;
     case WM_TIMER:
@@ -3624,6 +3726,7 @@ static b32 gpu_init(HINSTANCE instance, b32 force_software, const wchar_t* path,
                                           gpu_build_notify, 0);
     arena_restore(temp_mark);
     g_gpu.debugger_sync_ready = debugger_sync_init(&g_gpu.debugger_sync, DEBUGGER_IPC_PORT);
+    g_gpu.counterpart_ready = counterpart_finder_init(&g_gpu.counterpart, gpu_counterpart_notify, 0);
     gpu_debugger_find();
     gpu_layout_load();
     gpu_show_welcome();

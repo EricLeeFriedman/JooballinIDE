@@ -383,3 +383,40 @@ String tree_node_path(Tree* tree, Solution* sol, u32 node) {
     default: return str_make("", 0);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Toggle Header/Source.
+
+static const char* const g_header_extensions[] = { ".h" };
+static const char* const g_source_extensions[] = { ".cpp", ".c" };
+
+static u32 tree_extension_rank(String path, const char* const* extensions, u32 count) {
+    String ext = path_extension(path);
+    for (u32 i = 0; i < count; ++i) {
+        if (str_eq_nocase(ext, str_cstr(extensions[i]))) return i;
+    }
+    return INVALID_INDEX;
+}
+
+u32 tree_counterpart_kind(String path) {
+    if (tree_extension_rank(path, g_header_extensions, ARRAY_COUNT(g_header_extensions)) != INVALID_INDEX) {
+        return COUNTERPART_HEADER;
+    }
+    if (tree_extension_rank(path, g_source_extensions, ARRAY_COUNT(g_source_extensions)) != INVALID_INDEX) {
+        return COUNTERPART_SOURCE;
+    }
+    return COUNTERPART_NONE;
+}
+
+u32 tree_counterpart_extensions(u32 kind, const char* const** out) {
+    *out = 0;
+    if (kind == COUNTERPART_HEADER) {
+        *out = g_source_extensions;
+        return ARRAY_COUNT(g_source_extensions);
+    }
+    if (kind == COUNTERPART_SOURCE) {
+        *out = g_header_extensions;
+        return ARRAY_COUNT(g_header_extensions);
+    }
+    return 0;
+}
