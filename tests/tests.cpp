@@ -34,6 +34,7 @@
 #include "dock.h"
 #include "build.h"
 #include "debugger.h"
+#include "scaffold.h"
 
 static int g_checks = 0;
 static int g_failures = 0;
@@ -2290,6 +2291,353 @@ static void test_search_symbol_ties_follow_solution_order(void) {
     search_fixture_destroy(&fx);
 }
 
+// ---------------------------------------------------------------------------
+// New solutions and projects
+
+static void test_scaffold_names_and_paths(void) {
+    // Names Visual Studio accepts, and the ones it refuses.
+    CHECK(scaffold_check_name(STR("Project1")) == 0);
+    CHECK(scaffold_check_name(STR("My Game.Core")) == 0);
+    CHECK(scaffold_check_name(STR("Caf\xC3\xA9")) == 0);
+    CHECK(scaffold_check_name(STR("COM10")) == 0);
+    const char* refused[] = { "", "a/b", "a\\b", "a:b", "a&b", "a#b", "a%b", "a*b", "a?b", "a\"b", "a<b", "a|b",
+                              " lead", "trail ", "trail.", ".", "..", "CON", "con.Tools", "Nul", "COM1", "lpt9",
+                              "tab\there" };
+    for (u32 i = 0; i < ARRAY_COUNT(refused); ++i) CHECK(scaffold_check_name(str_cstr(refused[i])) != 0);
+    char long_name[SCAFFOLD_NAME_MAX + 2];
+    memset(long_name, 'a', sizeof(long_name) - 1);
+    long_name[sizeof(long_name) - 1] = 0;
+    CHECK(scaffold_check_name(str_cstr(long_name)) != 0);
+    long_name[SCAFFOLD_NAME_MAX] = 0;
+    CHECK(scaffold_check_name(str_cstr(long_name)) == 0);
+
+    CHECK(scaffold_check_location(STR("C:\\Projects")) == 0);
+    CHECK(scaffold_check_location(STR("/home/user/src")) == 0);
+    CHECK(scaffold_check_location(STR("\\\\server\\share\\src")) == 0);
+    CHECK(scaffold_check_location(STR("")) != 0);
+    CHECK(scaffold_check_location(STR("relative\\dir")) != 0);
+    CHECK(scaffold_check_location(STR("C:\\a|b")) != 0);
+    CHECK(scaffold_check_location(STR("C:\\a:b")) != 0);
+    CHECK(scaffold_check_location(STR("C:\\*")) != 0);
+
+    Memory memory;
+    CHECK(memory_init(&memory, test_budget()));
+    Arena* a = &memory.scratch;
+    // <location>\<name>\<name>.<extension>, trailing separators ignored.
+    CHECK_STR(scaffold_path(a, STR("C:\\src\\"), STR("Game"), SCAFFOLD_SOLUTION, 1),
+              "C:\\src" PATH_SEP_STR "Game" PATH_SEP_STR "Game.slnx");
+    CHECK_STR(scaffold_path(a, STR("/src"), STR("Game"), SCAFFOLD_SOLUTION, 0),
+              "/src" PATH_SEP_STR "Game" PATH_SEP_STR "Game.sln");
+    CHECK_STR(scaffold_path(a, STR("/src"), STR("Core"), SCAFFOLD_CPP_PROJECT, 0),
+              "/src" PATH_SEP_STR "Core" PATH_SEP_STR "Core.vcxproj");
+    CHECK_STR(scaffold_path(a, STR("/src"), STR("Tools"), SCAFFOLD_CSHARP_PROJECT, 1),
+              "/src" PATH_SEP_STR "Tools" PATH_SEP_STR "Tools.csproj");
+
+    // Project paths as solutions write them.
+    CHECK_STR(scaffold_relative_path(a, STR("C:\\src\\Sol"), STR("C:\\src\\Sol\\Game\\Game.vcxproj"), '\\'),
+              "Game\\Game.vcxproj");
+    CHECK_STR(scaffold_relative_path(a, STR("c:\\SRC\\sol\\"), STR("C:\\src\\Sol\\Game\\Game.vcxproj"), '/'),
+              "Game/Game.vcxproj");
+    CHECK_STR(scaffold_relative_path(a, STR("C:\\src\\Sol"), STR("C:\\src\\Other\\Lib\\Lib.csproj"), '\\'),
+              "..\\Other\\Lib\\Lib.csproj");
+    CHECK_STR(scaffold_relative_path(a, STR("C:\\src\\Sol"), STR("D:\\Lib\\Lib.csproj"), '\\'), "D:\\Lib\\Lib.csproj");
+    CHECK_STR(scaffold_relative_path(a, STR("/home/u/Sol"), STR("/home/u/Sol/P/P.csproj"), '/'), "P/P.csproj");
+
+    // GUIDs: version 4, the same for the same seed, formatted both ways.
+    char text[39], other[39];
+    scaffold_guid_format(scaffold_guid(42), 1, 1, text);
+    CHECK(strlen(text) == 38 && text[0] == '{' && text[37] == '}' && text[9] == '-' && text[15] == '4');
+    CHECK(strchr("89AB", text[20]) != 0);
+    scaffold_guid_format(scaffold_guid(42), 0, 0, other);
+    CHECK(strlen(other) == 36 && other[14] == '4');
+    for (u32 i = 0; i < 36; ++i) CHECK(char_lower(text[i + 1]) == other[i]);
+    scaffold_guid_format(scaffold_guid(43), 1, 1, other);
+    CHECK(strcmp(text, other) != 0);
+    memory_shutdown(&memory);
+}
+
+// How many times `needle` occurs in `text`.
+static u32 test_count(String text, const char* needle) {
+    u32 count = 0;
+    for (u32 at = 0; (at = str_find(text, str_cstr(needle), at)) != INVALID_INDEX; ++at) ++count;
+    return count;
+}
+
+static void test_scaffold_edits_solution_files(void) {
+    Fixture f;
+    CHECK(fixture_begin(&f, test_capacity()));
+    Arena* a = &f.memory.scratch;
+    ScaffoldGuid game = scaffold_guid(1);
+    ScaffoldGuid lib = scaffold_guid(2);
+    char game_guid[39];
+    scaffold_guid_format(game, 1, 1, game_guid);
+    String out = str_make("", 0);
+    const char* error = 0;
+
+    // A blank .sln has no projects and no configurations.
+    String sln = scaffold_solution_text(a, 0, scaffold_guid(3));
+    CHECK(str_starts_with(sln, STR("\xEF\xBB\xBF\r\nMicrosoft Visual Studio Solution File, Format Version 12.00\r\n")));
+    String blank = text_decode_to_utf8(a, sln);
+    solution_parse_sln(&f.sol, &f.memory, blank);
+    CHECK(f.sol.project_count == 0 && f.sol.config_count == 0 && f.sol.diagnostic_count == 0);
+
+    // The first C++ project brings Visual Studio's configurations.
+    CHECK(scaffold_add_to_sln(a, blank, STR("Game"), STR("Game\\Game.vcxproj"), SCAFFOLD_CPP_PROJECT, game, &out, &error));
+    String with_game = out;
+    CHECK(test_count(with_game, "\r\n") == test_count(with_game, "\n"));   // CRLF kept
+    CHECK(str_find(with_game, STR("Project(\"{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}\") = \"Game\", "
+                                  "\"Game\\Game.vcxproj\", \""), 0) != INVALID_INDEX);
+    char line[128];
+    snprintf(line, sizeof(line), "\t\t%s.Debug|x86.ActiveCfg = Debug|Win32\r\n", game_guid);
+    CHECK(str_find(with_game, str_cstr(line), 0) != INVALID_INDEX);
+    snprintf(line, sizeof(line), "\t\t%s.Release|x64.Build.0 = Release|x64\r\n", game_guid);
+    CHECK(str_find(with_game, str_cstr(line), 0) != INVALID_INDEX);
+    CHECK(str_find(with_game, STR("SolutionGuid = "), 0) != INVALID_INDEX);   // the rest is kept
+    CHECK(solution_init(&f.sol, &f.memory.model, test_capacity()));
+    solution_parse_sln(&f.sol, &f.memory, with_game);
+    CHECK(f.sol.project_count == 1 && f.sol.config_count == 4 && f.sol.diagnostic_count == 0);
+    if (f.sol.project_count == 1) {
+        CHECK_STR(f.sol.projects[0].name, "Game");
+        CHECK(f.sol.projects[0].kind == PROJECT_KIND_CPP);
+    }
+    if (f.sol.config_count == 4) {
+        CHECK_STR(f.sol.configs[1].configuration, "Debug");
+        CHECK_STR(f.sol.configs[1].platform, "x86");
+    }
+    CHECK(f.sol.config_rule_count >= 4);
+
+    // A C# project maps the existing configurations to Any CPU.
+    CHECK(scaffold_add_to_sln(a, with_game, STR("Lib"), STR("..\\Lib\\Lib.csproj"), SCAFFOLD_CSHARP_PROJECT, lib, &out,
+                              &error));
+    CHECK(test_count(out, "GlobalSection(SolutionConfigurationPlatforms)") == 1);
+    CHECK(test_count(out, "GlobalSection(ProjectConfigurationPlatforms)") == 1);
+    CHECK(test_count(out, "Any CPU") == 8);
+    CHECK(str_find(out, STR("EndProject\r\nProject(\"{9A19103F-16F7-4668-BE54-9A1E7A4F7556}\") = \"Lib\""), 0) !=
+          INVALID_INDEX);
+    CHECK(solution_init(&f.sol, &f.memory.model, test_capacity()));
+    solution_parse_sln(&f.sol, &f.memory, out);
+    CHECK(f.sol.project_count == 2 && f.sol.config_count == 4 && f.sol.diagnostic_count == 0);
+    if (f.sol.project_count == 2) CHECK(f.sol.projects[1].kind == PROJECT_KIND_CSHARP);
+
+    // The first C# project of a solution without configurations brings Any CPU.
+    String bare = STR("Microsoft Visual Studio Solution File, Format Version 12.00\n");
+    CHECK(scaffold_add_to_sln(a, bare, STR("Lib"), STR("Lib\\Lib.csproj"), SCAFFOLD_CSHARP_PROJECT, lib, &out, &error));
+    CHECK(test_count(out, "\r\n") == 0 && test_count(out, "\nGlobal\n") == 1 && test_count(out, "\nEndGlobal\n") == 1);
+    CHECK(solution_init(&f.sol, &f.memory.model, test_capacity()));
+    solution_parse_sln(&f.sol, &f.memory, out);
+    CHECK(f.sol.project_count == 1 && f.sol.config_count == 2 && f.sol.diagnostic_count == 0);
+    if (f.sol.config_count == 2) CHECK_STR(f.sol.configs[0].platform, "Any CPU");
+
+    // Text that is not a solution, or a broken one, is refused.
+    CHECK(!scaffold_add_to_sln(a, STR("<Solution />"), STR("X"), STR("X\\X.vcxproj"), SCAFFOLD_CPP_PROJECT, game, &out,
+                               &error) && error && out.len == 0);
+    CHECK(!scaffold_add_to_sln(a, STR("Microsoft Visual Studio Solution File\r\nGlobal\r\n"), STR("X"),
+                               STR("X\\X.vcxproj"), SCAFFOLD_CPP_PROJECT, game, &out, &error) && error);
+
+    // A blank .slnx gets the platforms C++ needs and the project with its id.
+    String slnx = scaffold_solution_text(a, 1, scaffold_guid(3));
+    CHECK_STR(slnx, "<Solution />\r\n");
+    CHECK(scaffold_add_to_slnx(a, slnx, STR("Game/Game.vcxproj"), SCAFFOLD_CPP_PROJECT, game, &out, &error));
+    char game_id[39];
+    scaffold_guid_format(game, 0, 0, game_id);
+    char expected[512];
+    snprintf(expected, sizeof(expected),
+             "<Solution>\r\n  <Configurations>\r\n    <Platform Name=\"x64\" />\r\n    <Platform Name=\"x86\" />\r\n"
+             "  </Configurations>\r\n  <Project Path=\"Game/Game.vcxproj\" Id=\"%s\" />\r\n</Solution>\r\n", game_id);
+    CHECK(out == str_cstr(expected));
+    String slnx_game = out;
+    // A C# project after it: on its own line before the end, platforms kept once.
+    CHECK(scaffold_add_to_slnx(a, slnx_game, STR("../Tools & More/Lib.csproj"), SCAFFOLD_CSHARP_PROJECT, lib, &out,
+                               &error));
+    CHECK(test_count(out, "<Configurations>") == 1);
+    CHECK(str_find(out, STR("\" />\r\n  <Project Path=\"../Tools &amp; More/Lib.csproj\" />\r\n</Solution>\r\n"), 0) !=
+          INVALID_INDEX);
+    CHECK(solution_init(&f.sol, &f.memory.model, test_capacity()));
+    solution_parse_slnx(&f.sol, &f.memory, out);
+    CHECK(f.sol.project_count == 2 && f.sol.config_count == 4 && f.sol.diagnostic_count == 0);
+    if (f.sol.project_count == 2) {
+        CHECK_STR(f.sol.projects[0].name, "Game");
+        CHECK_STR(f.sol.projects[1].path, "../Tools & More/Lib.csproj");
+    }
+
+    // Existing content and line endings are kept; C# adds no platforms.
+    String existing = STR("<?xml version=\"1.0\"?>\n<Solution Description=\"a > b\">\n"
+                          "  <Folder Name=\"/x/\" />\n</Solution>\n<!-- end -->\n");
+    CHECK(scaffold_add_to_slnx(a, existing, STR("Lib/Lib.csproj"), SCAFFOLD_CSHARP_PROJECT, lib, &out, &error));
+    CHECK_STR(out, "<?xml version=\"1.0\"?>\n<Solution Description=\"a > b\">\n"
+                   "  <Folder Name=\"/x/\" />\n  <Project Path=\"Lib/Lib.csproj\" />\n</Solution>\n<!-- end -->\n");
+    CHECK(scaffold_add_to_slnx(a, STR("<Solution></Solution>"), STR("A/A.csproj"), SCAFFOLD_CSHARP_PROJECT, lib, &out,
+                               &error));
+    CHECK_STR(out, "<Solution>\n  <Project Path=\"A/A.csproj\" />\n</Solution>");
+    CHECK(!scaffold_add_to_slnx(a, STR("<Solutions />"), STR("A/A.csproj"), SCAFFOLD_CSHARP_PROJECT, lib, &out,
+                                &error) && error);
+    CHECK(!scaffold_add_to_slnx(a, STR("<Solution>\n  <Project Path=\"x\" />\n"), STR("A/A.csproj"),
+                                SCAFFOLD_CSHARP_PROJECT, lib, &out, &error) && error);
+    CHECK(!scaffold_add_to_slnx(a, STR("<Solution Name=\"unterminated"), STR("A/A.csproj"), SCAFFOLD_CSHARP_PROJECT,
+                                lib, &out, &error) && error);
+
+    // Every cut of a solution is either edited or refused; nothing is read
+    // outside the text.
+    for (u32 cut = 0; cut <= with_game.len; ++cut) {
+        ArenaMark cut_mark = arena_mark(a);
+        char* copy = (char*)arena_push(a, cut ? cut : 1, 1);
+        CHECK(copy != 0);
+        if (!copy) break;
+        memcpy(copy, with_game.data, cut);
+        b32 ok = scaffold_add_to_sln(a, str_make(copy, cut), STR("Lib"), STR("Lib\\Lib.csproj"),
+                                     SCAFFOLD_CSHARP_PROJECT, lib, &out, &error);
+        CHECK(ok ? out.len > cut : error != 0);
+        ok = scaffold_add_to_slnx(a, str_make(copy, MIN(cut, slnx_game.len)), STR("Lib/Lib.csproj"),
+                                  SCAFFOLD_CPP_PROJECT, lib, &out, &error);
+        CHECK(ok ? out.len > 0 : error != 0);
+        arena_restore(cut_mark);
+    }
+    for (u32 cut = 0; cut <= slnx_game.len; ++cut) {
+        ArenaMark cut_mark = arena_mark(a);
+        b32 ok = scaffold_add_to_slnx(a, str_make(slnx_game.data, cut), STR("Lib/Lib.csproj"), SCAFFOLD_CPP_PROJECT,
+                                      lib, &out, &error);
+        CHECK(ok ? out.len > cut : error != 0);
+        arena_restore(cut_mark);
+    }
+
+    // A full arena refuses instead of writing half a file.
+    Arena tiny;
+    char tiny_block[64];
+    arena_init(&tiny, tiny_block, sizeof(tiny_block), "tiny");
+    CHECK(!scaffold_add_to_sln(&tiny, with_game, STR("Lib"), STR("Lib\\Lib.csproj"), SCAFFOLD_CSHARP_PROJECT, lib,
+                               &out, &error) && out.len == 0);
+    CHECK(scaffold_vcxproj_text(&tiny, STR("Game"), game).len == 0);
+    memory_shutdown(&f.memory);
+}
+
+// Every way the Toolbar maps a solution configuration onto the project.
+static void test_check_project_config(const Solution* sol, u32 project, const char* config, const char* expected,
+                                      const char* platform) {
+    u32 index = INVALID_INDEX;
+    for (u32 i = 0; i < sol->config_count; ++i) {
+        char name[128];
+        snprintf(name, sizeof(name), "%.*s|%.*s", (int)sol->configs[i].configuration.len,
+                 sol->configs[i].configuration.data, (int)sol->configs[i].platform.len, sol->configs[i].platform.data);
+        if (strcmp(name, config) == 0) index = i;
+    }
+    CHECK(index != INVALID_INDEX);
+    if (index == INVALID_INDEX) return;
+    BuildProjectConfig c;
+    memset(&c, 0, sizeof(c));
+    build_project_config(sol, project, index, &c);
+    CHECK(c.build && c.known && c.configuration == str_cstr(expected) && c.platform == str_cstr(platform));
+}
+
+static void test_scaffold_creates_solutions_and_projects(void) {
+    Memory memory;
+    CHECK(memory_init(&memory, test_budget()));
+    char dir[128];
+    snprintf(dir, sizeof(dir), "jooballin_scaffold_test_%llu", (unsigned long long)platform_ticks());
+    CHECK(test_make_directory(dir));
+    String root = platform_absolute_path(&memory.permanent, &memory.scratch, str_cstr(dir));
+    char error[512];
+    Arena* files = &memory.files;
+    Arena* scratch = &memory.scratch;
+
+    // A blank solution in folders that do not exist yet.
+    String location = str_concat(&memory.permanent, root, STR(PATH_SEP_STR "New" PATH_SEP_STR "Deeper"));
+    String sol_path = scaffold_path(&memory.permanent, location, STR("Game"), SCAFFOLD_SOLUTION, 1);
+    CHECK(scaffold_create(files, scratch, SCAFFOLD_SOLUTION, sol_path, STR(""), 1, error, sizeof(error)));
+    CHECK(error[0] == 0 && files->used == 0 && scratch->used == 0);
+    CHECK(platform_file_exists(scratch, sol_path));
+    // Nothing is overwritten.
+    CHECK(!scaffold_create(files, scratch, SCAFFOLD_SOLUTION, sol_path, STR(""), 2, error, sizeof(error)));
+    CHECK(strstr(error, "already exists") != 0);
+
+    // Projects next to the solution, and one in a folder of its own.
+    String sol_dir = path_directory(sol_path);
+    String core = scaffold_path(&memory.permanent, sol_dir, STR("Core"), SCAFFOLD_CPP_PROJECT, 1);
+    String tools = scaffold_path(&memory.permanent, root, STR("Tools"), SCAFFOLD_CSHARP_PROJECT, 1);
+    CHECK(scaffold_create(files, scratch, SCAFFOLD_CPP_PROJECT, sol_path, core, 3, error, sizeof(error)));
+    CHECK(scaffold_create(files, scratch, SCAFFOLD_CSHARP_PROJECT, sol_path, tools, 4, error, sizeof(error)));
+    String filters = str_concat(&memory.permanent, core, STR(".filters"));
+    CHECK(platform_file_exists(scratch, core) && platform_file_exists(scratch, filters) &&
+          platform_file_exists(scratch, tools));
+    // The same project again is refused and leaves the solution alone.
+    String before = str_make("", 0);
+    CHECK(platform_read_file(&memory.permanent, scratch, sol_path, &before));
+    CHECK(!scaffold_create(files, scratch, SCAFFOLD_CPP_PROJECT, sol_path, core, 5, error, sizeof(error)));
+    CHECK(strstr(error, "already exists") != 0);
+    String after = str_make("", 0);
+    CHECK(platform_read_file(&memory.permanent, scratch, sol_path, &after) && before == after);
+    CHECK(files->used == 0 && scratch->used == 0);
+
+    // The solution loads with both projects, and the toolbar's
+    // configurations build them.
+    Solution sol;
+    CHECK(solution_load(&memory, sol_path, test_capacity(), &sol));
+    CHECK(sol.project_count == 2 && sol.diagnostic_count == 0 && !sol.truncated);
+    if (sol.project_count == 2) {
+        CHECK_STR(sol.projects[0].name, "Core");
+        CHECK_STR(sol.projects[1].name, "Tools");
+        CHECK(sol.projects[0].kind == PROJECT_KIND_CPP && (sol.projects[0].flags & PROJECT_FLAG_LOADED));
+        CHECK(sol.projects[1].kind == PROJECT_KIND_CSHARP && (sol.projects[1].flags & PROJECT_FLAG_LOADED));
+        CHECK(sol.projects[1].flags & PROJECT_FLAG_SDK_STYLE);
+        CHECK_STR(sol.projects[1].path, "../../../Tools/Tools.csproj");
+        CHECK(path_eq(sol.projects[1].abs_path, tools));
+        // Debug|x86 builds the C++ project's Debug|Win32; C# builds Any CPU.
+        test_check_project_config(&sol, 0, "Debug|x86", "Debug", "Win32");
+        test_check_project_config(&sol, 0, "Release|x64", "Release", "x64");
+        test_check_project_config(&sol, 1, "Debug|x64", "Debug", "AnyCPU");
+    }
+    Tree tree;
+    CHECK(tree_build(&tree, &sol, &memory));
+    // The empty project shows Visual Studio's filters.
+    b32 source_files = 0;
+    for (u32 i = 0; i < tree.count; ++i) source_files |= tree.nodes[i].label == STR("Source Files");
+    CHECK(source_files);
+    memory_reset_solution(&memory);
+
+    // A .sln: the project goes in with configuration mappings.
+    String classic = scaffold_path(&memory.permanent, root, STR("Classic"), SCAFFOLD_SOLUTION, 0);
+    String app = scaffold_path(&memory.permanent, path_directory(classic), STR("App"), SCAFFOLD_CPP_PROJECT, 0);
+    CHECK(scaffold_create(files, scratch, SCAFFOLD_SOLUTION, classic, STR(""), 6, error, sizeof(error)));
+    CHECK(scaffold_create(files, scratch, SCAFFOLD_CPP_PROJECT, classic, app, 7, error, sizeof(error)));
+    CHECK(solution_load(&memory, classic, test_capacity(), &sol));
+    CHECK(sol.format == SOLUTION_FORMAT_SLN && sol.project_count == 1 && sol.config_count == 4);
+    CHECK(sol.diagnostic_count == 0);
+    if (sol.project_count == 1) {
+        CHECK_STR(sol.projects[0].path, "App\\App.vcxproj");
+        CHECK(sol.projects[0].flags & PROJECT_FLAG_LOADED);
+        test_check_project_config(&sol, 0, "Debug|x86", "Debug", "Win32");
+    }
+    memory_reset_solution(&memory);
+
+    // A missing or broken solution is reported, and nothing is created.
+    String missing = str_concat(&memory.permanent, root, STR(PATH_SEP_STR "Missing.sln"));
+    String lost = scaffold_path(&memory.permanent, root, STR("Lost"), SCAFFOLD_CPP_PROJECT, 0);
+    CHECK(!scaffold_create(files, scratch, SCAFFOLD_CPP_PROJECT, missing, lost, 8, error, sizeof(error)));
+    CHECK(strstr(error, "Unable to read") != 0 && !platform_file_exists(scratch, lost));
+    String broken = str_concat(&memory.permanent, root, STR(PATH_SEP_STR "Broken.sln"));
+    PlatformFile file;
+    memset(&file, 0, sizeof(file));
+    CHECK(platform_file_create(scratch, broken, &file));
+    CHECK(platform_file_write(&file, "garbage", 7));
+    platform_file_close(&file);
+    CHECK(!scaffold_create(files, scratch, SCAFFOLD_CPP_PROJECT, broken, lost, 9, error, sizeof(error)));
+    CHECK(strstr(error, "Unable to add the project") != 0 && !platform_file_exists(scratch, lost));
+    CHECK(!platform_directory_exists(scratch, path_directory(lost)));
+
+    // Clean up.
+    String remove_files[] = { sol_path, core, filters, tools, classic, app, broken };
+    for (u32 i = 0; i < ARRAY_COUNT(remove_files); ++i) CHECK(platform_delete_file(scratch, remove_files[i]));
+    String app_filters = str_concat(&memory.permanent, app, STR(".filters"));
+    CHECK(platform_delete_file(scratch, app_filters));
+    String remove_dirs[] = { path_directory(core), path_directory(tools), path_directory(app), path_directory(classic), sol_dir, location,
+                             path_directory(location), root };
+    for (u32 i = 0; i < ARRAY_COUNT(remove_dirs); ++i) {
+        char path[1024];
+        snprintf(path, sizeof(path), "%.*s", (int)remove_dirs[i].len, remove_dirs[i].data);
+        test_remove_directory(path);
+    }
+    memory_shutdown(&memory);
+}
+
 static void test_platform_delete_file(void) {
     Memory memory;
     CHECK(memory_init(&memory, memory_default_budget()));
@@ -3252,6 +3600,7 @@ struct WorkspaceProbe {
     volatile u32 notify_calls;
     volatile u32 rebuilds;
     volatile u32 incomplete;   // the hook ran before the tree was ready
+    volatile u32 hold;         // the hook waits while it is set (a load in flight)
 };
 
 static void probe_worker(Workspace* ws, void* user) {
@@ -3261,6 +3610,7 @@ static void probe_worker(Workspace* ws, void* user) {
     // The tree and explorer are ready when the hook runs (checked by the
     // test thread: CHECK is not thread safe).
     if (ws->tree.count == 0 || ws->explorer.row_count == 0) atomic_add_u32(&probe->incomplete, 1);
+    while (atomic_load_u32(&probe->hold)) platform_sleep_ms(1);
 }
 
 static void probe_notify(Workspace* ws, void* user) {
@@ -3373,6 +3723,92 @@ static void test_workspace_loading(void) {
     search_shutdown(&search);
     memory_shutdown(&memory);
     search_fixture_destroy(&fx);
+}
+
+static void test_workspace_creates_solutions_and_projects(void) {
+    Memory memory;
+    CHECK(memory_init(&memory, test_budget()));
+    WorkspaceProbe probe;
+    memset(&probe, 0, sizeof(probe));
+    Workspace ws;
+    CHECK(workspace_init(&ws, &memory, 0, probe_worker, probe_notify, &probe));
+    ws.capacity = test_capacity();
+    char dir[128];
+    snprintf(dir, sizeof(dir), "jooballin_create_test_%llu", (unsigned long long)platform_ticks());
+    CHECK(test_make_directory(dir));
+    String root = platform_absolute_path(&memory.permanent, &memory.scratch, str_cstr(dir));
+    u32 kind = 0;
+    const char* error = 0;
+
+    // A blank solution is created, then loaded like any other.
+    String sol = scaffold_path(&memory.permanent, root, STR("Blank"), SCAFFOLD_SOLUTION, 1);
+    CHECK(!workspace_take_creation(&ws, &kind, &error));
+    CHECK(workspace_create(&ws, SCAFFOLD_SOLUTION, sol, STR("")));
+    char status[256];
+    workspace_status(&ws, status, sizeof(status));
+    CHECK(ws.state == WORKSPACE_READY || strcmp(status, "Creating the solution...") == 0);
+    workspace_wait(&ws);
+    CHECK(workspace_ready(&ws) && ws.sol.project_count == 0 && strcmp(ws.path, sol.data) == 0);
+    CHECK(workspace_take_creation(&ws, &kind, &error) && kind == SCAFFOLD_SOLUTION && error == 0);
+    CHECK(!workspace_take_creation(&ws, &kind, &error));   // reported once
+
+    // A project is added and the solution loads again with it.
+    String sol_dir = path_directory(sol);
+    String core = scaffold_path(&memory.permanent, sol_dir, STR("Core"), SCAFFOLD_CPP_PROJECT, 1);
+    CHECK(workspace_create(&ws, SCAFFOLD_CPP_PROJECT, sol, core));
+    workspace_wait(&ws);
+    CHECK(workspace_ready(&ws) && ws.sol.project_count == 1);
+    CHECK(workspace_take_creation(&ws, &kind, &error) && kind == SCAFFOLD_CPP_PROJECT && error == 0);
+    CHECK(find_tree_node(&ws.tree, "Core") != INVALID_INDEX);
+
+    // A project that cannot be created leaves the solution loaded and says why.
+    CHECK(workspace_create(&ws, SCAFFOLD_CPP_PROJECT, sol, core));
+    workspace_wait(&ws);
+    CHECK(workspace_ready(&ws) && ws.sol.project_count == 1);
+    CHECK(workspace_take_creation(&ws, &kind, &error) && kind == SCAFFOLD_CPP_PROJECT && error &&
+          strstr(error, "already exists"));
+
+    // A solution that cannot be created leaves nothing open.
+    CHECK(workspace_create(&ws, SCAFFOLD_SOLUTION, sol, STR("")));
+    workspace_wait(&ws);
+    CHECK(ws.state == WORKSPACE_EMPTY && ws.path[0] == 0 && ws.tree.count == 0 && memory.model.used == 0);
+    CHECK(workspace_take_creation(&ws, &kind, &error) && kind == SCAFFOLD_SOLUTION && error);
+
+    // A request made while a load runs waits for it; a newer request
+    // replaces it before anything is created.
+    String late = scaffold_path(&memory.permanent, sol_dir, STR("Late"), SCAFFOLD_CSHARP_PROJECT, 1);
+    String queued = scaffold_path(&memory.permanent, sol_dir, STR("Queued"), SCAFFOLD_CSHARP_PROJECT, 1);
+    probe.hold = 1;
+    CHECK(workspace_open(&ws, sol));
+    CHECK(workspace_create(&ws, SCAFFOLD_CSHARP_PROJECT, sol, late));
+    CHECK(workspace_open(&ws, sol));
+    probe.hold = 0;
+    workspace_wait(&ws);
+    CHECK(workspace_ready(&ws) && ws.sol.project_count == 1 && !platform_file_exists(&memory.scratch, late));
+    CHECK(!workspace_take_creation(&ws, &kind, &error));
+    probe.hold = 1;
+    CHECK(workspace_open(&ws, sol));
+    CHECK(workspace_create(&ws, SCAFFOLD_CSHARP_PROJECT, sol, queued));
+    probe.hold = 0;
+    workspace_wait(&ws);
+    CHECK(workspace_ready(&ws) && ws.sol.project_count == 2);
+    CHECK(workspace_take_creation(&ws, &kind, &error) && kind == SCAFFOLD_CSHARP_PROJECT && error == 0);
+    // Bad requests are refused.
+    CHECK(!workspace_create(&ws, SCAFFOLD_NONE, sol, core));
+    CHECK(!workspace_create(&ws, SCAFFOLD_CPP_PROJECT, sol, STR("")));
+    CHECK(!workspace_create(&ws, SCAFFOLD_SOLUTION, STR(""), STR("")));
+    workspace_shutdown(&ws);
+
+    String filters = str_concat(&memory.permanent, core, STR(".filters"));
+    String remove_files[] = { sol, core, filters, queued };
+    for (u32 i = 0; i < ARRAY_COUNT(remove_files); ++i) CHECK(platform_delete_file(&memory.scratch, remove_files[i]));
+    String remove_dirs[] = { path_directory(core), path_directory(queued), sol_dir, root };
+    for (u32 i = 0; i < ARRAY_COUNT(remove_dirs); ++i) {
+        char path[1024];
+        snprintf(path, sizeof(path), "%.*s", (int)remove_dirs[i].len, remove_dirs[i].data);
+        test_remove_directory(path);
+    }
+    memory_shutdown(&memory);
 }
 
 static void test_workspace_text_files(void) {
@@ -6930,6 +7366,10 @@ int main(int argc, char** argv) {
     test_explorer_rows();
     test_workspace_loading();
     test_workspace_text_files();
+    test_workspace_creates_solutions_and_projects();
+    test_scaffold_names_and_paths();
+    test_scaffold_edits_solution_files();
+    test_scaffold_creates_solutions_and_projects();
     test_recent_list();
     test_finder();
     test_editor_basics();

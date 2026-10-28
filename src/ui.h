@@ -579,7 +579,8 @@ enum UiTextFieldResult {
 };
 
 void ui_text_field_init(UiTextField* field, char* buffer, u32 capacity);
-// Replaces the text and selects all of it.
+// Replaces the text and selects all of it (given the field's own text, it
+// only selects it).
 void ui_text_field_set(UiTextField* field, String text);
 inline String ui_text_field_string(const UiTextField* field) { return str_make(field->text, field->length); }
 // With the focus the field takes typed text, Backspace, Delete, Left, Right,

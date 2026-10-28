@@ -40,8 +40,9 @@ b32  platform_file_create(Arena* scratch, String path, PlatformFile* out);
 b32  platform_file_read(PlatformFile* file, void* dest, u64 size);
 b32  platform_file_write(PlatformFile* file, const void* data, u64 size);
 void platform_file_close(PlatformFile* file);
-// Creates a directory (hidden on Windows); succeeds if it already exists.
-b32  platform_create_directory(Arena* scratch, String path);
+// Creates a directory (hidden on Windows when `hidden`); succeeds if it
+// already exists.
+b32  platform_create_directory(Arena* scratch, String path, b32 hidden);
 // Renames `from` to `to`, replacing `to` if it exists.
 b32  platform_replace_file(Arena* scratch, String from, String to);
 // Deletes a file; succeeds if it does not exist.

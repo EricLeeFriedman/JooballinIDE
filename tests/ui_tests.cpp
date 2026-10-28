@@ -17,6 +17,7 @@
 #include "ui.h"
 #include "ui_dock.h"
 #include "ui_completion.h"
+#include "ui_create.h"
 #include "ui_editor.h"
 
 #include "test_font.h"
@@ -1214,6 +1215,9 @@ static void test_text_field(void) {
     click(&rig, 12.0f + ui_text_width(&rig.ui, UI_FONT_UI, STR("al")) + 0.5f, 20.0f);
     build_field(&rig, &field);
     CHECK(field.anchor == 2 && field.cursor == 2);
+    // Setting the field's own text selects it and keeps it.
+    ui_text_field_set(&field, ui_text_field_string(&field));
+    CHECK(ui_text_field_string(&field) == STR("alpha beta") && field.anchor == 0 && field.cursor == 10);
     // A long text scrolls to keep the caret visible.
     char long_buffer[256];
     UiTextField wide;
@@ -1225,6 +1229,149 @@ static void test_text_field(void) {
     rig_key(&rig, UI_KEY_HOME, 0);
     build_field(&rig, &wide);
     CHECK(wide.scroll == 0.0f);
+    arena_restore(mark);
+}
+
+// ---------------------------------------------------------------------------
+// The New Blank Solution / Add New Project dialog
+
+struct CreateResult {
+    u32 action;
+    UiResponse below;
+    b32 below_key;
+};
+
+static CreateResult build_create(Rig* rig, UiCreateDialog* d) {
+    static const String choices[] = { STR("Empty Project (C++)"), STR("Empty Project (C#)") };
+    UiCreateText text;
+    text.title = STR("Add New Project");
+    text.choice_label = STR("Template");
+    text.choices = choices;
+    text.choice_count = ARRAY_COUNT(choices);
+    text.detail = STR("Creates C:\\src\\Game\\Game.vcxproj");
+    Ui* ui = rig_begin(rig);
+    CreateResult r;
+    memset(&r, 0, sizeof(r));
+    r.below = ui_interact(ui, ui_id(ui, STR("below")), ui_rect(0.0f, 0.0f, rig->vp.width, rig->vp.height), 0);
+    r.below_key = ui_key(ui, 'A', 0);
+    if (d->open) r.action = ui_create_dialog(ui, ui_id(ui, STR("create")), d, &text);
+    rig_end(rig);
+    return r;
+}
+
+static UiId create_part(Rig* rig, u64 part) {
+    rig->ui.id_depth = 0;
+    return ui_part_id(ui_id(&rig->ui, STR("create")), part);
+}
+
+static void test_create_dialog(void) {
+    ArenaMark mark = arena_mark(&g_arena);
+    Rig rig;
+    rig_init(&rig, 700.0f, 420.0f);
+    static UiCreateDialog d;
+    UiId before = ui_id(&rig.ui, STR("explorer"));
+    ui_set_focus(&rig.ui, before);
+    ui_create_dialog_open(&d, STR("Project1"), STR("C:\\src"), 0);
+    CreateResult r = build_create(&rig, &d);
+    CHECK(r.action == UI_CREATE_NONE && rig.vp.modal != 0 && d.open);
+    // The name has the focus, selected: typing replaces it.
+    CHECK(ui_has_focus(&rig.ui, create_part(&rig, 1 + UI_CREATE_NAME)));
+    type_text(&rig, "Game");
+    build_create(&rig, &d);
+    CHECK(ui_text_field_string(&d.name) == STR("Game"));
+    // Nothing reaches the window below: keys, the mouse.
+    rig_move(&rig, 5.0f, 5.0f);
+    rig_press(&rig, UI_BUTTON_LEFT);
+    rig_release(&rig, UI_BUTTON_LEFT);
+    rig_key(&rig, 'A', 0);
+    r = build_create(&rig, &d);
+    CHECK(!r.below.hovered && !r.below.clicked && !r.below_key && r.action == UI_CREATE_NONE);
+    // Tab moves to the location (selected), Shift+Tab back and on to the
+    // choices, where Up and Down choose.
+    rig_key(&rig, UI_KEY_TAB, 0);
+    build_create(&rig, &d);
+    CHECK(ui_has_focus(&rig.ui, create_part(&rig, 1 + UI_CREATE_LOCATION)));
+    CHECK(d.location.anchor == 0 && d.location.cursor == d.location.length);
+    CHECK(ui_text_field_string(&d.location) == STR("C:\\src"));
+    rig_key(&rig, UI_KEY_TAB, UI_MOD_SHIFT);
+    rig_key(&rig, UI_KEY_TAB, UI_MOD_SHIFT);
+    build_create(&rig, &d);
+    CHECK(ui_has_focus(&rig.ui, create_part(&rig, 1 + UI_CREATE_CHOICES)));
+    rig_key(&rig, UI_KEY_DOWN, 0);
+    build_create(&rig, &d);
+    CHECK(d.choice == 1);
+    rig_key(&rig, UI_KEY_DOWN, 0);
+    build_create(&rig, &d);
+    CHECK(d.choice == 1);
+    rig_key(&rig, UI_KEY_UP, 0);
+    build_create(&rig, &d);
+    CHECK(d.choice == 0);
+    // Enter asks to create; the caller keeps it open with a reason, which
+    // goes away once a field changes.
+    rig_key(&rig, UI_KEY_ENTER, 0);
+    r = build_create(&rig, &d);
+    CHECK(r.action == UI_CREATE_OK && d.open);
+    snprintf(d.error, sizeof(d.error), "A project named Game is already in the solution.");
+    rig_key(&rig, UI_KEY_TAB, 0);
+    build_create(&rig, &d);
+    type_text(&rig, "Core");
+    r = build_create(&rig, &d);
+    CHECK(r.action == UI_CREATE_NONE && d.error[0] == 0 && ui_text_field_string(&d.name) == STR("Core"));
+    rig_key(&rig, UI_KEY_ENTER, 0);
+    r = build_create(&rig, &d);
+    CHECK(r.action == UI_CREATE_OK);
+    // The mouse chooses a template and places the caret in the location.
+    f32 x, y;
+    CHECK(find_hit(&rig, create_part(&rig, 200 + 1), &x, &y));
+    click(&rig, x, y);
+    build_create(&rig, &d);
+    CHECK(d.choice == 1 && ui_has_focus(&rig.ui, create_part(&rig, 1 + UI_CREATE_CHOICES)));
+    CHECK(find_hit(&rig, create_part(&rig, 1 + UI_CREATE_LOCATION), &x, &y));
+    click(&rig, x, y);
+    build_create(&rig, &d);
+    CHECK(ui_has_focus(&rig.ui, create_part(&rig, 1 + UI_CREATE_LOCATION)));
+    rig_key(&rig, UI_KEY_END, 0);
+    type_text(&rig, "\\Game");
+    build_create(&rig, &d);
+    CHECK(ui_text_field_string(&d.location) == STR("C:\\src\\Game"));
+    // Space presses the focused button: from the location, Tab twice is
+    // Cancel.
+    rig_key(&rig, UI_KEY_TAB, 0);
+    rig_key(&rig, UI_KEY_TAB, 0);
+    rig_key(&rig, UI_KEY_SPACE, 0);
+    type_text(&rig, " ");
+    r = build_create(&rig, &d);
+    CHECK(r.action == UI_CREATE_CANCEL && !d.open);
+    // Cancelling gives the focus back and frees the window below.
+    CHECK(ui_has_focus(&rig.ui, before));
+    build_create(&rig, &d);
+    CHECK(rig.vp.modal == 0);
+    rig_key(&rig, 'A', 0);
+    r = build_create(&rig, &d);
+    CHECK(r.below_key);
+    // Shown again: Escape cancels; Create, once accepted, closes it.
+    ui_create_dialog_open(&d, STR("Solution1"), STR("C:\\src"), 1);
+    build_create(&rig, &d);
+    CHECK(ui_text_field_string(&d.name) == STR("Solution1") && d.choice == 1 && d.error[0] == 0);
+    rig_key(&rig, UI_KEY_ESCAPE, 0);
+    r = build_create(&rig, &d);
+    CHECK(r.action == UI_CREATE_CANCEL && !d.open && ui_has_focus(&rig.ui, before));
+    ui_create_dialog_open(&d, STR("Solution1"), STR("C:\\src"), 0);
+    build_create(&rig, &d);
+    CHECK(find_hit(&rig, create_part(&rig, 1 + UI_CREATE_CREATE_BUTTON), &x, &y));
+    click(&rig, x, y);
+    Ui* ui = rig_begin(&rig);
+    static const String formats[] = { STR(".slnx"), STR(".sln") };
+    UiCreateText text;
+    memset(&text, 0, sizeof(text));
+    text.title = STR("New Blank Solution");
+    text.choice_label = STR("Format");
+    text.choices = formats;
+    text.choice_count = 2;
+    CHECK(ui_create_dialog(ui, ui_id(ui, STR("create")), &d, &text) == UI_CREATE_OK);
+    ui_create_dialog_close(ui, &d);
+    rig_end(&rig);
+    CHECK(!d.open && rig.vp.modal == 0 && ui_has_focus(&rig.ui, before));
     arena_restore(mark);
 }
 
@@ -2446,6 +2593,7 @@ int main(void) {
     test_tree_view_expand_and_navigate();
     test_splitter_and_tabs();
     test_text_field();
+    test_create_dialog();
     test_list_view();
     test_combo();
     test_editor_view();

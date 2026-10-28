@@ -916,7 +916,7 @@ static void write_cache(SearchIndex* x, SearchWorker* worker, Arena* path_arena)
     String path = str_make(x->cache_path, x->cache_path_len);
     ArenaMark mark = arena_mark(path_arena);
     String dir = path_directory(path);
-    if (dir.len) platform_create_directory(path_arena, dir);
+    if (dir.len) platform_create_directory(path_arena, dir, 1);
     String temp = str_concat(path_arena, path, STR(".tmp"));
     CacheWriter w;
     memset(&w, 0, sizeof(w));

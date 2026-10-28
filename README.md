@@ -23,6 +23,32 @@ software rasterizer.
 * **File > Open Solution...** (`Ctrl+O`), drag and drop a solution on the
   window, or pass the path on the command line. Other files open in a tab
   (**File > Open File...**).
+* **File > New > Blank Solution...** (`Ctrl+Shift+N`) creates an empty
+  solution and opens it, and **File > Add > New Project...** (also in the
+  Solution Explorer's context menu) adds an empty project to the open one,
+  as Visual Studio's Blank Solution and Empty Project templates do. A dialog
+  asks for the format (`.slnx`, the default, or `.sln`) or the template (an
+  empty C++ project, or an empty SDK-style C# class library for `net10.0`),
+  the name and the location (typed or pasted; there is no Browse button,
+  because a native folder picker would make the UI thread wait), and says
+  what it will create: a solution or project named `Name` goes to
+  `<location>\Name\Name.slnx` (or `.sln`, `.vcxproj` with Visual Studio's
+  Source/Header/Resource Files filters, `.csproj`). Names Visual Studio
+  refuses are refused the same way. A new C++ project builds with the
+  toolset of the MSBuild that builds it (`$(DefaultPlatformToolset)`).
+  * The project is added to the solution file with Visual Studio's
+    configuration mappings: in a `.sln`, a line pair for every solution
+    configuration (Debug-like names build Debug, others Release; `x86`
+    builds `Win32`; C# builds `Any CPU`), and a solution without
+    configurations gets the ones Visual Studio gives a first project; in a
+    `.slnx`, the first C++ project adds the `x64` and `x86` platforms. The
+    rest of the file, its line endings and its byte order mark are kept, and
+    it is replaced in one step through a temporary file.
+  * Nothing that exists is overwritten, and a solution file that cannot be
+    edited leaves the disk as it was; a dialog says why.
+  * The files are written on the solution loader's thread, which then loads
+    the solution and selects the new project. Like Reload Solution, adding a
+    project closes the open documents, asking about unsaved changes first.
 * **File > Open Recent** lists the eight most recently opened solutions and
   persists them between runs in the user's local app-data directory.
 * **File > Reload Solution** re-reads everything from disk.

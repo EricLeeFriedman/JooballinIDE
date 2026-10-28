@@ -837,6 +837,133 @@ static void test_shell_solution(void) {
 }
 
 // ---------------------------------------------------------------------------
+// New Blank Solution and Add New Project
+
+// Deletes a directory and everything in it.
+static void shell_remove_tree(const wchar_t* dir) {
+    wchar_t pattern[MAX_PATH];
+    swprintf(pattern, MAX_PATH, L"%ls\\*", dir);
+    WIN32_FIND_DATAW found;
+    HANDLE find = FindFirstFileW(pattern, &found);
+    if (find != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(found.cFileName, L".") == 0 || wcscmp(found.cFileName, L"..") == 0) continue;
+            wchar_t path[MAX_PATH];
+            swprintf(path, MAX_PATH, L"%ls\\%ls", dir, found.cFileName);
+            if (found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) shell_remove_tree(path);
+            else DeleteFileW(path);
+        } while (FindNextFileW(find, &found));
+        FindClose(find);
+    }
+    RemoveDirectoryW(dir);
+}
+
+static void shell_shift_tab(void) {
+    set_key_down(VK_SHIFT, 1);
+    SendMessageW(g_gpu.window.hwnd, WM_KEYDOWN, VK_TAB, 0);
+    set_key_down(VK_SHIFT, 0);
+    settle_shell();
+}
+
+static void test_shell_create(void) {
+    Workspace* ws = &g_gpu.workspace;
+    Win32Window* w = &g_gpu.window;
+    wchar_t dir[MAX_PATH];
+    GetTempPathW(MAX_PATH, dir);
+    wchar_t name[64];
+    swprintf(name, 64, L"jooballin_gpu_create_%llu", (unsigned long long)platform_ticks());
+    wcscat_s(dir, MAX_PATH, name);
+    String location = gpu_to_utf8(&g_arena, dir);
+    require(location.len != 0, "create location");
+
+    printf("shell: new blank solution\n");
+    // File > New > Blank Solution asks for a name and a location (which does
+    // not exist yet); a bad name keeps the dialog open and says why.
+    gpu_execute(GPU_CMD_NEW_SOLUTION);
+    settle_shell();
+    CHECK(g_gpu.create.open && w->viewport.modal != 0);
+    CHECK(ui_text_field_string(&g_gpu.create.name) == STR("Solution1"));
+    shell_type("a/b");
+    shell_key(VK_RETURN);
+    CHECK(g_gpu.create.open && g_gpu.create.error[0] != 0 && ws->state == WORKSPACE_EMPTY);
+    ui_text_field_set(&g_gpu.create.name, STR("Fresh"));
+    ui_text_field_set(&g_gpu.create.location, location);
+    // The .sln format: from the name, Shift+Tab reaches the formats.
+    shell_shift_tab();
+    shell_key(VK_DOWN);
+    CHECK(g_gpu.create.choice == 1);
+    shell_key(VK_RETURN);
+    CHECK(!g_gpu.create.open);
+    require(shell_wait_workspace(), "new solution");
+    CHECK(workspace_ready(ws) && ws->sol.project_count == 0 && ws->sol.format == SOLUTION_FORMAT_SLN);
+    CHECK(str_ends_with_nocase(str_cstr(ws->path), STR("\\Fresh\\Fresh.sln")) && !g_gpu.error_open);
+    CHECK(strcmp(g_gpu.create_location, location.data) == 0);
+
+    printf("shell: add new project\n");
+    // Add > New Project: a C++ project in the solution's folder, selected in
+    // the Solution Explorer once the solution shows it.
+    gpu_execute(GPU_CMD_ADD_PROJECT);
+    settle_shell();
+    CHECK(g_gpu.create.open && g_gpu.create.choice == 0);
+    CHECK(ui_text_field_string(&g_gpu.create.name) == STR("Project1"));
+    CHECK(ui_text_field_string(&g_gpu.create.location) == ws->sol.dir);
+    shell_type("Core");
+    shell_key(VK_RETURN);
+    require(shell_wait_workspace(), "C++ project");
+    CHECK(workspace_ready(ws) && ws->sol.project_count == 1 && !g_gpu.error_open);
+    if (ws->sol.project_count == 1) {
+        CHECK(ws->sol.projects[0].kind == PROJECT_KIND_CPP && (ws->sol.projects[0].flags & PROJECT_FLAG_LOADED));
+    }
+    u32 selected = g_gpu.explorers[g_gpu.explorer_view].selected_node;
+    CHECK(selected < ws->tree.count && ws->tree.nodes[selected].label == STR("Core"));
+    // A C# project, chosen with the keys; the next name is free.
+    gpu_execute(GPU_CMD_ADD_PROJECT);
+    settle_shell();
+    CHECK(ui_text_field_string(&g_gpu.create.name) == STR("Project2"));
+    shell_shift_tab();
+    shell_key(VK_DOWN);
+    SendMessageW(w->hwnd, WM_KEYDOWN, VK_TAB, 0);
+    settle_shell();
+    shell_type("Tools");
+    shell_key(VK_RETURN);
+    require(shell_wait_workspace(), "C# project");
+    CHECK(workspace_ready(ws) && ws->sol.project_count == 2 && !g_gpu.error_open);
+    if (ws->sol.project_count == 2) CHECK(ws->sol.projects[1].kind == PROJECT_KIND_CSHARP);
+    // A name the solution has is refused in the dialog; Escape cancels.
+    gpu_execute(GPU_CMD_ADD_PROJECT);
+    settle_shell();
+    CHECK(g_gpu.create.choice == 1);   // the template chosen last
+    shell_type("core");
+    shell_key(VK_RETURN);
+    CHECK(g_gpu.create.open && strstr(g_gpu.create.error, "already has a project") != 0);
+    shell_key(VK_ESCAPE);
+    CHECK(!g_gpu.create.open && w->viewport.modal == 0 && ws->sol.project_count == 2);
+
+    printf("shell: create fails\n");
+    // Ctrl+Shift+N; a solution that exists is not overwritten: nothing is
+    // open afterwards and a dialog says why.
+    set_key_down(VK_CONTROL, 1);
+    set_key_down(VK_SHIFT, 1);
+    SendMessageW(w->hwnd, WM_KEYDOWN, 'N', 0);
+    set_key_down(VK_SHIFT, 0);
+    set_key_down(VK_CONTROL, 0);
+    settle_shell();
+    CHECK(g_gpu.create.open && ui_text_field_string(&g_gpu.create.location) == location);
+    ui_text_field_set(&g_gpu.create.name, STR("Fresh"));
+    g_gpu.create.choice = 1;
+    shell_key(VK_RETURN);
+    require(shell_wait_workspace(), "existing solution");
+    CHECK(ws->state == WORKSPACE_EMPTY && g_gpu.error_open && strstr(g_gpu.error_text, "already exists") != 0);
+    shell_key(VK_RETURN);
+    CHECK(!g_gpu.error_open && gpu_edit_document() == &g_gpu.welcome);
+
+    gpu_execute(GPU_CMD_CLOSE_SOLUTION);
+    settle_shell();
+    shell_remove_tree(dir);
+    DeleteFileW(g_gpu.recent_file);
+}
+
+// ---------------------------------------------------------------------------
 // The toolbar: building and starting the startup project
 
 // The test executable stands in for MSBuild (JOOBALLIN_MSBUILD) and for the
@@ -1520,6 +1647,7 @@ static void test_shell_window(void) {
 
     test_shell_solution();
     test_shell_build();
+    test_shell_create();
 
     printf("shell: dpi change\n");
     // Moving to a 150% monitor rescales the layout and resizes the window.

@@ -78,11 +78,13 @@ set(JOOBALLIN_CORE_SOURCES
     src/ui_dock.cpp
     src/ui_editor.cpp
     src/ui_completion.cpp
+    src/ui_create.cpp
     src/symbol_colors.cpp
     src/completion.cpp
     src/build.cpp
     src/build_eval.cpp
     src/debugger.cpp
+    src/scaffold.cpp
 )
 if(WIN32)
     list(APPEND JOOBALLIN_CORE_SOURCES src/platform_win32.cpp)
