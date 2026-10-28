@@ -442,8 +442,8 @@ build\Release\JooballinIDE.exe
 Visual Studio 2026 is the only supported Visual Studio version. Compiler
 warnings are errors on every target; MSVC linker warnings are errors too. Changes must pass native MSVC builds and tests in **both Debug
 and Release**, not just Linux. CI builds with Visual Studio 2026
-on an explicitly matched Windows runner. See [AGENTS.md](AGENTS.md) for the
-verification commands and agent requirements. CI's `Build verification` check
+on an explicitly matched Windows runner. See [CLAUDE.md](CLAUDE.md) for the
+verification commands and contributor rules. CI's `Build verification` check
 only passes after all platform jobs succeed; make it a required status check
 where branch protection is available.
 
