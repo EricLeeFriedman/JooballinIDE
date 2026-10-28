@@ -6,8 +6,9 @@ Follow it for every task.
 ## Project
 - A Windows IDE for C/C++ solutions that behaves like Visual Studio, but faster.
 - Written in C-style C++. No third-party libraries.
-- Build (Windows, Visual Studio 2026; full verification steps are in
-  `AGENTS.md`):
+- Build (Windows, Visual Studio 2026, the only supported version; Visual
+  Studio's Open Folder configurations use Ninja with MSVC, so keep those
+  Debug and Release builds working too):
   ```powershell
   cmake -S . -B out\build\msvc -G "Visual Studio 18 2026" -A x64 -DBUILD_TESTING=ON
   cmake --build out\build\msvc --config Debug --parallel
@@ -160,6 +161,24 @@ away for speed. Never crash, never read out of bounds, never corrupt state.
 
 ## How to work in this repo
 
+### Build rules
+- Windows/MSVC is the product and the only supported Windows toolchain. Linux
+  checks are supplemental; they don't prove the Windows app builds.
+- For code, build-system or workflow changes, build all targets (GUI, dump
+  tool, core tests, Windows application tests) with MSVC in Debug and Release
+  and run CTest in both. Use a fresh build directory when changing toolchains.
+- Keep compiler warnings enabled and treated as errors on every target (MSVC
+  linker warnings too). Fix diagnostics; never disable warnings or remove
+  `/WX` or `-Werror`.
+- Use the existing arenas and handle allocation failure.
+- `src/render_cpu.*` defines the draw list rules; keep it and
+  `src/shaders/ui.hlsl` in sync. Regenerate golden images only for intended
+  rendering changes (see README) and review the diff.
+- CI (`.github/workflows/ci.yml`) runs on PRs, main pushes and merge groups,
+  and can be dispatched manually. Its `Build verification` check passes only
+  after all platform jobs succeed. Make it a required status check in branch
+  protection where the plan allows.
+
 ### Cloud sessions can't build this app
 - This is a Windows app. Cloud sessions usually run on Linux and can't build or
   run it.
@@ -193,8 +212,8 @@ away for speed. Never crash, never read out of bounds, never corrupt state.
 - CI is the only proof that Windows code builds, so:
   - `Build verification` (Windows Debug and Release) must pass on the latest
     commit before the PR counts as ready.
-  - `gh` is not available in cloud sessions. `AGENTS.md` mentions
-    `gh pr checks --watch`; use the PR activity events instead.
+  - `gh` is not available in cloud sessions. Use the PR activity events to
+    learn CI results.
   - If CI can't run or its results can't be read, say so. Never claim the PR
     is verified.
 
