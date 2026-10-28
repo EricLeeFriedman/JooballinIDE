@@ -23,6 +23,7 @@ b32 workspace_init(Workspace* ws, Memory* memory, SearchIndex* search, Workspace
     if (!ws->path || !ws->worker_path || !ws->create_path || !ws->worker_create_path) return 0;
     ws->memory = memory;
     ws->search = search;
+    ws->created_node = INVALID_INDEX;
     ws->capacity = solution_default_capacity();
     ws->worker = worker;
     ws->notify = notify;
@@ -55,6 +56,19 @@ static void workspace_loader(void* data) {
         u64 start = platform_ticks();
         ok = tree_build(&ws->tree, &ws->sol, memory) && explorer_init(&ws->explorer, &memory->scratch, &ws->tree);
         ws->tree_ms = platform_ticks_to_ms(platform_ticks() - start);
+    }
+    if (ok && ws->worker_create != SCAFFOLD_SOLUTION && ws->create_ok) {
+        // The node the UI selects, found here so the UI thread never scans
+        // the tree.
+        String created = str_cstr(ws->worker_create_path);
+        for (u32 node = 0; node < ws->tree.count; ++node) {
+            const TreeNode* n = &ws->tree.nodes[node];
+            if (n->kind == NODE_PROJECT && n->ref < ws->sol.project_count &&
+                path_eq(ws->sol.projects[n->ref].abs_path, created)) {
+                ws->created_node = node;
+                break;
+            }
+        }
     }
     if (ok && ws->worker) ws->worker(ws, ws->user);
     if (ok && ws->search) {
@@ -90,6 +104,7 @@ static void workspace_start(Workspace* ws) {
     memcpy(ws->worker_create_path, ws->create_path, strlen(ws->create_path) + 1);
     ws->create_ok = 0;
     ws->created = SCAFFOLD_NONE;
+    ws->created_node = INVALID_INDEX;
     ws->create_error[0] = 0;
     ws->pending = 0;
     ws->discard = 0;
@@ -145,10 +160,11 @@ b32 workspace_create(Workspace* ws, u32 kind, String solution_path, String proje
     return workspace_request(ws, solution_path);
 }
 
-b32 workspace_take_creation(Workspace* ws, u32* kind, const char** error) {
+b32 workspace_take_creation(Workspace* ws, u32* kind, const char** error, u32* node) {
     if (ws->created == SCAFFOLD_NONE) return 0;
     *kind = ws->created;
     *error = ws->create_ok ? 0 : ws->create_error;
+    *node = ws->created_node < ws->tree.count ? ws->created_node : INVALID_INDEX;
     ws->created = SCAFFOLD_NONE;
     return 1;
 }

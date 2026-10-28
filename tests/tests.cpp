@@ -3739,18 +3739,20 @@ static void test_workspace_creates_solutions_and_projects(void) {
     String root = platform_absolute_path(&memory.permanent, &memory.scratch, str_cstr(dir));
     u32 kind = 0;
     const char* error = 0;
+    u32 node = 0;
 
     // A blank solution is created, then loaded like any other.
     String sol = scaffold_path(&memory.permanent, root, STR("Blank"), SCAFFOLD_SOLUTION, 1);
-    CHECK(!workspace_take_creation(&ws, &kind, &error));
+    CHECK(!workspace_take_creation(&ws, &kind, &error, &node));
     CHECK(workspace_create(&ws, SCAFFOLD_SOLUTION, sol, STR("")));
     char status[256];
     workspace_status(&ws, status, sizeof(status));
     CHECK(ws.state == WORKSPACE_READY || strcmp(status, "Creating the solution...") == 0);
     workspace_wait(&ws);
     CHECK(workspace_ready(&ws) && ws.sol.project_count == 0 && strcmp(ws.path, sol.data) == 0);
-    CHECK(workspace_take_creation(&ws, &kind, &error) && kind == SCAFFOLD_SOLUTION && error == 0);
-    CHECK(!workspace_take_creation(&ws, &kind, &error));   // reported once
+    CHECK(workspace_take_creation(&ws, &kind, &error, &node) && kind == SCAFFOLD_SOLUTION && error == 0);
+    CHECK(node == INVALID_INDEX);
+    CHECK(!workspace_take_creation(&ws, &kind, &error, &node));   // reported once
 
     // A project is added and the solution loads again with it.
     String sol_dir = path_directory(sol);
@@ -3758,21 +3760,23 @@ static void test_workspace_creates_solutions_and_projects(void) {
     CHECK(workspace_create(&ws, SCAFFOLD_CPP_PROJECT, sol, core));
     workspace_wait(&ws);
     CHECK(workspace_ready(&ws) && ws.sol.project_count == 1);
-    CHECK(workspace_take_creation(&ws, &kind, &error) && kind == SCAFFOLD_CPP_PROJECT && error == 0);
-    CHECK(find_tree_node(&ws.tree, "Core") != INVALID_INDEX);
+    CHECK(workspace_take_creation(&ws, &kind, &error, &node) && kind == SCAFFOLD_CPP_PROJECT && error == 0);
+    // The loader found the new project's node.
+    CHECK(node != INVALID_INDEX && node == find_tree_node(&ws.tree, "Core"));
+    if (node != INVALID_INDEX) CHECK(ws.tree.nodes[node].kind == NODE_PROJECT);
 
     // A project that cannot be created leaves the solution loaded and says why.
     CHECK(workspace_create(&ws, SCAFFOLD_CPP_PROJECT, sol, core));
     workspace_wait(&ws);
     CHECK(workspace_ready(&ws) && ws.sol.project_count == 1);
-    CHECK(workspace_take_creation(&ws, &kind, &error) && kind == SCAFFOLD_CPP_PROJECT && error &&
-          strstr(error, "already exists"));
+    CHECK(workspace_take_creation(&ws, &kind, &error, &node) && kind == SCAFFOLD_CPP_PROJECT && error &&
+          strstr(error, "already exists") && node == INVALID_INDEX);
 
     // A solution that cannot be created leaves nothing open.
     CHECK(workspace_create(&ws, SCAFFOLD_SOLUTION, sol, STR("")));
     workspace_wait(&ws);
     CHECK(ws.state == WORKSPACE_EMPTY && ws.path[0] == 0 && ws.tree.count == 0 && memory.model.used == 0);
-    CHECK(workspace_take_creation(&ws, &kind, &error) && kind == SCAFFOLD_SOLUTION && error);
+    CHECK(workspace_take_creation(&ws, &kind, &error, &node) && kind == SCAFFOLD_SOLUTION && error);
 
     // A request made while a load runs waits for it; a newer request
     // replaces it before anything is created.
@@ -3785,14 +3789,15 @@ static void test_workspace_creates_solutions_and_projects(void) {
     probe.hold = 0;
     workspace_wait(&ws);
     CHECK(workspace_ready(&ws) && ws.sol.project_count == 1 && !platform_file_exists(&memory.scratch, late));
-    CHECK(!workspace_take_creation(&ws, &kind, &error));
+    CHECK(!workspace_take_creation(&ws, &kind, &error, &node));
     probe.hold = 1;
     CHECK(workspace_open(&ws, sol));
     CHECK(workspace_create(&ws, SCAFFOLD_CSHARP_PROJECT, sol, queued));
     probe.hold = 0;
     workspace_wait(&ws);
     CHECK(workspace_ready(&ws) && ws.sol.project_count == 2);
-    CHECK(workspace_take_creation(&ws, &kind, &error) && kind == SCAFFOLD_CSHARP_PROJECT && error == 0);
+    CHECK(workspace_take_creation(&ws, &kind, &error, &node) && kind == SCAFFOLD_CSHARP_PROJECT && error == 0);
+    CHECK(node != INVALID_INDEX && ws.tree.nodes[node].label == STR("Queued"));
     // Bad requests are refused.
     CHECK(!workspace_create(&ws, SCAFFOLD_NONE, sol, core));
     CHECK(!workspace_create(&ws, SCAFFOLD_CPP_PROJECT, sol, STR("")));

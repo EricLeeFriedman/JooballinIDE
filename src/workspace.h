@@ -73,6 +73,7 @@ struct Workspace {
     char*        worker_create_path;
     b32          create_ok;       // written by the loader
     u32          created;         // what the last finished load created (or failed to), until taken
+    u32          created_node;    // the tree node of the project created (loader), or INVALID_INDEX
     char         create_error[WORKSPACE_ERROR_CAPACITY];   // why it failed (written by the loader)
 
     WorkspaceHookFn worker;       // loader thread, after the tree is built
@@ -99,8 +100,10 @@ b32  workspace_reload(Workspace* ws, b32 rebuild_index);
 b32  workspace_create(Workspace* ws, u32 kind, String solution_path, String project_path);
 // What the last finished load created: 1 once (and never for a load that
 // was superseded or closed) with its ScaffoldKind and, when it failed, a
-// sentence saying why in *error (null when it worked).
-b32  workspace_take_creation(Workspace* ws, u32* kind, const char** error);
+// sentence saying why in *error (null when it worked). *node is the tree
+// node of the project created, found by the loader (INVALID_INDEX for a
+// solution, a failure or a project the tree does not show).
+b32  workspace_take_creation(Workspace* ws, u32* kind, const char** error, u32* node);
 void workspace_close(Workspace* ws);
 // Finishes a load whose thread is done and starts a queued one. Call it on
 // the UI thread when notified (and whenever convenient: it never blocks

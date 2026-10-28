@@ -1069,13 +1069,14 @@ static b32 gpu_debugger_find(void);
 
 static void gpu_refs_post(void);
 
-static void gpu_reveal_created_project(void);
+static void gpu_reveal_created_project(u32 node);
 
 static void gpu_workspace_loaded(void) {
     Workspace* ws = &g_gpu.workspace;
     u32 created = SCAFFOLD_NONE;
     const char* create_error = 0;
-    b32 creation = workspace_take_creation(ws, &created, &create_error);
+    u32 created_node = INVALID_INDEX;
+    b32 creation = workspace_take_creation(ws, &created, &create_error, &created_node);
     gpu_build_targets_reset();
     if (ws->state == WORKSPACE_READY) {
         // Find Results finds its identifier in the solution loaded now.
@@ -1098,7 +1099,7 @@ static void gpu_workspace_loaded(void) {
         if (g_gpu.window.hwnd && !g_gpu.index_timer) {
             g_gpu.index_timer = SetTimer(g_gpu.window.hwnd, GPU_TIMER_INDEX, GPU_INDEX_TIMER_MS, 0) != 0;
         }
-        if (creation && !create_error && created != SCAFFOLD_SOLUTION) gpu_reveal_created_project();
+        if (creation && created_node != INVALID_INDEX) gpu_reveal_created_project(created_node);
     } else if (ws->state == WORKSPACE_FAILED && !(creation && create_error)) {
         gpu_show_error("Unable to open solution:\n", str_cstr(ws->path));
     } else if (ws->state == WORKSPACE_EMPTY && creation) {
@@ -2273,25 +2274,18 @@ static void gpu_create_run(void) {
     gpu_dirty();
 }
 
-// Selects the project just added in the Solution Explorer.
-static void gpu_reveal_created_project(void) {
-    Workspace* ws = &g_gpu.workspace;
-    String path = str_cstr(g_gpu.create_project);
+// Selects the project just added (its tree node, found by the loader) in
+// the Solution Explorer.
+static void gpu_reveal_created_project(u32 node) {
     u32 view = g_gpu.explorer_view;
     Explorer* e = gpu_view_explorer(view);
-    if (!path.len || !e) return;
-    for (u32 node = 0; node < ws->tree.count; ++node) {
-        const TreeNode* n = &ws->tree.nodes[node];
-        if (n->kind != NODE_PROJECT || n->ref >= ws->sol.project_count) continue;
-        if (!path_eq(ws->sol.projects[n->ref].abs_path, path)) continue;
-        GpuExplorerView* v = &g_gpu.explorers[view];
-        u32 row = explorer_reveal(e, node);
-        v->tree.selected = row;
-        v->tree.reveal = row;
-        v->selected_node = node;
-        gpu_select_node(node);
-        return;
-    }
+    if (!e || node >= g_gpu.workspace.tree.count) return;
+    GpuExplorerView* v = &g_gpu.explorers[view];
+    u32 row = explorer_reveal(e, node);
+    v->tree.selected = row;
+    v->tree.reveal = row;
+    v->selected_node = node;
+    gpu_select_node(node);
 }
 
 static void gpu_execute(u32 command) {
