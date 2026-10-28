@@ -182,7 +182,25 @@ away for speed. Never crash, never read out of bounds, never corrupt state.
   - What changed and why
   - Which axioms the change touches, if any
   - Whether you built and tested it, or couldn't
+- Right after opening the PR, call `subscribe_pr_activity` on it. Do this
+  without asking.
+- You own the PR until it merges or closes. Don't end the session before then,
+  unless you are blocked on something you can't fix. If blocked, say exactly
+  what.
+- On every CI failure or review comment: fix it on the same branch and push.
+  Don't ask first.
+- The reviewer routine does the merging. Never merge your own PR.
+- CI is the only proof that Windows code builds, so:
+  - `Build verification` (Windows Debug and Release) must pass on the latest
+    commit before the PR counts as ready.
+  - `gh` is not available in cloud sessions. `AGENTS.md` mentions
+    `gh pr checks --watch`; use the PR activity events instead.
+  - If CI can't run or its results can't be read, say so. Never claim the PR
+    is verified.
 
 ### Review comments
-- When a PR gets review comments, fix them on the same branch and push.
+- The reviewer routine re-checks the PR each time you push. Expect it to look
+  at the newest commit.
+- Fix every Blocker and Warning on the same branch and push. Nits are optional.
 - If you disagree with a comment, reply explaining why instead of ignoring it.
+- Reply on a thread only when you have something to say. Don't narrate fixes.
