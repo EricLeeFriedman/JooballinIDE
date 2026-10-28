@@ -1095,6 +1095,43 @@ static void test_shell_window(void) {
     CHECK(shell_active_kind() == GPU_PANEL_WELCOME && dock_find(&g_gpu.dock, GPU_PANEL_EXPLORER, 0) != INVALID_INDEX);
     printf("symbol font: %s\n", g_gpu.font_loaded[UI_FONT_ICON] ? g_gpu.font_files[UI_FONT_ICON] : "(none)");
 
+    // The taskbar and Alt+Tab show the title bar's mark: an accent square
+    // filling the icon with the initial on it, not a stock icon.
+    for (u32 i = 0; i < 2; ++i) {
+        HICON icon = (HICON)SendMessageW(hwnd, WM_GETICON, i == 0 ? ICON_SMALL : ICON_BIG, 0);
+        CHECK(icon != 0 && icon == w->icons[i]);
+        ICONINFO info;
+        if (!icon || !GetIconInfo(icon, &info)) continue;
+        BITMAP bitmap;
+        CHECK(info.hbmColor && GetObjectW(info.hbmColor, sizeof(bitmap), &bitmap) == (int)sizeof(bitmap));
+        u32 size = info.hbmColor ? (u32)bitmap.bmWidth : 0;
+        CHECK(size >= 16 && (u32)bitmap.bmHeight == size);
+        ArenaMark pixels_mark = arena_mark(&g_arena);
+        u32* pixels = ARENA_PUSH_ARRAY(&g_arena, u32, (u64)size * size);
+        if (pixels && size) {
+            BITMAPINFO bits;
+            ZeroMemory(&bits, sizeof(bits));
+            bits.bmiHeader.biSize = sizeof(bits.bmiHeader);
+            bits.bmiHeader.biWidth = (LONG)size;
+            bits.bmiHeader.biHeight = -(LONG)size;
+            bits.bmiHeader.biPlanes = 1;
+            bits.bmiHeader.biBitCount = 32;
+            bits.bmiHeader.biCompression = BI_RGB;
+            HDC dc = GetDC(0);
+            CHECK(GetDIBits(dc, info.hbmColor, 0, size, pixels, &bits, DIB_RGB_COLORS) == (int)size);
+            ReleaseDC(0, dc);
+            u32 accent = g_gpu.ui.colors.accent;
+            u32 accent_bgr = ((accent & 0xFFu) << 16) | (accent & 0xFF00u) | ((accent >> 16) & 0xFFu);
+            u32 initial = 0;
+            for (u32 p = 0; p < size * size; ++p) initial += (pixels[p] & 0xFFFFFFu) != accent_bgr;
+            CHECK((pixels[0] & 0xFFFFFFu) == accent_bgr && (pixels[size * size - 1] & 0xFFFFFFu) == accent_bgr);
+            CHECK(initial > 0 && initial < size * size / 2);
+        }
+        arena_restore(pixels_mark);
+        if (info.hbmColor) DeleteObject(info.hbmColor);
+        if (info.hbmMask) DeleteObject(info.hbmMask);
+    }
+
     // Resizing draws immediately.
     u32 frames = w->frames;
     SetWindowPos(hwnd, 0, 0, 0, 1000, 640, SWP_NOZORDER | SWP_NOACTIVATE);

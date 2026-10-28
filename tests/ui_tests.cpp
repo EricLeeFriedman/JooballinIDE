@@ -1523,6 +1523,74 @@ static void render_golden(Rig* rig, const char* name) {
     arena_restore(mark);
 }
 
+// The window icons are the title bar's mark: at the size the title bar draws
+// it, the icon has the same pixels, and at every size it is an opaque accent
+// square with the initial on it.
+static void test_app_mark(void) {
+    for (u32 scale = 1; scale <= 3; ++scale) {
+        ArenaMark mark = arena_mark(&g_arena);
+        Rig rig;
+        rig_init(&rig, 200.0f * (f32)scale, 40.0f * (f32)scale);
+        rig.vp.scale = (f32)scale;
+        Ui* ui = rig_begin(&rig);
+        UiRect screen = ui_rect(0.0f, 0.0f, rig.vp.width, rig.vp.height);
+        ui_title_bar(ui, ui_cut_top(&screen, ui->m.title_height), STR("Title"), g_menus, ARRAY_COUNT(g_menus), 0);
+        rig_end(&rig);
+        const UiColors* c = &rig.ui.colors;
+        u32 w = (u32)rig.vp.width;
+        u32 h = (u32)rig.vp.height;
+        u32 size = (u32)UI_MARK_SIZE * scale;
+        u32 offset = ((u32)ui->m.title_height - size) / 2;
+        u32* screen_pixels = ARENA_PUSH_ARRAY(&g_arena, u32, (u64)w * h);
+        u32* icon = ARENA_PUSH_ARRAY(&g_arena, u32, (u64)size * size);
+        CHECK(screen_pixels && icon);
+        if (screen_pixels && icon) {
+            render_cpu_lists(rig.lists, UI_LAYER_COUNT, &rig.atlas, screen_pixels, w, h, c->background);
+            CHECK(ui_render_mark(&g_font, size, c->accent, c->accent_text, icon, &g_arena));
+            u32 same = 0;
+            u32 initial = 0;
+            b32 opaque = 1;
+            for (u32 y = 0; y < size; ++y) {
+                for (u32 x = 0; x < size; ++x) {
+                    u32 p = icon[y * size + x];
+                    same += p == screen_pixels[(offset + y) * w + offset + x];
+                    initial += p != c->accent;
+                    opaque &= (p >> 24) == 255;
+                }
+            }
+            CHECK(same == size * size);
+            CHECK(opaque);
+            CHECK(initial > 0 && initial < size * size / 2);
+            // The square fills the icon edge to edge.
+            CHECK(icon[0] == c->accent && icon[size * size - 1] == c->accent);
+        }
+        arena_restore(mark);
+    }
+    // Larger icons, and a size that is no multiple of the title bar's.
+    const u32 sizes[] = { 20, 48, 256 };
+    for (u32 i = 0; i < ARRAY_COUNT(sizes); ++i) {
+        ArenaMark mark = arena_mark(&g_arena);
+        u32 size = sizes[i];
+        u32* icon = ARENA_PUSH_ARRAY(&g_arena, u32, (u64)size * size);
+        CHECK(icon && ui_render_mark(&g_font, size, DRAW_RGB(0, 122, 204), DRAW_RGB(255, 255, 255), icon, &g_arena));
+        u32 initial = 0;
+        for (u32 p = 0; icon && p < size * size; ++p) initial += icon[p] != DRAW_RGB(0, 122, 204);
+        CHECK(initial > 0 && initial < size * size / 2);
+        arena_restore(mark);
+    }
+    // Temporaries are released, and a tiny arena fails cleanly.
+    ArenaMark mark = arena_mark(&g_arena);
+    u32 pixels[16 * 16];
+    u64 before = g_arena.used;
+    CHECK(ui_render_mark(&g_font, 16, DRAW_RGB(0, 122, 204), DRAW_RGB(255, 255, 255), pixels, &g_arena));
+    CHECK(g_arena.used == before);
+    Arena tiny;
+    arena_init(&tiny, arena_push(&g_arena, 256, 64), 256, "tiny");
+    CHECK(!ui_render_mark(&g_font, 16, DRAW_RGB(0, 122, 204), DRAW_RGB(255, 255, 255), pixels, &tiny));
+    CHECK(!ui_render_mark(&g_font, 0, DRAW_RGB(0, 122, 204), DRAW_RGB(255, 255, 255), pixels, &g_arena));
+    arena_restore(mark);
+}
+
 // Every syntax kind is drawn in a color of its own, in both themes.
 static void test_code_colors(void) {
     ArenaMark mark = arena_mark(&g_arena);
@@ -2363,6 +2431,7 @@ int main(void) {
     test_combo();
     test_editor_view();
     test_code_colors();
+    test_app_mark();
     test_goldens();
     test_completion_view();
     test_completion_golden();

@@ -592,7 +592,9 @@ b32 platform_environment(Arena* arena, Arena* scratch, const char* name, String*
             }
         }
     }
-    arena_restore(mark);
+    // With one arena for both, restoring would free the value too: the wide
+    // copy then stays until the caller restores its own mark.
+    if (!ok || arena != scratch) arena_restore(mark);
     return ok;
 }
 
