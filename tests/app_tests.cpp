@@ -837,7 +837,7 @@ static void test_shell_solution(void) {
 }
 
 // ---------------------------------------------------------------------------
-// New Blank Solution and Add New Project
+// New Blank Solution, Add New Project and Add New Item
 
 // Deletes a directory and everything in it.
 static void shell_remove_tree(const wchar_t* dir) {
@@ -938,6 +938,75 @@ static void test_shell_create(void) {
     CHECK(g_gpu.create.open && strstr(g_gpu.create.error, "already has a project") != 0);
     shell_key(VK_ESCAPE);
     CHECK(!g_gpu.create.open && w->viewport.modal == 0 && ws->sol.project_count == 2);
+
+    printf("shell: add new item\n");
+    // Ctrl+Shift+A adds an empty file to the project holding the selection:
+    // a C++ file in Core, named like Visual Studio's, in the project's folder.
+    u32 core = INVALID_INDEX;
+    for (u32 i = 0; i < ws->tree.count; ++i) {
+        if (ws->tree.nodes[i].kind == NODE_PROJECT && ws->tree.nodes[i].label == STR("Core")) core = i;
+    }
+    require(core != INVALID_INDEX, "Core node");
+    g_gpu.explorers[g_gpu.explorer_view].selected_node = core;
+    set_key_down(VK_CONTROL, 1);
+    set_key_down(VK_SHIFT, 1);
+    SendMessageW(w->hwnd, WM_KEYDOWN, 'A', 0);
+    set_key_down(VK_SHIFT, 0);
+    set_key_down(VK_CONTROL, 0);
+    settle_shell();
+    CHECK(g_gpu.create.open && g_gpu.create.choice == 0);
+    CHECK(ui_text_field_string(&g_gpu.create.name) == STR("Source.cpp"));
+    CHECK(ws->sol.project_count == 2 && ui_text_field_string(&g_gpu.create.location) == ws->sol.projects[0].dir);
+    // Another template brings its own name, and back.
+    shell_shift_tab();
+    shell_key(VK_DOWN);
+    CHECK(g_gpu.create.choice == 1 && ui_text_field_string(&g_gpu.create.name) == STR("Header.h"));
+    shell_key(VK_UP);
+    CHECK(g_gpu.create.choice == 0 && ui_text_field_string(&g_gpu.create.name) == STR("Source.cpp"));
+    shell_key(VK_RETURN);
+    CHECK(!g_gpu.create.open);
+    require(shell_wait_workspace(), "C++ file");
+    CHECK(workspace_ready(ws) && !g_gpu.error_open);
+    // The file is selected and open.
+    selected = g_gpu.explorers[g_gpu.explorer_view].selected_node;
+    CHECK(selected < ws->tree.count && ws->tree.nodes[selected].label == STR("Source.cpp"));
+    CHECK(gpu_edit_document() && str_ends_with_nocase(str_cstr(gpu_edit_document()->path), STR("\\Core\\Source.cpp")));
+    // A C# project gets a code file (from the context menu's command).
+    u32 tools = INVALID_INDEX;
+    for (u32 i = 0; i < ws->tree.count; ++i) {
+        if (ws->tree.nodes[i].kind == NODE_PROJECT && ws->tree.nodes[i].label == STR("Tools")) tools = i;
+    }
+    require(tools != INVALID_INDEX, "Tools node");
+    g_gpu.explorers[g_gpu.explorer_view].selected_node = tools;
+    gpu_execute(GPU_CMD_ADD_ITEM);
+    settle_shell();
+    CHECK(g_gpu.create.open && ui_text_field_string(&g_gpu.create.name) == STR("CodeFile1.cs"));
+    shell_key(VK_RETURN);
+    require(shell_wait_workspace(), "C# file");
+    CHECK(workspace_ready(ws) && !g_gpu.error_open);
+    selected = g_gpu.explorers[g_gpu.explorer_view].selected_node;
+    CHECK(selected < ws->tree.count && ws->tree.nodes[selected].label == STR("CodeFile1.cs"));
+    // The next name is free once the item name finder has looked at the
+    // folder; a file that exists (named without its extension, in another
+    // case) is refused when creating, and the solution stays loaded.
+    for (u32 i = 0; i < ws->tree.count; ++i) {
+        if (ws->tree.nodes[i].kind == NODE_PROJECT && ws->tree.nodes[i].label == STR("Core")) core = i;
+    }
+    g_gpu.explorers[g_gpu.explorer_view].selected_node = core;
+    gpu_execute(GPU_CMD_ADD_ITEM);
+    settle_shell();
+    for (u32 i = 0; i < 200 && g_gpu.item_request; ++i) {
+        Sleep(5);
+        settle_shell();
+    }
+    CHECK(g_gpu.item_request == 0 && ui_text_field_string(&g_gpu.create.name) == STR("Source1.cpp"));
+    shell_type("source");
+    shell_key(VK_RETURN);
+    CHECK(!g_gpu.create.open);
+    require(shell_wait_workspace(), "existing file");
+    CHECK(workspace_ready(ws) && g_gpu.error_open && strstr(g_gpu.error_text, "already exists") != 0);
+    shell_key(VK_RETURN);
+    CHECK(!g_gpu.error_open && w->viewport.modal == 0);
 
     printf("shell: create fails\n");
     // Ctrl+Shift+N; a solution that exists is not overwritten: nothing is

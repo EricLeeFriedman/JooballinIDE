@@ -71,6 +71,8 @@ struct Workspace {
     char*        create_path;     // the project it creates (UTF-8)
     u32          worker_create;   // owned by the loader while it runs
     char*        worker_create_path;
+    char*        create_item_path;        // the file it adds (SCAFFOLD_ITEM)
+    char*        worker_create_item_path;
     b32          create_ok;       // written by the loader
     u32          created;         // what the last finished load created (or failed to), until taken
     u32          created_node;    // the tree node of the project created (loader), or INVALID_INDEX
@@ -92,17 +94,19 @@ b32  workspace_open(Workspace* ws, String path);
 // Loads the current solution again, optionally rebuilding its symbol index.
 b32  workspace_reload(Workspace* ws, b32 rebuild_index);
 // Requests creating a blank solution at `solution_path` (kind
-// SCAFFOLD_SOLUTION) or a project at `project_path` added to the solution at
-// `solution_path` (scaffold.h), then loading that solution. It replaces any
-// request in flight, like workspace_open. When a project cannot be created
-// the solution loads as it is; when a solution cannot be created nothing is
-// loaded (WORKSPACE_EMPTY). Returns 0 when the paths cannot be used.
-b32  workspace_create(Workspace* ws, u32 kind, String solution_path, String project_path);
+// SCAFFOLD_SOLUTION), a project at `project_path` added to the solution at
+// `solution_path`, or an empty file at `item_path` added to the project at
+// `project_path` (SCAFFOLD_ITEM; scaffold.h), then loading that solution. It
+// replaces any request in flight, like workspace_open. When a project or
+// file cannot be created the solution loads as it is; when a solution
+// cannot be created nothing is loaded (WORKSPACE_EMPTY). Returns 0 when the
+// paths cannot be used.
+b32  workspace_create(Workspace* ws, u32 kind, String solution_path, String project_path, String item_path);
 // What the last finished load created: 1 once (and never for a load that
 // was superseded or closed) with its ScaffoldKind and, when it failed, a
 // sentence saying why in *error (null when it worked). *node is the tree
-// node of the project created, found by the loader (INVALID_INDEX for a
-// solution, a failure or a project the tree does not show).
+// node of the project or file created, found by the loader (INVALID_INDEX
+// for a solution, a failure or a project or file the tree does not show).
 b32  workspace_take_creation(Workspace* ws, u32* kind, const char** error, u32* node);
 void workspace_close(Workspace* ws);
 // Finishes a load whose thread is done and starts a queued one. Call it on
@@ -171,6 +175,55 @@ u32  counterpart_finder_post(CounterpartFinder* f, String path);
 // `out` (*length 0 when nothing pairs with the file); 0 while it is looked
 // for, after a newer request replaced it, or when `capacity` is too small.
 b32  counterpart_finder_answer(CounterpartFinder* f, u32 request, char* out, u32 capacity, u32* length);
+
+// The thread that finds Add New Item's default names on disk
+// (scaffold_free_item_name), so the UI thread never touches the disk and the
+// cost does not grow with the project: post the folder and the templates,
+// then read the names once `notify` (called on that thread) has run. A newer
+// post replaces the one in flight; only the newest answer is kept.
+#define ITEM_NAME_MAX_TEMPLATES 2
+#define ITEM_NAME_CAPACITY 64
+
+// A template's name parts; the text must outlive the request (static text).
+struct ItemNameTemplate {
+    String stem;        // "Source"
+    String extension;   // ".cpp"
+    b32    numbered;    // the first name has a number too (CodeFile1.cs)
+};
+
+struct ItemNameFinder {
+    PlatformThread    thread;
+    PlatformSemaphore wake;
+    volatile u32      quit;
+    volatile u32      lock;
+    void            (*notify)(void* user);
+    void*             user;
+    // Under `lock`: the newest request and the newest answer.
+    char             folder[COUNTERPART_PATH_CAPACITY];
+    u32              folder_length;
+    ItemNameTemplate templates[ITEM_NAME_MAX_TEMPLATES];
+    u32              template_count;
+    volatile u32     posted;      // the newest request's number
+    char             names[ITEM_NAME_MAX_TEMPLATES][ITEM_NAME_CAPACITY];
+    u32              answered;    // the number of the request `names` are for
+    // The thread's.
+    char             path[COUNTERPART_PATH_CAPACITY];
+    u8               scratch_block[KB(64)];
+    Arena            scratch;
+    b32              started;
+};
+
+// Starts the thread (at start-up). `notify` may be null.
+b32  item_name_finder_init(ItemNameFinder* f, void (*notify)(void* user), void* user);
+void item_name_finder_shutdown(ItemNameFinder* f);
+// Posts a folder and up to ITEM_NAME_MAX_TEMPLATES templates. Returns the
+// request's number, or 0 when it cannot be posted (not started, no
+// templates, or the folder is too long).
+u32  item_name_finder_post(ItemNameFinder* f, String folder, const ItemNameTemplate* templates, u32 count);
+// The answer to `request`: 1 once it is in, with each template's name in
+// `names` (empty when none was free); 0 while it is looked for or after a
+// newer request replaced it.
+b32  item_name_finder_answer(ItemNameFinder* f, u32 request, char (*names)[ITEM_NAME_CAPACITY], u32 count);
 
 // Reads a text file for viewing: at most `max_bytes`, no NUL bytes, valid
 // UTF-8 (a byte order mark is skipped). On failure returns 0 and sets

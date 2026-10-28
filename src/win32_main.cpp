@@ -85,6 +85,8 @@
 #define GPU_WM_BUILD (WM_APP + 4)
 // The counterpart finder answered a Toggle Header/Source request.
 #define GPU_WM_COUNTERPART (WM_APP + 5)
+// The item name finder answered an Add New Item request.
+#define GPU_WM_ITEM_NAMES (WM_APP + 6)
 #define GPU_TIMER_BUILD 3
 #define GPU_TIMER_REFERENCES 4
 #define GPU_BUILD_TIMER_MS 50
@@ -161,6 +163,7 @@ enum GpuCommand {
     GPU_CMD_TOGGLE_HEADER_SOURCE, // the active C/C++ file's header or source file (Alt+O)
     GPU_CMD_NEW_SOLUTION,         // File > New > Blank Solution (Ctrl+Shift+N)
     GPU_CMD_ADD_PROJECT,          // File > Add > New Project
+    GPU_CMD_ADD_ITEM,             // File > Add > New Item (Ctrl+Shift+A)
     GPU_CMD_CREATE_RUN,           // create what the dialog asked for
     GPU_CMD_RECENT_BASE = 100,   // + index into the recent list
     GPU_CMD_CLOSE_WINDOW_BASE = 200,   // + floating window: close it and its panels
@@ -283,10 +286,23 @@ struct GpuApp {
     // (created once unsaved changes are settled) and the project to select
     // once the solution shows it.
     UiCreateDialog create;
-    u32         create_kind;     // SCAFFOLD_SOLUTION, or SCAFFOLD_CPP_PROJECT for any project
+    u32         create_kind;     // SCAFFOLD_SOLUTION, SCAFFOLD_ITEM, or SCAFFOLD_CPP_PROJECT for any project
     u32         create_request;  // the ScaffoldKind GPU_CMD_CREATE_RUN creates, or SCAFFOLD_NONE
     char*       create_solution; // WORKSPACE_PATH_CAPACITY: the solution created or added to
-    char*       create_project;  // WORKSPACE_PATH_CAPACITY: the project created (empty for a solution)
+    char*       create_project;  // WORKSPACE_PATH_CAPACITY: the project created or added to (empty for a solution)
+    char*       create_item;     // WORKSPACE_PATH_CAPACITY: the file created (SCAFFOLD_ITEM)
+    // Add New Item: the project (an index into the loaded solution), its
+    // ScaffoldKind, the template shown last frame, each template's default
+    // file name, and the item name finder's request for the folder in
+    // item_folder.
+    u32         item_project;
+    u32         item_kind;
+    u32         item_choice;
+    char        item_defaults[ITEM_NAME_MAX_TEMPLATES][ITEM_NAME_CAPACITY];
+    ItemNameFinder item_names;
+    b32         item_names_ready;
+    u32         item_request;
+    char        item_folder[UI_CREATE_LOCATION_CAPACITY];
     u32         create_template; // the template chosen last
     char        create_location[UI_CREATE_LOCATION_CAPACITY];   // where the last solution went
     // Unsaved changes: the question asked before closing a tab or the solution.
@@ -1069,7 +1085,7 @@ static b32 gpu_debugger_find(void);
 
 static void gpu_refs_post(void);
 
-static void gpu_reveal_created_project(u32 node);
+static void gpu_reveal_created(u32 node);
 
 static void gpu_workspace_loaded(void) {
     Workspace* ws = &g_gpu.workspace;
@@ -1099,14 +1115,16 @@ static void gpu_workspace_loaded(void) {
         if (g_gpu.window.hwnd && !g_gpu.index_timer) {
             g_gpu.index_timer = SetTimer(g_gpu.window.hwnd, GPU_TIMER_INDEX, GPU_INDEX_TIMER_MS, 0) != 0;
         }
-        if (creation && created_node != INVALID_INDEX) gpu_reveal_created_project(created_node);
+        if (creation && created_node != INVALID_INDEX) gpu_reveal_created(created_node);
     } else if (ws->state == WORKSPACE_FAILED && !(creation && create_error)) {
         gpu_show_error("Unable to open solution:\n", str_cstr(ws->path));
     } else if (ws->state == WORKSPACE_EMPTY && creation) {
         gpu_show_welcome();
     }
     if (creation && create_error) {
-        gpu_show_error(created == SCAFFOLD_SOLUTION ? "Unable to create the solution:\n" : "Unable to create the project:\n",
+        gpu_show_error(created == SCAFFOLD_SOLUTION ? "Unable to create the solution:\n"
+                       : created == SCAFFOLD_ITEM   ? "Unable to add the file:\n"
+                                                    : "Unable to create the project:\n",
                        str_cstr(create_error));
     }
     gpu_dirty();
@@ -2139,6 +2157,26 @@ static b32 gpu_file_dialog(const wchar_t* title, const wchar_t* filter, wchar_t*
 static const String g_create_templates[] = { STR("Empty Project (C++)"), STR("Empty Project (C#)") };
 static const String g_create_formats[] = { STR("XML Solution File (.slnx)"), STR("Solution File (.sln)") };
 
+// Add New Item's templates: empty files named like Visual Studio's (Source.cpp,
+// Source1.cpp, ...; CodeFile1.cs, CodeFile2.cs, ...). Their labels are the
+// dialog's choices, in the same order.
+static const ItemNameTemplate g_cpp_items[] = {
+    { STR("Source"), STR(".cpp"), 0 },
+    { STR("Header"), STR(".h"), 0 },
+};
+static const String g_cpp_item_labels[] = { STR("C++ File (.cpp)"), STR("Header File (.h)") };
+static const ItemNameTemplate g_csharp_items[] = {
+    { STR("CodeFile"), STR(".cs"), 1 },
+};
+static const String g_csharp_item_labels[] = { STR("Code File (.cs)") };
+
+static const ItemNameTemplate* gpu_item_templates(u32 kind, u32* count) {
+    *count = kind == SCAFFOLD_CSHARP_PROJECT ? ARRAY_COUNT(g_csharp_items) : ARRAY_COUNT(g_cpp_items);
+    // At most as many as GpuApp::item_defaults holds.
+    *count = MIN(*count, (u32)ARRAY_COUNT(g_gpu.item_defaults));
+    return kind == SCAFFOLD_CSHARP_PROJECT ? g_csharp_items : g_cpp_items;
+}
+
 // Where a new solution goes: where the last one went, else Visual Studio's
 // %USERPROFILE%\source\repos.
 static String gpu_create_default_location(Arena* arena) {
@@ -2180,6 +2218,184 @@ static void gpu_show_create(u32 kind) {
     arena_restore(mark);
     g_gpu.create_kind = solution ? (u32)SCAFFOLD_SOLUTION : (u32)SCAFFOLD_CPP_PROJECT;
     gpu_dirty();
+}
+
+// Asks the item name finder for the default names in the folder the
+// dialog's location names, unless it was asked for that folder already.
+static void gpu_item_names_post(void) {
+    String folder = str_trim(ui_text_field_string(&g_gpu.create.location));
+    if (!g_gpu.item_names_ready || str_cstr(g_gpu.item_folder) == folder || folder.len >= sizeof(g_gpu.item_folder)) {
+        return;
+    }
+    memcpy(g_gpu.item_folder, folder.data, folder.len);
+    g_gpu.item_folder[folder.len] = 0;
+    u32 count = 0;
+    const ItemNameTemplate* templates = gpu_item_templates(g_gpu.item_kind, &count);
+    g_gpu.item_request = item_name_finder_post(&g_gpu.item_names, folder, templates, count);
+}
+
+// Takes the finder's answer: the default names change, and so does the name
+// shown unless it was typed.
+static void gpu_item_names_poll(void) {
+    if (!g_gpu.item_request || !g_gpu.create.open || g_gpu.create_kind != SCAFFOLD_ITEM) return;
+    char names[ITEM_NAME_MAX_TEMPLATES][ITEM_NAME_CAPACITY];
+    u32 count = 0;
+    gpu_item_templates(g_gpu.item_kind, &count);
+    if (!item_name_finder_answer(&g_gpu.item_names, g_gpu.item_request, names, count)) return;
+    g_gpu.item_request = 0;
+    u32 shown = g_gpu.item_choice < count ? g_gpu.item_choice : 0;
+    b32 untouched = str_eq_nocase(ui_text_field_string(&g_gpu.create.name), str_cstr(g_gpu.item_defaults[shown]));
+    for (u32 t = 0; t < count; ++t) {
+        if (names[t][0]) memcpy(g_gpu.item_defaults[t], names[t], sizeof(names[t]));
+    }
+    if (untouched) ui_text_field_set(&g_gpu.create.name, str_cstr(g_gpu.item_defaults[shown]));
+    gpu_dirty();
+}
+
+// Runs on the item name finder's thread when it has an answer.
+static void gpu_item_names_notify(void* user) {
+    (void)user;
+    HWND hwnd = g_gpu.window.hwnd;
+    if (hwnd) PostMessageW(hwnd, GPU_WM_ITEM_NAMES, 0, 0);
+}
+
+// The project Add New Item adds to: the one holding the Solution Explorer's
+// selection, else the startup project. INVALID_INDEX when there is none.
+static u32 gpu_item_target_project(void) {
+    Workspace* ws = &g_gpu.workspace;
+    u32 node = g_gpu.explorers[g_gpu.explorer_view].selected_node;
+    // Up the selection's parents (as deep as the tree, not as big as it).
+    for (u32 depth = 0; node < ws->tree.count && depth < 256; ++depth) {
+        const TreeNode* n = &ws->tree.nodes[node];
+        if (n->kind == NODE_PROJECT) return n->ref < ws->sol.project_count ? n->ref : INVALID_INDEX;
+        if (n->parent == node) break;
+        node = n->parent;
+    }
+    u32 startup = g_gpu.build_selection.project;
+    return startup < ws->sol.project_count ? startup : INVALID_INDEX;
+}
+
+// Shows Add New Item for the project holding the selection: an empty file
+// with a name the project does not have yet.
+static void gpu_show_add_item(void) {
+    Workspace* ws = &g_gpu.workspace;
+    if (g_gpu.create.open || !workspace_ready(ws)) return;
+    u32 project = gpu_item_target_project();
+    if (project == INVALID_INDEX) {
+        gpu_show_error("Unable to add a file:\n", STR("Select a project in the Solution Explorer."));
+        return;
+    }
+    const Project* p = &ws->sol.projects[project];
+    u32 kind = p->kind == PROJECT_KIND_CPP ? (u32)SCAFFOLD_CPP_PROJECT
+               : p->kind == PROJECT_KIND_CSHARP ? (u32)SCAFFOLD_CSHARP_PROJECT
+                                                : (u32)SCAFFOLD_NONE;
+    if (kind == SCAFFOLD_NONE || !(p->flags & PROJECT_FLAG_LOADED)) {
+        gpu_show_error("Unable to add a file:\n", STR("New files can only be added to loaded C++ and C# projects."));
+        return;
+    }
+    gpu_close_finder();
+    // The dialog opens at once with the first names (Source.cpp,
+    // CodeFile1.cs); the item name finder looks at the disk for the ones
+    // that are free and they replace these when it answers.
+    g_gpu.create_kind = SCAFFOLD_ITEM;
+    g_gpu.item_project = project;
+    g_gpu.item_kind = kind;
+    g_gpu.item_choice = 0;
+    u32 count = 0;
+    const ItemNameTemplate* templates = gpu_item_templates(kind, &count);
+    for (u32 t = 0; t < count; ++t) {
+        snprintf(g_gpu.item_defaults[t], sizeof(g_gpu.item_defaults[t]), "%.*s%s%.*s", (int)templates[t].stem.len,
+                 templates[t].stem.data, templates[t].numbered ? "1" : "", (int)templates[t].extension.len,
+                 templates[t].extension.data);
+    }
+    ui_create_dialog_open(&g_gpu.create, str_cstr(g_gpu.item_defaults[0]), p->dir, 0);
+    g_gpu.item_folder[0] = 0;
+    g_gpu.item_request = 0;
+    gpu_item_names_post();
+    gpu_dirty();
+}
+
+// Add New Item's frame: draws the dialog; when Create is chosen with usable
+// fields, closes it and returns the command that creates the file.
+static u32 gpu_add_item_frame(Ui* ui) {
+    Workspace* ws = &g_gpu.workspace;
+    UiCreateDialog* d = &g_gpu.create;
+    if (!workspace_ready(ws) || g_gpu.item_project >= ws->sol.project_count) {
+        // The solution went away (it is being reloaded).
+        ui_create_dialog_close(ui, d);
+        return 0;
+    }
+    const Project* p = &ws->sol.projects[g_gpu.item_project];
+    gpu_item_names_poll();
+    u32 count = 0;
+    const ItemNameTemplate* templates = gpu_item_templates(g_gpu.item_kind, &count);
+    if (d->choice >= count) d->choice = 0;
+    const ItemNameTemplate* chosen = &templates[d->choice];
+    String name = str_trim(ui_text_field_string(&d->name));
+    String location = str_trim(ui_text_field_string(&d->location));
+    const char* error = scaffold_check_name(name);
+    if (!error) error = scaffold_check_location(location);
+    Arena* temp = &g_gpu.ui_memory.temp;
+    ArenaMark mark = arena_mark(temp);
+    String path = str_make("", 0);
+    if (!error) {
+        String file = scaffold_item_name(temp, name, chosen->extension);
+        path = file.len ? path_join_normalize(temp, location, file, PATH_SEP) : file;
+        if (!path.len || path.len >= WORKSPACE_PATH_CAPACITY) error = "The location is too long.";
+    }
+    char detail[1024];
+    int detail_length = 0;
+    if (!error) {
+        String project_file = path_file_name(p->abs_path);
+        detail_length = snprintf(detail, sizeof(detail), "Creates %.*s and adds it to %.*s", (int)MIN(path.len, 700u),
+                                 path.data, (int)MIN(project_file.len, 200u), project_file.data);
+    }
+    UiCreateText text;
+    text.title = STR("Add New Item");
+    text.choice_label = STR("Template");
+    text.choices = g_gpu.item_kind == SCAFFOLD_CSHARP_PROJECT ? g_csharp_item_labels : g_cpp_item_labels;
+    text.choice_count = count;
+    text.detail = str_make(detail, (u32)MIN(MAX(detail_length, 0), (int)sizeof(detail) - 1));
+    u32 command = 0;
+    u32 action = ui_create_dialog(ui, ui_id(ui, STR("create")), d, &text);
+    if (action == UI_CREATE_OK) {
+        // A file the disk or the project has is refused when creating, on
+        // the loader thread (the project can be too big to scan here).
+        if (error) {
+            snprintf(d->error, sizeof(d->error), "%s", error);
+        } else {
+            String sol_path = str_cstr(ws->path);
+            memcpy(g_gpu.create_solution, sol_path.data, sol_path.len);
+            g_gpu.create_solution[sol_path.len] = 0;
+            u32 project_length = MIN(p->abs_path.len, (u32)WORKSPACE_PATH_CAPACITY - 1);
+            memcpy(g_gpu.create_project, p->abs_path.data, project_length);
+            g_gpu.create_project[project_length] = 0;
+            memcpy(g_gpu.create_item, path.data, path.len);
+            g_gpu.create_item[path.len] = 0;
+            g_gpu.create_request = SCAFFOLD_ITEM;
+            ui_create_dialog_close(ui, d);
+            command = GPU_CMD_CREATE_RUN;
+        }
+    } else if (action == UI_CREATE_NONE && d->choice != g_gpu.item_choice && d->choice < count) {
+        // Another template: its default name replaces the old one's, and a
+        // typed name keeps its stem with the new extension.
+        const ItemNameTemplate* old = &templates[g_gpu.item_choice < count ? g_gpu.item_choice : 0];
+        String typed = ui_text_field_string(&d->name);
+        String replaced = str_make("", 0);
+        if (str_eq_nocase(typed, str_cstr(g_gpu.item_defaults[g_gpu.item_choice % ARRAY_COUNT(g_gpu.item_defaults)]))) {
+            replaced = str_cstr(g_gpu.item_defaults[d->choice % ARRAY_COUNT(g_gpu.item_defaults)]);
+        } else if (typed.len > old->extension.len && str_ends_with_nocase(typed, old->extension)) {
+            replaced = str_concat(temp, str_prefix(typed, typed.len - old->extension.len), chosen->extension);
+        }
+        if (replaced.len) ui_text_field_set(&d->name, replaced);
+        g_gpu.item_choice = d->choice;
+        gpu_dirty();
+    }
+    // A new location asks for the names free there; the newest request
+    // replaces the one in flight.
+    if (d->open) gpu_item_names_post();
+    arena_restore(mark);
+    return command;
 }
 
 // Draws the dialog; when Create is chosen with usable fields, closes it and
@@ -2259,7 +2475,8 @@ static void gpu_create_run(void) {
     g_gpu.create_request = SCAFFOLD_NONE;
     String solution = str_cstr(g_gpu.create_solution);
     String project = str_cstr(g_gpu.create_project);
-    // A project goes into the solution the dialog was shown for.
+    String item = str_cstr(g_gpu.create_item);
+    // A project (or file) goes into the solution the dialog was shown for.
     if (kind != SCAFFOLD_SOLUTION && (!workspace_ready(ws) || strcmp(ws->path, g_gpu.create_solution) != 0)) return;
     gpu_close_finder();
     finder_reset(&g_gpu.finder);
@@ -2267,16 +2484,18 @@ static void gpu_create_run(void) {
     gpu_close_document(&g_gpu.welcome);
     gpu_reset_views();
     g_gpu.details_node = INVALID_INDEX;
-    if (!workspace_create(ws, kind, solution, project)) {
-        gpu_show_error(kind == SCAFFOLD_SOLUTION ? "Unable to create the solution:\n" : "Unable to create the project:\n",
-                       kind == SCAFFOLD_SOLUTION ? solution : project);
+    if (!workspace_create(ws, kind, solution, project, item)) {
+        gpu_show_error(kind == SCAFFOLD_SOLUTION ? "Unable to create the solution:\n"
+                       : kind == SCAFFOLD_ITEM   ? "Unable to add the file:\n"
+                                                 : "Unable to create the project:\n",
+                       kind == SCAFFOLD_SOLUTION ? solution : kind == SCAFFOLD_ITEM ? item : project);
     }
     gpu_dirty();
 }
 
-// Selects the project just added (its tree node, found by the loader) in
-// the Solution Explorer.
-static void gpu_reveal_created_project(u32 node) {
+// Selects the project or file just added (its tree node, found by the
+// loader) in the Solution Explorer; a file also opens.
+static void gpu_reveal_created(u32 node) {
     u32 view = g_gpu.explorer_view;
     Explorer* e = gpu_view_explorer(view);
     if (!e || node >= g_gpu.workspace.tree.count) return;
@@ -2324,6 +2543,7 @@ static void gpu_execute(u32 command) {
         break;
     case GPU_CMD_NEW_SOLUTION: gpu_show_create(SCAFFOLD_SOLUTION); break;
     case GPU_CMD_ADD_PROJECT: gpu_show_create(SCAFFOLD_CPP_PROJECT); break;
+    case GPU_CMD_ADD_ITEM: gpu_show_add_item(); break;
     case GPU_CMD_CREATE_RUN:
         if (g_gpu.create_request != SCAFFOLD_NONE && gpu_check_unsaved(command, -1)) gpu_create_run();
         break;
@@ -2767,6 +2987,7 @@ static void gpu_details_view(Ui* ui, UiRect r) {
 static const UiMenuItem g_explorer_context[] = {
     { STR("&Open"), STR("Enter"), GPU_CMD_OPEN_SELECTED, 0, 0, 0 },
     { STR("Add New &Project..."), STR(""), GPU_CMD_ADD_PROJECT, 0, 0, 0 },
+    { STR("Add New &Item..."), STR("Ctrl+Shift+A"), GPU_CMD_ADD_ITEM, 0, 0, 0 },
     { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
     { STR("&Expand All"), STR(""), GPU_CMD_EXPAND_ALL, 0, 0, 0 },
     { STR("&Collapse All"), STR(""), GPU_CMD_COLLAPSE_ALL, 0, 0, 0 },
@@ -3459,6 +3680,7 @@ static u32 gpu_build_ui(Ui* ui, UiRect screen) {
     };
     const UiMenuItem add_items[] = {
         { STR("New &Project..."), STR(""), GPU_CMD_ADD_PROJECT, unless_loaded, 0, 0 },
+        { STR("New &Item..."), STR("Ctrl+Shift+A"), GPU_CMD_ADD_ITEM, unless_loaded, 0, 0 },
     };
     const UiMenuItem file_items[] = {
         { STR("&New"), STR(""), 0, 0, new_items, ARRAY_COUNT(new_items) },
@@ -3599,7 +3821,7 @@ static u32 gpu_build_ui(Ui* ui, UiRect screen) {
 
     static const String ok[] = { STR("OK") };
     if (g_gpu.create.open) {
-        u32 create_command = gpu_create_frame(ui);
+        u32 create_command = g_gpu.create_kind == SCAFFOLD_ITEM ? gpu_add_item_frame(ui) : gpu_create_frame(ui);
         if (create_command) command = create_command;
     } else if (g_gpu.about_open) {
         u32 chosen = ui_message_box(ui, ui_id(ui, STR("about")), STR("About Jooballin IDE"),
@@ -3646,6 +3868,7 @@ static u32 gpu_shortcuts(Ui* ui) {
     if (ui_key(ui, 'S', UI_MOD_CTRL)) command = GPU_CMD_SAVE;
     if (ui_key(ui, 'S', UI_MOD_CTRL | UI_MOD_SHIFT)) command = GPU_CMD_SAVE_ALL;
     if (ui_key(ui, 'N', UI_MOD_CTRL | UI_MOD_SHIFT)) command = GPU_CMD_NEW_SOLUTION;
+    if (ui_key(ui, 'A', UI_MOD_CTRL | UI_MOD_SHIFT)) command = GPU_CMD_ADD_ITEM;
     if (ui_key(ui, 'F', UI_MOD_CTRL)) command = GPU_CMD_FIND;
     if (ui_key(ui, UI_KEY_F1 + 2, 0)) command = GPU_CMD_FIND_NEXT;
     if (ui_key(ui, UI_KEY_F1 + 2, UI_MOD_SHIFT)) command = GPU_CMD_FIND_PREVIOUS;
@@ -3776,6 +3999,10 @@ static b32 gpu_hook(Win32Window* window, UINT message, WPARAM wparam, LPARAM lpa
         return 1;
     case GPU_WM_COUNTERPART:
         gpu_counterpart_poll();
+        *result = 0;
+        return 1;
+    case GPU_WM_ITEM_NAMES:
+        gpu_item_names_poll();
         *result = 0;
         return 1;
     case WM_TIMER:
@@ -3919,6 +4146,7 @@ static b32 gpu_init_documents(void) {
     g_gpu.pending_path = ARENA_PUSH_ARRAY(arena, wchar_t, WORKSPACE_PATH_CAPACITY);
     g_gpu.create_solution = (char*)arena_push_zero(arena, WORKSPACE_PATH_CAPACITY, 1);
     g_gpu.create_project = (char*)arena_push_zero(arena, WORKSPACE_PATH_CAPACITY, 1);
+    g_gpu.create_item = (char*)arena_push_zero(arena, WORKSPACE_PATH_CAPACITY, 1);
     g_gpu.defender_text = (char*)arena_push_zero(arena, GPU_DEFENDER_BYTES, 64);
     ui_text_field_init(&g_gpu.finder_field, g_gpu.finder_text, sizeof(g_gpu.finder_text));
     ui_text_field_init(&g_gpu.refs_field, g_gpu.refs_text, sizeof(g_gpu.refs_text));
@@ -3926,7 +4154,7 @@ static b32 gpu_init_documents(void) {
     ui_text_field_init(&g_gpu.find_field, g_gpu.find_text, sizeof(g_gpu.find_text));
     ui_list_view_init(&g_gpu.finder_list);
     return kinds_ok && g_gpu.layout_text && g_gpu.kinds_wide && g_gpu.kinds_scratch && g_gpu.details && g_gpu.wide && g_gpu.pending_path &&
-           g_gpu.create_solution && g_gpu.create_project &&
+           g_gpu.create_solution && g_gpu.create_project && g_gpu.create_item &&
            g_gpu.defender_text && finder_init(&g_gpu.finder, arena) && finder_init(&g_gpu.refs, arena);
 }
 
@@ -3956,7 +4184,7 @@ static b32 gpu_init(HINSTANCE instance, b32 force_software, const wchar_t* path,
     UiBudget ui_budget = ui_default_budget();
     budget.ui = ui_budget_total(ui_budget);
     budget.permanent += gpu_document_memory() + win32_icons_memory_required() +
-                        (u64)WORKSPACE_RECENT_CAPACITY * WORKSPACE_PATH_CAPACITY + 8 * WORKSPACE_PATH_CAPACITY +
+                        (u64)WORKSPACE_RECENT_CAPACITY * WORKSPACE_PATH_CAPACITY + 11 * WORKSPACE_PATH_CAPACITY +
                         2 * ((u64)SEARCH_MAX_RESULTS * sizeof(SearchResult) + (u64)SEARCH_MAX_REFERENCES * sizeof(u64)) +
                         GPU_DEFENDER_BYTES + completion_worker_memory_required((u32)GPU_EDITOR_TEXT) + MB(1);
     if (!memory_init(&g_gpu.memory, budget) || !ui_memory_init(&g_gpu.ui_memory, &g_gpu.memory.ui, ui_budget) ||
@@ -3997,6 +4225,7 @@ static b32 gpu_init(HINSTANCE instance, b32 force_software, const wchar_t* path,
     arena_restore(temp_mark);
     g_gpu.debugger_sync_ready = debugger_sync_init(&g_gpu.debugger_sync, DEBUGGER_IPC_PORT);
     g_gpu.counterpart_ready = counterpart_finder_init(&g_gpu.counterpart, gpu_counterpart_notify, 0);
+    g_gpu.item_names_ready = item_name_finder_init(&g_gpu.item_names, gpu_item_names_notify, 0);
     gpu_debugger_find();
     gpu_layout_load();
     gpu_show_welcome();

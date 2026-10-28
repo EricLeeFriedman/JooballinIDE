@@ -20,7 +20,12 @@ b32 workspace_init(Workspace* ws, Memory* memory, SearchIndex* search, Workspace
     ws->worker_path = (char*)arena_push_zero(&memory->permanent, WORKSPACE_PATH_CAPACITY, 1);
     ws->create_path = (char*)arena_push_zero(&memory->permanent, WORKSPACE_PATH_CAPACITY, 1);
     ws->worker_create_path = (char*)arena_push_zero(&memory->permanent, WORKSPACE_PATH_CAPACITY, 1);
-    if (!ws->path || !ws->worker_path || !ws->create_path || !ws->worker_create_path) return 0;
+    ws->create_item_path = (char*)arena_push_zero(&memory->permanent, WORKSPACE_PATH_CAPACITY, 1);
+    ws->worker_create_item_path = (char*)arena_push_zero(&memory->permanent, WORKSPACE_PATH_CAPACITY, 1);
+    if (!ws->path || !ws->worker_path || !ws->create_path || !ws->worker_create_path || !ws->create_item_path ||
+        !ws->worker_create_item_path) {
+        return 0;
+    }
     ws->memory = memory;
     ws->search = search;
     ws->created_node = INVALID_INDEX;
@@ -42,13 +47,19 @@ static void workspace_loader(void* data) {
         // The solution arenas are empty until the load: borrow them.
         String solution = str_cstr(ws->worker_path);
         u64 seed = platform_ticks() ^ str_hash_nocase(solution) ^ ((u64)ws->worker_create << 56);
-        ws->create_ok = scaffold_create(&memory->files, &memory->scratch, ws->worker_create, solution,
-                                        str_cstr(ws->worker_create_path), seed, ws->create_error,
-                                        sizeof(ws->create_error));
+        if (ws->worker_create == SCAFFOLD_ITEM) {
+            ws->create_ok = scaffold_create_item(&memory->files, &memory->scratch, str_cstr(ws->worker_create_path),
+                                                 str_cstr(ws->worker_create_item_path), ws->create_error,
+                                                 sizeof(ws->create_error));
+        } else {
+            ws->create_ok = scaffold_create(&memory->files, &memory->scratch, ws->worker_create, solution,
+                                            str_cstr(ws->worker_create_path), seed, ws->create_error,
+                                            sizeof(ws->create_error));
+        }
         // The load gets them as fresh as before (not even marked full).
         memory_reset_solution(memory);
-        // Without its project the solution still loads; without the
-        // solution there is nothing to load.
+        // Without its project (or file) the solution still loads; without
+        // the solution there is nothing to load.
         ok = ws->create_ok || ws->worker_create != SCAFFOLD_SOLUTION;
     }
     ok = ok && solution_load(memory, str_cstr(ws->worker_path), ws->capacity, &ws->sol);
@@ -58,13 +69,17 @@ static void workspace_loader(void* data) {
         ws->tree_ms = platform_ticks_to_ms(platform_ticks() - start);
     }
     if (ok && ws->worker_create != SCAFFOLD_SOLUTION && ws->create_ok) {
-        // The node the UI selects, found here so the UI thread never scans
-        // the tree.
-        String created = str_cstr(ws->worker_create_path);
+        // The node the UI selects (the project, or the file in it), found
+        // here so the UI thread never scans the tree.
+        b32 item = ws->worker_create == SCAFFOLD_ITEM;
+        String created = str_cstr(item ? ws->worker_create_item_path : ws->worker_create_path);
         for (u32 node = 0; node < ws->tree.count; ++node) {
             const TreeNode* n = &ws->tree.nodes[node];
-            if (n->kind == NODE_PROJECT && n->ref < ws->sol.project_count &&
-                path_eq(ws->sol.projects[n->ref].abs_path, created)) {
+            b32 found = item ? n->kind == NODE_FILE && n->ref < ws->sol.item_count &&
+                                   path_eq(ws->sol.items[n->ref].abs_path, created)
+                             : n->kind == NODE_PROJECT && n->ref < ws->sol.project_count &&
+                                   path_eq(ws->sol.projects[n->ref].abs_path, created);
+            if (found) {
                 ws->created_node = node;
                 break;
             }
@@ -102,6 +117,7 @@ static void workspace_start(Workspace* ws) {
     ws->worker_create = ws->create_kind;
     ws->create_kind = SCAFFOLD_NONE;
     memcpy(ws->worker_create_path, ws->create_path, strlen(ws->create_path) + 1);
+    memcpy(ws->worker_create_item_path, ws->create_item_path, strlen(ws->create_item_path) + 1);
     ws->create_ok = 0;
     ws->created = SCAFFOLD_NONE;
     ws->created_node = INVALID_INDEX;
@@ -149,13 +165,17 @@ b32 workspace_open(Workspace* ws, String path) {
     return workspace_request(ws, path);
 }
 
-b32 workspace_create(Workspace* ws, u32 kind, String solution_path, String project_path) {
+b32 workspace_create(Workspace* ws, u32 kind, String solution_path, String project_path, String item_path) {
     if (kind == SCAFFOLD_NONE || kind >= SCAFFOLD_KIND_COUNT) return 0;
     if (!solution_path.len || solution_path.len >= WORKSPACE_PATH_CAPACITY) return 0;
     if (kind != SCAFFOLD_SOLUTION && (!project_path.len || project_path.len >= WORKSPACE_PATH_CAPACITY)) return 0;
+    if (kind == SCAFFOLD_ITEM && (!item_path.len || item_path.len >= WORKSPACE_PATH_CAPACITY)) return 0;
     if (kind == SCAFFOLD_SOLUTION) project_path = str_make("", 0);
+    if (kind != SCAFFOLD_ITEM) item_path = str_make("", 0);
     memmove(ws->create_path, project_path.data, project_path.len);
     ws->create_path[project_path.len] = 0;
+    memmove(ws->create_item_path, item_path.data, item_path.len);
+    ws->create_item_path[item_path.len] = 0;
     ws->create_kind = kind;
     return workspace_request(ws, solution_path);
 }
@@ -293,6 +313,7 @@ u32 workspace_status(Workspace* ws, char* out, u32 capacity) {
         n = snprintf(out, capacity, "%s",
                      ws->pending ? "Waiting for the previous load; latest solution queued..."
                      : ws->worker_create == SCAFFOLD_SOLUTION ? "Creating the solution..."
+                     : ws->worker_create == SCAFFOLD_ITEM     ? "Adding the file..."
                      : ws->worker_create != SCAFFOLD_NONE ? "Creating the project..."
                                                           : "Loading solution in background...");
         break;
@@ -490,6 +511,101 @@ b32 counterpart_finder_answer(CounterpartFinder* f, u32 request, char* out, u32 
         *length = f->answer_length;
     }
     counterpart_unlock(f);
+    return ready;
+}
+
+// ---------------------------------------------------------------------------
+// Add New Item's default names.
+
+static void item_name_lock(ItemNameFinder* f) {
+    while (atomic_cas_u32(&f->lock, 0, 1) != 0) cpu_relax();
+}
+
+static void item_name_unlock(ItemNameFinder* f) {
+    atomic_store_u32(&f->lock, 0);
+}
+
+static void item_name_thread(void* data) {
+    ItemNameFinder* f = (ItemNameFinder*)data;
+    for (;;) {
+        platform_semaphore_wait(&f->wake);
+        if (atomic_load_u32(&f->quit)) break;
+        item_name_lock(f);
+        u32 request = f->posted;
+        u32 length = f->folder_length;
+        u32 count = f->template_count;
+        ItemNameTemplate templates[ITEM_NAME_MAX_TEMPLATES];
+        memcpy(templates, f->templates, sizeof(templates));
+        b32 fresh = request != f->answered;
+        memcpy(f->path, f->folder, length);
+        item_name_unlock(f);
+        if (!fresh) continue;
+        char names[ITEM_NAME_MAX_TEMPLATES][ITEM_NAME_CAPACITY];
+        memset(names, 0, sizeof(names));
+        for (u32 t = 0; t < count; ++t) {
+            // A newer request makes the rest of this one useless.
+            if (atomic_load_u32(&f->posted) != request) break;
+            if (!scaffold_free_item_name(&f->scratch, str_make(f->path, length), templates[t].stem,
+                                         templates[t].extension, templates[t].numbered, names[t], ITEM_NAME_CAPACITY)) {
+                names[t][0] = 0;
+            }
+        }
+        item_name_lock(f);
+        b32 newest = f->posted == request;
+        if (newest) {
+            memcpy(f->names, names, sizeof(names));
+            f->answered = request;
+        }
+        item_name_unlock(f);
+        arena_reset(&f->scratch);
+        if (newest && f->notify) f->notify(f->user);
+    }
+}
+
+b32 item_name_finder_init(ItemNameFinder* f, void (*notify)(void* user), void* user) {
+    memset(f, 0, sizeof(*f));
+    f->notify = notify;
+    f->user = user;
+    arena_init(&f->scratch, f->scratch_block, sizeof(f->scratch_block), "item names");
+    if (!platform_semaphore_init(&f->wake)) return 0;
+    if (!platform_thread_start(&f->thread, item_name_thread, f)) {
+        platform_semaphore_destroy(&f->wake);
+        return 0;
+    }
+    f->started = 1;
+    return 1;
+}
+
+void item_name_finder_shutdown(ItemNameFinder* f) {
+    if (!f->started) return;
+    atomic_store_u32(&f->quit, 1);
+    platform_semaphore_signal(&f->wake, 1);
+    platform_thread_join(&f->thread);
+    platform_semaphore_destroy(&f->wake);
+    f->started = 0;
+}
+
+u32 item_name_finder_post(ItemNameFinder* f, String folder, const ItemNameTemplate* templates, u32 count) {
+    if (!f->started || !count || count > ITEM_NAME_MAX_TEMPLATES || folder.len > COUNTERPART_PATH_CAPACITY) return 0;
+    item_name_lock(f);
+    memcpy(f->folder, folder.data, folder.len);
+    f->folder_length = folder.len;
+    memcpy(f->templates, templates, count * sizeof(ItemNameTemplate));
+    f->template_count = count;
+    u32 request = f->posted + 1;
+    if (!request) request = 1;   // 0 means "not posted"
+    atomic_store_u32(&f->posted, request);
+    item_name_unlock(f);
+    platform_semaphore_signal(&f->wake, 1);
+    return request;
+}
+
+b32 item_name_finder_answer(ItemNameFinder* f, u32 request, char (*names)[ITEM_NAME_CAPACITY], u32 count) {
+    if (!f->started || !request || count > ITEM_NAME_MAX_TEMPLATES) return 0;
+    item_name_lock(f);
+    b32 ready = f->posted == request && f->answered == request;
+    if (ready) memcpy(names, f->names, count * sizeof(f->names[0]));
+    item_name_unlock(f);
     return ready;
 }
 

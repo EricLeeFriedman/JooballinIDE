@@ -3,6 +3,8 @@
 #include "scaffold.h"
 #include "platform.h"
 #include "text.h"
+#include "hash.h"
+#include "xml.h"
 
 #include <stdio.h>
 
@@ -447,6 +449,29 @@ String scaffold_csproj_text(Arena* arena) {
     return st_end(&t);
 }
 
+// The NuGet.Config next to a new C# project: no package sources and no
+// vulnerability audit sources. Restoring a project without packages only
+// writes obj\project.assets.json (the targeting packs come with the .NET
+// SDK), and a project that does ask for a package fails to restore instead
+// of downloading it.
+String scaffold_nuget_config_text(Arena* arena) {
+    ScaffoldText t;
+    st_begin(&t, arena);
+    st_lines(&t,
+             "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+             "<configuration>\n"
+             "  <!-- No package sources: restoring never downloads anything. -->\n"
+             "  <packageSources>\n"
+             "    <clear />\n"
+             "  </packageSources>\n"
+             "  <auditSources>\n"
+             "    <clear />\n"
+             "  </auditSources>\n"
+             "</configuration>\n",
+             k_crlf);
+    return st_end(&t);
+}
+
 // ---------------------------------------------------------------------------
 // Adding a project to a .sln.
 
@@ -818,6 +843,229 @@ b32 scaffold_add_to_slnx(Arena* arena, String text, String relative_path, u32 ki
 }
 
 // ---------------------------------------------------------------------------
+// Adding an item to a project.
+
+static b32 scaffold_exists(Arena* scratch, String path);
+
+String scaffold_item_name(Arena* arena, String name, String extension) {
+    if (path_extension(name).len) return name;
+    ScaffoldText t;
+    st_begin(&t, arena);
+    st_put(&t, name);
+    st_put(&t, extension);
+    return st_end(&t);
+}
+
+b32 scaffold_free_item_name(Arena* scratch, String folder, String stem, String extension, b32 numbered, char* out,
+                            u32 capacity) {
+    while (folder.len && char_is_sep(folder.data[folder.len - 1])) --folder.len;
+    for (u32 number = numbered ? 1 : 0; number < 1000; ++number) {
+        char digits[16] = "";
+        if (number) snprintf(digits, sizeof(digits), "%u", number);
+        int length = snprintf(out, capacity, "%.*s%s%.*s", (int)stem.len, stem.data, digits, (int)extension.len,
+                              extension.data);
+        if (length <= 0 || (u32)length >= capacity) return 0;
+        ArenaMark mark = arena_mark(scratch);
+        String path = str_concat3(scratch, folder, STR(PATH_SEP_STR), str_make(out, (u32)length));
+        b32 taken = !path.len || scaffold_exists(scratch, path);
+        arena_restore(mark);
+        if (!taken) return 1;
+    }
+    return 0;
+}
+
+static b32 scaffold_extension_in(String extension, const char* const* list, u32 count) {
+    for (u32 i = 0; i < count; ++i) {
+        if (str_eq_nocase(extension, str_cstr(list[i]))) return 1;
+    }
+    return 0;
+}
+
+const char* scaffold_item_type(u32 project_kind, String file_name) {
+    String extension = path_extension(file_name);
+    if (project_kind == SCAFFOLD_CPP_PROJECT) {
+        static const char* const sources[] = { ".c", ".cc", ".cpp", ".cxx", ".c++", ".cppm", ".ixx" };
+        static const char* const headers[] = { ".h", ".hh", ".hpp", ".hxx", ".h++", ".hm", ".inl", ".inc", ".ipp" };
+        if (scaffold_extension_in(extension, sources, ARRAY_COUNT(sources))) return "ClCompile";
+        if (scaffold_extension_in(extension, headers, ARRAY_COUNT(headers))) return "ClInclude";
+        return "None";
+    }
+    if (project_kind == SCAFFOLD_CSHARP_PROJECT && str_eq_nocase(extension, STR(".cs"))) return "Compile";
+    return "None";
+}
+
+const char* scaffold_item_filter(String item_type) {
+    if (item_type == STR("ClCompile")) return "Source Files";
+    if (item_type == STR("ClInclude")) return "Header Files";
+    return "";
+}
+
+b32 scaffold_is_sdk_project(String text) {
+    XmlParser parser;
+    xml_init(&parser, text);
+    XmlToken token;
+    memset(&token, 0, sizeof(token));
+    String raw = str_make("", 0);
+    while (xml_next(&parser, &token)) {
+        if (token.kind != XML_TOKEN_OPEN) continue;
+        String name = xml_local_name(token.name);
+        if (token.depth == 1) {
+            if (name != STR("Project")) return 0;
+            if (xml_attr(token.attrs, STR("Sdk"), &raw)) return 1;
+            continue;
+        }
+        if (token.depth == 2 && name == STR("Sdk")) return 1;
+        if (token.depth == 2 && name == STR("Import") && xml_attr(token.attrs, STR("Sdk"), &raw)) return 1;
+        xml_skip_element(&parser, &token);
+    }
+    return 0;
+}
+
+// Whether a .filters file declares the filter `name` (<Filter Include="name">).
+static b32 scaffold_has_filter(Arena* arena, String text, String name) {
+    XmlParser parser;
+    xml_init(&parser, text);
+    XmlToken token;
+    memset(&token, 0, sizeof(token));
+    String raw = str_make("", 0);
+    while (xml_next(&parser, &token)) {
+        if (token.kind != XML_TOKEN_OPEN || token.depth != 3 || xml_local_name(token.name) != STR("Filter")) continue;
+        if (xml_attr(token.attrs, STR("Include"), &raw) && str_eq_nocase(xml_decode(arena, raw), name)) return 1;
+    }
+    return 0;
+}
+
+// Whether a project's items include `include` (an item of any type in an
+// <ItemGroup>; the path compares ignoring case and separators).
+static b32 scaffold_project_lists(Arena* arena, String text, String include) {
+    XmlParser parser;
+    xml_init(&parser, text);
+    XmlToken token;
+    memset(&token, 0, sizeof(token));
+    String raw = str_make("", 0);
+    b32 items = 0;
+    while (xml_next(&parser, &token)) {
+        if (token.kind == XML_TOKEN_CLOSE && token.depth == 2) items = 0;
+        if (token.kind != XML_TOKEN_OPEN) continue;
+        if (token.depth == 2) items = xml_local_name(token.name) == STR("ItemGroup");
+        if (token.depth == 3 && items && xml_attr(token.attrs, STR("Include"), &raw) &&
+            path_eq(xml_decode(arena, raw), include)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// An item specification escaped for MSBuild (%XX for the characters that
+// separate or expand) and then for an XML attribute.
+static void st_item_spec(ScaffoldText* t, String s) {
+    static const char hex[] = "0123456789ABCDEF";
+    u32 start = 0;
+    for (u32 i = 0; i < s.len; ++i) {
+        char c = s.data[i];
+        if (c != '%' && c != ';' && c != '$' && c != '@' && c != '\'') continue;
+        st_xml(t, str_make(s.data + start, i - start));
+        char escaped[3] = { '%', hex[(u8)c >> 4], hex[(u8)c & 15] };
+        st_put(t, str_make(escaped, 3));
+        start = i + 1;
+    }
+    st_xml(t, str_skip(s, start));
+}
+
+// Where a new line of text goes before the tag starting at `at`: the start of
+// its line when only spaces come before it there.
+static u32 scaffold_line_start(String text, u32 at, b32* own_line) {
+    u32 start = at;
+    while (start > 0 && (text.data[start - 1] == ' ' || text.data[start - 1] == '\t')) --start;
+    *own_line = start == 0 || text.data[start - 1] == '\n';
+    return *own_line ? start : at;
+}
+
+b32 scaffold_add_item(Arena* arena, String text, String item_type, String include, String filter, String* out,
+                      const char** error) {
+    *out = str_make("", 0);
+    *error = 0;
+    if (!item_type.len || !include.len) {
+        *error = "the file has no name";
+        return 0;
+    }
+    // A new <ItemGroup> goes before the import of the language's targets,
+    // where Visual Studio keeps its items, or else last in <Project>.
+    XmlParser parser;
+    xml_init(&parser, text);
+    XmlToken token;
+    memset(&token, 0, sizeof(token));
+    String raw = str_make("", 0);
+    b32 root = 0;
+    u32 targets = INVALID_INDEX;
+    u32 close = INVALID_INDEX;
+    while (xml_next(&parser, &token)) {
+        String name = xml_local_name(token.name);
+        if (token.kind == XML_TOKEN_CLOSE && token.depth == 1) {
+            u32 at = (u32)(token.name.data - text.data);
+            if (at >= 2 && text.data[at - 2] == '<' && text.data[at - 1] == '/') close = at - 2;
+            continue;
+        }
+        if (token.kind != XML_TOKEN_OPEN) continue;
+        if (token.depth == 1) {
+            root = name == STR("Project");
+            if (!root) break;
+            continue;
+        }
+        if (token.depth == 2 && targets == INVALID_INDEX && name == STR("Import") &&
+            xml_attr(token.attrs, STR("Project"), &raw) &&
+            (str_find(raw, STR("Microsoft.Cpp.targets"), 0) != INVALID_INDEX ||
+             str_find(raw, STR("Microsoft.CSharp.targets"), 0) != INVALID_INDEX)) {
+            u32 at = (u32)(token.name.data - text.data);
+            if (at >= 1 && text.data[at - 1] == '<') targets = at - 1;
+        }
+        xml_skip_element(&parser, &token);
+    }
+    if (!root || parser.error || close == INVALID_INDEX) {
+        *error = "it is not an MSBuild project file this can edit";
+        return 0;
+    }
+    String nl = scaffold_newline(text);
+    b32 own_line = 0;
+    u32 at = scaffold_line_start(text, targets != INVALID_INDEX ? targets : close, &own_line);
+
+    ScaffoldText t;
+    st_begin(&t, arena);
+    st_put(&t, str_prefix(text, at));
+    if (!own_line) st_put(&t, nl);
+    st_cstr(&t, "  <ItemGroup>");
+    st_put(&t, nl);
+    st_cstr(&t, "    <");
+    st_put(&t, item_type);
+    st_cstr(&t, " Include=\"");
+    st_item_spec(&t, include);
+    if (filter.len) {
+        st_cstr(&t, "\">");
+        st_put(&t, nl);
+        st_cstr(&t, "      <Filter>");
+        st_xml(&t, filter);
+        st_cstr(&t, "</Filter>");
+        st_put(&t, nl);
+        st_cstr(&t, "    </");
+        st_put(&t, item_type);
+        st_cstr(&t, ">");
+    } else {
+        st_cstr(&t, "\" />");
+    }
+    st_put(&t, nl);
+    st_cstr(&t, "  </ItemGroup>");
+    st_put(&t, nl);
+    if (!own_line) st_cstr(&t, "  ");
+    st_put(&t, str_skip(text, at));
+    *out = st_end(&t);
+    if (!out->len) {
+        *error = "there is not enough memory";
+        return 0;
+    }
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
 // Disk.
 
 static void scaffold_error(char* error, u32 capacity, const char* first, String path, const char* last) {
@@ -878,21 +1126,47 @@ static b32 scaffold_create_solution(Arena* arena, Arena* scratch, String path, u
     return 1;
 }
 
-static b32 scaffold_create_project(Arena* arena, Arena* scratch, u32 kind, String solution_path, String project_path,
-                                   u64 seed, char* error, u32 capacity) {
+// Reads a solution or project file to edit it, decoded to UTF-8. *bom says
+// whether it is written back with a UTF-8 byte order mark: it keeps one
+// (Visual Studio writes one) and UTF-16 is written back as UTF-8 with one.
+static b32 scaffold_read_text(Arena* arena, Arena* scratch, String path, const char* what, String* text, b32* bom,
+                              char* error, u32 capacity) {
     String raw = str_make("", 0);
-    if (!platform_read_file(arena, scratch, solution_path, &raw)) {
-        scaffold_error(error, capacity, "Unable to read the solution ", solution_path, ".");
+    if (!platform_read_file(arena, scratch, path, &raw)) {
+        scaffold_error(error, capacity, what, path, ".");
         return 0;
     }
     const u8* bytes = (const u8*)raw.data;
-    // The solution keeps a UTF-8 byte order mark (Visual Studio writes one);
-    // UTF-16 is written back as UTF-8 with one.
-    b32 bom = (raw.len >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF) ||
-              (raw.len >= 2 && ((bytes[0] == 0xFF && bytes[1] == 0xFE) || (bytes[0] == 0xFE && bytes[1] == 0xFF)));
-    String text = text_decode_to_utf8(arena, raw);
-    if (!text.len && raw.len > 3) {
-        scaffold_error(error, capacity, "Not enough memory to read ", solution_path, ".");
+    *bom = (raw.len >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF) ||
+           (raw.len >= 2 && ((bytes[0] == 0xFF && bytes[1] == 0xFE) || (bytes[0] == 0xFE && bytes[1] == 0xFF)));
+    *text = text_decode_to_utf8(arena, raw);
+    if (!text->len && raw.len > 3) {
+        scaffold_error(error, capacity, "Not enough memory to read ", path, ".");
+        return 0;
+    }
+    return 1;
+}
+
+// The NuGet.Config a new C# project gets in its folder, unless the folder
+// has one (NuGet accepts these spellings).
+static String scaffold_nuget_config_path(Arena* arena, Arena* scratch, String project_path) {
+    static const String names[] = { STR("NuGet.Config"), STR("nuget.config"), STR("NuGet.config") };
+    String dir = path_directory(project_path);
+    String first = str_make("", 0);
+    for (u32 i = 0; i < ARRAY_COUNT(names); ++i) {
+        String path = str_concat3(arena, dir, STR(PATH_SEP_STR), names[i]);
+        if (!path.len || platform_file_exists(scratch, path)) return str_make("", 0);
+        if (i == 0) first = path;
+    }
+    return first;
+}
+
+static b32 scaffold_create_project(Arena* arena, Arena* scratch, u32 kind, String solution_path, String project_path,
+                                   u64 seed, char* error, u32 capacity) {
+    String text = str_make("", 0);
+    b32 bom = 0;
+    if (!scaffold_read_text(arena, scratch, solution_path, "Unable to read the solution ", &text, &bom, error,
+                            capacity)) {
         return 0;
     }
     String filters = kind == SCAFFOLD_CPP_PROJECT ? str_concat(arena, project_path, STR(".filters")) : str_make("", 0);
@@ -949,6 +1223,13 @@ static b32 scaffold_create_project(Arena* arena, Arena* scratch, u32 kind, Strin
         scaffold_error(error, capacity, "Unable to write ", filters, ".");
         return 0;
     }
+    // A C# project restores without package sources (it builds without
+    // downloading anything). Writing it is best effort: the project builds
+    // without it too.
+    String nuget = kind == SCAFFOLD_CSHARP_PROJECT ? scaffold_nuget_config_path(arena, scratch, project_path)
+                                                   : str_make("", 0);
+    String nuget_text = nuget.len ? scaffold_nuget_config_text(arena) : str_make("", 0);
+    b32 nuget_written = nuget_text.len && scaffold_write_new(scratch, nuget, none, nuget_text);
     // The solution is replaced in one step: a failure leaves the old one.
     ok = scaffold_write_new(scratch, saving, bom ? STR("\xEF\xBB\xBF") : none, edited) &&
          platform_replace_file(scratch, saving, solution_path);
@@ -956,10 +1237,116 @@ static b32 scaffold_create_project(Arena* arena, Arena* scratch, u32 kind, Strin
         platform_delete_file(scratch, saving);
         platform_delete_file(scratch, project_path);
         if (filters.len) platform_delete_file(scratch, filters);
+        if (nuget_written) platform_delete_file(scratch, nuget);
         scaffold_error(error, capacity, "Unable to write the solution ", solution_path, ".");
         return 0;
     }
     return 1;
+}
+
+// Writes `text` over the file at `path` in one step, through
+// <path>.jooballin-save: a failure leaves the old file.
+static b32 scaffold_replace_text(Arena* arena, Arena* scratch, String path, b32 bom, String text) {
+    String saving = str_concat(arena, path, STR(".jooballin-save"));
+    if (!saving.len) return 0;
+    b32 ok = scaffold_write_new(scratch, saving, bom ? STR("\xEF\xBB\xBF") : str_make("", 0), text) &&
+             platform_replace_file(scratch, saving, path);
+    if (!ok) platform_delete_file(scratch, saving);
+    return ok;
+}
+
+static b32 scaffold_create_item_files(Arena* arena, Arena* scratch, String project_path, String item_path,
+                                      char* error, u32 capacity) {
+    String extension = path_extension(project_path);
+    u32 kind = str_eq_nocase(extension, STR(".vcxproj"))  ? (u32)SCAFFOLD_CPP_PROJECT
+               : str_eq_nocase(extension, STR(".csproj")) ? (u32)SCAFFOLD_CSHARP_PROJECT
+                                                           : (u32)SCAFFOLD_NONE;
+    if (kind == SCAFFOLD_NONE) {
+        scaffold_error(error, capacity, "Only C++ and C# projects can have new files added: ", project_path, ".");
+        return 0;
+    }
+    if (scaffold_exists(scratch, item_path)) {
+        scaffold_error(error, capacity, "", item_path, " already exists.");
+        return 0;
+    }
+    String project = str_make("", 0);
+    b32 project_bom = 0;
+    if (!scaffold_read_text(arena, scratch, project_path, "Unable to read the project ", &project, &project_bom, error,
+                            capacity)) {
+        return 0;
+    }
+    String filters_path = kind == SCAFFOLD_CPP_PROJECT ? str_concat(arena, project_path, STR(".filters"))
+                                                       : str_make("", 0);
+    b32 filters = filters_path.len && platform_file_exists(scratch, filters_path);
+    String filters_text = str_make("", 0);
+    b32 filters_bom = 0;
+    if (filters && !scaffold_read_text(arena, scratch, filters_path, "Unable to read the filters ", &filters_text,
+                                       &filters_bom, error, capacity)) {
+        return 0;
+    }
+
+    // The project files are edited before anything is written, so a project
+    // that cannot be edited leaves the disk as it was. An SDK-style C#
+    // project includes every .cs file in its folders by itself.
+    String type = str_cstr(scaffold_item_type(kind, path_file_name(item_path)));
+    b32 listed = kind == SCAFFOLD_CPP_PROJECT || !scaffold_is_sdk_project(project);
+    String include = scaffold_relative_path(arena, path_directory(project_path), item_path, '\\');
+    if (include.len && scaffold_project_lists(arena, project, include)) {
+        scaffold_error(error, capacity, "", item_path, " is already in the project.");
+        return 0;
+    }
+    String edited = str_make("", 0);
+    String edited_filters = str_make("", 0);
+    const char* why = 0;
+    b32 ok = include.len != 0;
+    if (ok && listed) ok = scaffold_add_item(arena, project, type, include, str_make("", 0), &edited, &why);
+    if (ok && filters) {
+        // Under Visual Studio's filter for the kind of file, when the project has it.
+        String filter = str_cstr(scaffold_item_filter(type));
+        if (filter.len && !scaffold_has_filter(arena, filters_text, filter)) filter = str_make("", 0);
+        ok = scaffold_add_item(arena, filters_text, type, include, filter, &edited_filters, &why);
+    }
+    if (!ok) {
+        char reason[256];
+        snprintf(reason, sizeof(reason), ": %s.", why ? why : "there is not enough memory");
+        scaffold_error(error, capacity, "Unable to add the file to ", project_path, reason);
+        return 0;
+    }
+
+    String dir = path_directory(item_path);
+    if (!scaffold_make_directories(scratch, dir)) {
+        scaffold_error(error, capacity, "Unable to create the folder ", dir, ".");
+        return 0;
+    }
+    String none = str_make("", 0);
+    if (!scaffold_write_new(scratch, item_path, none, none)) {
+        scaffold_error(error, capacity, "Unable to write ", item_path, ".");
+        return 0;
+    }
+    if (listed && !scaffold_replace_text(arena, scratch, project_path, project_bom, edited)) {
+        platform_delete_file(scratch, item_path);
+        scaffold_error(error, capacity, "Unable to write the project ", project_path, ".");
+        return 0;
+    }
+    if (filters && !scaffold_replace_text(arena, scratch, filters_path, filters_bom, edited_filters)) {
+        // The project goes back to what it was (best effort).
+        if (listed) scaffold_replace_text(arena, scratch, project_path, project_bom, project);
+        platform_delete_file(scratch, item_path);
+        scaffold_error(error, capacity, "Unable to write the filters ", filters_path, ".");
+        return 0;
+    }
+    return 1;
+}
+
+b32 scaffold_create_item(Arena* arena, Arena* scratch, String project_path, String item_path, char* error,
+                         u32 error_capacity) {
+    if (error && error_capacity) error[0] = 0;
+    ArenaMark mark = arena_mark(arena);
+    ArenaMark scratch_mark = arena_mark(scratch);
+    b32 ok = scaffold_create_item_files(arena, scratch, project_path, item_path, error, error_capacity);
+    arena_restore(scratch_mark);
+    arena_restore(mark);
+    return ok;
 }
 
 b32 scaffold_create(Arena* arena, Arena* scratch, u32 kind, String solution_path, String project_path, u64 seed,
