@@ -41,7 +41,10 @@ struct Solution;
 #define DOTNET_NAMESPACE_BYTES KB(128)
 #define DOTNET_MAX_ASSEMBLIES 2048
 #define DOTNET_SPEC_CAPACITY KB(64)
-#define DOTNET_METADATA_BYTES MB(2)   // assemblies with more metadata are not read
+// Assemblies with more metadata are not read. Packages run to several MB
+// (Anthropic's has 6) and the Windows SDK projection and the Android and iOS
+// reference assemblies to 15 to 18 MB.
+#define DOTNET_METADATA_BYTES MB(32)
 
 // A set of namespaces, in the order they were added.
 struct DotnetNamespaces {

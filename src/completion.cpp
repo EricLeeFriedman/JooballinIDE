@@ -3755,17 +3755,31 @@ static u32 cpw_note_append(CompletionResult* out, u32 n, String text) {
     return n + take;
 }
 
+// "2 assemblies too large to read".
+static u32 cpw_note_too_large(CompletionResult* out, u32 n, u32 large) {
+    char digits[10];
+    u32 d = sizeof(digits);
+    for (u32 v = large; v || d == sizeof(digits); v /= 10) digits[--d] = (char)('0' + v % 10);
+    n = cpw_note_append(out, n, str_make(digits + d, (u32)sizeof(digits) - d));
+    return cpw_note_append(out, n, large == 1 ? STR(" assembly too large to read") : STR(" assemblies too large to read"));
+}
+
 static void cpw_fill_note(CompletionWorker* w, CompletionResult* out) {
     out->note_len = 0;
+    u32 large = w->assemblies_too_large;
     if (!w->session.using_namespace) {
-        // Full is not fatal: a C# list says when assembly types were dropped.
-        if (w->session.active && w->session.source.language == SOURCE_CSHARP && w->types.truncated) {
-            out->note_len = cpw_note_append(out, 0, STR("Some .NET types and members are missing: more than fit"));
-        }
+        // Full is not fatal: a C# list says when assembly types were dropped
+        // or an assembly could not be read at all.
+        if (!w->session.active || w->session.source.language != SOURCE_CSHARP) return;
+        if (!w->types.truncated && !large) return;
+        u32 n = cpw_note_append(out, 0, STR("Some .NET types and members are missing: "));
+        if (large) n = cpw_note_too_large(out, n, large);
+        if (large && w->types.truncated) n = cpw_note_append(out, n, STR("; "));
+        if (w->types.truncated) n = cpw_note_append(out, n, STR("more than fit"));
+        out->note_len = n;
         return;
     }
     b32 references = w->spec_truncated || w->assemblies.truncated;
-    u32 large = w->assemblies_too_large;
     b32 names = w->namespaces.truncated;
     if (!references && !large && !names) return;
     u32 n = cpw_note_append(out, 0, STR("Some namespaces are missing:"));
@@ -3775,12 +3789,7 @@ static void cpw_fill_note(CompletionWorker* w, CompletionResult* out) {
         sep = STR("; ");
     }
     if (large) {
-        char digits[10];
-        u32 d = sizeof(digits);
-        for (u32 v = large; v || d == sizeof(digits); v /= 10) digits[--d] = (char)('0' + v % 10);
-        n = cpw_note_append(out, n, sep);
-        n = cpw_note_append(out, n, str_make(digits + d, (u32)sizeof(digits) - d));
-        n = cpw_note_append(out, n, large == 1 ? STR(" assembly too large to read") : STR(" assemblies too large to read"));
+        n = cpw_note_too_large(out, cpw_note_append(out, n, sep), large);
         sep = STR("; ");
     }
     if (names) n = cpw_note_append(out, cpw_note_append(out, n, sep), STR("more namespaces than fit"));

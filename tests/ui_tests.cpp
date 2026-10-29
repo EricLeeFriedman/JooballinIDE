@@ -2812,7 +2812,7 @@ static void test_terminal_view(void) {
 }
 
 int main(void) {
-    const u64 size = MB(64);
+    const u64 size = MB(96);
     void* block = platform_alloc_block(size);
     if (!block) {
         printf("cannot allocate test memory\n");
@@ -2846,7 +2846,8 @@ int main(void) {
     test_goldens();
     {
         u64 worker_size = completion_worker_memory_required(65536);
-        CHECK(completion_worker_init(&g_worker, &g_arena, 0, 65536) && worker_size < MB(20));   // most of it the assemblies' types and members
+        // Most of it the assemblies' types and members, and the metadata of the one being read.
+        CHECK(completion_worker_init(&g_worker, &g_arena, 0, 65536) && worker_size < MB(20) + DOTNET_METADATA_BYTES);
     }
     test_completion_view();
     test_completion_golden();
