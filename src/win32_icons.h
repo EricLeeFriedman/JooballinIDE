@@ -14,9 +14,9 @@
 // thread asks the shell about them and extracts their icons (hundreds of
 // milliseconds for a large solution), so the solution shows without waiting
 // for it. From the queueing until the icon thread is done (`busy` is set) the
-// UI thread draws the generic file icon for every file; the notify hook then
-// asks for a frame with the right ones. Without the icon thread the loader
-// extracts the icons itself.
+// UI thread draws the generic file icon for every file; the icon thread then
+// posts `message` to `window` (set once the window exists) so it draws the
+// right ones. Without the icon thread the loader extracts the icons itself.
 #pragma once
 
 #include "draw.h"
@@ -40,9 +40,6 @@ enum Win32StockIcon {
 #define WIN32_ICON_SOURCES 3
 #define WIN32_ICON_SOURCE_MAX 48
 #define WIN32_ICON_NAME_MAX 64        // "x" + extension, in wide characters with the terminator
-
-// Runs on the icon thread when the icons it was asked for are in place.
-typedef void (*Win32IconsNotifyFn)(void* user);
 
 struct Win32Icons {
     // Slots (parallel arrays): one per distinct system image list index.
@@ -68,14 +65,16 @@ struct Win32Icons {
     b32   threaded;        // the icon thread runs
     PlatformThread    thread;
     PlatformSemaphore wake;
-    Win32IconsNotifyFn notify;
-    void* user;
+    // The window the icon thread posts `message` to after each batch (an
+    // HWND; null posts nothing). Set before any solution loads.
+    void* window;
+    u32   message;
 };
 
 u64  win32_icons_memory_required(void);
 // Carves the slots from `arena`, extracts the stock icons and starts the icon
-// thread, which calls `notify` (may be null) after each batch.
-b32  win32_icons_init(Win32Icons* icons, Arena* arena, Win32IconsNotifyFn notify, void* user);
+// thread.
+b32  win32_icons_init(Win32Icons* icons, Arena* arena);
 // Queues the icons of every file type in the solution for the icon thread
 // (loader thread). Waits for the icon thread to finish the previous batch.
 void win32_icons_add_solution(Win32Icons* icons, const Solution* sol);

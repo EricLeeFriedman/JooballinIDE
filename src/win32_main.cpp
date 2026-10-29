@@ -1211,13 +1211,6 @@ static void gpu_workspace_worker(Workspace* ws, void* user) {
     }
 }
 
-// Runs on the icon thread once the file icons of a solution are in place.
-static void gpu_icons_notify(void* user) {
-    (void)user;
-    HWND hwnd = g_gpu.window.hwnd;
-    if (hwnd) PostMessageW(hwnd, GPU_WM_ICONS, 0, 0);
-}
-
 static void gpu_workspace_notify(Workspace* ws, void* user) {
     (void)ws;
     (void)user;
@@ -4334,7 +4327,7 @@ static b32 gpu_init(HINSTANCE instance, b32 force_software, const wchar_t* path,
         !glyph_atlas_init_images(&g_gpu.atlas, &g_gpu.ui_memory.glyphs, GPU_IMAGE_PAGE_SIZE, GPU_IMAGE_PAGE_SIZE) ||
         !ui_init(&g_gpu.ui, &g_gpu.ui_memory.widgets, GPU_STATE_CAPACITY) || !gpu_init_documents() ||
         !recent_init(&g_gpu.recent, &g_gpu.memory.permanent) ||
-        !win32_icons_init(&g_gpu.icons, &g_gpu.memory.permanent, gpu_icons_notify, 0)) {
+        !win32_icons_init(&g_gpu.icons, &g_gpu.memory.permanent)) {
         gpu_error(L"Unable to reserve the memory required to start.");
         return 0;
     }
@@ -4405,6 +4398,9 @@ static b32 gpu_init(HINSTANCE instance, b32 force_software, const wchar_t* path,
         return 0;
     }
     DragAcceptFiles(g_gpu.window.hwnd, TRUE);
+    // No solution has loaded yet, so the icon thread has not looked at these.
+    g_gpu.icons.window = g_gpu.window.hwnd;
+    g_gpu.icons.message = GPU_WM_ICONS;
     // The taskbar and Alt+Tab show the title bar's mark. Made once, here at
     // start-up (no GDI objects later): on a monitor of another DPI Windows
     // scales these.

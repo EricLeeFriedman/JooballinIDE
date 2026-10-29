@@ -146,7 +146,7 @@ static u32 icons_stock(Win32Icons* icons, IconExtractor* x, SHSTOCKICONID id) {
 
 static void icons_thread(void* data);
 
-b32 win32_icons_init(Win32Icons* icons, Arena* arena, Win32IconsNotifyFn notify, void* user) {
+b32 win32_icons_init(Win32Icons* icons, Arena* arena) {
     memset(icons, 0, sizeof(*icons));
     icons->system_index = ARENA_PUSH_ARRAY(arena, s32, WIN32_ICON_SLOTS);
     icons->pixels = ARENA_PUSH_ARRAY_NOZERO(arena, u32, (u64)WIN32_ICON_SLOTS * WIN32_ICON_SOURCES * WIN32_ICON_SOURCE_PIXELS);
@@ -183,8 +183,6 @@ b32 win32_icons_init(Win32Icons* icons, Arena* arena, Win32IconsNotifyFn notify,
         icons->stock[WIN32_ICON_INFO] = icons_stock(icons, &x, SIID_INFO);
     }
     extractor_end(&x);
-    icons->notify = notify;
-    icons->user = user;
     if (platform_semaphore_init(&icons->wake)) {
         icons->threaded = platform_thread_start(&icons->thread, icons_thread, icons);
         if (!icons->threaded) platform_semaphore_destroy(&icons->wake);
@@ -270,7 +268,7 @@ static void icons_thread(void* data) {
         platform_semaphore_wait(&icons->wake);
         icons_resolve_pending(icons);
         atomic_store_u32(&icons->busy, 0);
-        if (icons->notify) icons->notify(icons->user);
+        if (icons->window) PostMessageW((HWND)icons->window, icons->message, 0, 0);
     }
 }
 
