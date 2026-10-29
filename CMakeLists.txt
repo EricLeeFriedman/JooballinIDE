@@ -91,6 +91,18 @@ set(JOOBALLIN_CORE_SOURCES
     src/terminal.cpp
     src/ui_terminal.cpp
 )
+# Parts that completion.cpp includes: listed (to show in the IDE) but not
+# compiled on their own.
+set(JOOBALLIN_CORE_PARTS
+    src/completion_analysis.cpp
+    src/completion_index.cpp
+    src/completion_items.cpp
+    src/completion_dotnet.cpp
+    src/completion_signatures.cpp
+    src/completion_worker.cpp
+)
+set_source_files_properties(${JOOBALLIN_CORE_PARTS} PROPERTIES HEADER_FILE_ONLY TRUE)
+list(APPEND JOOBALLIN_CORE_SOURCES ${JOOBALLIN_CORE_PARTS})
 if(WIN32)
     list(APPEND JOOBALLIN_CORE_SOURCES src/platform_win32.cpp)
 else()
