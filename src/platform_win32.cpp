@@ -501,6 +501,10 @@ void platform_semaphore_wait(PlatformSemaphore* semaphore) {
     WaitForSingleObject((HANDLE)(uintptr_t)semaphore->handle, INFINITE);
 }
 
+b32 platform_semaphore_wait_ms(PlatformSemaphore* semaphore, u32 timeout_ms) {
+    return WaitForSingleObject((HANDLE)(uintptr_t)semaphore->handle, timeout_ms) == WAIT_OBJECT_0;
+}
+
 void platform_semaphore_destroy(PlatformSemaphore* semaphore) {
     if (semaphore->handle) CloseHandle((HANDLE)(uintptr_t)semaphore->handle);
     semaphore->handle = 0;

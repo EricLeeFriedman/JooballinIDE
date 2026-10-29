@@ -306,6 +306,22 @@ void platform_semaphore_wait(PlatformSemaphore* semaphore) {
     while (sem_wait(&g_semaphores[semaphore->handle - 1]) != 0) {}
 }
 
+b32 platform_semaphore_wait_ms(PlatformSemaphore* semaphore, u32 timeout_ms) {
+    if (!semaphore->handle) return 0;
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_sec += timeout_ms / 1000;
+    until.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+    if (until.tv_nsec >= 1000000000L) {
+        until.tv_sec += 1;
+        until.tv_nsec -= 1000000000L;
+    }
+    for (;;) {
+        if (sem_timedwait(&g_semaphores[semaphore->handle - 1], &until) == 0) return 1;
+        if (errno != EINTR) return 0;
+    }
+}
+
 void platform_semaphore_destroy(PlatformSemaphore* semaphore) {
     if (semaphore->handle) {
         sem_destroy(&g_semaphores[semaphore->handle - 1]);

@@ -570,12 +570,23 @@ static void test_shell_solution(void) {
     CHECK(str_find(str_make(g_gpu.details, g_gpu.details_length), STR("Kind: Group"), 0) != INVALID_INDEX);
     shell_key(VK_END);
     CHECK(view->tree.selected == ws->explorer.row_count - 1 && ws->tree.nodes[g_gpu.selected_node].kind == NODE_PROJECT);
-    CHECK(str_find(str_make(g_gpu.details, g_gpu.details_length), STR("Kind: Project"), 0) != INVALID_INDEX);
+    // A project opens its project file as text, like a file; the keys stay
+    // in the explorer.
+    u32 project_node = g_gpu.selected_node;
+    CHECK(shell_active_kind() == GPU_PANEL_DOCUMENT && gpu_document_count() == 1);
+    GpuDocument* project_doc = gpu_active_document();
+    CHECK(project_doc && project_doc->node == project_node &&
+          str_ends_with_nocase(str_cstr(project_doc->path), STR("\\Game.vcxproj")));
+    CHECK(project_doc && editor_text(&project_doc->editor) == str_make(project, length));
+    CHECK(ui_has_focus(&g_gpu.ui, gpu_explorer_id(0)));
     u32 rows = ws->explorer.row_count;
     if (!explorer_is_expanded(&ws->explorer, g_gpu.selected_node)) {
         shell_key(VK_RIGHT);
         CHECK(ws->explorer.row_count > rows);
     }
+    if (project_doc) gpu_request_close_panel(project_doc->panel);
+    settle_shell();
+    CHECK(gpu_document_count() == 0);
 
     printf("shell: open a file from the tree\n");
     gpu_execute(GPU_CMD_EXPAND_ALL);
@@ -828,7 +839,9 @@ static void test_shell_solution(void) {
     shell_key(VK_RETURN);
     CHECK(!g_gpu.prompt_open && gpu_document_count() == 0);
     CHECK(shell_read_file(dir, L"Widget.h", saved, sizeof(saved)) && saved[0] == '/' && !strchr(saved, 'x'));
-    // Reloading with changes asks once for every tab: Save writes them first.
+    // Reloading and rebuilding the index keep the tabs, unsaved changes and
+    // all, without asking, and stay on the file being edited: its new node
+    // is selected in the explorer and the keys stay in the editor.
     gpu_select_node(header);
     settle_shell();
     doc = gpu_active_document();
@@ -836,15 +849,78 @@ static void test_shell_solution(void) {
     ui_set_focus(&g_gpu.ui, gpu_document_id(doc));
     editor_set_caret(&doc->editor, 0, 0);
     shell_type("y");
-    gpu_execute(GPU_CMD_RELOAD);
+    const u32 reloads[] = { GPU_CMD_RELOAD, GPU_CMD_REBUILD_INDEX };
+    for (u32 i = 0; i < ARRAY_COUNT(reloads); ++i) {
+        gpu_execute(reloads[i]);
+        settle_shell();
+        CHECK(!g_gpu.prompt_open && w->viewport.modal == 0);
+        require(shell_wait_workspace(), "reload with a changed tab");
+        CHECK(workspace_ready(ws) && gpu_document_count() == 1 && gpu_active_document() == doc);
+        CHECK(editor_dirty(&doc->editor) && editor_text(&doc->editor).len && editor_text(&doc->editor).data[0] == 'y');
+        CHECK(doc->node < ws->tree.count && ws->tree.nodes[doc->node].label == STR("Widget.h"));
+        CHECK(g_gpu.selected_node == doc->node && view->selected_node == doc->node &&
+              explorer_row(&ws->explorer, doc->node) == view->tree.selected);
+        CHECK(shell_active_kind() == GPU_PANEL_DOCUMENT && ui_has_focus(&g_gpu.ui, gpu_document_id(doc)));
+    }
+    // The tab still knows its node: selecting the file again keeps one tab.
+    gpu_select_node(doc->node);
     settle_shell();
-    CHECK(g_gpu.prompt_open && g_gpu.prompt_document == -1 && ws->state == WORKSPACE_READY);
-    shell_key(VK_LEFT);
-    shell_key(VK_LEFT);   // Save
+    CHECK(gpu_document_count() == 1 && gpu_active_document() == doc);
+
+    printf("shell: project changed on disk\n");
+    // Another program adds a file to the project: the solution reloads by
+    // itself, keeping the tab and its changes. The IDE stops checking in
+    // the background; coming back checks at once.
+    watch_set_active(&g_gpu.watch, 1);
+    static char changed_project[64 * 1024];
+    memcpy(changed_project, project, length);
+    const char* added = "<ItemGroup><ClCompile Include=\"Added.cpp\" /></ItemGroup></Project>";
+    u32 tail = length - (u32)strlen("</Project>");
+    snprintf(changed_project + tail, sizeof(changed_project) - tail, "%s", added);
+    CHECK(shell_write_file(dir, L"Game.vcxproj", changed_project));
+    b32 reloaded = 0;
+    for (u32 i = 0; i < 1000 && !reloaded; ++i) {
+        pump_messages();
+        settle_shell();
+        reloaded = workspace_ready(ws) && !ws->thread_running && shell_find_node("Added.cpp") != INVALID_INDEX;
+        if (!reloaded) Sleep(10);
+    }
+    CHECK(reloaded && !g_gpu.error_open);
+    CHECK(gpu_document_count() == 1 && gpu_active_document() == doc && editor_dirty(&doc->editor));
+    CHECK(doc->node < ws->tree.count && ws->tree.nodes[doc->node].label == STR("Widget.h"));
+    CHECK(shell_wait_workspace());
+    // Putting it back is noticed too.
+    CHECK(shell_write_file(dir, L"Game.vcxproj", project));
+    reloaded = 0;
+    for (u32 i = 0; i < 1000 && !reloaded; ++i) {
+        pump_messages();
+        settle_shell();
+        reloaded = workspace_ready(ws) && !ws->thread_running && shell_find_node("Added.cpp") == INVALID_INDEX;
+        if (!reloaded) Sleep(10);
+    }
+    CHECK(reloaded);
+    // A change noticed while a dialog is open waits for it to close.
+    gpu_show_error("Test\n", STR(""));
+    settle_shell();
+    g_gpu.watch_pending = 1;
+    gpu_reload_changed();
+    CHECK(workspace_ready(ws) && !ws->thread_running && g_gpu.watch_pending);
     shell_key(VK_RETURN);
-    require(shell_wait_workspace(), "reload after saving");
-    CHECK(!g_gpu.prompt_open && workspace_ready(ws) && gpu_document_count() == 0);
+    CHECK(!g_gpu.error_open);
+    require(shell_wait_workspace(), "reload after the dialog");
+    CHECK(g_gpu.last_command == GPU_CMD_RELOAD_CHANGED && !g_gpu.watch_pending && workspace_ready(ws));
+    CHECK(gpu_active_document() == doc && editor_dirty(&doc->editor));
+    // Ctrl+S saves the kept changes.
+    ui_set_focus(&g_gpu.ui, gpu_document_id(doc));
+    set_key_down(VK_CONTROL, 1);
+    SendMessageW(hwnd, WM_KEYDOWN, 'S', 0);
+    set_key_down(VK_CONTROL, 0);
+    settle_shell();
+    CHECK(!editor_dirty(&doc->editor));
     CHECK(shell_read_file(dir, L"Widget.h", saved, sizeof(saved)) && saved[0] == 'y');
+    gpu_request_close_panel(doc->panel);
+    settle_shell();
+    CHECK(gpu_document_count() == 0);
 
     printf("shell: failed load\n");
     // A solution that cannot be loaded says so in a dialog.
@@ -1077,6 +1153,52 @@ static void test_shell_create(void) {
         referenced |= r->kind == REFERENCE_PACKAGE && r->name == STR("Anthropic") && r->detail == STR("*");
     }
     CHECK(referenced);
+    // Adding kept the open tabs; the file being edited stays active.
+    GpuDocument* editing = gpu_edit_document();
+    CHECK(editing && str_ends_with_nocase(str_cstr(editing->path), STR("\\CodeFile1.cs")) && gpu_document_count() >= 3);
+    u32 open_documents = gpu_document_count();
+
+    printf("shell: remove a reference\n");
+    // Del on the reference in the Solution Explorer removes it from the
+    // project; the solution shows again with the tabs still open.
+    u32 reference = INVALID_INDEX;
+    for (u32 i = 0; i < ws->tree.count; ++i) {
+        const TreeNode* n = &ws->tree.nodes[i];
+        if (n->kind == NODE_REFERENCE && n->ref < ws->sol.reference_count &&
+            ws->sol.references[n->ref].name == STR("Anthropic")) {
+            reference = i;
+        }
+    }
+    require(reference != INVALID_INDEX, "Anthropic reference node");
+    g_gpu.explorers[g_gpu.explorer_view].selected_node = reference;
+    u32 owner = INVALID_INDEX;
+    CHECK(gpu_selected_reference(&owner) != INVALID_INDEX && owner < ws->sol.project_count &&
+          ws->sol.projects[owner].name == STR("Tools"));
+    ui_set_focus(&g_gpu.ui, gpu_explorer_id(g_gpu.explorer_view));
+    shell_key(VK_DELETE);
+    require(shell_wait_workspace(), "remove reference");
+    CHECK(workspace_ready(ws) && !g_gpu.error_open && g_gpu.last_command == GPU_CMD_REMOVE_REFERENCE);
+    referenced = 0;
+    for (u32 i = 0; i < ws->sol.reference_count; ++i) {
+        referenced |= ws->sol.references[i].name == STR("Anthropic");
+    }
+    CHECK(!referenced && gpu_document_count() == open_documents && gpu_edit_document() == editing);
+    String tools_path = str_make("", 0);
+    for (u32 i = 0; i < ws->sol.project_count; ++i) {
+        if (ws->sol.projects[i].name == STR("Tools")) tools_path = ws->sol.projects[i].abs_path;
+    }
+    String tools_text = str_make("", 0);
+    CHECK(tools_path.len && platform_read_file(&g_arena, &g_gpu.ui_memory.scratch, tools_path, &tools_text) &&
+          str_find(tools_text, STR("PackageReference"), 0) == INVALID_INDEX);
+    // Only references can be removed: on a project nothing happens.
+    for (u32 i = 0; i < ws->tree.count; ++i) {
+        if (ws->tree.nodes[i].kind == NODE_PROJECT && ws->tree.nodes[i].label == STR("Tools")) tools = i;
+    }
+    g_gpu.explorers[g_gpu.explorer_view].selected_node = tools;
+    CHECK(gpu_selected_reference(&owner) == INVALID_INDEX);
+    gpu_execute(GPU_CMD_REMOVE_REFERENCE);
+    settle_shell();
+    CHECK(workspace_ready(ws) && !ws->thread_running && !g_gpu.error_open);
     // A C++ project cannot have one.
     for (u32 i = 0; i < ws->tree.count; ++i) {
         if (ws->tree.nodes[i].kind == NODE_PROJECT && ws->tree.nodes[i].label == STR("Core")) core = i;

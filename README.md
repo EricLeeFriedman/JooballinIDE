@@ -62,7 +62,8 @@ software rasterizer.
     edited leaves the disk as it was; a dialog says why.
   * The files are written on the solution loader's thread, which then loads
     the solution and selects the new project. Like Reload Solution, adding a
-    project closes the open documents, asking about unsaved changes first.
+    project keeps the open documents (unsaved changes and all) and the
+    Solution Explorer's expanded folders.
 * **File > Add > New Item...** (`Ctrl+Shift+A`, also in the Solution
   Explorer's context menu) adds an empty file to the project holding the
   Solution Explorer's selection (else the startup project), like Visual
@@ -85,8 +86,8 @@ software rasterizer.
     project gets a `Compile` item. The project keeps its line endings and
     byte order mark and is replaced in one step.
   * As with a new project, nothing is overwritten, the files are written on
-    the loader thread, the open documents are closed first, and the new file
-    is selected and opened once the solution has loaded again.
+    the loader thread, the open documents stay open, and the new file is
+    selected and opened once the solution has loaded again.
 * **File > Add > Reference...** (also in the Solution Explorer's context
   menu) adds a reference to the C# project holding the selection: a NuGet
   package by its id (`Anthropic`) at the version typed, a floating version
@@ -97,12 +98,30 @@ software rasterizer.
   the next build restores the package. A reference the project has is
   refused; like Add New Item, the project is rewritten on the loader thread
   and the solution loads again.
+* **Remove** (`Del`, or the Solution Explorer's context menu on a reference)
+  removes a package, assembly or project reference from its C# project:
+  its item goes from the project file, with its lines and the `<ItemGroup>`
+  it leaves empty, and the rest of the file is kept as it was. A reference
+  the project file does not list itself (one from an imported `.props`, or
+  one listed with others in a single item) is not removed; a dialog says
+  why.
 * **File > Open Recent** lists the eight most recently opened solutions and
   persists them between runs in the user's local app-data directory.
-* **File > Reload Solution** re-reads everything from disk.
+* **File > Reload Solution** re-reads everything from disk. The open
+  documents stay open, unsaved changes and all, and the reload stays on the
+  one being edited: its node is selected in the Solution Explorer, whose
+  expanded folders come back, and the keyboard stays where it was.
 * **File > Rebuild Symbol Index** deletes the solution's index cache and
-  reloads the solution, so every source file is scanned again (useful to
-  test indexing changes or to measure a first-time index).
+  reloads the solution the same way, so every source file is scanned again
+  (useful to test indexing changes or to measure a first-time index).
+* **Changes made by other programs** to the solution file, a project file or
+  a C++ project's `.filters` reload the solution as Reload Solution does,
+  like Visual Studio. A background thread compares the files' sizes and
+  write times twice a second while the IDE is the active application (it
+  opens no file) and sleeps while it is not; switching back to the IDE
+  checks at once. A program that writes in several steps causes one reload,
+  and the IDE's own changes (adding or removing something) are not news. A
+  change that comes while a dialog is open reloads once it closes.
 * **File > Exclude Solution Folders from Defender...** offers to exclude the
   folders holding the solution's source files from Microsoft Defender
   real-time scanning (see below).
@@ -113,7 +132,8 @@ software rasterizer.
   arrows, `Home`/`End`, `Page Up`/`Page Down`, `Left`/`Right` and `Enter`
   navigate it, and **View > Expand All**/**Collapse All** are instant on any
   solution size. Selecting a text file opens it in a document tab (`Ctrl+W`
-  or a middle click closes it); other nodes show their details (full path,
+  or a middle click closes it), and so does selecting a project, whose
+  project file opens as text; other nodes show their details (full path,
   item type, project properties, ...). **View > New Solution Explorer View**
   adds up to three more Solution Explorers that expand independently.
   Right-clicking a file, project or solution (or a document's tab) offers

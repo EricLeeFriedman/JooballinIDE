@@ -44,6 +44,7 @@
 #include "draw.h"
 #include "reveal.h"
 #include "terminal.h"
+#include "watch.h"
 
 static int g_checks = 0;
 static int g_failures = 0;
@@ -3933,6 +3934,78 @@ static void test_explorer_rows(void) {
     CHECK(explorer_init(&none, &arena, &empty) && none.row_count == 0);
     explorer_expand_all(&none);
     CHECK(none.row_count == 0 && explorer_row(&none, 0) == INVALID_INDEX);
+}
+
+// Builds a tree from labels and parents (each parent before its children).
+static void test_tree_from(TreeNode* nodes, Tree* tree, const char* const* labels, const u32* parents, u32 count) {
+    memset(nodes, 0, sizeof(TreeNode) * count);
+    for (u32 i = 0; i < count; ++i) {
+        nodes[i].label = str_cstr(labels[i]);
+        nodes[i].parent = parents[i];
+        nodes[i].kind = i == 0 ? (u8)NODE_SOLUTION : (u8)NODE_FOLDER;
+        nodes[i].first_child = nodes[i].last_child = nodes[i].next_sibling = INVALID_INDEX;
+    }
+    for (u32 i = 1; i < count; ++i) {
+        TreeNode* p = &nodes[parents[i]];
+        if (p->first_child == INVALID_INDEX) p->first_child = i;
+        else nodes[p->last_child].next_sibling = i;
+        p->last_child = i;
+        ++p->child_count;
+    }
+    memset(tree, 0, sizeof(*tree));
+    tree->nodes = nodes;
+    tree->count = count;
+}
+
+// A reload builds another tree: what was expanded is found again by what it
+// is, wherever it went, and what is gone is ignored.
+static void test_explorer_keeps_expansion(void) {
+    // Solution > A > (x > deep, y), B > x > deep.
+    TreeNode before_nodes[8];
+    Tree before;
+    const char* before_labels[8] = { "Solution", "A", "x", "deep", "y", "B", "x", "deep" };
+    const u32 before_parents[8] = { INVALID_INDEX, 0, 1, 2, 1, 0, 5, 6 };
+    test_tree_from(before_nodes, &before, before_labels, before_parents, 8);
+    u8 memory[4096];
+    Arena arena;
+    arena_init(&arena, memory, sizeof(memory), "explorer");
+    Explorer e;
+    CHECK(explorer_init(&e, &arena, &before));
+    explorer_set_expanded(&e, 1, 1);   // A
+    explorer_set_expanded(&e, 2, 1);   // A > x
+    explorer_set_expanded(&e, 6, 1);   // B > x, hidden: B is collapsed
+    u64 keys[16];
+    u32 count = explorer_save_expanded(&e, keys, ARRAY_COUNT(keys));
+    CHECK(count == 3);                 // the root, A and A > x; hidden nodes are not kept
+    CHECK(explorer_save_expanded(&e, keys, 1) == 1);
+    count = explorer_save_expanded(&e, keys, ARRAY_COUNT(keys));
+
+    // The new tree: B first, a new C, A without y; indices all differ.
+    TreeNode after_nodes[8];
+    Tree after;
+    const char* after_labels[8] = { "Solution", "B", "x", "deep", "C", "A", "x", "deep" };
+    const u32 after_parents[8] = { INVALID_INDEX, 0, 1, 2, 0, 0, 5, 6 };
+    test_tree_from(after_nodes, &after, after_labels, after_parents, 8);
+    Explorer k;
+    CHECK(explorer_init(&k, &arena, &after));
+    u8 scratch_memory[4096];
+    Arena scratch;
+    arena_init(&scratch, scratch_memory, sizeof(scratch_memory), "scratch");
+    explorer_restore_expanded(&k, &scratch, keys, count);
+    CHECK(scratch.used == 0);
+    CHECK(explorer_is_expanded(&k, 0) && explorer_is_expanded(&k, 5) && explorer_is_expanded(&k, 6));
+    CHECK(!explorer_is_expanded(&k, 1) && !explorer_is_expanded(&k, 2) && !explorer_is_expanded(&k, 4));
+    // Solution, B, C, A, A > x, A > x > deep.
+    CHECK(k.row_count == 6 && k.rows[3] == 5 && k.rows[4] == 6 && k.rows[5] == 7);
+    // Too little scratch changes nothing; no keys change nothing.
+    Explorer full;
+    CHECK(explorer_init(&full, &arena, &after));
+    u8 tiny[8];
+    Arena small;
+    arena_init(&small, tiny, sizeof(tiny), "small");
+    explorer_restore_expanded(&full, &small, keys, count);
+    explorer_restore_expanded(&full, &scratch, keys, 0);
+    CHECK(full.row_count == 4 && !explorer_is_expanded(&full, 5));
 }
 
 struct WorkspaceProbe {
@@ -8422,6 +8495,85 @@ static void test_scaffold_csharp_text(void) {
     memory_shutdown(&f.memory);
 }
 
+// Removing a reference takes its item (and lines) out of the project and
+// leaves the rest of the text as it was.
+static void test_scaffold_removes_references(void) {
+    Fixture f;
+    CHECK(fixture_begin(&f, test_capacity()));
+    Arena* a = &f.memory.scratch;
+    String out = str_make("", 0);
+    const char* error = 0;
+    String project = STR("<Project Sdk=\"Microsoft.NET.Sdk\">\r\n"
+                         "  <ItemGroup>\r\n"
+                         "    <PackageReference Include=\"Anthropic\" Version=\"1.*\" />\r\n"
+                         "    <PackageReference Include=\"Newtonsoft.Json\" Version=\"13.0.3\" />\r\n"
+                         "  </ItemGroup>\r\n"
+                         "  <ItemGroup>\r\n"
+                         "    <Reference Include=\"Lib, Version=1.0.0.0, Culture=neutral\">\r\n"
+                         "      <HintPath>..\\libs\\Lib.dll</HintPath>\r\n"
+                         "    </Reference>\r\n"
+                         "  </ItemGroup>\r\n"
+                         "  <ItemGroup>\r\n"
+                         "    <!-- the engine -->\r\n"
+                         "    <ProjectReference Include=\"..\\Core\\Core.csproj\" />\r\n"
+                         "  </ItemGroup>\r\n"
+                         "</Project>\r\n");
+    // A package among others: its line goes, the group stays.
+    CHECK(scaffold_remove_reference(a, project, STR("PackageReference"), STR("anthropic"), &out, &error));
+    CHECK(error == 0 && str_find(out, STR("Anthropic"), 0) == INVALID_INDEX);
+    CHECK(str_starts_with(out, STR("<Project Sdk=\"Microsoft.NET.Sdk\">\r\n  <ItemGroup>\r\n"
+                                   "    <PackageReference Include=\"Newtonsoft.Json\" Version=\"13.0.3\" />\r\n"
+                                   "  </ItemGroup>\r\n  <ItemGroup>\r\n    <Reference")));
+    CHECK(out.len == project.len - (u32)strlen("    <PackageReference Include=\"Anthropic\" Version=\"1.*\" />\r\n"));
+    // The last item of a group: the group goes too. An assembly is named
+    // without its version.
+    String no_lib = str_make("", 0);
+    CHECK(scaffold_remove_reference(a, out, STR("Reference"), STR("lib"), &no_lib, &error));
+    CHECK_STR(no_lib, "<Project Sdk=\"Microsoft.NET.Sdk\">\r\n"
+                      "  <ItemGroup>\r\n"
+                      "    <PackageReference Include=\"Newtonsoft.Json\" Version=\"13.0.3\" />\r\n"
+                      "  </ItemGroup>\r\n"
+                      "  <ItemGroup>\r\n"
+                      "    <!-- the engine -->\r\n"
+                      "    <ProjectReference Include=\"..\\Core\\Core.csproj\" />\r\n"
+                      "  </ItemGroup>\r\n"
+                      "</Project>\r\n");
+    // A project by its path (any separator and case), or its file name; a
+    // group with a comment in it stays.
+    CHECK(scaffold_remove_reference(a, no_lib, STR("ProjectReference"), STR("../core/CORE.csproj"), &out, &error));
+    CHECK(str_find(out, STR("ProjectReference"), 0) == INVALID_INDEX &&
+          str_find(out, STR("  <ItemGroup>\r\n    <!-- the engine -->\r\n  </ItemGroup>\r\n"), 0) != INVALID_INDEX);
+    CHECK(scaffold_remove_reference(a, no_lib, STR("ProjectReference"), STR("C:\\elsewhere\\Core.csproj"), &out,
+                                    &error));
+    // Line feeds and items on one line are kept as they are.
+    CHECK(scaffold_remove_reference(a, STR("<Project>\n<ItemGroup><PackageReference Include=\"A\" />"
+                                           "<PackageReference Include=\"B\"/></ItemGroup>\n</Project>\n"),
+                                    STR("PackageReference"), STR("B"), &out, &error));
+    CHECK_STR(out, "<Project>\n<ItemGroup><PackageReference Include=\"A\" /></ItemGroup>\n</Project>\n");
+    CHECK(scaffold_remove_reference(a, STR("<Project>\n  <ItemGroup>\n    <PackageReference Include=\"A\" />\n"
+                                           "  </ItemGroup>\n</Project>\n"),
+                                    STR("PackageReference"), STR("A"), &out, &error));
+    CHECK_STR(out, "<Project>\n</Project>\n");
+    // Refused, saying why: not listed (another kind, or imported), listed
+    // with others in one item, not a project, no name.
+    CHECK(!scaffold_remove_reference(a, project, STR("Reference"), STR("Anthropic"), &out, &error) && error &&
+          strstr(error, "does not list"));
+    CHECK(!scaffold_remove_reference(a, STR("<Project><ItemGroup><PackageReference Include=\"A;B\" /></ItemGroup>"
+                                            "</Project>"),
+                                     STR("PackageReference"), STR("B"), &out, &error) &&
+          error && strstr(error, "together"));
+    CHECK(!scaffold_remove_reference(a, STR("<Solution><ItemGroup><PackageReference Include=\"A\" /></ItemGroup>"
+                                            "</Solution>"),
+                                     STR("PackageReference"), STR("A"), &out, &error) && error);
+    CHECK(!scaffold_remove_reference(a, project, STR("PackageReference"), STR(" "), &out, &error) && error);
+    // Damaged text never reads out of bounds.
+    for (u32 cut = 0; cut < project.len; cut += 7) {
+        scaffold_remove_reference(a, str_prefix(project, cut), STR("PackageReference"), STR("Anthropic"), &out,
+                                  &error);
+    }
+    memory_shutdown(&f.memory);
+}
+
 static void test_scaffold_creates_csharp_programs_and_references(void) {
     Memory memory;
     CHECK(memory_init(&memory, test_budget()));
@@ -8587,13 +8739,151 @@ static void test_workspace_creates_programs_and_references(void) {
     workspace_wait(&ws);
     CHECK(workspace_ready(&ws) && workspace_take_creation(&ws, &kind, &error, &node) && error &&
           strstr(error, "already references"));
+    // Removing it, keeping the user's place: the project stays expanded and
+    // the open Program.cs is found in the new tree.
+    u32 project_node = INVALID_INDEX;
+    for (u32 i = 0; i < ws.tree.count; ++i) {
+        if (ws.tree.nodes[i].kind == NODE_PROJECT) project_node = i;
+    }
+    CHECK(project_node != INVALID_INDEX);
+    explorer_set_expanded(&ws.explorer, project_node, 1);
+    String program = str_concat(&memory.permanent, path_directory(hello), STR(PATH_SEP_STR SCAFFOLD_PROGRAM_FILE));
+    workspace_keep(&ws, program);
+    CHECK(workspace_create(&ws, SCAFFOLD_REMOVE_REFERENCE, sol, hello, STR("anthropic"), REFERENCE_PACKAGE, STR("")));
+    workspace_status(&ws, status, sizeof(status));
+    CHECK(ws.state == WORKSPACE_READY || strcmp(status, "Removing the reference...") == 0);
+    workspace_wait(&ws);
+    CHECK(workspace_take_creation(&ws, &kind, &error, &node) && kind == SCAFFOLD_REMOVE_REFERENCE && error == 0);
+    spec = str_make(ws.dotnet_spec, ws.dotnet_spec_len);
+    CHECK(spec == STR("F net10.0\n"));
+    u32 kept = INVALID_INDEX;
+    CHECK(workspace_take_kept(&ws, &kept) && !workspace_take_kept(&ws, &kept));
+    CHECK(kept < ws.tree.count && ws.tree.nodes[kept].kind == NODE_FILE &&
+          ws.tree.nodes[kept].label == STR(SCAFFOLD_PROGRAM_FILE));
+    project_node = INVALID_INDEX;
+    for (u32 i = 0; i < ws.tree.count; ++i) {
+        if (ws.tree.nodes[i].kind == NODE_PROJECT) project_node = i;
+    }
+    CHECK(project_node != INVALID_INDEX && explorer_is_expanded(&ws.explorer, project_node));
+    CHECK(explorer_row(&ws.explorer, kept) != INVALID_INDEX);
+    // A reload asked for while another runs keeps what that one kept.
+    atomic_store_u32(&probe.hold, 1);
+    workspace_keep(&ws, program);
+    CHECK(workspace_reload(&ws, 0));
+    workspace_keep(&ws, program);
+    CHECK(workspace_reload(&ws, 0) && ws.pending);
+    atomic_store_u32(&probe.hold, 0);
+    workspace_wait(&ws);
+    CHECK(workspace_ready(&ws) && workspace_take_kept(&ws, &kept));
+    CHECK(kept < ws.tree.count && ws.tree.nodes[kept].label == STR(SCAFFOLD_PROGRAM_FILE));
+    CHECK(explorer_row(&ws.explorer, kept) != INVALID_INDEX);
+    // Gone: removing it again says so and the solution stays loaded. A
+    // load that was not asked to keep anything keeps nothing.
+    CHECK(workspace_create(&ws, SCAFFOLD_REMOVE_REFERENCE, sol, hello, STR("Anthropic"), REFERENCE_PACKAGE, STR("")));
+    workspace_wait(&ws);
+    CHECK(workspace_ready(&ws) && workspace_take_creation(&ws, &kind, &error, &node) && error &&
+          strstr(error, "does not list") && !workspace_take_kept(&ws, &kept));
+    // A reload of another solution does not keep the place asked for.
+    workspace_keep(&ws, program);
+    CHECK(workspace_open(&ws, str_concat(&memory.permanent, root, STR(PATH_SEP_STR "Other.slnx"))));
+    workspace_wait(&ws);
+    CHECK(ws.state == WORKSPACE_FAILED && !workspace_take_kept(&ws, &kept));
+    CHECK(workspace_open(&ws, sol));
+    workspace_wait(&ws);
+    CHECK(workspace_ready(&ws) && !workspace_take_kept(&ws, &kept));
     // Bad requests are refused.
+    CHECK(!workspace_create(&ws, SCAFFOLD_REMOVE_REFERENCE, sol, hello, STR(""), REFERENCE_PACKAGE, STR("")));
     CHECK(!workspace_create(&ws, SCAFFOLD_PACKAGE_REFERENCE, sol, hello, STR(""), 0, STR("")));
     char long_version[WORKSPACE_VERSION_CAPACITY + 8];
     memset(long_version, '1', sizeof(long_version));
     CHECK(!workspace_create(&ws, SCAFFOLD_PACKAGE_REFERENCE, sol, hello, STR("A"), 0,
                             str_make(long_version, sizeof(long_version))));
     workspace_shutdown(&ws);
+    test_remove_tree(&memory.scratch, root);
+    memory_shutdown(&memory);
+}
+
+static void test_watch_notify(void* user) {
+    atomic_add_u32((volatile u32*)user, 1);
+}
+
+// Waits (up to a few seconds) for the watcher to report a change.
+static b32 test_watch_wait(SolutionWatcher* w) {
+    for (u32 i = 0; i < 500; ++i) {
+        if (watch_take_change(w)) return 1;
+        platform_sleep_ms(10);
+    }
+    return 0;
+}
+
+// Another program changing the solution's files is noticed once they stop
+// changing; the IDE's own loads and the background are not.
+static void test_watch_notices_changed_project_files(void) {
+    Memory memory;
+    CHECK(memory_init(&memory, test_budget()));
+    char dir[128];
+    snprintf(dir, sizeof(dir), "jooballin_watch_test_%llu", (unsigned long long)platform_ticks());
+    CHECK(test_make_directory(dir));
+    String root = platform_absolute_path(&memory.permanent, &memory.scratch, str_cstr(dir));
+    const char* slnx = "<Solution><Project Path=\"App/App.csproj\" /><Project Path=\"Core/Core.vcxproj\" /></Solution>";
+    const char* csproj = "<Project Sdk=\"Microsoft.NET.Sdk\" />";
+    const char* vcxproj = "<Project><ItemGroup><ClCompile Include=\"a.cpp\" /></ItemGroup></Project>";
+    String sln_path = test_put_file(&memory, root, "Watch.slnx", slnx, (u32)strlen(slnx));
+    String app = test_put_file(&memory, root, "App/App.csproj", csproj, (u32)strlen(csproj));
+    String core = test_put_file(&memory, root, "Core/Core.vcxproj", vcxproj, (u32)strlen(vcxproj));
+    CHECK(sln_path.len && app.len && core.len);
+    Solution sol;
+    CHECK(solution_load(&memory, sln_path, test_capacity(), &sol) && sol.project_count == 2);
+
+    u64 block_size = MB(4);
+    void* block = malloc(block_size);
+    Arena arena;
+    arena_init(&arena, block, block_size, "watch");
+    SolutionWatcher w;
+    volatile u32 notified = 0;
+    CHECK(watch_init(&w, &arena, 10, test_watch_notify, (void*)&notified));
+    // Nothing is watched yet; then the solution, its projects and the C++
+    // project's .filters (missing for now).
+    CHECK(!watch_take_change(&w));
+    CHECK(watch_solution(&w, &sol) == 4);
+    platform_sleep_ms(60);
+    CHECK(!watch_take_change(&w) && notified == 0);
+    // A project file changes: reported once.
+    const char* edited = "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup /></Project>";
+    CHECK(test_put_file(&memory, root, "App/App.csproj", edited, (u32)strlen(edited)).len);
+    CHECK(test_watch_wait(&w) && notified >= 1);
+    platform_sleep_ms(60);
+    CHECK(!watch_take_change(&w));
+    // A .filters file that appears counts too, and so does the solution.
+    CHECK(test_put_file(&memory, root, "Core/Core.vcxproj.filters", "<Project />", 11).len);
+    CHECK(test_watch_wait(&w));
+    CHECK(test_put_file(&memory, root, "Watch.slnx", "<Solution />", 12).len);
+    CHECK(test_watch_wait(&w));
+    // While a load runs nothing is watched: its own writes are not news.
+    watch_clear(&w);
+    CHECK(test_put_file(&memory, root, "App/App.csproj", csproj, (u32)strlen(csproj)).len);
+    platform_sleep_ms(60);
+    CHECK(!watch_take_change(&w));
+    // A new list starts from the files as they are now.
+    CHECK(watch_solution(&w, &sol) == 4);
+    platform_sleep_ms(60);
+    CHECK(!watch_take_change(&w));
+    // In the background nothing is checked; coming back checks at once.
+    watch_set_active(&w, 0);
+    platform_sleep_ms(30);
+    CHECK(test_put_file(&memory, root, "App/App.csproj", edited, (u32)strlen(edited)).len);
+    platform_sleep_ms(80);
+    CHECK(!watch_take_change(&w));
+    watch_set_active(&w, 1);
+    CHECK(test_watch_wait(&w));
+    // A deleted project file is a change.
+    CHECK(platform_delete_file(&memory.scratch, core));
+    CHECK(test_watch_wait(&w));
+    watch_shutdown(&w);
+    watch_shutdown(&w);
+    // Without the thread nothing is watched or reported.
+    CHECK(watch_solution(&w, &sol) == 0 && !watch_take_change(&w));
+    free(block);
     test_remove_tree(&memory.scratch, root);
     memory_shutdown(&memory);
 }
@@ -9597,6 +9887,7 @@ int main(int argc, char** argv) {
     test_find_all_references_when_full();
     test_find_all_references_at_scale();
     test_explorer_rows();
+    test_explorer_keeps_expansion();
     test_workspace_loading();
     test_workspace_text_files();
     test_workspace_creates_solutions_and_projects();
@@ -9606,8 +9897,10 @@ int main(int argc, char** argv) {
     test_scaffold_item_text();
     test_scaffold_creates_items();
     test_scaffold_csharp_text();
+    test_scaffold_removes_references();
     test_scaffold_creates_csharp_programs_and_references();
     test_workspace_creates_programs_and_references();
+    test_watch_notices_changed_project_files();
     test_dotnet_namespaces();
     test_dotnet_reads_assemblies();
     test_dotnet_reads_types();

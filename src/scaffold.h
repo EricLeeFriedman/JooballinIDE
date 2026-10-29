@@ -1,5 +1,6 @@
 // scaffold.h - new solutions, projects, files and references: File > New >
-// Blank Solution, Add > New Project, Add > New Item and Add > Reference.
+// Blank Solution, Add > New Project, Add > New Item, Add > Reference and a
+// reference's Remove.
 //
 // Like Visual Studio, a blank solution named N is created as
 // <location>\N\N.slnx (or .sln) and an empty project as
@@ -15,7 +16,8 @@
 // C++ project (and to the filter for its kind in the .filters) or to a C#
 // project (SDK-style projects include .cs files by themselves). A reference
 // is a NuGet package (PackageReference) or an assembly file (Reference with
-// a HintPath) added to a C# project. Nothing that exists is ever overwritten.
+// a HintPath) added to a C# project; removing one deletes its item (and the
+// <ItemGroup> it leaves empty). Nothing that exists is ever overwritten.
 //
 // The text generators and the solution edits are pure functions of their
 // inputs (tests compare their output); scaffold_create does the disk work and
@@ -32,6 +34,7 @@ enum ScaffoldKind {
     SCAFFOLD_ITEM,             // an empty file added to a project
     SCAFFOLD_PACKAGE_REFERENCE,  // a NuGet package added to a C# project
     SCAFFOLD_ASSEMBLY_REFERENCE, // an assembly file (.dll) added to a C# project
+    SCAFFOLD_REMOVE_REFERENCE,   // a reference removed from a C# project
     SCAFFOLD_KIND_COUNT,
 };
 
@@ -155,6 +158,17 @@ b32 scaffold_add_reference(Arena* arena, String text, u32 kind, String name, Str
 // Whether a project's text has a reference of `kind` to `name` (ignoring
 // case; a Reference's Include is compared up to its first comma).
 b32 scaffold_has_reference(Arena* arena, String text, u32 kind, String name);
+// Removes the first <item_type Include="name"> item ("PackageReference",
+// "Reference" or "ProjectReference") from an <ItemGroup> of a project's
+// text: a package by its id, an assembly by its name (the Include up to its
+// first comma), a project by its path or else its file name, all ignoring
+// case. The lines it took go with it, and so does its <ItemGroup> when
+// nothing else is left in it; everything else is kept as it was. Returns 0
+// (and why in *error) when the text is not a project this can edit, does
+// not list the reference (it may come from an imported file), lists it in
+// one item with others ("A;B"), or `arena` is full.
+b32 scaffold_remove_reference(Arena* arena, String text, String item_type, String name, String* out,
+                              const char** error);
 
 // Creates what `kind` names on disk. A solution is created at
 // `solution_path` (with its directory); a project at `project_path` (with
@@ -181,3 +195,8 @@ b32 scaffold_create_item(Arena* arena, Arena* scratch, String project_path, Stri
 // Memory and errors as scaffold_create.
 b32 scaffold_create_reference(Arena* arena, Arena* scratch, String project_path, u32 kind, String name,
                               String version, char* error, u32 error_capacity);
+// Removes the reference `name` of `item_type` (scaffold_remove_reference)
+// from the project at `project_path`, which is rewritten through a temporary
+// file. Memory and errors as scaffold_create.
+b32 scaffold_delete_reference(Arena* arena, Arena* scratch, String project_path, String item_type, String name,
+                              char* error, u32 error_capacity);

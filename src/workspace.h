@@ -8,7 +8,13 @@
 //
 // New solutions and projects are created on the same thread, right before
 // the load that shows them (workspace_create): the files are written, then
-// the solution is loaded as if it had been opened.
+// the solution is loaded as if it had been opened. References are removed
+// the same way.
+//
+// A load of the solution that is open can keep the user's place
+// (workspace_keep): the Solution Explorer's expanded nodes come back and the
+// node of a file (the document being edited) is found in the new tree, both
+// on the loader thread.
 //
 // Everything here is platform independent; the platform layer adds what it
 // needs through two hooks that run on the loader thread: `worker` after the
@@ -28,6 +34,7 @@
 #define WORKSPACE_VERSION_CAPACITY 128
 #define WORKSPACE_RECENT_CAPACITY 8
 #define WORKSPACE_PREVIEW_MAX_BYTES MB(1)
+#define WORKSPACE_KEEP_EXPANDED 8192      // expanded nodes a reload keeps
 
 enum WorkspaceState {
     WORKSPACE_EMPTY = 0,
@@ -84,6 +91,23 @@ struct Workspace {
     u32          created_node;    // the tree node of the project created (loader), or INVALID_INDEX
     char         create_error[WORKSPACE_ERROR_CAPACITY];   // why it failed (written by the loader)
 
+    // Kept by the next load (workspace_keep): the file whose node it finds
+    // and the expanded nodes. The loader saves their keys
+    // (explorer_save_expanded) from the tree shown until then, which it
+    // reads before it resets the solution arenas; a load that starts after
+    // another one keeps the keys that one saved.
+    b32          keep;
+    b32          worker_keep;
+    b32          worker_save;     // the loader saves the keys of old_explorer first
+    Tree         old_tree;
+    Explorer     old_explorer;
+    char*        keep_path;
+    char*        worker_keep_path;
+    u64*         worker_keep_expanded;   // WORKSPACE_KEEP_EXPANDED
+    u32          worker_keep_expanded_count;
+    b32          kept;            // the last finished load kept them, until taken
+    u32          kept_node;       // the node of keep_path in the new tree (loader), or INVALID_INDEX
+
     // What the C# projects compile against (dotnet_solution_spec), written
     // by the loader for C# completion's namespaces.
     char*        dotnet_spec;     // DOTNET_SPEC_CAPACITY
@@ -111,8 +135,10 @@ b32  workspace_reload(Workspace* ws, b32 rebuild_index);
 // `item_path` added to the project at `project_path` (SCAFFOLD_ITEM;
 // scaffold.h), or a reference of the project at `project_path` to the
 // package `item_path` at `version` (SCAFFOLD_PACKAGE_REFERENCE) or the
-// assembly file `item_path` (SCAFFOLD_ASSEMBLY_REFERENCE), then loading
-// that solution. It replaces any request in flight, like workspace_open.
+// assembly file `item_path` (SCAFFOLD_ASSEMBLY_REFERENCE), or removing the
+// reference named `item_path` of kind `flags` (a ReferenceKind: package,
+// assembly or project; SCAFFOLD_REMOVE_REFERENCE) from the project at
+// `project_path`, then loading that solution. It replaces any request in flight, like workspace_open.
 // When a project, file or reference cannot be created the solution loads as
 // it is; when a solution cannot be created nothing is loaded
 // (WORKSPACE_EMPTY). Returns 0 when the paths cannot be used.
@@ -126,6 +152,15 @@ b32  workspace_create(Workspace* ws, u32 kind, String solution_path, String proj
 // solution, a reference, a failure or a project or file the tree does not
 // show).
 b32  workspace_take_creation(Workspace* ws, u32* kind, const char** error, u32* node);
+// Makes the next load keep the user's place when it loads the solution that
+// is open: the expanded nodes of the Solution Explorer and the node of the
+// file at `path` (may be empty). Call it right before workspace_reload or
+// workspace_create; a load of another solution keeps nothing.
+void workspace_keep(Workspace* ws, String path);
+// Whether the last finished load kept the user's place: 1 once, with the
+// node of the kept file in *node (INVALID_INDEX when the new tree does not
+// show it).
+b32  workspace_take_kept(Workspace* ws, u32* node);
 void workspace_close(Workspace* ws);
 // Finishes a load whose thread is done and starts a queued one. Call it on
 // the UI thread when notified (and whenever convenient: it never blocks

@@ -34,3 +34,14 @@ void explorer_collapse_all(Explorer* explorer);
 u32  explorer_reveal(Explorer* explorer, u32 node);
 // Row of a node, or INVALID_INDEX when it is hidden.
 u32  explorer_row(const Explorer* explorer, u32 node);
+
+// Expansion kept across a reload, by what the nodes are rather than their
+// indices (which a reload changes): a node's key comes from its kind and
+// label and those of its ancestors. Saving writes the keys of the expanded
+// visible nodes (at most `capacity`, and none deeper than
+// EXPLORER_KEEP_DEPTH) and returns how many; restoring expands the nodes of
+// another tree with those keys (temporary memory from `scratch`; nothing
+// changes when it is full) and rebuilds the rows.
+#define EXPLORER_KEEP_DEPTH 256
+u32  explorer_save_expanded(const Explorer* explorer, u64* keys, u32 capacity);
+void explorer_restore_expanded(Explorer* explorer, Arena* scratch, const u64* keys, u32 count);
