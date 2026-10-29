@@ -614,23 +614,20 @@ struct DnList {
     char   chars[DN_LIST_BYTES];
     u32    used;
     b32    directories;   // list directories (else files)
+    b32    dropped;       // names that did not fit were left out
 };
 
 static void dn_list_visit(void* user, String name, b32 is_directory) {
     DnList* l = (DnList*)user;
-    if ((is_directory != 0) != (l->directories != 0) || l->count >= DN_LIST_NAMES) return;
-    if (name.len > DN_LIST_BYTES - l->used) return;
+    if ((is_directory != 0) != (l->directories != 0)) return;
+    if (!l->directories && !str_eq_nocase(path_extension(name), STR(".dll"))) return;   // only these are read
+    if (l->count >= DN_LIST_NAMES || name.len > DN_LIST_BYTES - l->used) {
+        l->dropped = 1;
+        return;
+    }
     memcpy(l->chars + l->used, name.data, name.len);
     l->names[l->count++] = str_make(l->chars + l->used, name.len);
     l->used += name.len;
-}
-
-static u32 dn_list(DnList* l, Arena* scratch, String dir, b32 directories) {
-    l->count = 0;
-    l->used = 0;
-    l->directories = directories;
-    if (dir.len) platform_list_directory(scratch, dir, dn_list_visit, l);
-    return l->count;
 }
 
 struct DnResolve {
@@ -641,13 +638,33 @@ struct DnResolve {
     DnList*           list;
 };
 
-static String dn_join(Arena* arena, String a, String b) {
-    return str_concat3(arena, a, STR(PATH_SEP_STR), b);
+// What does not fit (a listing's names, a path in a full arena) leaves
+// assemblies out, and `truncated` says so.
+static u32 dn_list(DnResolve* r, String dir, b32 directories) {
+    DnList* l = r->list;
+    l->count = 0;
+    l->used = 0;
+    l->directories = directories;
+    l->dropped = 0;
+    if (dir.len) platform_list_directory(r->scratch, dir, dn_list_visit, l);
+    if (l->dropped) r->out->truncated = 1;
+    return l->count;
+}
+
+// "" when `a` is (a join before it did not fit).
+static String dn_join(DnResolve* r, Arena* arena, String a, String b) {
+    if (!a.len) return str_make("", 0);
+    String s = str_concat3(arena, a, STR(PATH_SEP_STR), b);
+    if (!s.len) r->out->truncated = 1;
+    return s;
 }
 
 static void dn_add_path(DnResolve* r, String path) {
     DotnetAssemblies* out = r->out;
-    if (!path.len) return;
+    if (!path.len) {
+        out->truncated = 1;   // it did not fit
+        return;
+    }
     for (u32 i = 0; i < out->count; ++i) {
         if (path_eq(out->paths[i], path)) return;
     }
@@ -663,13 +680,12 @@ static void dn_add_path(DnResolve* r, String path) {
 // Every .dll in `dir`.
 static void dn_add_dlls(DnResolve* r, String dir) {
     ArenaMark mark = arena_mark(r->scratch);
-    String copy = str_copy(r->scratch, dir);
-    u32 count = dn_list(r->list, r->scratch, copy, 0);
-    // Listed names live in the list, which the next listing reuses.
+    String copy = dir.len ? str_copy(r->scratch, dir) : str_make("", 0);
+    if (dir.len && !copy.len) r->out->truncated = 1;
+    u32 count = dn_list(r, copy, 0);
+    // Listed names (only .dll files) live in the list, which the next listing reuses.
     for (u32 i = 0; i < count; ++i) {
-        String name = r->list->names[i];
-        if (!str_eq_nocase(path_extension(name), STR(".dll"))) continue;
-        dn_add_path(r, dn_join(r->arena, copy, name));
+        dn_add_path(r, dn_join(r, r->arena, copy, r->list->names[i]));
     }
     arena_restore(mark);
 }
@@ -678,7 +694,7 @@ static void dn_add_dlls(DnResolve* r, String dir) {
 // newest of that major version if there is one. Stable versions win over
 // pre-releases. Copied into `out`.
 static b32 dn_pick_version(DnResolve* r, String dir, u32 major, String exact, char* out, u32 capacity) {
-    u32 count = dn_list(r->list, r->scratch, dir, 1);
+    u32 count = dn_list(r, dir, 1);
     s32 best = -1;
     s32 best_rank = -1;
     for (u32 i = 0; i < count; ++i) {
@@ -715,18 +731,18 @@ static void dn_framework_folder(DnFramework f, char* out, u32 capacity) {
 static void dn_add_pack(DnResolve* r, String pack, DnFramework f) {
     if (!r->roots->sdk.len) return;
     ArenaMark mark = arena_mark(r->scratch);
-    String dir = dn_join(r->scratch, dn_join(r->scratch, r->roots->sdk, STR("packs")), pack);
+    String dir = dn_join(r, r->scratch, dn_join(r, r->scratch, r->roots->sdk, STR("packs")), pack);
     char version[128];
     if (dir.len && dn_pick_version(r, dir, f.version >> 16, str_make("", 0), version, sizeof(version))) {
-        String refs = dn_join(r->scratch, dn_join(r->scratch, dir, str_cstr(version)), STR("ref"));
+        String refs = dn_join(r, r->scratch, dn_join(r, r->scratch, dir, str_cstr(version)), STR("ref"));
         char folder[64];
         dn_framework_folder(f, folder, sizeof(folder));
-        String exact = dn_join(r->scratch, refs, str_cstr(folder));
+        String exact = dn_join(r, r->scratch, refs, str_cstr(folder));
         if (exact.len && platform_directory_exists(r->scratch, exact)) {
             dn_add_dlls(r, exact);
-        } else if (refs.len && dn_list(r->list, r->scratch, refs, 1)) {
+        } else if (refs.len && dn_list(r, refs, 1)) {
             // The pack's only framework folder, whatever it is called.
-            dn_add_dlls(r, dn_join(r->scratch, refs, r->list->names[0]));
+            dn_add_dlls(r, dn_join(r, r->scratch, refs, r->list->names[0]));
         }
     }
     arena_restore(mark);
@@ -741,17 +757,17 @@ static void dn_add_framework(DnResolve* r, DnFramework f) {
         dn_add_pack(r, STR("NETStandard.Library.Ref"), f);
     } else if (f.kind == DN_NETSTANDARD && r->roots->packages.len) {
         // netstandard2.0 and older come as the NETStandard.Library package.
-        String dir = dn_join(r->scratch, r->roots->packages, STR("netstandard.library"));
+        String dir = dn_join(r, r->scratch, r->roots->packages, STR("netstandard.library"));
         char version[128];
         if (dir.len && dn_pick_version(r, dir, 2, str_make("", 0), version, sizeof(version))) {
-            String build = dn_join(r->scratch, dn_join(r->scratch, dir, str_cstr(version)), STR("build"));
-            dn_add_dlls(r, dn_join(r->scratch, dn_join(r->scratch, build, STR("netstandard2.0")), STR("ref")));
+            String build = dn_join(r, r->scratch, dn_join(r, r->scratch, dir, str_cstr(version)), STR("build"));
+            dn_add_dlls(r, dn_join(r, r->scratch, dn_join(r, r->scratch, build, STR("netstandard2.0")), STR("ref")));
         }
     } else if (f.kind == DN_NETFX && r->roots->framework.len) {
         char folder[32];
         if (patch) snprintf(folder, sizeof(folder), "v%u.%u.%u", major, minor, patch);
         else snprintf(folder, sizeof(folder), "v%u.%u", major, minor);
-        dn_add_dlls(r, dn_join(r->scratch, r->roots->framework, str_cstr(folder)));
+        dn_add_dlls(r, dn_join(r, r->scratch, r->roots->framework, str_cstr(folder)));
     }
     arena_restore(mark);
 }
@@ -779,21 +795,37 @@ static s32 dn_framework_rank(String folder, DnFramework target) {
     return (s32)((f.kind == target.kind ? 1u << 24 : 0u) + f.version);
 }
 
+// A package id or shared framework name as NuGet allows it ("Anthropic",
+// "Microsoft.AspNetCore.App"): letters, digits and single '.', '-' or '_'
+// between them. It names a folder, and it comes from a project file, so
+// anything else ("..\..\x", "C:", "a/b") names nothing.
+static b32 dn_valid_name(String name) {
+    if (!name.len || name.len > 128) return 0;
+    for (u32 i = 0; i < name.len; ++i) {
+        char c = name.data[i];
+        b32 word = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+        b32 joins = c == '.' || c == '-';
+        if (!word && !joins) return 0;
+        if (joins && (i == 0 || i + 1 == name.len || name.data[i + 1] == '.' || name.data[i + 1] == '-')) return 0;
+    }
+    return 1;
+}
+
 static void dn_add_package(DnResolve* r, String id, String version, DnFramework target) {
-    if (!r->roots->packages.len || !id.len || id.len > 128) return;
+    if (!r->roots->packages.len || !dn_valid_name(id)) return;
     ArenaMark mark = arena_mark(r->scratch);
     // The global packages folder names packages and versions in lower case.
     char lower[129];
     for (u32 i = 0; i < id.len; ++i) lower[i] = char_lower(id.data[i]);
     lower[id.len] = 0;
-    String dir = dn_join(r->scratch, r->roots->packages, str_make(lower, id.len));
+    String dir = dn_join(r, r->scratch, r->roots->packages, str_make(lower, id.len));
     char picked[128];
     if (dir.len && dn_pick_version(r, dir, 0, version, picked, sizeof(picked))) {
-        String root = dn_join(r->scratch, dir, str_cstr(picked));
+        String root = dn_join(r, r->scratch, dir, str_cstr(picked));
         static const String kinds[] = { STR("ref"), STR("lib") };
         for (u32 k = 0; k < ARRAY_COUNT(kinds); ++k) {
-            String assets = dn_join(r->scratch, root, kinds[k]);
-            u32 count = assets.len ? dn_list(r->list, r->scratch, assets, 1) : 0;
+            String assets = dn_join(r, r->scratch, root, kinds[k]);
+            u32 count = assets.len ? dn_list(r, assets, 1) : 0;
             s32 best = -1, best_rank = -1;
             for (u32 i = 0; i < count; ++i) {
                 s32 rank = dn_framework_rank(r->list->names[i], target);
@@ -803,7 +835,7 @@ static void dn_add_package(DnResolve* r, String id, String version, DnFramework 
                 }
             }
             if (best >= 0) {
-                dn_add_dlls(r, dn_join(r->scratch, assets, r->list->names[best]));
+                dn_add_dlls(r, dn_join(r, r->scratch, assets, r->list->names[best]));
                 break;
             }
         }
@@ -862,7 +894,7 @@ void dotnet_resolve(Arena* arena, Arena* scratch, String spec, const DotnetRoots
         case 'R': {
             // A shared framework's pack, for the .NET version targeted.
             ArenaMark name_mark = arena_mark(scratch);
-            String pack = str_concat(scratch, rest, STR(".Ref"));
+            String pack = dn_valid_name(rest) ? str_concat(scratch, rest, STR(".Ref")) : str_make("", 0);
             DnFramework f = target.kind == DN_NET ? target : dn_parse_framework(STR("net99.0"));
             if (pack.len) dn_add_pack(&r, pack, f);
             arena_restore(name_mark);

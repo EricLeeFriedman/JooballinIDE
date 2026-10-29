@@ -432,7 +432,11 @@ static void ucp_draw_list(UiCompletion* c, Ui* ui, const UiEditorResult* r) {
         detail_w = MAX(detail_w, ui_text_width(ui, UI_FONT_UI, str_make(it->detail, it->detail_len)));
     }
     detail_w = MIN(detail_w, 220.0f * m->scale);
+    // What the list leaves out because it did not fit, under it.
+    String note = str_make(c->result->note, MIN(c->result->note_len, (u32)COMPLETION_NOTE_CAP));
+    f32 note_h = note.len ? row_h + pad : 0.0f;
     f32 w = icon_w + name_w + detail_w + 3.0f * gap + 2.0f * pad + (scrolls ? m->scrollbar_width : 0.0f);
+    if (note.len) w = MAX(w, ui_text_width(ui, UI_FONT_UI, note) + gap + 2.0f * pad);
     w = ucp_round(MIN(MAX(w, 260.0f * m->scale), MIN(680.0f * m->scale, vp->width)));
     const CompletionItem* chosen = ucp_chosen(c);
     char origin[192];
@@ -441,7 +445,7 @@ static void ucp_draw_list(UiCompletion* c, Ui* ui, const UiEditorResult* r) {
     b32 describe = chosen && (description_len || origin_len);
     f32 describe_h = describe ? row_h * (description_len ? 2.0f : 1.0f) + pad : 0.0f;
     f32 list_h = (f32)visible * row_h;
-    f32 h = list_h + 2.0f * pad + describe_h;
+    f32 h = list_h + 2.0f * pad + note_h + describe_h;
     // Under the caret's line with the names under the word, else above it.
     String word = str_make(c->word, c->word_len);
     f32 x = r->caret_x - draw_text_width(code, word) - icon_w - pad;
@@ -533,6 +537,16 @@ static void ucp_draw_list(UiCompletion* c, Ui* ui, const UiEditorResult* r) {
         }
     }
     ui_reset_clip(ui);
+    if (note.len) {
+        UiRect d = ui_cut_top(&area, note_h);
+        ui_fill(ui, ui_rect(rect.x0, d.y0, rect.x1, d.y0 + MAX(ucp_round(m->scale), 1.0f)), col->popup_border);
+        d.y0 += pad;
+        d.x0 += gap * 0.5f;
+        d.x1 -= gap * 0.5f;
+        ui_set_clip(ui, d);
+        ui_text(ui, UI_FONT_UI, d, note, col->text_dim, UI_ALIGN_LEFT);
+        ui_reset_clip(ui);
+    }
     if (describe) {
         UiRect d = area;
         ui_fill(ui, ui_rect(rect.x0, d.y0, rect.x1, d.y0 + MAX(ucp_round(m->scale), 1.0f)), col->popup_border);

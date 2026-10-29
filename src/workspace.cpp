@@ -107,9 +107,10 @@ static void workspace_loader(void* data) {
     }
     // What C# completion reads namespaces from (the UI hands it on).
     ws->dotnet_spec_len = 0;
+    ws->dotnet_spec_truncated = 0;
     if (ok) {
         ws->dotnet_spec_len = dotnet_solution_spec(&ws->sol, &memory->scratch, ws->dotnet_spec, DOTNET_SPEC_CAPACITY,
-                                                   0);
+                                                   &ws->dotnet_spec_truncated);
     }
     if (ok && ws->worker) ws->worker(ws, ws->user);
     if (ok && ws->search) {

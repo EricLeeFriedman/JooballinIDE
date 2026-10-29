@@ -3440,6 +3440,42 @@ static void cpw_publish(CompletionWorker* w) {
     w->published_ticks = platform_ticks();
 }
 
+// What a using directive's list leaves out: the namespaces of references
+// that did not fit, of assemblies too large to read, and namespaces over
+// the set's capacity. (Files that are not .NET assemblies have none.)
+static u32 cpw_note_append(CompletionResult* out, u32 n, String text) {
+    u32 room = (u32)sizeof(out->note) - n;
+    u32 take = MIN(text.len, room);
+    memcpy(out->note + n, text.data, take);
+    return n + take;
+}
+
+static void cpw_fill_note(CompletionWorker* w, CompletionResult* out) {
+    out->note_len = 0;
+    if (!w->session.using_namespace) return;
+    b32 references = w->spec_truncated || w->assemblies.truncated;
+    u32 large = w->assemblies_too_large;
+    b32 names = w->namespaces.truncated;
+    if (!references && !large && !names) return;
+    u32 n = cpw_note_append(out, 0, STR("Some namespaces are missing:"));
+    String sep = STR(" ");
+    if (references) {
+        n = cpw_note_append(out, cpw_note_append(out, n, sep), STR("more references than fit"));
+        sep = STR("; ");
+    }
+    if (large) {
+        char digits[10];
+        u32 d = sizeof(digits);
+        for (u32 v = large; v || d == sizeof(digits); v /= 10) digits[--d] = (char)('0' + v % 10);
+        n = cpw_note_append(out, n, sep);
+        n = cpw_note_append(out, n, str_make(digits + d, (u32)sizeof(digits) - d));
+        n = cpw_note_append(out, n, large == 1 ? STR(" assembly too large to read") : STR(" assemblies too large to read"));
+        sep = STR("; ");
+    }
+    if (names) n = cpw_note_append(out, cpw_note_append(out, n, sep), STR("more namespaces than fit"));
+    out->note_len = n;
+}
+
 // The list of the session into the result.
 static void cpw_fill_list(CompletionWorker* w, u32 seq) {
     CompletionSession* s = &w->session;
@@ -3455,6 +3491,7 @@ static void cpw_fill_list(CompletionWorker* w, u32 seq) {
     out->count = s->count;
     for (u32 i = 0; i < s->count; ++i) out->items[i] = *completion_item(s, i);
     out->searching = cpw_searching(w);
+    cpw_fill_note(w, out);
 }
 
 static CompletionSource cpw_source(CompletionWorker* w, const CompletionRequest* r) {
@@ -3588,7 +3625,7 @@ static void cpw_namespaces_changed(CompletionWorker* w) {
 
 // Reads an assembly's namespaces: its headers, its CLI header, then only
 // its metadata (not the code and resources around it).
-static b32 cpw_read_assembly(CompletionWorker* w, String path) {
+static b32 cpw_read_assembly(CompletionWorker* w, String path, b32* too_large) {
     PlatformFile file;
     memset(&file, 0, sizeof(file));
     PlatformFileInfo info;
@@ -3601,8 +3638,9 @@ static b32 cpw_read_assembly(CompletionWorker* w, String path) {
     String h = str_make(head, head_size);
     b32 ok = head && platform_file_read(&file, head, head_size) && dotnet_assembly_cli(h, info.size, &cli_at) &&
              platform_file_read_at(&file, cli_at, cli, DOTNET_CLI_BYTES) &&
-             dotnet_assembly_metadata(h, str_make(cli, DOTNET_CLI_BYTES), info.size, &metadata_at, &metadata_size) &&
-             metadata_size <= DOTNET_METADATA_BYTES;
+             dotnet_assembly_metadata(h, str_make(cli, DOTNET_CLI_BYTES), info.size, &metadata_at, &metadata_size);
+    *too_large = ok && metadata_size > DOTNET_METADATA_BYTES;
+    ok = ok && !*too_large;
     char* metadata = ok ? (char*)arena_push(&w->dotnet_file, metadata_size, 8) : 0;
     ok = metadata && platform_file_read_at(&file, metadata_at, metadata, metadata_size) &&
          dotnet_read_metadata(str_make(metadata, metadata_size), &w->namespaces);
@@ -3621,6 +3659,7 @@ static b32 cpw_dotnet_step(CompletionWorker* w) {
         seq = w->spec_seq;
         memcpy(w->spec, w->spec_posted, w->spec_posted_len);
         w->spec_len = w->spec_posted_len;
+        w->spec_truncated = w->spec_posted_truncated;
         cpw_unlock(&w->side_lock);
         w->spec_taken = seq;
         if (!w->dotnet_rooted) {
@@ -3640,12 +3679,15 @@ static b32 cpw_dotnet_step(CompletionWorker* w) {
             w->assembly_next = 0;
             w->assemblies_read = 0;
             w->assemblies_skipped = 0;
+            w->assemblies_too_large = 0;
         }
     } else if (w->assembly_next < w->assemblies.count) {
         String path = w->assemblies.paths[w->assembly_next++];
-        b32 ok = cpw_read_assembly(w, path);
+        b32 too_large = 0;
+        b32 ok = cpw_read_assembly(w, path, &too_large);
         if (ok) ++w->assemblies_read;
         else ++w->assemblies_skipped;
+        if (too_large) ++w->assemblies_too_large;
         arena_reset(&w->dotnet_file);
         arena_reset(&w->dotnet_scratch);
     }
@@ -3779,16 +3821,18 @@ u32 completion_worker_describe(CompletionWorker* w, const CompletionItem* item) 
     return seq;
 }
 
-void completion_worker_references(CompletionWorker* w, String spec) {
+void completion_worker_references(CompletionWorker* w, String spec, b32 truncated) {
     if (!w->spec_posted) return;
     // A spec too long for the buffer keeps its whole lines.
     if (spec.len >= DOTNET_SPEC_CAPACITY) {
+        truncated = 1;
         spec.len = DOTNET_SPEC_CAPACITY - 1;
         while (spec.len && spec.data[spec.len - 1] != '\n') --spec.len;
     }
     cpw_lock(&w->side_lock);
     memcpy(w->spec_posted, spec.data, spec.len);
     w->spec_posted_len = spec.len;
+    w->spec_posted_truncated = truncated;
     w->spec_seq = w->spec_seq + 1;
     cpw_unlock(&w->side_lock);
     platform_semaphore_signal(&w->wake, 1);

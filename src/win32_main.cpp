@@ -1100,7 +1100,7 @@ static void gpu_post_references(void) {
     Workspace* ws = &g_gpu.workspace;
     if (!g_gpu.completion.worker) return;
     String spec = workspace_ready(ws) ? str_make(ws->dotnet_spec, ws->dotnet_spec_len) : str_make("", 0);
-    completion_worker_references(g_gpu.completion.worker, spec);
+    completion_worker_references(g_gpu.completion.worker, spec, workspace_ready(ws) && ws->dotnet_spec_truncated);
 }
 
 // The first line of the message that says creating `kind` failed.

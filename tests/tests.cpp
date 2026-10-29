@@ -8013,6 +8013,28 @@ static void test_dotnet_references(void) {
     dotnet_resolve(&memory.permanent, &memory.scratch, STR("F net10.0\nP Anthropic 1.2.0\nA relative.dll\nQ\n"),
                    &roots, &again);
     CHECK(again.count == 0 && again.hash != found.hash);
+    // A project file's package id or shared framework is a name, never a
+    // path: one that climbs out of the packages or packs folder adds nothing.
+    CHECK(test_put_file(&memory, root, "outside/1.0.0/lib/net8.0/Outside.dll", "x", 1).len);
+    CHECK(test_put_file(&memory, root, "outside.Ref/10.0.2/ref/net10.0/Outside.Ref.dll", "x", 1).len);
+    snprintf(text, sizeof(text),
+             "S %.*s%csdk\nN %.*s%cpkgs\nF net10.0\nP ..%coutside 1.0.0\nP ../outside\nP %.*s%coutside\n"
+             "P a..b\nP C:x\nP .hidden\nR ..%c..%coutside\n",
+             (int)root.len, root.data, PATH_SEP, (int)root.len, root.data, PATH_SEP, PATH_SEP, (int)root.len,
+             root.data, PATH_SEP, PATH_SEP, PATH_SEP);
+    dotnet_resolve(&memory.permanent, &memory.scratch, str_cstr(text), &roots, &again);
+    CHECK(again.count == 1 && !again.truncated);
+    for (u32 i = 0; i < again.count; ++i) {
+        CHECK(str_find(again.paths[i], STR("Outside"), 0) == INVALID_INDEX);
+    }
+    // Full is not fatal: paths that do not fit are left out, and it says so.
+    static u8 tight[(u64)DOTNET_MAX_ASSEMBLIES * sizeof(String) + 64];
+    Arena small_arena;
+    arena_init(&small_arena, tight, sizeof(tight), "tight");
+    snprintf(text, sizeof(text), "S %.*s%csdk\nN %.*s%cpkgs\nF net10.0\nP Anthropic 1.2.0\n", (int)root.len, root.data,
+             PATH_SEP, (int)root.len, root.data, PATH_SEP);
+    dotnet_resolve(&small_arena, &memory.scratch, str_cstr(text), &roots, &again);
+    CHECK(again.truncated && again.count < 2 && memory.scratch.used == 0);
     arena_restore(mark);
     // The default roots name the usual folders.
     DotnetRoots defaults;
@@ -8401,7 +8423,7 @@ static void test_completion_worker_namespaces(void) {
     Arena arena;
     arena_init(&arena, block, bytes, "worker");
     CHECK(block && completion_worker_init(w, &arena, 0, 4096));
-    completion_worker_references(w, str_cstr(spec));
+    completion_worker_references(w, str_cstr(spec), 0);
     // Nothing is read before C# is edited.
     worker_post_text(w, "using |", SOURCE_C_FAMILY);
     const CompletionResult* result = worker_result(w, 0);
@@ -8413,9 +8435,41 @@ static void test_completion_worker_namespaces(void) {
     CHECK(result && result->list_seq == seq && result->active && result->resolved && !result->searching);
     CHECK(result && result->count == 2 && result_item(result, 0) == STR("Core") && result_item(result, 1) == STR("Net"));
     CHECK(w->assemblies.count == 2 && w->assemblies_read == 1 && w->assemblies_skipped == 1);
+    // A damaged file has no namespaces to miss.
+    CHECK(result && result->note_len == 0);
+    // Full is not fatal: when references did not fit, or an assembly is too
+    // large to read, the list says its namespaces are incomplete.
+    completion_worker_references(w, str_cstr(spec), 1);
+    seq = worker_post_text(w, "using Demo.|", SOURCE_CSHARP);
+    result = worker_result(w, result);
+    String note = result ? str_make(result->note, result->note_len) : str_make("", 0);
+    CHECK(result && result->list_seq == seq && result->count == 2);
+    CHECK(str_starts_with(note, STR("Some namespaces are missing:")) &&
+          str_find(note, STR("more references than fit"), 0) != INVALID_INDEX);
+    static u8 large[0x248 + DOTNET_METADATA_BYTES + 64];
+    u32 large_size = (u32)sizeof(large);
+    CHECK(test_assembly(large, large_size, defined, 1, 0, 0));
+    // Its metadata now runs to the end of a file just over the limit.
+    tw32(large + 0x178 + 8, large_size - 0x200);
+    tw32(large + 0x178 + 16, large_size - 0x200);
+    tw32(large + 0x200 + 12, large_size - 0x248);
+    CHECK(test_put_file(&memory, root, "sdk/packs/Microsoft.NETCore.App.Ref/10.0.1/ref/net10.0/Large.dll", large,
+                        large_size)
+              .len);
+    completion_worker_references(w, str_cstr(spec), 0);
+    seq = worker_post_text(w, "using Demo.|", SOURCE_CSHARP);
+    result = worker_result(w, result);
+    note = result ? str_make(result->note, result->note_len) : str_make("", 0);
+    CHECK(result && result->list_seq == seq && result->count == 2 && w->assemblies_too_large == 1);
+    CHECK(str_find(note, STR("1 assembly too large to read"), 0) != INVALID_INDEX &&
+          str_find(note, STR("references"), 0) == INVALID_INDEX);
+    // Not a using directive: no note.
+    seq = worker_post_text(w, "class C { D|", SOURCE_CSHARP);
+    result = worker_result(w, result);
+    CHECK(result && result->list_seq == seq && result->note_len == 0);
     // Another spec replaces it: no assemblies, no namespaces.
     snprintf(spec, sizeof(spec), "S %.*s%cnone\nF net10.0\n", (int)root.len, root.data, PATH_SEP);
-    completion_worker_references(w, str_cstr(spec));
+    completion_worker_references(w, str_cstr(spec), 0);
     seq = worker_post_text(w, "using Demo.|", SOURCE_CSHARP);
     result = worker_result(w, result);
     CHECK(result && result->list_seq == seq && result->count == 0 && w->namespaces.count == 0);

@@ -88,6 +88,7 @@ struct Workspace {
     // by the loader for C# completion's namespaces.
     char*        dotnet_spec;     // DOTNET_SPEC_CAPACITY
     u32          dotnet_spec_len;
+    b32          dotnet_spec_truncated; // lines of it did not fit
 
     WorkspaceHookFn worker;       // loader thread, after the tree is built
     WorkspaceHookFn notify;       // loader thread, when it is done

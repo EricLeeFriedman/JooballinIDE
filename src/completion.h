@@ -48,6 +48,7 @@
 #define COMPLETION_MAX_SCOPES 16   // a type and its bases
 #define COMPLETION_MAX_BASES 8
 #define COMPLETION_SIGNATURE_CAP 512
+#define COMPLETION_NOTE_CAP 128    // a longer note is cut short
 #define COMPLETION_MAX_OVERLOADS 16
 #define COMPLETION_MAX_CLASSES 256   // class bodies of the document before the caret
 #define COMPLETION_MAX_MEMBERS 2048  // ... and their members
@@ -341,6 +342,10 @@ struct CompletionResult {
     u32  described;       // the describe request answered (0: none)
     u32  description_len;
     char description[COMPLETION_SIGNATURE_CAP];
+    // What a using directive's list leaves out because something did not
+    // fit ("Some namespaces are missing: ..."); 0 when nothing.
+    u32  note_len;
+    char note[COMPLETION_NOTE_CAP];
 };
 
 struct CompletionWorker {
@@ -375,11 +380,13 @@ struct CompletionWorker {
     // The .NET references, under side_lock: the newest spec posted.
     char*             spec_posted;    // DOTNET_SPEC_CAPACITY
     u32               spec_posted_len;
+    b32               spec_posted_truncated;
     volatile u32      spec_seq;       // 0: none posted
 
     // The .NET namespaces (the worker's own).
     char*             spec;           // the spec being loaded, DOTNET_SPEC_CAPACITY
     u32               spec_len;
+    b32               spec_truncated; // lines of it did not fit
     u32               spec_taken;     // spec_seq of `spec`
     volatile u32      spec_done;      // spec_seq whose assemblies were all read
     volatile u32      spec_published; // ... and whose list was published after that (tests)
@@ -392,6 +399,7 @@ struct CompletionWorker {
     u32               assembly_next;  // the next one to read
     u32               assemblies_read;     // .NET assemblies among those read
     u32               assemblies_skipped;  // unreadable, not .NET, or too large
+    u32               assemblies_too_large; // ... of those, metadata over DOTNET_METADATA_BYTES
     Arena             dotnet_paths;   // the assemblies' paths
     Arena             dotnet_scratch; // directory listings, path conversion
     Arena             dotnet_file;    // the assembly being read
@@ -423,7 +431,9 @@ u32  completion_worker_overload(CompletionWorker* w, u32 overload);
 // "" for none), replacing what was posted before. A spec's S, N and X lines
 // put the .NET SDK, the NuGet packages and the .NET Framework reference
 // assemblies somewhere else than dotnet_default_roots finds them (tests).
-void completion_worker_references(CompletionWorker* w, String spec);
+// `truncated`: the spec left references out (they did not fit); a using
+// directive's list then says its namespaces are incomplete.
+void completion_worker_references(CompletionWorker* w, String spec, b32 truncated);
 // The newest result when it changed since the last call (else null). It
 // stays valid until the next call that returns another one.
 const CompletionResult* completion_worker_take(CompletionWorker* w);
