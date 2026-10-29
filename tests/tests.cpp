@@ -9952,12 +9952,15 @@ struct TestTerminal {
     char chunk[KB(16)];
 };
 
+// Whether `text` is on the screen or its scrollback. A line and the next are
+// searched together, so text that wrapped (a long path) is found too.
 static b32 test_terminal_shows(const TerminalScreen* s, const char* text) {
-    char line[1024];
+    char lines[2048];
     u32 total = terminal_scrollback_count(s) + s->rows;
     for (u32 i = 0; i < total; ++i) {
-        u32 n = terminal_line_text(s, i, 0, s->columns, line, sizeof(line));
-        if (str_find(str_make(line, n), str_cstr(text), 0) != INVALID_INDEX) return 1;
+        u32 n = terminal_line_text(s, i, 0, s->columns, lines, sizeof(lines) / 2);
+        if (i + 1 < total) n += terminal_line_text(s, i + 1, 0, s->columns, lines + n, sizeof(lines) / 2);
+        if (str_find(str_make(lines, n), str_cstr(text), 0) != INVALID_INDEX) return 1;
     }
     return 0;
 }

@@ -1180,7 +1180,7 @@ static void test_shell_create(void) {
     CHECK(workspace_ready(ws) && !g_gpu.error_open && g_gpu.last_command == GPU_CMD_REMOVE_REFERENCE);
     referenced = 0;
     for (u32 i = 0; i < ws->sol.reference_count; ++i) {
-        referenced |= ws->sol.references[i].name == STR("Anthropic");
+        if (ws->sol.references[i].name == STR("Anthropic")) referenced = 1;
     }
     CHECK(!referenced && gpu_document_count() == open_documents && gpu_edit_document() == editing);
     String tools_path = str_make("", 0);
