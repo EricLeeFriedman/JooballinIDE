@@ -628,7 +628,7 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
 | `src/syntax.*` | allocation-free syntax classification for editor text |
 | `src/editor.*` | editor document model: gap buffer, line index, multiple carets, undo |
 | `src/symbol_colors.*` | colors identifiers the index declares (types, functions, macros, enumerators) |
-| `src/completion.*` | IntelliSense analysis: context at the caret, type resolution, ranked items, parameter info |
+| `src/completion.*`, `src/completion_*.cpp` | IntelliSense analysis: context at the caret, type resolution, ranked items, parameter info (`completion.cpp` includes its parts) |
 | `src/dotnet.*` | .NET namespaces, types and members from assembly metadata, and the assemblies a solution's C# projects compile against |
 | `src/search.*` | background file/symbol index, on-disk cache and search thread |
 | `src/platform_win32.cpp`, `src/platform_posix.cpp` | thin OS layer (POSIX is only for CI/tests) |
@@ -650,9 +650,9 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
 | `src/explorer.*`, `src/workspace.*` | Solution Explorer rows, background solution loading, details, text files, recent list |
 | `src/win32_window.*` | GPU-drawn Win32 windows (main and floating): input, custom caption, DPI, message loop |
 | `src/win32_icons.*` | shell file icons for the UI |
-| `src/win32_main.cpp` | the Windows application |
+| `src/win32_main.cpp`, `src/win32_main_*.cpp` | the Windows application (`win32_main.cpp` includes its parts, one per feature) |
 | `tools/sln_dump.cpp` | console tree dumper |
-| `tests/` | unit and integration tests with a sample solution; golden images in `tests/golden` |
+| `tests/` | unit and integration tests with a sample solution (core tests in `tests_<area>.cpp`); golden images in `tests/golden` |
 
 ## Building
 

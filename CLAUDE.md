@@ -40,8 +40,104 @@ Follow it for every task.
   - Editing: `editor.cpp`, `ui_editor.cpp`, `syntax.cpp`.
   - Every frame: `ui*.cpp`, `dock.cpp`, `explorer.cpp`, `draw.cpp`,
     `font.cpp`, `glyph_atlas.cpp`, `render_d3d11.cpp`, and the frame code in
-    `win32_main.cpp` and `win32_window.cpp`. A release build builds a frame in
-    under 2 ms (`tests/app_tests.cpp`).
+    `win32_main_*.cpp` (mostly `_frame`, `_views` and `_windows`) and
+    `win32_window.cpp`. A release build builds a frame in under 2 ms
+    (`tests/app_tests.cpp`).
+
+## Where things live
+
+Read this before searching; it answers most "where is X" questions.
+
+- **Parts.** `win32_main.cpp` and `completion.cpp` `#include` their
+  `win32_main_<part>.cpp` and `completion_<part>.cpp` files in order. Each is
+  one translation unit: a part sees everything defined before it. Never add a
+  part to CMake as a compiled source; it is listed under
+  `JOOBALLIN_APP_PARTS` or `JOOBALLIN_CORE_PARTS`. Put new code in its
+  feature's part, and forward-declare anything it needs from a later part.
+- **The Windows app** (`src/win32_main*.cpp`). `win32_main.cpp` has the
+  constants, `enum GpuMessage` (window messages), `enum GpuCommand` (every
+  command), the `g_gpu` state, then the parts:
+  - `_layout`: fonts, recent solutions, the saved docking layout.
+  - `_documents`: opening, activating and closing tabs; the unsaved-changes
+    question (`gpu_request_close_panel`).
+  - `_explorer`: Solution Explorer views; open, load, reload and watch the
+    solution (`gpu_workspace_loaded` runs when a load finishes).
+  - `_finder`: Open Any File, Go To Symbol, Find in Files; Find Results.
+  - `_defender`, `_build` (toolbar choices, MSBuild, Output), `_terminal`.
+  - `_commands`: editing and navigation helpers (`gpu_edit` runs Edit menu
+    commands on the active editor).
+  - `_dialogs`: New Solution/Project/Item, Add and Remove Reference.
+  - `_execute`: `gpu_execute`, the switch that runs every `GpuCommand`.
+  - `_views`: drawing each panel; the document and Solution Explorer context
+    menus (`g_document_context`, `g_explorer_context`).
+  - `_windows`: floating windows; the tab right-click menu (`gpu_dock_area`,
+    the clicked panel is `g_gpu.context_panel`).
+  - `_frame`: toolbar, status bar, the main menus (`gpu_build_ui`),
+    shortcuts (`gpu_shortcuts`), the window message switch (`gpu_hook`).
+  - `_lifetime`: start-up (`gpu_init`) and `WinMain`.
+- **Editor.** Model: `editor.cpp` (gap buffer, carets, undo; edits made by
+  one command undo as one group). Keys and mouse: `ued_key` in
+  `ui_editor.cpp`.
+- **Completion.** Contract in `completion.h`. `completion.cpp` (lexer,
+  keywords, matching), then `_analysis` (`completion_analyze`), `_index`
+  (types and members through the symbol index), `_items` (ranking; C#
+  `using` namespaces), `_dotnet` (assembly types and members), `_signatures`
+  (parameter info) and `_worker` (the background thread). Popups:
+  `ui_completion.cpp`.
+- **Data flows.**
+  - Load: `workspace_open` or `workspace_reload` (`workspace.cpp`, loader
+    thread) parses (`solution*.cpp`, `project.cpp`), builds the tree and
+    starts the index (`search.cpp`), then posts `GPU_WM_WORKSPACE`.
+  - C# references: `project.cpp` reads them, the loader writes
+    `dotnet_solution_spec`, `gpu_post_references` hands it to
+    `completion_worker_references`, and the worker resolves and reads the
+    assemblies (`dotnet_resolve`, `dotnet_read_assembly`).
+
+### Recipe: add a command
+1. Add `GPU_CMD_<NAME>` to `enum GpuCommand` and handle it in `gpu_execute`.
+   Commands picked while a frame is built are posted and run from the message
+   loop, so they may open dialogs.
+2. Add menu items: the main menus in `gpu_build_ui` (disable with a flag like
+   `unless_tab`), `g_document_context`, `g_explorer_context`, or the tab menu
+   in `gpu_dock_area`. Add the key to `gpu_shortcuts`.
+3. Put the logic in a platform independent function in a core module, and
+   test it in `tests/tests_<area>.cpp`. Keep the Windows glue thin.
+4. `tests/app_tests.cpp` clicks some menu items by position (the tab menu)
+   and counts the main menus (5). Add items at the end of a menu, or update
+   those tests.
+
+### Recipe: work off the UI thread
+- Copy `src/reveal.cpp`, the smallest example. It has a thread, a spin lock
+  (`atomic_cas_u32` and `cpu_relax`), a request slot where a new request
+  replaces the pending one, and a semaphore that wakes the thread. When the
+  thread finishes it calls a notify callback.
+- The app's callback posts a message. Add it to `enum GpuMessage` (never
+  number one by hand). Handle it in `gpu_hook`: take the result and call
+  `gpu_dirty()`.
+- Start processes with `platform_process_start` (`platform.h`). Pass
+  `PLATFORM_PROCESS_GUI` for GUI programs so no console window flashes.
+
+### Tests
+- Core tests run on every platform. They live in `tests/tests_<area>.cpp`.
+  Write a `static` test function and call it from that file's
+  `run_<area>_tests()` at the bottom.
+- `tests/tests.h` declares the helpers several areas share:
+  - `test_budget` and `test_capacity`, and the `Fixture`, `SearchFixture`
+    and `SearchSession` fixtures.
+  - `test_put_file`, `test_make_directory` and `test_remove_tree`.
+  - The fake .NET assembly writers, `test_assembly` and `test_library`.
+  - `g_self`: tests that start processes run this executable as a fake
+    MSBuild, raddbg or shell (`--fake-*` in `main`).
+- Other test programs:
+  - `tests/ui_tests.cpp`: the UI core.
+  - `tests/render_tests.cpp`: fonts, draw lists and the reference renderer.
+  - `tests/app_tests.cpp`: the Windows app. It includes `win32_main.cpp` and
+    runs on Windows only.
+- Known traps:
+  - `test_budget()` has only 1 MB of permanent memory. Raise it in your test
+    when that test needs more.
+  - `tests/ui_tests.cpp` checks that `completion_worker_memory_required()`
+    stays under a limit. Growing the worker means raising that check.
 
 ## Development axioms
 
@@ -192,6 +288,10 @@ away for speed. Never crash, never read out of bounds, never corrupt state.
   the PR description. Never claim code compiles or tests pass unless you
   actually ran them.
 - Still write and update tests for your change.
+- `tools/check.sh` builds everything that builds off Windows and runs CTest
+  (`--release`, `--all`); it takes about 10 seconds. It can't compile
+  `win32_*.cpp`, `platform_win32.cpp` or `render_d3d11.cpp`, so re-read your
+  changes there for MSVC-only errors (C4701, duplicate `case` values).
 
 ### Performance
 - If your change touches hot-path code (see Project above), say so in the PR
