@@ -475,6 +475,35 @@ static u32 shell_panels_of_kind(u32 kind) {
     return count;
 }
 
+// Whether the terminal's screen or scrollback shows `text` (lines that
+// wrapped count as one).
+static b32 shell_terminal_shows(const char* text) {
+    const TerminalScreen* s = &g_gpu.terminal_screen;
+    static char line[8192];
+    u32 n = 0;
+    u32 total = terminal_scrollback_count(s) + s->rows;
+    for (u32 i = 0; i < total; ++i) {
+        u8 flags = 0;
+        if (!terminal_line(s, i, &flags)) break;
+        n += terminal_line_text(s, i, 0, s->columns, line + n, (u32)sizeof(line) - n);
+        if ((flags & TERMINAL_LINE_WRAPPED) && n + 4 * s->columns < sizeof(line)) continue;
+        if (str_find(str_make(line, n), str_cstr(text), 0) != INVALID_INDEX) return 1;
+        n = 0;
+    }
+    return 0;
+}
+
+// Pumps messages until the terminal shows `text` (or 15 seconds pass).
+static b32 shell_wait_terminal(const char* text) {
+    for (u32 i = 0; i < 1500; ++i) {
+        pump_messages();
+        settle_shell();
+        if (shell_terminal_shows(text)) return 1;
+        Sleep(10);
+    }
+    return 0;
+}
+
 static void test_shell_solution(void) {
     Win32Window* w = &g_gpu.window;
     HWND hwnd = w->hwnd;
@@ -673,14 +702,15 @@ static void test_shell_solution(void) {
     s32 fx, fy;
     shell_popup_item(0, first_item, 0, &fx, &fy);
     shell_click(fx, fy);
-    // The results come up in the Find Results panel, docked along the bottom
-    // of the main window, and the keyboard goes to them.
+    // The results come up in the Find Results panel, docked with the
+    // terminal under the documents, and the keyboard goes to them.
     CHECK(!g_gpu.finder_open);
     u32 results = dock_find(&g_gpu.dock, GPU_PANEL_FIND_RESULTS, 0);
     CHECK(results != INVALID_INDEX && dock_panel_shown(&g_gpu.dock, results));
     CHECK(dock_panel_window(&g_gpu.dock, results) == 0);
     UiRect results_rect = shell_panel_rect(results);
     CHECK(results_rect.y0 > code_rect.y0 && results_rect.x0 <= code_rect.x0);
+    CHECK(g_gpu.dock.panel_node[results] == g_gpu.dock.panel_node[dock_find(&g_gpu.dock, GPU_PANEL_TERMINAL, 0)]);
     CHECK(ui_text_field_string(&g_gpu.refs_field) == STR("Widget"));
     CHECK(ui_has_focus(&g_gpu.ui, gpu_refs_list_id()));
     CHECK(shell_wait_results(&g_gpu.refs, 1));
@@ -832,6 +862,31 @@ static void test_shell_solution(void) {
     gpu_execute(GPU_CMD_CLOSE_SOLUTION);
     settle_shell();
     CHECK(ws->state == WORKSPACE_EMPTY && gpu_edit_document() == &g_gpu.welcome);
+
+    printf("shell: terminal\n");
+    // The terminal (a stand-in shell, see fake_shell) started again in the
+    // solution's folder when the solution loaded, since nothing had been
+    // typed into it; closing the solution left it there.
+    UiId focus = g_gpu.ui.focus;
+    char folder[64];
+    snprintf(folder, sizeof(folder), "%ls", name);
+    CHECK(g_gpu.terminal_ready && shell_wait_terminal(folder));
+    // Ctrl+` gives it the keyboard; what is typed reaches the shell.
+    set_key_down(VK_CONTROL, 1);
+    SendMessageW(hwnd, WM_KEYDOWN, VK_OEM_3, 0);
+    set_key_down(VK_CONTROL, 0);
+    settle_shell();
+    CHECK(g_gpu.last_command == GPU_CMD_SHOW_TERMINAL && ui_has_focus(&g_gpu.ui, gpu_terminal_id()));
+    shell_type("hello");
+    shell_key(VK_RETURN);
+    CHECK(shell_wait_terminal("you typed: hello"));
+    // Its end shows; the folder is free again.
+    shell_type("exit");
+    shell_key(VK_RETURN);
+    CHECK(shell_wait_terminal("exited with code 7"));
+    CHECK(terminal_runner_state(&g_gpu.terminal) == TERMINAL_EXITED);
+    ui_set_focus(&g_gpu.ui, focus);
+    settle_shell();
 
     const wchar_t* files[] = { L"Game.vcxproj", L"Game.slnx", L"Widget.h", L"Widget.cpp", L"notes.txt", L"logo.png" };
     for (u32 i = 0; i < ARRAY_COUNT(files); ++i) {
@@ -1139,6 +1194,29 @@ static int fake_raddbg(int argc, char** argv) {
     return 0;
 }
 
+// Stands in for the terminal's shell (JOOBALLIN_TERMINAL): says where it
+// runs, then answers each line typed; "exit" ends it with code 7.
+static int fake_shell(void) {
+    HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    wchar_t dir[MAX_PATH];
+    if (!GetCurrentDirectoryW(MAX_PATH, dir)) dir[0] = 0;
+    char text[2048];
+    int n = snprintf(text, sizeof(text), "fake shell in %ls\r\n", dir);
+    DWORD written = 0;
+    if (n > 0) WriteFile(out, text, (DWORD)n, &written, 0);
+    char line[1024];
+    for (;;) {
+        DWORD got = 0;
+        if (!ReadFile(in, line, sizeof(line) - 1, &got, 0) || got == 0) return 1;
+        while (got && (line[got - 1] == '\n' || line[got - 1] == '\r')) --got;
+        line[got] = 0;
+        if (strcmp(line, "exit") == 0) return 7;
+        n = snprintf(text, sizeof(text), "you typed: %s\r\n", line);
+        if (n > 0) WriteFile(out, text, (DWORD)n, &written, 0);
+    }
+}
+
 // Center of the hit rectangle `label` registered in the last frame.
 static b32 shell_hit(const char* label, s32* x, s32* y) {
     UiId id = ui_id(&g_gpu.ui, str_cstr(label));
@@ -1354,6 +1432,9 @@ static void test_shell_window(void) {
     // And raddbg too (see fake_raddbg).
     swprintf(msbuild + 1 + self_length, 32, L"\" --fake-raddbg");
     SetEnvironmentVariableW(L"JOOBALLIN_RADDBG", msbuild);
+    // And the terminal's shell (see fake_shell).
+    swprintf(msbuild + 1 + self_length, 32, L"\" --fake-shell");
+    SetEnvironmentVariableW(L"JOOBALLIN_TERMINAL", msbuild);
     // A visible window: hidden windows may never retire presented frames.
     require(gpu_init(GetModuleHandleW(0), 1, 0, SW_SHOWNOACTIVATE), "application");
     printf("shell: created\n");
@@ -1377,6 +1458,19 @@ static void test_shell_window(void) {
     DeleteFileW(g_gpu.layout_file);
     gpu_execute(GPU_CMD_RESET_LAYOUT);
     CHECK(shell_active_kind() == GPU_PANEL_WELCOME && dock_find(&g_gpu.dock, GPU_PANEL_EXPLORER, 0) != INVALID_INDEX);
+    // The terminal is under the documents.
+    {
+        u32 terminal = dock_find(&g_gpu.dock, GPU_PANEL_TERMINAL, 0);
+        u32 welcome = dock_find(&g_gpu.dock, GPU_PANEL_WELCOME, 0);
+        CHECK(terminal != INVALID_INDEX && welcome != INVALID_INDEX && dock_panel_shown(&g_gpu.dock, terminal));
+        settle_shell();
+        if (terminal != INVALID_INDEX && welcome != INVALID_INDEX) {
+            UiRect terminal_rect = shell_panel_rect(terminal);
+            UiRect documents_rect = shell_panel_rect(welcome);
+            CHECK(terminal_rect.y0 > documents_rect.y1 && terminal_rect.x0 == documents_rect.x0 &&
+                  terminal_rect.x1 == documents_rect.x1);
+        }
+    }
     printf("symbol font: %s\n", g_gpu.font_loaded[UI_FONT_ICON] ? g_gpu.font_files[UI_FONT_ICON] : "(none)");
 
     // The taskbar and Alt+Tab show the title bar's mark: an accent square
@@ -1476,14 +1570,14 @@ static void test_shell_window(void) {
     CHECK(w->viewport.menu_bar_open == 2 && w->viewport.popup_count == 1);
     s32 item = (s32)m->popup_item_height;
     s32 sep = (s32)m->separator_height;
-    // Solution Explorer, New Solution Explorer View, Output, Find Results |
-    // Expand All, Collapse All | Zoom In, Zoom Out, Reset Zoom | Renderer
-    // Statistics, Dark Mode | Reset Layout.
-    const u32 view_heights[] = { (u32)item, (u32)item, (u32)item, (u32)item, (u32)sep, (u32)item,
-                                 (u32)item, (u32)sep, (u32)item, (u32)item, (u32)item, (u32)sep,
-                                 (u32)item, (u32)item, (u32)sep, (u32)item };
+    // Solution Explorer, New Solution Explorer View, Output, Terminal, Find
+    // Results | Expand All, Collapse All | Zoom In, Zoom Out, Reset Zoom |
+    // Renderer Statistics, Dark Mode | Reset Layout.
+    const u32 view_heights[] = { (u32)item, (u32)item, (u32)item, (u32)item, (u32)item, (u32)sep,
+                                 (u32)item, (u32)item, (u32)sep, (u32)item, (u32)item, (u32)item,
+                                 (u32)sep, (u32)item, (u32)item, (u32)sep, (u32)item };
     s32 ix, iy;
-    shell_popup_item(0, view_heights, 13, &ix, &iy);
+    shell_popup_item(0, view_heights, 14, &ix, &iy);
     CHECK(!g_gpu.ui.light);
     shell_click(ix, iy);
     CHECK(g_gpu.ui.light && g_gpu.last_command == GPU_CMD_DARK_MODE);
@@ -1898,6 +1992,7 @@ int main(int argc, char** argv) {
     if (argc > 1 && strcmp(argv[1], "--fake-msbuild") == 0) return fake_msbuild(argc, argv);
     if (argc > 1 && strcmp(argv[1], "--fake-program") == 0) return fake_program(argc, argv);
     if (argc > 1 && strcmp(argv[1], "--fake-raddbg") == 0) return fake_raddbg(argc, argv);
+    if (argc > 1 && strcmp(argv[1], "--fake-shell") == 0) return fake_shell();
     // Unbuffered, so a test that hangs still shows how far it got.
     setvbuf(stdout, 0, _IONBF, 0);
     const u64 size = MB(96);

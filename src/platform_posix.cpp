@@ -14,6 +14,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <termios.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -508,6 +510,126 @@ void platform_process_close(PlatformProcess* p) {
     if (p->output) close((int)p->output - 1);
     if (p->process && !p->exited && (p->flags & PLATFORM_PROCESS_CAPTURE)) posix_reap(p, 1);
     memset(p, 0, sizeof(*p));
+}
+
+// Pseudo terminals. The master is both handles (stored + 1, 0 for none).
+b32 platform_terminal_start(PlatformTerminal* t, Arena* scratch, String command_line, String working_dir,
+                            u32 columns, u32 rows) {
+    memset(t, 0, sizeof(*t));
+    ArenaMark mark = arena_mark(scratch);
+    String command = str_copy(scratch, command_line);
+    char* dir = working_dir.len ? posix_path(scratch, working_dir) : 0;
+    if (command.len != command_line.len || (working_dir.len && !dir)) {
+        arena_restore(mark);
+        return 0;
+    }
+    int master = posix_openpt(O_RDWR | O_NOCTTY);
+    char name[256];
+    b32 ok = master >= 0 && grantpt(master) == 0 && unlockpt(master) == 0;
+#if defined(__APPLE__)
+    const char* slave_name = ok ? ptsname(master) : 0;
+    ok = ok && slave_name && strlen(slave_name) < sizeof(name);
+    if (ok) memcpy(name, slave_name, strlen(slave_name) + 1);
+#else
+    ok = ok && ptsname_r(master, name, sizeof(name)) == 0;
+#endif
+    // The slave stays open here until the child has it, so reads never see
+    // a terminal nobody holds.
+    int slave = ok ? open(name, O_RDWR | O_NOCTTY) : -1;
+    if (slave < 0) {
+        if (master >= 0) close(master);
+        arena_restore(mark);
+        return 0;
+    }
+    fcntl(master, F_SETFD, FD_CLOEXEC);
+    struct winsize size;
+    memset(&size, 0, sizeof(size));
+    size.ws_col = (unsigned short)MIN(MAX(columns, 1u), 65535u);
+    size.ws_row = (unsigned short)MIN(MAX(rows, 1u), 65535u);
+    ioctl(slave, TIOCSWINSZ, &size);
+    pid_t pid = fork();
+    if (pid == 0) {
+        // Only async-signal-safe calls until exec.
+        setsid();
+        ioctl(slave, TIOCSCTTY, 0);
+        dup2(slave, 0);
+        dup2(slave, 1);
+        dup2(slave, 2);
+        if (slave > 2) close(slave);
+        close(master);
+        if (dir && chdir(dir) != 0) _exit(127);
+        execl("/bin/sh", "sh", "-c", command.data, (char*)0);
+        _exit(127);
+    }
+    arena_restore(mark);
+    close(slave);
+    if (pid < 0) {
+        close(master);
+        return 0;
+    }
+    t->process = (u64)pid;
+    t->group = (u64)pid;
+    t->input = (u64)master + 1;
+    t->output = (u64)master + 1;
+    return 1;
+}
+
+u32 platform_terminal_read(PlatformTerminal* t, void* buffer, u32 capacity) {
+    if (!t->output) return 0;
+    for (;;) {
+        ssize_t got = read((int)t->output - 1, buffer, capacity);
+        if (got > 0) return (u32)got;
+        // EIO: nothing holds the terminal any more.
+        if (got < 0 && errno == EINTR) continue;
+        return 0;
+    }
+}
+
+b32 platform_terminal_write(PlatformTerminal* t, const void* data, u32 size) {
+    if (!t->input) return 0;
+    const char* bytes = (const char*)data;
+    while (size) {
+        ssize_t put = write((int)t->input - 1, bytes, size);
+        if (put < 0 && errno == EINTR) continue;
+        if (put <= 0) return 0;
+        bytes += put;
+        size -= (u32)put;
+    }
+    return 1;
+}
+
+void platform_terminal_resize(PlatformTerminal* t, u32 columns, u32 rows) {
+    if (!t->input) return;
+    struct winsize size;
+    memset(&size, 0, sizeof(size));
+    size.ws_col = (unsigned short)MIN(MAX(columns, 1u), 65535u);
+    size.ws_row = (unsigned short)MIN(MAX(rows, 1u), 65535u);
+    ioctl((int)t->input - 1, TIOCSWINSZ, &size);
+}
+
+s32 platform_terminal_wait(PlatformTerminal* t) {
+    if (!t->process) return -1;
+    int status = 0;
+    for (;;) {
+        pid_t got = waitpid((pid_t)t->process, &status, 0);
+        if (got == (pid_t)t->process) break;
+        if (got < 0 && errno != EINTR) return -1;
+    }
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+}
+
+void platform_terminal_kill(PlatformTerminal* t) {
+    if (t->group) kill(-(pid_t)t->group, SIGKILL);
+}
+
+void platform_terminal_hangup(PlatformTerminal* t) {
+    // Processes left in the session hold the terminal open.
+    if (t->group) kill(-(pid_t)t->group, SIGKILL);
+}
+
+void platform_terminal_close(PlatformTerminal* t) {
+    if (t->input) close((int)t->input - 1);
+    memset(t, 0, sizeof(*t));
 }
 
 b32 platform_executable_directory(Arena* arena, Arena* scratch, String* out) {

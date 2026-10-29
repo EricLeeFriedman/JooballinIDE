@@ -15,7 +15,8 @@
 // layout is saved between runs. A toolbar under the title bar chooses the
 // solution configuration, platform and startup project and builds and starts
 // it with MSBuild (build.h); the build's output streams into the Output
-// panel.
+// panel. The Terminal panel, under the documents with the Output panel,
+// runs PowerShell in the solution's folder (terminal.h).
 //
 // Frames are drawn only when something changed, right after the swap chain is
 // ready for a new one (win32_window.h), into one of two alternating frame
@@ -42,12 +43,14 @@
 #include "reveal.h"
 #include "symbol_colors.h"
 #include "syntax.h"
+#include "terminal.h"
 #include "ui.h"
 #include "ui_completion.h"
 #include "ui_create.h"
 #include "ui_dock.h"
 #include "ui_editor.h"
 #include "ui_memory.h"
+#include "ui_terminal.h"
 #include "win32_icons.h"
 #include "win32_window.h"
 #include "workspace.h"
@@ -101,6 +104,13 @@
 #define GPU_BUILD_CONFIGS 1024                            // configuration names and platforms listed
 #define GPU_TIMER_COMPLETION 5
 #define GPU_COMPLETION_TIMER_MS 16                        // polls the completion worker while it works
+// The terminal's shell wrote output or changed state.
+#define GPU_WM_TERMINAL (WM_APP + 9)
+#define GPU_TERMINAL_COLUMNS 256                          // the widest terminal
+#define GPU_TERMINAL_ROWS 200                             // the highest
+#define GPU_TERMINAL_SCROLLBACK 5000                      // lines kept above the screen
+#define GPU_TERMINAL_CHUNK KB(64)                         // output read per step
+#define GPU_TERMINAL_INPUT KB(64)                         // input one frame can send (a paste)
 
 enum GpuCommand {
     GPU_CMD_NONE = 0,
@@ -167,6 +177,7 @@ enum GpuCommand {
     GPU_CMD_BUILD_STOP,           // cancel the build, or stop the program started (Shift+F5)
     GPU_CMD_SHOW_OUTPUT,          // Ctrl+Alt+O
     GPU_CMD_SHOW_FIND_RESULTS,
+    GPU_CMD_SHOW_TERMINAL,        // Ctrl+`
     GPU_CMD_LIST_MEMBERS,         // Ctrl+J (the editor's keys)
     GPU_CMD_PARAMETER_INFO,       // Ctrl+Shift+Space
     GPU_CMD_COMPLETE_WORD,        // Ctrl+Space
@@ -189,12 +200,13 @@ enum GpuPanelKind {
     GPU_PANEL_STATISTICS,
     GPU_PANEL_OUTPUT,            // the build's output
     GPU_PANEL_FIND_RESULTS,      // Find All References results
+    GPU_PANEL_TERMINAL,          // the shell
     GPU_PANEL_KINDS,
 };
 
 // Names in the saved layout.
 static const char* const g_panel_names[GPU_PANEL_KINDS] = {
-    "document", "welcome", "details", "solution-explorer", "statistics", "output", "find-results",
+    "document", "welcome", "details", "solution-explorer", "statistics", "output", "find-results", "terminal",
 };
 
 struct GpuDocument;
@@ -381,6 +393,23 @@ struct GpuApp {
     char*       output_chunk;        // GPU_OUTPUT_CHUNK
     b32         output_cr;           // the last chunk ended with a carriage return
 
+    // The terminal: the shell's runner and the screen its output draws. The
+    // shell starts when the panel first shows, in the solution's folder (the
+    // user's profile without a solution); a solution that loads later moves
+    // a session nothing was typed into there.
+    TerminalRunner terminal;
+    b32         terminal_ready;
+    TerminalScreen terminal_screen;
+    UiTerminalView terminal_view;
+    char*       terminal_chunk;      // GPU_TERMINAL_CHUNK
+    char*       terminal_input;      // GPU_TERMINAL_INPUT: what a frame typed
+    char*       terminal_dir;        // GPU_DOCUMENT_PATH: where the session started
+    u32         terminal_session;    // the session the screen shows
+    b32         terminal_started;    // a shell was asked for
+    b32         terminal_waiting;    // ... and its session has not shown yet
+    b32         terminal_typed;      // the user typed into the session
+    b32         terminal_ended;      // the session's end was shown
+
     // Debugging with raddbg: its command line prefix (empty when it was not
     // found) and the thread that makes it follow the active document.
     char        debugger[BUILD_PATH_CAPACITY];
@@ -422,6 +451,7 @@ static const char g_welcome_text[] =
     "  Alt+Shift+O, Alt+Shift+S, Ctrl+Shift+F         open any file, go to symbol, find in files\n"
     "  Alt+O                                          toggle between a C/C++ header and its source file\n"
     "  F5, Ctrl+F5, Ctrl+Shift+B                      debug, start or build the toolbar's startup project\n"
+    "  Ctrl+`                                         the terminal: PowerShell in the solution's folder\n"
     "  Arrows, Home, End, Page Up/Down, Left/Right    navigate the Solution Explorer\n"
     "  Ctrl+Alt+click, Alt+drag                       more carets, column selection\n"
     "  Ctrl + wheel, Ctrl + '+' / '-' / '0'           change the code font size\n"
@@ -559,13 +589,57 @@ static void gpu_recent_load(void) {
 
 static void gpu_place_document_panels(void);
 
-// Explorer view 0 on the left, documents on the right.
+// The tab group the panel of `kind` is docked in, or INVALID_INDEX (none,
+// or auto-hidden).
+static u32 gpu_docked_group(u32 kind) {
+    Dock* d = &g_gpu.dock;
+    u32 panel = dock_find(d, kind, 0);
+    return panel != INVALID_INDEX && dock_is_group(d, d->panel_node[panel]) ? d->panel_node[panel] : INVALID_INDEX;
+}
+
+// A new Terminal panel under the documents (where the Output panel goes
+// too). Returns 0 (adding nothing) when the layout is full.
+static b32 gpu_add_terminal_panel(void) {
+    Dock* d = &g_gpu.dock;
+    u32 documents = dock_document_group(d);
+    u32 terminal = dock_panel_add(d, GPU_PANEL_TERMINAL, 0, 0);
+    if (terminal == INVALID_INDEX) return 0;
+    if (!dock_is_group(d, documents) || !dock_place(d, terminal, documents, DOCK_BOTTOM, 0, 0.3f)) {
+        dock_panel_remove(d, terminal);
+        return 0;
+    }
+    return 1;
+}
+
+// Explorer view 0 on the left, documents on the right with the terminal
+// under them.
 static void gpu_default_layout(void) {
     Dock* d = &g_gpu.dock;
     dock_init(d);
     u32 explorer = dock_panel_add(d, GPU_PANEL_EXPLORER, 0, 0);
     dock_place_edge(d, explorer, 0, DOCK_LEFT, 0.22f);
-    dock_document_group(d);
+    gpu_add_terminal_panel();
+}
+
+// A layout saved before the IDE had a terminal gets one, once (closing it
+// later is kept with the layout). Remembered next to the recent solutions.
+static void gpu_layout_add_terminal_once(void) {
+    if (!g_gpu.recent_file || !g_gpu.recent_file[0]) return;
+    if (GetPrivateProfileIntW(L"Layout", L"Terminal", 0, g_gpu.recent_file)) return;
+    Dock* d = &g_gpu.dock;
+    if (dock_find(d, GPU_PANEL_TERMINAL, 0) == INVALID_INDEX) {
+        // With the Output or Find Results panel when one is docked.
+        u32 group = gpu_docked_group(GPU_PANEL_OUTPUT);
+        if (group == INVALID_INDEX) group = gpu_docked_group(GPU_PANEL_FIND_RESULTS);
+        u32 terminal = group != INVALID_INDEX ? dock_panel_add(d, GPU_PANEL_TERMINAL, 0, 0) : INVALID_INDEX;
+        if (terminal != INVALID_INDEX && !dock_place(d, terminal, group, DOCK_CENTER, INVALID_INDEX, 0.0f)) {
+            dock_panel_remove(d, terminal);
+            terminal = INVALID_INDEX;
+        }
+        if (terminal == INVALID_INDEX) gpu_add_terminal_panel();
+    }
+    WritePrivateProfileStringW(L"Layout", L"Terminal", L"1", g_gpu.recent_file);
+    WritePrivateProfileStringW(0, 0, 0, g_gpu.recent_file);
 }
 
 // Saved layouts only hold tool panels; any this version cannot show go.
@@ -575,7 +649,8 @@ static void gpu_check_layout(void) {
         if (!dock_panel_used(d, p)) continue;
         u32 kind = d->panel_kind[p];
         b32 ok = (kind == GPU_PANEL_EXPLORER && d->panel_instance[p] < GPU_EXPLORER_VIEWS) ||
-                 ((kind == GPU_PANEL_STATISTICS || kind == GPU_PANEL_OUTPUT || kind == GPU_PANEL_FIND_RESULTS) &&
+                 ((kind == GPU_PANEL_STATISTICS || kind == GPU_PANEL_OUTPUT || kind == GPU_PANEL_FIND_RESULTS ||
+                   kind == GPU_PANEL_TERMINAL) &&
                   d->panel_instance[p] == 0);
         if (!ok) dock_panel_remove(d, p);
     }
@@ -594,6 +669,7 @@ static void gpu_layout_load(void) {
     if (dock_load(&g_gpu.dock, str_make(g_gpu.layout_text, read), g_panel_names, GPU_PANEL_KINDS)) {
         gpu_check_layout();
         dock_document_group(&g_gpu.dock);
+        gpu_layout_add_terminal_once();
     } else {
         gpu_default_layout();
     }
@@ -632,6 +708,10 @@ static UiId gpu_document_id(const GpuDocument* doc) {
 
 static UiId gpu_explorer_id(u32 view) {
     return ui_part_id(0x6578706C6F726572ull, view);
+}
+
+static UiId gpu_terminal_id(void) {
+    return ui_part_id(0x7465726D696E616Cull, 0);
 }
 
 // The document a panel shows (a file, the welcome page or the build's
@@ -677,6 +757,7 @@ static void gpu_focus_panel(u32 panel) {
     GpuDocument* doc = gpu_panel_document(panel);
     if (doc) ui_set_focus(&g_gpu.ui, gpu_document_id(doc));
     else if (d->panel_kind[panel] == GPU_PANEL_EXPLORER) ui_set_focus(&g_gpu.ui, gpu_explorer_id(d->panel_instance[panel]));
+    else if (d->panel_kind[panel] == GPU_PANEL_TERMINAL) ui_set_focus(&g_gpu.ui, gpu_terminal_id());
 }
 
 static void gpu_activate_panel(u32 panel) {
@@ -1131,6 +1212,7 @@ static void gpu_tree_row(void* user, u32 row, UiTreeRow* out) {
 
 static void gpu_build_targets_reset(void);
 static b32 gpu_debugger_find(void);
+static void gpu_terminal_follow_solution(void);
 
 static void gpu_refs_post(void);
 
@@ -1186,6 +1268,7 @@ static void gpu_workspace_loaded(void) {
             g_gpu.index_timer = SetTimer(g_gpu.window.hwnd, GPU_TIMER_INDEX, GPU_INDEX_TIMER_MS, 0) != 0;
         }
         if (creation && created_node != INVALID_INDEX) gpu_reveal_created(created_node);
+        gpu_terminal_follow_solution();
     } else if (ws->state == WORKSPACE_FAILED && !(creation && create_error)) {
         gpu_show_error("Unable to open solution:\n", str_cstr(ws->path));
     } else if (ws->state == WORKSPACE_EMPTY && creation) {
@@ -1444,7 +1527,7 @@ static void gpu_finder(Ui* ui, UiRect screen) {
 // Find Results: the results of Find All References in a tool panel docked
 // with the Output panel. There is one; finding again replaces its results.
 
-static u32 gpu_show_bottom_panel(u32 kind, u32 companion);
+static u32 gpu_show_bottom_panel(u32 kind);
 
 static UiId gpu_refs_field_id(void) {
     return ui_id(&g_gpu.ui, STR("references field"));
@@ -1466,12 +1549,13 @@ static void gpu_refs_post(void) {
     gpu_dirty();
 }
 
-// Shows the Find Results panel (made with the Output panel when missing).
+// Shows the Find Results panel (made with the Output panel and the terminal
+// when missing).
 // With `name`, finds its references and gives the keyboard to the results;
 // without, the identifier field takes it.
 static void gpu_show_references(const char* name) {
     if (!g_gpu.search_ready) return;
-    if (gpu_show_bottom_panel(GPU_PANEL_FIND_RESULTS, GPU_PANEL_OUTPUT) == INVALID_INDEX) return;
+    if (gpu_show_bottom_panel(GPU_PANEL_FIND_RESULTS) == INVALID_INDEX) return;
     if (name) {
         ui_text_field_set(&g_gpu.refs_field, str_cstr(name));
         gpu_refs_post();
@@ -1832,18 +1916,26 @@ static void gpu_build_timer(u32 ms) {
     }
 }
 
-// The one panel of a bottom tool kind (Output, Find Results), shown. A
-// missing one is made where the other one is docked, as another tab of its
-// group, else along the bottom of the main window. INVALID_INDEX when the
+// The one panel of a bottom tool kind (Output, Find Results, Terminal),
+// shown. A missing one is made where another of them is docked, as another
+// tab of its group, else along the bottom of the main window (the terminal:
+// under the documents, as in the default layout). INVALID_INDEX when the
 // layout is full.
-static u32 gpu_show_bottom_panel(u32 kind, u32 companion) {
+static u32 gpu_show_bottom_panel(u32 kind) {
     Dock* d = &g_gpu.dock;
     u32 panel = dock_find(d, kind, 0);
+    if (panel == INVALID_INDEX && kind == GPU_PANEL_TERMINAL && gpu_docked_group(GPU_PANEL_OUTPUT) == INVALID_INDEX &&
+        gpu_docked_group(GPU_PANEL_FIND_RESULTS) == INVALID_INDEX && gpu_add_terminal_panel()) {
+        panel = dock_find(d, kind, 0);
+    }
     if (panel == INVALID_INDEX) {
         panel = dock_panel_add(d, kind, 0, 0);
         if (panel == INVALID_INDEX) return INVALID_INDEX;
-        u32 other = dock_find(d, companion, 0);
-        u32 group = other != INVALID_INDEX ? d->panel_node[other] : INVALID_INDEX;
+        static const u32 companions[] = { GPU_PANEL_TERMINAL, GPU_PANEL_OUTPUT, GPU_PANEL_FIND_RESULTS };
+        u32 group = INVALID_INDEX;
+        for (u32 i = 0; i < ARRAY_COUNT(companions) && group == INVALID_INDEX; ++i) {
+            if (companions[i] != kind) group = gpu_docked_group(companions[i]);
+        }
         b32 placed = dock_is_group(d, group) ? dock_place(d, panel, group, DOCK_CENTER, INVALID_INDEX, 0.0f)
                                              : dock_place_edge(d, panel, 0, DOCK_BOTTOM, 0.3f);
         if (!placed) {
@@ -1858,7 +1950,7 @@ static u32 gpu_show_bottom_panel(u32 kind, u32 companion) {
 
 // Shows the Output panel.
 static void gpu_show_output(b32 focus) {
-    u32 panel = gpu_show_bottom_panel(GPU_PANEL_OUTPUT, GPU_PANEL_FIND_RESULTS);
+    u32 panel = gpu_show_bottom_panel(GPU_PANEL_OUTPUT);
     if (panel != INVALID_INDEX && focus) gpu_focus_panel(panel);
 }
 
@@ -2044,6 +2136,138 @@ static void gpu_build_stop(void) {
     if (build_runner_busy(&g_gpu.build)) build_runner_cancel(&g_gpu.build);
     else build_runner_stop_program(&g_gpu.build);
     gpu_build_poll();
+}
+
+// ---------------------------------------------------------------------------
+// The terminal.
+
+// Runs on a terminal thread when output arrives or the shell's state changes.
+static void gpu_terminal_notify(void* user) {
+    (void)user;
+    HWND hwnd = g_gpu.window.hwnd;
+    if (hwnd) PostMessageW(hwnd, GPU_WM_TERMINAL, 0, 0);
+}
+
+// Starts a session (ending the one that runs) in the solution's folder, or
+// the user's profile without a solution. JOOBALLIN_TERMINAL replaces the
+// shell (a command line).
+static void gpu_terminal_start(void) {
+    if (!g_gpu.terminal_ready) return;
+    Workspace* ws = &g_gpu.workspace;
+    Arena* temp = &g_gpu.ui_memory.temp;
+    Arena* scratch = &g_gpu.ui_memory.scratch;
+    ArenaMark mark = arena_mark(temp);
+    String dir = str_make("", 0);
+    if (workspace_ready(ws)) dir = path_directory(str_cstr(ws->path));
+    else platform_environment(temp, scratch, "USERPROFILE", &dir);
+    if (dir.len >= GPU_DOCUMENT_PATH) dir = str_make("", 0);
+    String command = str_make("", 0);
+    platform_environment(temp, scratch, "JOOBALLIN_TERMINAL", &command);
+    UiTerminalView* view = &g_gpu.terminal_view;
+    u32 columns = view->columns ? view->columns : 120;
+    u32 rows = view->rows ? view->rows : 30;
+    if (terminal_runner_start(&g_gpu.terminal, command, dir, columns, rows)) {
+        g_gpu.terminal_started = 1;
+        g_gpu.terminal_waiting = 1;
+        g_gpu.terminal_typed = 0;
+        g_gpu.terminal_ended = 0;
+        memcpy(g_gpu.terminal_dir, dir.data, dir.len);
+        g_gpu.terminal_dir[dir.len] = 0;
+    }
+    arena_restore(mark);
+    gpu_dirty();
+}
+
+// A solution loaded: a session nothing was typed into moves to its folder.
+static void gpu_terminal_follow_solution(void) {
+    Workspace* ws = &g_gpu.workspace;
+    if (!g_gpu.terminal_started || g_gpu.terminal_typed || !workspace_ready(ws)) return;
+    if (str_eq_nocase(path_directory(str_cstr(ws->path)), str_cstr(g_gpu.terminal_dir))) return;
+    gpu_terminal_start();
+}
+
+// Feeds the shell's output to the screen. A step reads at most
+// GPU_TERMINAL_CHUNK bytes a few times; more output comes back after the
+// next frame, so a flood never holds up the UI.
+static void gpu_terminal_poll(void) {
+    if (!g_gpu.terminal_ready) return;
+    TerminalRunner* r = &g_gpu.terminal;
+    TerminalScreen* s = &g_gpu.terminal_screen;
+    terminal_runner_notified(r);
+    b32 changed = 0;
+    for (u32 step = 0; step < 4; ++step) {
+        b32 restarted = 0;
+        u32 n = terminal_runner_read(r, g_gpu.terminal_chunk, GPU_TERMINAL_CHUNK, &g_gpu.terminal_session, &restarted);
+        if (restarted) {
+            // A new session starts on a clean screen.
+            terminal_screen_reset(s);
+            g_gpu.terminal_view.scroll_back = 0;
+            g_gpu.terminal_view.selected = 0;
+            g_gpu.terminal_waiting = 0;
+            g_gpu.terminal_ended = 0;
+            changed = 1;
+        }
+        if (n == 0) break;
+        terminal_screen_feed(s, g_gpu.terminal_chunk, n);
+        // Answers to the shell's queries (cursor position, ...).
+        if (s->answer_length) terminal_runner_write(r, s->answer, s->answer_length);
+        s->answer_length = 0;
+        changed = 1;
+    }
+    b32 pending = terminal_runner_pending(r);
+    if (pending && g_gpu.window.hwnd) PostMessageW(g_gpu.window.hwnd, GPU_WM_TERMINAL, 0, 0);
+    // A session that ended says so under its output, once.
+    u32 state = terminal_runner_state(r);
+    if (!pending && !g_gpu.terminal_waiting && !g_gpu.terminal_ended &&
+        (state == TERMINAL_EXITED || state == TERMINAL_FAILED)) {
+        char text[160];
+        int n = state == TERMINAL_EXITED
+                    ? snprintf(text, sizeof(text),
+                               "\r\n\x1b[0m[Process exited with code %d. Press Enter to start a new session.]\r\n",
+                               (s32)atomic_load_u32(&r->exit_code))
+                    : snprintf(text, sizeof(text), "\r\n\x1b[0m[Press Enter to try again.]\r\n");
+        if (n > 0) terminal_screen_feed(s, text, MIN((u32)n, (u32)sizeof(text) - 1));
+        g_gpu.terminal_ended = 1;
+        changed = 1;
+    }
+    if (changed) gpu_dirty();
+}
+
+// Shows the Terminal panel (made where the Output panel is when missing).
+static void gpu_show_terminal(b32 focus) {
+    u32 panel = gpu_show_bottom_panel(GPU_PANEL_TERMINAL);
+    if (panel != INVALID_INDEX && focus) gpu_focus_panel(panel);
+}
+
+static void gpu_terminal_view(Ui* ui, UiRect r) {
+    if (!g_gpu.terminal_ready) {
+        ui_fill(ui, r, ui->colors.background);
+        UiRect text = ui_shrink(r, ui->m.padding);
+        text.y1 = text.y0 + ui->m.row_height;
+        ui_text(ui, UI_FONT_UI, text, STR("The terminal could not be started."), ui->colors.text_dim, UI_ALIGN_LEFT);
+        return;
+    }
+    UiTerminalView* view = &g_gpu.terminal_view;
+    u32 length = 0;
+    UiTerminalResult result;
+    ui_terminal(ui, gpu_terminal_id(), r, &g_gpu.terminal_screen, view, g_gpu.terminal_input, &length,
+                (u32)GPU_TERMINAL_INPUT, &result);
+    // The shell starts the first time the panel shows (once a solution that
+    // is loading has loaded, so it starts in its folder).
+    if (!g_gpu.terminal_started && g_gpu.workspace.state != WORKSPACE_LOADING) gpu_terminal_start();
+    else if (result.resized && g_gpu.terminal_started) terminal_runner_resize(&g_gpu.terminal, view->columns, view->rows);
+    if (!length) return;
+    if (g_gpu.terminal_ended) {
+        // Enter starts a new session.
+        for (u32 i = 0; i < length; ++i) {
+            if (g_gpu.terminal_input[i] == '\r') {
+                gpu_terminal_start();
+                break;
+            }
+        }
+    } else if (g_gpu.terminal_started && !g_gpu.terminal_waiting) {
+        if (terminal_runner_write(&g_gpu.terminal, g_gpu.terminal_input, length)) g_gpu.terminal_typed = 1;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2852,6 +3076,7 @@ static void gpu_execute(u32 command) {
     case GPU_CMD_BUILD_CLEAN: gpu_build_run(BUILD_ACTION_CLEAN); break;
     case GPU_CMD_BUILD_STOP: gpu_build_stop(); break;
     case GPU_CMD_SHOW_OUTPUT: gpu_show_output(1); break;
+    case GPU_CMD_SHOW_TERMINAL: gpu_show_terminal(1); break;
     case GPU_CMD_DEFENDER_EXCLUDE: gpu_defender_offer(0); break;
     case GPU_CMD_DEFENDER_RUN:
         if (workspace_ready(ws)) gpu_defender_exclude();
@@ -3258,6 +3483,9 @@ static u32 gpu_panel_view(Ui* ui, u32 panel, UiRect r) {
     } else if (kind == GPU_PANEL_FIND_RESULTS) {
         gpu_references_view(ui, r);
         focus_id = ui_has_focus(ui, gpu_refs_field_id()) ? gpu_refs_field_id() : gpu_refs_list_id();
+    } else if (kind == GPU_PANEL_TERMINAL) {
+        gpu_terminal_view(ui, r);
+        focus_id = gpu_terminal_id();
     } else {
         gpu_stats_panel(ui, r);
     }
@@ -3314,6 +3542,7 @@ static void gpu_dock_panel_info(void* user, u32 panel, UiDockPanel* out) {
     case GPU_PANEL_DETAILS: out->label = STR("Details"); break;
     case GPU_PANEL_OUTPUT: out->label = STR("Output"); break;
     case GPU_PANEL_FIND_RESULTS: out->label = STR("Find Results"); break;
+    case GPU_PANEL_TERMINAL: out->label = STR("Terminal"); break;
     case GPU_PANEL_EXPLORER: {
         static const String names[GPU_EXPLORER_VIEWS] = {
             STR("Solution Explorer"), STR("Solution Explorer (2)"), STR("Solution Explorer (3)"),
@@ -3950,6 +4179,7 @@ static u32 gpu_build_ui(Ui* ui, UiRect screen) {
         { STR("&New Solution Explorer View"), STR(""), GPU_CMD_NEW_EXPLORER, every_view ? (u32)UI_MENU_DISABLED : 0u,
           0, 0 },
         { STR("O&utput"), STR("Ctrl+Alt+O"), GPU_CMD_SHOW_OUTPUT, 0, 0, 0 },
+        { STR("&Terminal"), STR("Ctrl+`"), GPU_CMD_SHOW_TERMINAL, 0, 0, 0 },
         { STR("&Find Results"), STR(""), GPU_CMD_SHOW_FIND_RESULTS, unless_search, 0, 0 },
         { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
         { STR("&Expand All"), STR(""), GPU_CMD_EXPAND_ALL, unless_loaded, 0, 0 },
@@ -4098,6 +4328,7 @@ static u32 gpu_shortcuts(Ui* ui) {
     if (ui_key(ui, UI_KEY_F1 + 4, UI_MOD_SHIFT)) command = GPU_CMD_BUILD_STOP;
     if (ui_key(ui, 'B', UI_MOD_CTRL | UI_MOD_SHIFT)) command = GPU_CMD_BUILD;
     if (ui_key(ui, 'O', UI_MOD_CTRL | UI_MOD_ALT)) command = GPU_CMD_SHOW_OUTPUT;
+    if (ui_key(ui, UI_KEY_BACKQUOTE, UI_MOD_CTRL)) command = GPU_CMD_SHOW_TERMINAL;
     return command;
 }
 
@@ -4210,6 +4441,10 @@ static b32 gpu_hook(Win32Window* window, UINT message, WPARAM wparam, LPARAM lpa
         gpu_build_poll();
         *result = 0;
         return 1;
+    case GPU_WM_TERMINAL:
+        gpu_terminal_poll();
+        *result = 0;
+        return 1;
     case GPU_WM_COUNTERPART:
         gpu_counterpart_poll();
         *result = 0;
@@ -4316,7 +4551,10 @@ static u64 gpu_document_memory(void) {
     u64 build = editor_memory_required(GPU_OUTPUT_TEXT, GPU_OUTPUT_LINES, 0, 0) + GPU_OUTPUT_CHUNK +
                 sizeof(BuildRequest) + build_runner_memory_required() +
                 ((u64)solution_default_capacity().projects + 2 * GPU_BUILD_CONFIGS) * sizeof(u32) + 8 * 64;
-    return editors + welcome + kinds + build + 64;
+    u64 terminal = terminal_runner_memory_required() +
+                   terminal_screen_memory_required(GPU_TERMINAL_COLUMNS, GPU_TERMINAL_ROWS, GPU_TERMINAL_SCROLLBACK) +
+                   GPU_TERMINAL_CHUNK + GPU_TERMINAL_INPUT + GPU_DOCUMENT_PATH + 4 * 64;
+    return editors + welcome + kinds + build + terminal + 64;
 }
 
 static b32 gpu_init_documents(void) {
@@ -4346,6 +4584,16 @@ static b32 gpu_init_documents(void) {
     ui_editor_view_init(&output->view);
     output->view.read_only = 1;
     g_gpu.output_chunk = (char*)arena_push(arena, GPU_OUTPUT_CHUNK, 64);
+    // The terminal's screen and buffers (its runner is made in gpu_init).
+    g_gpu.terminal_chunk = (char*)arena_push(arena, GPU_TERMINAL_CHUNK, 64);
+    g_gpu.terminal_input = (char*)arena_push(arena, GPU_TERMINAL_INPUT, 64);
+    g_gpu.terminal_dir = (char*)arena_push_zero(arena, GPU_DOCUMENT_PATH, 64);
+    if (!g_gpu.terminal_chunk || !g_gpu.terminal_input || !g_gpu.terminal_dir ||
+        !terminal_screen_init(&g_gpu.terminal_screen, arena, GPU_TERMINAL_COLUMNS, GPU_TERMINAL_ROWS,
+                              GPU_TERMINAL_SCROLLBACK, 120, 30)) {
+        return 0;
+    }
+    ui_terminal_view_init(&g_gpu.terminal_view);
     g_gpu.build_request = ARENA_PUSH_STRUCT(arena, BuildRequest);
     g_gpu.build_projects = ARENA_PUSH_ARRAY_NOZERO(arena, u32, solution_default_capacity().projects);
     g_gpu.build_names = ARENA_PUSH_ARRAY_NOZERO(arena, u32, GPU_BUILD_CONFIGS);
@@ -4444,6 +4692,8 @@ static b32 gpu_init(HINSTANCE instance, b32 force_software, const wchar_t* path,
     g_gpu.build_ready = build_runner_init(&g_gpu.build, &g_gpu.memory.permanent, msbuild, toolchain,
                                           gpu_build_notify, 0);
     arena_restore(temp_mark);
+    // The terminal's threads; the shell starts when its panel first shows.
+    g_gpu.terminal_ready = terminal_runner_init(&g_gpu.terminal, &g_gpu.memory.permanent, gpu_terminal_notify, 0);
     g_gpu.debugger_sync_ready = debugger_sync_init(&g_gpu.debugger_sync, DEBUGGER_IPC_PORT);
     g_gpu.counterpart_ready = counterpart_finder_init(&g_gpu.counterpart, gpu_counterpart_notify, 0);
     g_gpu.item_names_ready = item_name_finder_init(&g_gpu.item_names, gpu_item_names_notify, 0);

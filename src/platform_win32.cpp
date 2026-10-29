@@ -852,6 +852,180 @@ void platform_process_close(PlatformProcess* p) {
     memset(p, 0, sizeof(*p));
 }
 
+// Pseudo terminals: ConPTY, looked up at run time (Windows 10 1809 and
+// later; the SDK declares it only for those targets).
+typedef HRESULT(WINAPI* Win32CreatePseudoConsoleFn)(COORD, HANDLE, HANDLE, DWORD, void**);
+typedef HRESULT(WINAPI* Win32ResizePseudoConsoleFn)(void*, COORD);
+typedef void(WINAPI* Win32ClosePseudoConsoleFn)(void*);
+#define WIN32_PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE 0x00020016
+
+static struct {
+    Win32CreatePseudoConsoleFn create;
+    Win32ResizePseudoConsoleFn resize;
+    Win32ClosePseudoConsoleFn  close;
+} win32_conpty;
+
+static b32 win32_conpty_resolve(void) {
+    // Racing threads store identical values.
+    if (!win32_conpty.close) {
+        HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+        if (!kernel32) return 0;
+        win32_conpty.create = (Win32CreatePseudoConsoleFn)(void*)GetProcAddress(kernel32, "CreatePseudoConsole");
+        win32_conpty.resize = (Win32ResizePseudoConsoleFn)(void*)GetProcAddress(kernel32, "ResizePseudoConsole");
+        win32_conpty.close = (Win32ClosePseudoConsoleFn)(void*)GetProcAddress(kernel32, "ClosePseudoConsole");
+    }
+    return win32_conpty.create && win32_conpty.resize && win32_conpty.close;
+}
+
+static COORD win32_console_size(u32 columns, u32 rows) {
+    COORD size;
+    size.X = (SHORT)MIN(MAX(columns, 1u), 32767u);
+    size.Y = (SHORT)MIN(MAX(rows, 1u), 32767u);
+    return size;
+}
+
+b32 platform_terminal_start(PlatformTerminal* t, Arena* scratch, String command_line, String working_dir,
+                            u32 columns, u32 rows) {
+    memset(t, 0, sizeof(*t));
+    if (!win32_conpty_resolve()) return 0;
+    ArenaMark mark = arena_mark(scratch);
+    WCHAR* command = win32_wide_text(scratch, command_line, 0);
+    WCHAR* dir = working_dir.len ? win32_wide_path(scratch, working_dir, 0) : 0;
+    if (!command || (working_dir.len && !dir)) {
+        arena_restore(mark);
+        return 0;
+    }
+    // The console reads input_read and writes output_write; it keeps its own
+    // copies, so ours close once it has them.
+    HANDLE input_read = 0, input_write = 0, output_read = 0, output_write = 0;
+    void* console = 0;
+    b32 ok = CreatePipe(&input_read, &input_write, 0, 0) && CreatePipe(&output_read, &output_write, 0, 0);
+    ok = ok && SUCCEEDED(win32_conpty.create(win32_console_size(columns, rows), input_read, output_write, 0, &console));
+    if (input_read) CloseHandle(input_read);
+    if (output_write) CloseHandle(output_write);
+    HANDLE job = ok ? CreateJobObjectW(0, 0) : 0;
+    if (job) {
+        // The shell and everything it started end with the IDE.
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits;
+        ZeroMemory(&limits, sizeof(limits));
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
+    }
+
+    STARTUPINFOEXW info;
+    ZeroMemory(&info, sizeof(info));
+    info.StartupInfo.cb = sizeof(info);
+    // No standard handles of ours (the IDE's may be redirected): the console
+    // gives the program its own.
+    info.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    if (ok && job) {
+        SIZE_T size = 0;
+        InitializeProcThreadAttributeList(0, 1, 0, &size);
+        info.lpAttributeList = (LPPROC_THREAD_ATTRIBUTE_LIST)arena_push(scratch, size, 16);
+        ok = info.lpAttributeList && InitializeProcThreadAttributeList(info.lpAttributeList, 1, 0, &size);
+        if (ok && !UpdateProcThreadAttribute(info.lpAttributeList, 0, WIN32_PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+                                             console, sizeof(console), 0, 0)) {
+            DeleteProcThreadAttributeList(info.lpAttributeList);
+            info.lpAttributeList = 0;
+            ok = 0;
+        }
+    } else {
+        ok = 0;
+    }
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof(pi));
+    if (ok) {
+        DWORD old_mode = 0;
+        b32 moded = SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &old_mode);
+        ok = CreateProcessW(0, command, 0, 0, FALSE,
+                            CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT, 0, dir,
+                            &info.StartupInfo, &pi);
+        if (moded) SetThreadErrorMode(old_mode, 0);
+    }
+    if (info.lpAttributeList) DeleteProcThreadAttributeList(info.lpAttributeList);
+    arena_restore(mark);
+    if (!ok) {
+        // Our pipe ends first: a console closing with nobody reading its
+        // output would wait for it.
+        if (input_write) CloseHandle(input_write);
+        if (output_read) CloseHandle(output_read);
+        if (console) win32_conpty.close(console);
+        if (job) CloseHandle(job);
+        return 0;
+    }
+    if (!AssignProcessToJobObject(job, pi.hProcess)) {
+        CloseHandle(job);
+        job = 0;
+    }
+    ResumeThread(pi.hThread);
+    CloseHandle(pi.hThread);
+    t->process = (u64)(uintptr_t)pi.hProcess;
+    t->input = (u64)(uintptr_t)input_write;
+    t->output = (u64)(uintptr_t)output_read;
+    t->console = (u64)(uintptr_t)console;
+    t->group = (u64)(uintptr_t)job;
+    return 1;
+}
+
+u32 platform_terminal_read(PlatformTerminal* t, void* buffer, u32 capacity) {
+    HANDLE output = (HANDLE)(uintptr_t)t->output;
+    if (!output) return 0;
+    for (;;) {
+        DWORD got = 0;
+        // Fails once the console is closed and its output drained.
+        if (!ReadFile(output, buffer, (DWORD)capacity, &got, 0)) return 0;
+        if (got) return (u32)got;
+    }
+}
+
+b32 platform_terminal_write(PlatformTerminal* t, const void* data, u32 size) {
+    HANDLE input = (HANDLE)(uintptr_t)t->input;
+    if (!input) return 0;
+    const char* bytes = (const char*)data;
+    while (size) {
+        DWORD put = 0;
+        if (!WriteFile(input, bytes, size, &put, 0) || put == 0) return 0;
+        bytes += put;
+        size -= (u32)put;
+    }
+    return 1;
+}
+
+void platform_terminal_resize(PlatformTerminal* t, u32 columns, u32 rows) {
+    if (t->console && win32_conpty_resolve()) {
+        win32_conpty.resize((void*)(uintptr_t)t->console, win32_console_size(columns, rows));
+    }
+}
+
+s32 platform_terminal_wait(PlatformTerminal* t) {
+    HANDLE process = (HANDLE)(uintptr_t)t->process;
+    if (!process || WaitForSingleObject(process, INFINITE) != WAIT_OBJECT_0) return -1;
+    DWORD code = 1;
+    if (!GetExitCodeProcess(process, &code)) code = 1;
+    return (s32)code;
+}
+
+void platform_terminal_kill(PlatformTerminal* t) {
+    if (t->group) TerminateJobObject((HANDLE)(uintptr_t)t->group, 1);
+    else if (t->process) TerminateProcess((HANDLE)(uintptr_t)t->process, 1);
+}
+
+void platform_terminal_hangup(PlatformTerminal* t) {
+    if (t->group) TerminateJobObject((HANDLE)(uintptr_t)t->group, 1);
+    // The console writes what it still has and closes the output pipe.
+    if (t->console && win32_conpty_resolve()) win32_conpty.close((void*)(uintptr_t)t->console);
+    t->console = 0;
+}
+
+void platform_terminal_close(PlatformTerminal* t) {
+    if (t->console && win32_conpty_resolve()) win32_conpty.close((void*)(uintptr_t)t->console);
+    if (t->input) CloseHandle((HANDLE)(uintptr_t)t->input);
+    if (t->output) CloseHandle((HANDLE)(uintptr_t)t->output);
+    if (t->process) CloseHandle((HANDLE)(uintptr_t)t->process);
+    if (t->group) CloseHandle((HANDLE)(uintptr_t)t->group);
+    memset(t, 0, sizeof(*t));
+}
+
 b32 platform_executable_directory(Arena* arena, Arena* scratch, String* out) {
     ArenaMark mark = arena_mark(scratch);
     const DWORD capacity = 32768;

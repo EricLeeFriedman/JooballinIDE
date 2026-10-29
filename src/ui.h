@@ -92,6 +92,7 @@ enum UiKey {
     UI_KEY_MINUS,
     UI_KEY_ALT,        // Alt pressed and released on its own, or F10: menu bar keyboard mode
     UI_KEY_MENU,       // the context menu key (or Shift+F10)
+    UI_KEY_BACKQUOTE,  // the key left of 1 (` on US keyboards)
     UI_KEY_F1 = 0x120, // UI_KEY_F1 + n - 1 for Fn
 };
 
