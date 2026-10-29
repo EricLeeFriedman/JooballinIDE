@@ -2646,20 +2646,14 @@ static String cpl_import(const CompletionSession* s, u32 i) {
     return str_make(s->import_chars + s->import_start[i], s->import_len[i]);
 }
 
-// The usings Microsoft.NET.Sdk adds to a project with ImplicitUsings.
-static const char* const k_implicit_usings[] = {
-    "System", "System.Collections.Generic", "System.IO", "System.Linq", "System.Net.Http", "System.Threading",
-    "System.Threading.Tasks",
-};
-
 // The namespaces the document imports before the caret: its using
 // directives and the namespaces it declares (with their parents), read up
 // to its first type declaration, where they end.
 static void cpl_read_imports(CompletionSession* s) {
     s->import_count = 0;
     s->import_used = 0;
-    for (u32 i = 0; i < ARRAY_COUNT(k_implicit_usings); ++i) {
-        cpl_add_import(s, k_implicit_usings[i], (u32)strlen(k_implicit_usings[i]), 0);
+    for (u32 i = 0; i < DOTNET_IMPLICIT_USINGS; ++i) {
+        cpl_add_import(s, dotnet_implicit_usings[i], (u32)strlen(dotnet_implicit_usings[i]), 0);
     }
     const CompletionSource* src = &s->source;
     CplLex lx;
@@ -3771,11 +3765,13 @@ static void cpw_fill_note(CompletionWorker* w, CompletionResult* out) {
         // Full is not fatal: a C# list says when assembly types were dropped
         // or an assembly could not be read at all.
         if (!w->session.active || w->session.source.language != SOURCE_CSHARP) return;
-        if (!w->types.truncated && !large) return;
+        // Types and enum values the editor cannot color are missing too.
+        b32 dropped = w->types.truncated || w->colors_truncated;
+        if (!dropped && !large) return;
         u32 n = cpw_note_append(out, 0, STR("Some .NET types and members are missing: "));
         if (large) n = cpw_note_too_large(out, n, large);
-        if (large && w->types.truncated) n = cpw_note_append(out, n, STR("; "));
-        if (w->types.truncated) n = cpw_note_append(out, n, STR("more than fit"));
+        if (large && dropped) n = cpw_note_append(out, n, STR("; "));
+        if (dropped) n = cpw_note_append(out, n, STR("more than fit"));
         out->note_len = n;
         return;
     }
@@ -3953,6 +3949,18 @@ static void cpw_namespaces_changed(CompletionWorker* w) {
     }
 }
 
+// Hands the editor what it colors: built whole from the namespaces and
+// types into the back buffer, then swapped in as the newest.
+static void cpw_publish_colors(CompletionWorker* w) {
+    DotnetColors* c = &w->colors[w->colors_back];
+    dotnet_colors_build(c, &w->namespaces, &w->types, w->colors_scratch);
+    w->colors_truncated = c->truncated;
+    w->colors_back = cpw_swap_in(&w->colors_middle, w->colors_back);
+    w->colors_stale = 0;
+    atomic_store_u32(&w->colors_published, w->colors_published + 1);
+    if (w->notify) w->notify(w->notify_user);
+}
+
 // Reads an assembly's namespaces: its headers, its CLI header, then only
 // its metadata (not the code and resources around it).
 static b32 cpw_read_assembly(CompletionWorker* w, String path, b32* too_large) {
@@ -4008,6 +4016,7 @@ static b32 cpw_dotnet_step(CompletionWorker* w) {
         if (w->assemblies.hash != previous || w->assemblies.count != previous_count || !previous_count) {
             dotnet_namespaces_clear(&w->namespaces);
             dotnet_types_clear(&w->types);
+            w->colors_stale = 1;
             w->assembly_next = 0;
             w->assemblies_read = 0;
             w->assemblies_skipped = 0;
@@ -4025,9 +4034,13 @@ static b32 cpw_dotnet_step(CompletionWorker* w) {
     }
     b32 finished = w->assembly_next >= w->assemblies.count && w->spec_taken == atomic_load_u32(&w->spec_seq);
     if (finished) atomic_store_u32(&w->spec_done, w->spec_taken);
-    // A list showing gets the new namespaces and types, and stops searching
-    // at the end.
+    // The editor colors with all of them once they are read (not piece by
+    // piece: a reload that reads them again does not flicker); a list
+    // showing gets the new namespaces and types, and stops searching at
+    // the end.
     b32 grew = w->namespaces.count != before || w->types.type_count + w->types.member_count != types_before;
+    if (grew) w->colors_stale = 1;
+    if (finished && w->colors_stale) cpw_publish_colors(w);
     if (grew || finished) cpw_namespaces_changed(w);
     if (finished) atomic_store_u32(&w->spec_published, w->spec_taken);
     return 1;
@@ -4076,8 +4089,8 @@ static void cpw_thread(void* data) {
 
 static u64 cpw_dotnet_memory_required(void) {
     return 2 * (DOTNET_SPEC_CAPACITY + 64) + dotnet_namespaces_memory_required() + dotnet_types_memory_required() +
-           CPW_DOTNET_PATHS +
-           CPW_DOTNET_SCRATCH + CPW_DOTNET_FILE + 3 * 64;
+           CPW_DOTNET_PATHS + CPW_DOTNET_SCRATCH + CPW_DOTNET_FILE + 3 * 64 +
+           COMPLETION_BUFFERS * dotnet_colors_memory_required() + DOTNET_COLOR_SCRATCH + 64;
 }
 
 u64 completion_worker_memory_required(u32 text_capacity) {
@@ -4095,12 +4108,19 @@ static b32 cpw_dotnet_init(CompletionWorker* w, Arena* arena) {
     arena_init(&w->dotnet_paths, paths, CPW_DOTNET_PATHS, "completion .NET paths");
     arena_init(&w->dotnet_scratch, scratch, CPW_DOTNET_SCRATCH, "completion .NET scratch");
     arena_init(&w->dotnet_file, file, CPW_DOTNET_FILE, "completion .NET assembly");
-    return dotnet_namespaces_init(&w->namespaces, arena) && dotnet_types_init(&w->types, arena);
+    for (u32 i = 0; i < COMPLETION_BUFFERS; ++i) {
+        if (!dotnet_colors_init(&w->colors[i], arena)) return 0;
+    }
+    w->colors_scratch = (u32*)arena_push(arena, DOTNET_COLOR_SCRATCH, 64);
+    return w->colors_scratch && dotnet_namespaces_init(&w->namespaces, arena) && dotnet_types_init(&w->types, arena);
 }
 
-b32 completion_worker_init(CompletionWorker* w, Arena* arena, SearchIndex* index, u32 text_capacity) {
+b32 completion_worker_init(CompletionWorker* w, Arena* arena, SearchIndex* index, u32 text_capacity,
+                           void (*notify)(void* user), void* user) {
     memset(w, 0, sizeof(*w));
     w->index = index && index->initialized ? index : 0;
+    w->notify = notify;
+    w->notify_user = user;
     w->text_capacity = text_capacity;
     for (u32 i = 0; i < COMPLETION_BUFFERS; ++i) {
         w->requests[i].text = (char*)arena_push(arena, text_capacity, 64);
@@ -4117,6 +4137,9 @@ b32 completion_worker_init(CompletionWorker* w, Arena* arena, SearchIndex* index
     w->result_back = 0;
     w->result_middle = 1;
     w->result_front = 2;
+    w->colors_back = 0;
+    w->colors_middle = 1;
+    w->colors_front = 2;
     if (!platform_semaphore_init(&w->wake)) return 0;
     return platform_thread_start(&w->thread, cpw_thread, w);
 }
@@ -4187,6 +4210,17 @@ u32 completion_worker_overload(CompletionWorker* w, u32 overload) {
 const CompletionResult* completion_worker_take(CompletionWorker* w) {
     if (!cpw_swap_out(&w->result_middle, &w->result_front)) return 0;
     return &w->results[w->result_front];
+}
+
+void completion_worker_want_dotnet(CompletionWorker* w) {
+    if (atomic_load_u32(&w->dotnet_wanted)) return;
+    atomic_store_u32(&w->dotnet_wanted, 1);
+    platform_semaphore_signal(&w->wake, 1);
+}
+
+const DotnetColors* completion_worker_colors(CompletionWorker* w) {
+    if (!w->colors_scratch || !cpw_swap_out(&w->colors_middle, &w->colors_front)) return 0;
+    return &w->colors[w->colors_front];
 }
 
 b32 completion_worker_busy(CompletionWorker* w) {

@@ -203,6 +203,203 @@ static String dn_type_name(String name) {
 }
 
 // ---------------------------------------------------------------------------
+// What C# highlighting colors.
+
+const char* const dotnet_implicit_usings[DOTNET_IMPLICIT_USINGS] = {
+    "System", "System.Collections.Generic", "System.IO", "System.Linq", "System.Net.Http", "System.Threading",
+    "System.Threading.Tasks",
+};
+
+#define DOTNET_VALUE_SLOTS (DOTNET_COLOR_VALUES * 2)   // a power of two
+#define DOTNET_COLOR_CHARS (DOTNET_NAMESPACE_BYTES + DOTNET_COLOR_BYTES)
+
+u64 dotnet_colors_memory_required(void) {
+    return DOTNET_COLOR_CHARS + (u64)DOTNET_MAX_NAMESPACES * (sizeof(u32) + 2 * sizeof(u16)) +
+           (u64)DOTNET_SLOTS * sizeof(u32) + (u64)DOTNET_MAX_TYPES * (sizeof(u32) + 2 * sizeof(u8) + sizeof(u16)) +
+           (u64)DOTNET_TYPE_SLOTS * sizeof(u32) + (u64)DOTNET_COLOR_VALUES * (2 * sizeof(u32) + sizeof(u8)) +
+           (u64)DOTNET_VALUE_SLOTS * sizeof(u32) + 14 * 64;
+}
+
+b32 dotnet_colors_init(DotnetColors* c, Arena* arena) {
+    memset(c, 0, sizeof(*c));
+    c->chars = (char*)arena_push(arena, DOTNET_COLOR_CHARS, 64);
+    c->ns_start = (u32*)arena_push(arena, (u64)DOTNET_MAX_NAMESPACES * sizeof(u32), 64);
+    c->ns_len = (u16*)arena_push(arena, (u64)DOTNET_MAX_NAMESPACES * sizeof(u16), 64);
+    c->ns_parent = (u16*)arena_push(arena, (u64)DOTNET_MAX_NAMESPACES * sizeof(u16), 64);
+    c->ns_slots = (u32*)arena_push_zero(arena, (u64)DOTNET_SLOTS * sizeof(u32), 64);
+    c->type_start = (u32*)arena_push(arena, (u64)DOTNET_MAX_TYPES * sizeof(u32), 64);
+    c->type_len = (u8*)arena_push(arena, (u64)DOTNET_MAX_TYPES * sizeof(u8), 64);
+    c->type_kind = (u8*)arena_push(arena, (u64)DOTNET_MAX_TYPES * sizeof(u8), 64);
+    c->type_namespace = (u16*)arena_push(arena, (u64)DOTNET_MAX_TYPES * sizeof(u16), 64);
+    c->type_slots = (u32*)arena_push_zero(arena, (u64)DOTNET_TYPE_SLOTS * sizeof(u32), 64);
+    c->value_start = (u32*)arena_push(arena, (u64)DOTNET_COLOR_VALUES * sizeof(u32), 64);
+    c->value_len = (u8*)arena_push(arena, (u64)DOTNET_COLOR_VALUES * sizeof(u8), 64);
+    c->value_type = (u32*)arena_push(arena, (u64)DOTNET_COLOR_VALUES * sizeof(u32), 64);
+    c->value_slots = (u32*)arena_push_zero(arena, (u64)DOTNET_VALUE_SLOTS * sizeof(u32), 64);
+    return c->chars && c->ns_start && c->ns_len && c->ns_parent && c->ns_slots && c->type_start && c->type_len &&
+           c->type_kind && c->type_namespace && c->type_slots && c->value_start && c->value_len && c->value_type &&
+           c->value_slots;
+}
+
+static u32 dn_part_hash(u32 parent, const char* s, u32 len) {
+    return dn_hash(s, len) ^ ((parent + 1) * 2654435761u);
+}
+
+static b32 dn_color_is(const DotnetColors* c, u32 start, u32 len, String name) {
+    return len == name.len && memcmp(c->chars + start, name.data, len) == 0;
+}
+
+// Where DotnetTypes name `name` is in c->chars: copied there the first
+// time (`map` remembers it), INVALID_INDEX when it does not fit.
+static u32 dn_color_chars(DotnetColors* c, const DotnetTypes* t, u32* map, u32 name) {
+    if (map[name]) return map[name] - 1;
+    u32 len = t->name_len[name];
+    u32 start = t->name_start[name];
+    if (start > t->chars_used || len > t->chars_used - start || len > DOTNET_COLOR_CHARS - c->chars_used) {
+        c->truncated = 1;
+        return INVALID_INDEX;
+    }
+    memcpy(c->chars + c->chars_used, t->chars + start, len);
+    map[name] = c->chars_used + 1;
+    c->chars_used += len;
+    return map[name] - 1;
+}
+
+void dotnet_colors_build(DotnetColors* c, const DotnetNamespaces* ns, const DotnetTypes* t, u32* scratch) {
+    if (!c->chars) return;
+    if (c->ns_count) memset(c->ns_slots, 0, (u64)DOTNET_SLOTS * sizeof(u32));
+    if (c->type_count) memset(c->type_slots, 0, (u64)DOTNET_TYPE_SLOTS * sizeof(u32));
+    if (c->value_count) memset(c->value_slots, 0, (u64)DOTNET_VALUE_SLOTS * sizeof(u32));
+    c->chars_used = 0;
+    c->ns_count = 0;
+    c->type_count = 0;
+    c->value_count = 0;
+    c->truncated = 0;
+    // Namespaces keep their indices. A parent comes before its children
+    // (dotnet_namespaces_add), and their parts fit as their names did.
+    u32 ns_count = MIN(ns->count, (u32)DOTNET_MAX_NAMESPACES);
+    for (u32 i = 0; i < ns_count; ++i) {
+        String full = dotnet_namespace(ns, i);
+        u32 parent_len = ns->parent_len[i];
+        u32 parent = DOTNET_COLOR_ROOT;
+        String part = full;
+        if (parent_len && parent_len < full.len) {
+            parent = dotnet_namespaces_find(ns, str_prefix(full, parent_len));
+            part = str_skip(full, parent_len + 1);
+        }
+        c->ns_start[i] = c->chars_used;
+        c->ns_len[i] = 0;
+        c->ns_parent[i] = DOTNET_COLOR_ROOT;
+        c->ns_count = i + 1;
+        if (parent != DOTNET_COLOR_ROOT && parent >= i) continue;   // damaged: never found
+        if (!part.len || part.len > DOTNET_COLOR_CHARS - c->chars_used) continue;
+        memcpy(c->chars + c->chars_used, part.data, part.len);
+        c->chars_used += part.len;
+        c->ns_len[i] = (u16)part.len;
+        c->ns_parent[i] = (u16)parent;
+        u32 at = dn_part_hash(parent, part.data, part.len) & (DOTNET_SLOTS - 1);
+        while (c->ns_slots[at]) at = (at + 1) & (DOTNET_SLOTS - 1);
+        c->ns_slots[at] = i + 1;
+    }
+    // Types and enum values. Every type fits (as many as DotnetTypes
+    // holds); the tables stay at most half full, so probing always ends.
+    u32 names = MIN(t->name_count, (u32)DOTNET_MAX_NAMES);
+    memset(scratch, 0, (u64)names * sizeof(u32));
+    u32 type_count = MIN(t->type_count, (u32)DOTNET_MAX_TYPES);
+    for (u32 i = 0; i < type_count; ++i) {
+        u32 name = t->type_name[i];
+        u32 space = t->type_namespace[i];
+        if (name >= names || space >= c->ns_count) continue;
+        u32 start = dn_color_chars(c, t, scratch, name);
+        if (start == INVALID_INDEX) continue;
+        u32 type = c->type_count++;
+        u32 len = t->name_len[name];
+        c->type_start[type] = start;
+        c->type_len[type] = (u8)len;
+        c->type_kind[type] = t->type_kind[i];
+        c->type_namespace[type] = (u16)space;
+        u32 at = dn_hash(c->chars + start, len) & (DOTNET_TYPE_SLOTS - 1);
+        while (c->type_slots[at]) at = (at + 1) & (DOTNET_TYPE_SLOTS - 1);
+        c->type_slots[at] = type + 1;
+        if (t->type_kind[i] != SYMBOL_ENUM) continue;
+        u32 first = t->type_first[i];
+        u32 end = first + MIN(t->type_member_count[i], t->member_count - MIN(first, t->member_count));
+        for (u32 m = first; m < end; ++m) {
+            u32 value_name = t->member_name[m];
+            if (t->member_kind[m] != SYMBOL_ENUMERATOR || value_name >= names) continue;
+            if (c->value_count >= DOTNET_COLOR_VALUES) {
+                c->truncated = 1;
+                break;
+            }
+            u32 value_start = dn_color_chars(c, t, scratch, value_name);
+            if (value_start == INVALID_INDEX) continue;
+            u32 value = c->value_count++;
+            u32 value_len = t->name_len[value_name];
+            c->value_start[value] = value_start;
+            c->value_len[value] = (u8)value_len;
+            c->value_type[value] = type;
+            u32 slot = dn_part_hash(type, c->chars + value_start, value_len) & (DOTNET_VALUE_SLOTS - 1);
+            while (c->value_slots[slot]) slot = (slot + 1) & (DOTNET_VALUE_SLOTS - 1);
+            c->value_slots[slot] = value + 1;
+        }
+    }
+}
+
+u32 dotnet_colors_namespace(const DotnetColors* c, u32 parent, String part) {
+    if (!c->ns_count || !part.len) return INVALID_INDEX;
+    for (u32 at = dn_part_hash(parent, part.data, part.len) & (DOTNET_SLOTS - 1);; at = (at + 1) & (DOTNET_SLOTS - 1)) {
+        u32 v = c->ns_slots[at];
+        if (!v) return INVALID_INDEX;
+        u32 i = v - 1;
+        if (c->ns_parent[i] == parent && dn_color_is(c, c->ns_start[i], c->ns_len[i], part)) return i;
+    }
+}
+
+u32 dotnet_colors_namespace_named(const DotnetColors* c, String name) {
+    u32 at = DOTNET_COLOR_ROOT;
+    u32 from = 0;
+    for (u32 i = 0; i <= name.len; ++i) {
+        if (i < name.len && name.data[i] != '.') continue;
+        at = dotnet_colors_namespace(c, at, str_make(name.data + from, i - from));
+        if (at == INVALID_INDEX) return INVALID_INDEX;
+        from = i + 1;
+    }
+    return at == DOTNET_COLOR_ROOT ? INVALID_INDEX : at;
+}
+
+// The first type `name` of namespace `ns`, or with `visible` of a namespace set in it.
+static u32 dn_color_type(const DotnetColors* c, String name, const u64* visible, u32 ns) {
+    if (!c->type_count || !name.len) return INVALID_INDEX;
+    for (u32 at = dn_hash(name.data, name.len) & (DOTNET_TYPE_SLOTS - 1);; at = (at + 1) & (DOTNET_TYPE_SLOTS - 1)) {
+        u32 v = c->type_slots[at];
+        if (!v) return INVALID_INDEX;
+        u32 i = v - 1;
+        u32 space = c->type_namespace[i];
+        b32 wanted = visible ? ((visible[space >> 6] >> (space & 63)) & 1) != 0 : space == ns;
+        if (wanted && dn_color_is(c, c->type_start[i], c->type_len[i], name)) return i;
+    }
+}
+
+u32 dotnet_colors_type(const DotnetColors* c, String name, const u64* visible) {
+    return dn_color_type(c, name, visible, INVALID_INDEX);
+}
+
+u32 dotnet_colors_type_in(const DotnetColors* c, u32 ns, String name) {
+    return ns < c->ns_count ? dn_color_type(c, name, 0, ns) : INVALID_INDEX;
+}
+
+b32 dotnet_colors_value(const DotnetColors* c, u32 type, String name) {
+    if (!c->value_count || !name.len || type >= c->type_count) return 0;
+    for (u32 at = dn_part_hash(type, name.data, name.len) & (DOTNET_VALUE_SLOTS - 1);;
+         at = (at + 1) & (DOTNET_VALUE_SLOTS - 1)) {
+        u32 v = c->value_slots[at];
+        if (!v) return 0;
+        u32 i = v - 1;
+        if (c->value_type[i] == type && dn_color_is(c, c->value_start[i], c->value_len[i], name)) return 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Assembly metadata (ECMA-335 partition II).
 
 static u32 dn_u16(const u8* p) { return (u32)p[0] | ((u32)p[1] << 8); }

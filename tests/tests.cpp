@@ -5511,7 +5511,7 @@ static void test_completion_worker(void) {
         u8* block = (u8*)malloc(size);
         Arena arena;
         arena_init(&arena, block, size, "worker");
-        CHECK(block && completion_worker_init(&worker, &arena, &f.s.index, 4096));
+        CHECK(block && completion_worker_init(&worker, &arena, &f.s.index, 4096, 0, 0));
         CompletionWorker* w = &worker;
         const u32 list = COMPLETION_REQUEST_LIST | COMPLETION_REQUEST_INDEX;
         CHECK(completion_worker_take(w) == 0);                 // nothing yet
@@ -8285,6 +8285,229 @@ static void test_dotnet_reads_types(void) {
     memory_shutdown(&memory);
 }
 
+// Classifies C# `text` and colors it with the assemblies' types, as the
+// editor does.
+static void color_csharp(const DotnetColors* colors, const char* text, u8* kinds) {
+    static wchar_t wide[4096];
+    static u8 wide_kinds[4096];
+    u32 length = (u32)strlen(text);
+    if (length > 4096) return;
+    syntax_classify_utf8(text, length, SYNTAX_LANG_CSHARP, wide, wide_kinds, kinds);
+    symbol_colors_apply_dotnet(colors, text, length, kinds);
+}
+
+// C# colors the types of its reference assemblies where the document can
+// see them, as Visual Studio does, and the values of their enums.
+static void test_dotnet_colors(void) {
+    Memory memory;
+    MemoryBudget budget = test_budget();
+    budget.permanent = MB(32);   // the types and their colors
+    CHECK(memory_init(&memory, budget));
+    DotnetNamespaces ns = {};
+    DotnetTypes types = {};
+    static DotnetColors colors;
+    memset(&colors, 0, sizeof(colors));
+    u32* scratch = (u32*)arena_push(&memory.permanent, DOTNET_COLOR_SCRATCH, 64);
+    CHECK(dotnet_namespaces_init(&ns, &memory.permanent) && dotnet_types_init(&types, &memory.permanent) &&
+          dotnet_colors_init(&colors, &memory.permanent) && scratch);
+    if (!scratch || !colors.chars) {
+        memory_shutdown(&memory);
+        return;
+    }
+    // Nothing read: nothing colors, nothing breaks.
+    dotnet_colors_build(&colors, &ns, &types, scratch);
+    static u8 kinds[4096];
+    const char* plain = "using Acme.Widgets; class C { Gadget g; }";
+    color_csharp(&colors, plain, kinds);
+    CHECK(kind_of(plain, kinds, "Gadget") == SYNTAX_TEXT);
+    color_csharp(0, plain, kinds);
+    CHECK(kind_of(plain, kinds, "Gadget") == SYNTAX_TEXT);
+
+    static u8 image[8192];
+    u32 size = test_library(image, sizeof(image), "Acme.Widgets", "SprocketAttribute");
+    CHECK(size && dotnet_read_assembly(str_make((const char*)image, size), &ns, &types));
+    dotnet_colors_build(&colors, &ns, &types, scratch);
+    CHECK(colors.type_count == types.type_count && colors.type_count == 5 && colors.value_count == 2 &&
+          !colors.truncated);
+    u32 acme = dotnet_colors_namespace(&colors, DOTNET_COLOR_ROOT, STR("Acme"));
+    u32 widgets = dotnet_colors_namespace_named(&colors, STR("Acme.Widgets"));
+    CHECK(acme != INVALID_INDEX && widgets != INVALID_INDEX &&
+          dotnet_colors_namespace(&colors, acme, STR("Widgets")) == widgets);
+    CHECK(dotnet_colors_namespace(&colors, DOTNET_COLOR_ROOT, STR("Widgets")) == INVALID_INDEX &&
+          dotnet_colors_namespace_named(&colors, STR("Acme.Nope")) == INVALID_INDEX &&
+          dotnet_colors_namespace_named(&colors, STR("Acme.")) == INVALID_INDEX &&
+          dotnet_colors_namespace_named(&colors, STR("")) == INVALID_INDEX);
+    u32 color = dotnet_colors_type_in(&colors, widgets, STR("Color"));
+    u32 gadget = dotnet_colors_type_in(&colors, widgets, STR("Gadget"));
+    CHECK(color != INVALID_INDEX && gadget != INVALID_INDEX && colors.type_kind[color] == SYMBOL_ENUM &&
+          colors.type_kind[gadget] == SYMBOL_CLASS);
+    CHECK(dotnet_colors_type_in(&colors, acme, STR("Gadget")) == INVALID_INDEX &&
+          dotnet_colors_type_in(&colors, widgets, STR("Internal")) == INVALID_INDEX);
+    CHECK(dotnet_colors_value(&colors, color, STR("Red")) && dotnet_colors_value(&colors, color, STR("Blue")) &&
+          !dotnet_colors_value(&colors, color, STR("Green")) &&
+          !dotnet_colors_value(&colors, gadget, STR("Default")));
+
+    // Imported: types, a base, an interface, `new T()`, enum values.
+    const char* doc =
+        "using Acme.Widgets;\n"
+        "// Gadget in a comment\n"
+        "class C : FancyGadget {\n"
+        "    Gadget g = new Gadget();\n"
+        "    IThing t;\n"
+        "    Color c = Color.Red, d = Color.Green;\n"
+        "    string s = \"Gadget\";\n"
+        "    void M() { g.Gadget(); this.IThing = 1; g.Spin(); Gadget.Create(); Widget w; }\n"
+        "}\n";
+    color_csharp(&colors, doc, kinds);
+    CHECK(kind_of(doc, kinds, "using") == SYNTAX_KEYWORD);
+    CHECK(kind_of(doc, kinds, "Acme") == SYNTAX_TEXT && kind_of(doc, kinds, "Widgets;") == SYNTAX_TEXT);
+    CHECK(kind_of(doc, kinds, "Gadget in") == SYNTAX_COMMENT && kind_of(doc, kinds, "\"Gadget") == SYNTAX_STRING);
+    CHECK(kind_of(doc, kinds, "FancyGadget") == SYNTAX_TYPE && kind_of(doc, kinds, "Gadget g") == SYNTAX_TYPE);
+    CHECK(kind_of(doc, kinds, "Gadget()") == SYNTAX_TYPE);           // constructed, not called
+    CHECK(kind_of(doc, kinds, "IThing t") == SYNTAX_TYPE && kind_of(doc, kinds, "Color c") == SYNTAX_TYPE);
+    CHECK(kind_of(doc, kinds, "Color.Red") == SYNTAX_TYPE && kind_of(doc, kinds, "Red") == SYNTAX_ENUMERATOR);
+    CHECK(kind_of(doc, kinds, "Green") == SYNTAX_TEXT);              // not one of its values
+    CHECK(kind_of(doc, kinds, "Gadget(); this") == SYNTAX_FUNCTION); // g.Gadget(): a member
+    CHECK(kind_of(doc, kinds, "IThing =") == SYNTAX_TEXT);           // this.IThing
+    CHECK(kind_of(doc, kinds, "Spin") == SYNTAX_FUNCTION && kind_of(doc, kinds, "Create") == SYNTAX_FUNCTION);
+    CHECK(kind_of(doc, kinds, "Gadget.Create") == SYNTAX_TYPE && kind_of(doc, kinds, "Widget w") == SYNTAX_TEXT);
+
+    // Not imported: only qualified names color.
+    const char* qualified =
+        "class C { Gadget a; Acme.Widgets.Gadget b; global::Acme.Widgets.IThing c; Acme.Gadget d;\n"
+        "  object e = new Acme.Widgets.FancyGadget(); Acme.Widgets.Color f = Acme.Widgets.Color.Blue; }";
+    color_csharp(&colors, qualified, kinds);
+    CHECK(kind_of(qualified, kinds, "Gadget a") == SYNTAX_TEXT);
+    CHECK(kind_of(qualified, kinds, "Gadget b") == SYNTAX_TYPE && kind_of(qualified, kinds, "IThing") == SYNTAX_TYPE);
+    CHECK(kind_of(qualified, kinds, "Acme") == SYNTAX_TEXT && kind_of(qualified, kinds, "Widgets") == SYNTAX_TEXT);
+    CHECK(kind_of(qualified, kinds, "Gadget d") == SYNTAX_TEXT);     // not in Acme
+    CHECK(kind_of(qualified, kinds, "FancyGadget") == SYNTAX_TYPE && kind_of(qualified, kinds, "Color f") == SYNTAX_TYPE);
+    CHECK(kind_of(qualified, kinds, "Blue") == SYNTAX_ENUMERATOR);
+
+    // A namespace the document declares sees its types and its parents';
+    // `using static`, aliases and using statements import nothing.
+    const char* declared = "namespace Acme.Widgets.Tests { class T { Gadget g; } }";
+    color_csharp(&colors, declared, kinds);
+    CHECK(kind_of(declared, kinds, "Gadget") == SYNTAX_TYPE);
+    const char* scoped = "namespace Acme.Widgets;\nclass T { Gadget g; }";
+    color_csharp(&colors, scoped, kinds);
+    CHECK(kind_of(scoped, kinds, "Gadget") == SYNTAX_TYPE);
+    const char* other =
+        "using static Acme.Widgets.Gadget;\nusing W = Acme.Widgets;\nclass T { void M() { using (Acme.Widgets x) { }\n"
+        "  using var y = 1; Gadget g; W.Gadget h; } }";
+    color_csharp(&colors, other, kinds);
+    CHECK(kind_of(other, kinds, "Gadget g") == SYNTAX_TEXT && kind_of(other, kinds, "Gadget;") == SYNTAX_TYPE);
+    const char* global = "global using Acme.Widgets;\nclass T { Gadget g; }";
+    color_csharp(&colors, global, kinds);
+    CHECK(kind_of(global, kinds, "Gadget") == SYNTAX_TYPE);
+
+    // Implicit usings: System's types color without a directive.
+    static u8 system[8192];
+    u32 system_size = test_library(system, sizeof(system), "System", "Console");
+    CHECK(system_size && dotnet_read_assembly(str_make((const char*)system, system_size), &ns, &types));
+    dotnet_colors_build(&colors, &ns, &types, scratch);
+    CHECK(colors.type_count == 10 && colors.value_count == 4 && !colors.truncated);
+    const char* implicit = "class P { static void Main() { Console.WriteLine(); System.Gadget g; } }";
+    color_csharp(&colors, implicit, kinds);
+    CHECK(kind_of(implicit, kinds, "Console") == SYNTAX_TYPE && kind_of(implicit, kinds, "WriteLine") == SYNTAX_FUNCTION);
+    CHECK(kind_of(implicit, kinds, "System") == SYNTAX_TEXT && kind_of(implicit, kinds, "Gadget") == SYNTAX_TYPE);
+
+    // Attributes name XAttribute; preprocessor lines are not code.
+    const char* attributes =
+        "using Acme.Widgets;\n[Sprocket] class A { }\n[Serializable, Sprocket(1)] class B { }\n"
+        "#region Gadget\n[return: Sprocket] int M() => x[Sprocket];\n";
+    color_csharp(&colors, attributes, kinds);
+    CHECK(kind_of(attributes, kinds, "Sprocket]") == SYNTAX_TYPE && kind_of(attributes, kinds, "Sprocket(") == SYNTAX_TYPE);
+    CHECK(kind_of(attributes, kinds, "Gadget") == SYNTAX_TEXT && kind_of(attributes, kinds, "Sprocket] int") == SYNTAX_TYPE);
+    CHECK(kind_of(attributes, kinds, "Sprocket];") == SYNTAX_TYPE);   // x[Sprocket] is lexically the same
+
+    // Deterministic: the same text colors the same way every time.
+    static u8 again[4096];
+    color_csharp(&colors, doc, again);
+    color_csharp(&colors, doc, kinds);
+    CHECK(memcmp(kinds, again, strlen(doc)) == 0);
+
+    // Full is not fatal: enum values beyond the capacity are dropped, and
+    // the colors say so.
+    dotnet_namespaces_clear(&ns);
+    dotnet_types_clear(&types);
+    CHECK(dotnet_namespaces_add(&ns, STR("Big.Space")));
+    const u32 values = DOTNET_COLOR_VALUES + 4464;
+    memcpy(types.chars, "Big", 3);
+    types.name_start[0] = 0;
+    types.name_len[0] = 3;
+    types.chars_used = 3;
+    for (u32 i = 0; i < values; ++i) {
+        char name[16];
+        u32 n = (u32)snprintf(name, sizeof(name), "V%05u", i);
+        memcpy(types.chars + types.chars_used, name, n);
+        types.name_start[i + 1] = types.chars_used;
+        types.name_len[i + 1] = (u8)n;
+        types.chars_used += n;
+        types.member_name[i] = i + 1;
+        types.member_kind[i] = SYMBOL_ENUMERATOR;
+        types.member_flags[i] = DOTNET_MEMBER_STATIC;
+    }
+    types.name_count = values + 1;
+    types.member_count = values;
+    types.type_count = 1;
+    types.type_name[0] = 0;
+    types.type_namespace[0] = (u16)dotnet_namespaces_find(&ns, STR("Big.Space"));
+    types.type_kind[0] = SYMBOL_ENUM;
+    types.type_first[0] = 0;
+    types.type_member_count[0] = values;
+    dotnet_colors_build(&colors, &ns, &types, scratch);
+    CHECK(colors.truncated && colors.value_count == DOTNET_COLOR_VALUES && colors.type_count == 1);
+    const char* big = "using Big.Space; class C { Big a = Big.V00001; Big b = Big.V69999; }";
+    color_csharp(&colors, big, kinds);
+    CHECK(kind_of(big, kinds, "Big a") == SYNTAX_TYPE && kind_of(big, kinds, "V00001") == SYNTAX_ENUMERATOR);
+    CHECK(kind_of(big, kinds, "V69999") == SYNTAX_TEXT);
+    // A damaged DotnetTypes (indices out of range) builds what is valid.
+    types.type_member_count[0] = 0xFFFFFFFFu;
+    types.member_name[1] = 0xFFFFFFF0u;
+    types.type_count = 2;
+    types.type_name[1] = 0xFFFFFFF0u;
+    types.type_namespace[1] = 0xFFF0;
+    dotnet_colors_build(&colors, &ns, &types, scratch);
+    CHECK(colors.type_count == 1 && colors.value_count == DOTNET_COLOR_VALUES);
+
+    // Every input is hostile: damaged assemblies build colors that stay in
+    // bounds, and any text colors without reading past it.
+    static u8 copy[8192];
+    u32 seed = 777;
+    for (u32 round = 0; round < 2000; ++round) {
+        memcpy(copy, image, size);
+        for (u32 k = 0; k < 4; ++k) {
+            seed = seed * 1103515245u + 12345u;
+            u32 at = 0x248 + (seed >> 8) % (size - 0x248);
+            seed = seed * 1103515245u + 12345u;
+            copy[at] = (u8)(seed >> 16);
+        }
+        dotnet_namespaces_clear(&ns);
+        dotnet_types_clear(&types);
+        dotnet_read_assembly(str_make((const char*)copy, size), &ns, &types);
+        dotnet_colors_build(&colors, &ns, &types, scratch);
+        CHECK(colors.type_count <= types.type_count && colors.ns_count == ns.count);
+        for (u32 i = 0; i < colors.type_count; ++i) {
+            CHECK(colors.type_namespace[i] < colors.ns_count &&
+                  colors.type_start[i] + colors.type_len[i] <= colors.chars_used);
+        }
+        for (u32 i = 0; i < colors.value_count; ++i) CHECK(colors.value_type[i] < colors.type_count);
+        color_csharp(&colors, doc, kinds);
+    }
+    static char garbage[1024];
+    for (u32 round = 0; round < 500; ++round) {
+        for (u32 i = 0; i + 1 < sizeof(garbage); ++i) {
+            seed = seed * 1103515245u + 12345u;
+            static const char alphabet[] = "Gadget.Color Red:[](),;{}\"/*#\n@global using namespace new \xC3\xA9";
+            garbage[i] = alphabet[(seed >> 16) % (sizeof(alphabet) - 1)];
+        }
+        garbage[sizeof(garbage) - 1] = 0;
+        color_csharp(&colors, garbage, kinds);
+    }
+    memory_shutdown(&memory);
+}
+
 static void test_dotnet_versions(void) {
     CHECK(dotnet_version_compare(STR("10.0.2"), STR("9.0.11")) > 0);
     CHECK(dotnet_version_compare(STR("9.0.11"), STR("9.0.2")) > 0);
@@ -9107,7 +9330,7 @@ static void test_completion_worker_assembly_reference(void) {
     void* block = malloc(bytes);
     Arena arena;
     arena_init(&arena, block, bytes, "worker");
-    CHECK(block && completion_worker_init(w, &arena, 0, 4096));
+    CHECK(block && completion_worker_init(w, &arena, 0, 4096, 0, 0));
     completion_worker_references(w, str_cstr(spec), 0);
     worker_post_text(w, "class C { }", SOURCE_CSHARP);   // C# asks for the assemblies
     const CompletionResult* result = worker_result(w, 0);
@@ -9174,7 +9397,7 @@ static void test_completion_worker_namespaces(void) {
     void* block = malloc(bytes);
     Arena arena;
     arena_init(&arena, block, bytes, "worker");
-    CHECK(block && completion_worker_init(w, &arena, 0, 4096));
+    CHECK(block && completion_worker_init(w, &arena, 0, 4096, 0, 0));
     completion_worker_references(w, str_cstr(spec), 0);
     // Nothing is read before C# is edited.
     worker_post_text(w, "using |", SOURCE_C_FAMILY);
@@ -9239,6 +9462,92 @@ static void test_completion_worker_namespaces(void) {
     seq = worker_post_text(w, "using Demo.|", SOURCE_CSHARP);
     result = worker_result(w, result);
     CHECK(result && result->list_seq == seq && result->count == 0 && w->namespaces.count == 0);
+    completion_worker_shutdown(w);
+    free(block);
+    test_remove_tree(&memory.scratch, root);
+    memory_shutdown(&memory);
+}
+
+static volatile u32 g_colors_notified;
+
+static void count_colors(void* user) {
+    (void)user;
+    atomic_add_u32(&g_colors_notified, 1);
+}
+
+// A C# document shown has the assemblies read; the editor gets their
+// colors as a finished snapshot (and a call to say so), keeps the one it
+// has while a newer one is built, and gets nothing new when nothing changed.
+static void test_completion_worker_colors(void) {
+    Memory memory;
+    CHECK(memory_init(&memory, test_budget()));
+    char dir[128];
+    snprintf(dir, sizeof(dir), "jooballin_colors_test_%llu", (unsigned long long)platform_ticks());
+    CHECK(test_make_directory(dir));
+    String root = platform_absolute_path(&memory.permanent, &memory.scratch, str_cstr(dir));
+    static u8 image[8192];
+    u32 size = test_library(image, sizeof(image), "Acme.Widgets", 0);
+    String path = test_put_file(&memory, root, "libs/Acme.dll", image, size);
+    CHECK(path.len);
+    char spec[1024];
+    snprintf(spec, sizeof(spec), "S %.*s%cnone\nN %.*s%cnone\nX %.*s%cnone\nF net10.0\nA %.*s\n", (int)root.len,
+             root.data, PATH_SEP, (int)root.len, root.data, PATH_SEP, (int)root.len, root.data, PATH_SEP,
+             (int)path.len, path.data);
+
+    static CompletionWorker worker;
+    CompletionWorker* w = &worker;
+    u64 bytes = completion_worker_memory_required(4096);
+    void* block = malloc(bytes);
+    Arena arena;
+    arena_init(&arena, block, bytes, "worker");
+    g_colors_notified = 0;
+    CHECK(block && completion_worker_init(w, &arena, 0, 4096, count_colors, 0));
+    completion_worker_references(w, str_cstr(spec), 0);
+    completion_worker_wait(w);
+    // Nothing is read before C# is shown.
+    CHECK(!completion_worker_colors(w) && w->assemblies.count == 0 && g_colors_notified == 0);
+    completion_worker_want_dotnet(w);
+    completion_worker_want_dotnet(w);   // cheap to repeat
+    completion_worker_wait(w);
+    const DotnetColors* colors = completion_worker_colors(w);
+    CHECK(colors && colors->type_count == 4 && g_colors_notified == 1 && w->colors_published == 1);
+    static u8 kinds[4096];
+    const char* doc = "using Acme.Widgets;\nclass C { Gadget g; Sprocket s; Color c = Color.Red; }";
+    color_csharp(colors, doc, kinds);
+    CHECK(kind_of(doc, kinds, "Gadget") == SYNTAX_TYPE && kind_of(doc, kinds, "Red") == SYNTAX_ENUMERATOR);
+    CHECK(kind_of(doc, kinds, "Sprocket") == SYNTAX_TEXT);
+    CHECK(!completion_worker_colors(w));   // taken
+    // Full is not fatal: when enum values did not fit the colors, a C# list says some are missing.
+    w->colors_truncated = 1;
+    worker_post_text(w, "class C { D|", SOURCE_CSHARP);
+    const CompletionResult* result = worker_result(w, 0);
+    CHECK(result && str_make(result->note, result->note_len) == STR("Some .NET types and members are missing: more than fit"));
+    w->colors_truncated = 0;
+    // The same references again (Reload, Rebuild Index): nothing changed,
+    // nothing to color again.
+    completion_worker_references(w, str_cstr(spec), 0);
+    completion_worker_wait(w);
+    CHECK(!completion_worker_colors(w) && g_colors_notified == 1);
+    // The library is rebuilt with a new class: while the worker reads it the
+    // editor keeps coloring with what it has; then it takes the new colors.
+    size = test_library(image, sizeof(image), "Acme.Widgets", "Sprocket");
+    CHECK(test_put_file(&memory, root, "libs/Acme.dll", image, size).len);
+    completion_worker_references(w, str_cstr(spec), 0);
+    completion_worker_wait(w);
+    CHECK(g_colors_notified == 2 && colors->type_count == 4);
+    color_csharp(colors, doc, kinds);
+    CHECK(kind_of(doc, kinds, "Gadget") == SYNTAX_TYPE && kind_of(doc, kinds, "Sprocket") == SYNTAX_TEXT);
+    const DotnetColors* rebuilt = completion_worker_colors(w);
+    CHECK(rebuilt && rebuilt != colors && rebuilt->type_count == 5);
+    color_csharp(rebuilt, doc, kinds);
+    CHECK(kind_of(doc, kinds, "Gadget") == SYNTAX_TYPE && kind_of(doc, kinds, "Sprocket") == SYNTAX_TYPE);
+    // The solution is closed: its types no longer color.
+    completion_worker_references(w, STR(""), 0);
+    completion_worker_wait(w);
+    const DotnetColors* closed = completion_worker_colors(w);
+    CHECK(closed && closed->type_count == 0);
+    color_csharp(closed, doc, kinds);
+    CHECK(kind_of(doc, kinds, "Gadget") == SYNTAX_TEXT);
     completion_worker_shutdown(w);
     free(block);
     test_remove_tree(&memory.scratch, root);
@@ -9926,6 +10235,7 @@ int main(int argc, char** argv) {
     test_dotnet_namespaces();
     test_dotnet_reads_assemblies();
     test_dotnet_reads_types();
+    test_dotnet_colors();
     test_dotnet_versions();
     test_dotnet_references();
     test_recent_list();
@@ -9949,6 +10259,7 @@ int main(int argc, char** argv) {
     test_completion_using_namespaces();
     test_completion_assembly_types();
     test_completion_worker_namespaces();
+    test_completion_worker_colors();
     test_completion_worker_assembly_reference();
     test_dock_layout_and_moves();
     test_dock_hide_and_float();

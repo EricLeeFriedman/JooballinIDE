@@ -107,6 +107,8 @@
 #define GPU_COMPLETION_TIMER_MS 16                        // polls the completion worker while it works
 // The terminal's shell wrote output or changed state.
 #define GPU_WM_TERMINAL (WM_APP + 9)
+// The completion worker read a C# solution's assemblies: new colors.
+#define GPU_WM_DOTNET_COLORS (WM_APP + 10)
 #define GPU_TERMINAL_COLUMNS 256                          // the widest terminal
 #define GPU_TERMINAL_ROWS 200                             // the highest
 #define GPU_TERMINAL_SCROLLBACK 5000                      // lines kept above the screen
@@ -298,7 +300,8 @@ struct GpuApp {
     u8*         kinds_scratch;
     u64         kinds_clock;
     u32         names_seen;      // the index's names_version last colored with
-    u32         symbols_epoch;   // changes when the solution's declared names do
+    u32         symbols_epoch;   // changes when the solution's declared names do (or the .NET colors)
+    const DotnetColors* dotnet_colors; // the reference assemblies' types C# colors (the completion worker's)
     // IntelliSense in the document with the focus, worked out on its own thread.
     UiCompletion completion;
     CompletionWorker completion_worker;
@@ -3349,7 +3352,7 @@ static const UiMenuItem g_document_context[] = {
 static_assert(UI_CODE_COLORS == SYNTAX_KIND_COUNT, "the editor palette needs a color per SyntaxKind");
 
 // Syntax colors of a document drawn this frame (made again only when its
-// text or the solution's declared names changed).
+// text, the solution's declared names or the .NET colors changed).
 static const GpuKinds* gpu_classify(GpuDocument* doc) {
     GpuKinds* entry = 0;
     for (u32 i = 0; i < GPU_KINDS_CACHE; ++i) {
@@ -3371,6 +3374,11 @@ static const GpuKinds* gpu_classify(GpuDocument* doc) {
     if (code && g_gpu.search_ready && workspace_ready(&g_gpu.workspace)) {
         symbol_colors_apply(&g_gpu.search, text.data, text.len, entry->kinds);
     }
+    // C# colors the types of its assemblies once the worker read them.
+    if (doc->language == SYNTAX_LANG_CSHARP && g_gpu.completion.worker) {
+        completion_worker_want_dotnet(g_gpu.completion.worker);
+        symbol_colors_apply_dotnet(g_gpu.dotnet_colors, text.data, text.len, entry->kinds);
+    }
     entry->document = doc;
     entry->version = doc->editor.version;
     entry->epoch = g_gpu.symbols_epoch;
@@ -3387,6 +3395,21 @@ static f32 gpu_button(Ui* ui, UiRect* row, const char* label, UiId id, b32* clic
     ui_text(ui, UI_FONT_UI, b, str_cstr(label), resp.held ? c->accent_text : c->text, UI_ALIGN_CENTER);
     *clicked = resp.clicked;
     return w;
+}
+
+static void gpu_dotnet_colors_notify(void* user) {
+    (void)user;
+    HWND hwnd = g_gpu.window.hwnd;
+    if (hwnd) PostMessageW(hwnd, GPU_WM_DOTNET_COLORS, 0, 0);
+}
+
+// Takes the worker's newest .NET colors: C# documents color again.
+static void gpu_dotnet_colors_poll(void) {
+    const DotnetColors* colors = g_gpu.completion.worker ? completion_worker_colors(g_gpu.completion.worker) : 0;
+    if (!colors) return;
+    g_gpu.dotnet_colors = colors;
+    ++g_gpu.symbols_epoch;
+    gpu_dirty();
 }
 
 // Tells completion about the document drawn next (the one with the focus
@@ -4641,6 +4664,10 @@ static b32 gpu_hook(Win32Window* window, UINT message, WPARAM wparam, LPARAM lpa
         gpu_reveal_poll();
         *result = 0;
         return 1;
+    case GPU_WM_DOTNET_COLORS:
+        gpu_dotnet_colors_poll();
+        *result = 0;
+        return 1;
     case GPU_WM_ICONS:
         gpu_dirty();
         *result = 0;
@@ -4866,7 +4893,8 @@ static b32 gpu_init(HINSTANCE instance, b32 force_software, const wchar_t* path,
                          search_init(&g_gpu.search, &g_gpu.memory.search, search);
     // Completion works on its own thread (without it nothing completes).
     b32 completion = completion_worker_init(&g_gpu.completion_worker, &g_gpu.memory.permanent,
-                                            g_gpu.search_ready ? &g_gpu.search : 0, (u32)GPU_EDITOR_TEXT);
+                                            g_gpu.search_ready ? &g_gpu.search : 0, (u32)GPU_EDITOR_TEXT,
+                                            gpu_dotnet_colors_notify, 0);
     ui_completion_init(&g_gpu.completion, completion ? &g_gpu.completion_worker : 0);
     if (!workspace_init(&g_gpu.workspace, &g_gpu.memory, g_gpu.search_ready ? &g_gpu.search : 0,
                         gpu_workspace_worker, gpu_workspace_notify, 0)) {

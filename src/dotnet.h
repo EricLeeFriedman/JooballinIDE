@@ -121,6 +121,69 @@ inline String dotnet_name(const DotnetTypes* t, u32 name) {
 // The type `name` of namespace `ns` (a DotnetNamespaces index), or INVALID_INDEX.
 u32  dotnet_types_find(const DotnetTypes* t, u32 ns, String name);
 
+// The usings Microsoft.NET.Sdk adds to a project with ImplicitUsings.
+#define DOTNET_IMPLICIT_USINGS 7
+extern const char* const dotnet_implicit_usings[DOTNET_IMPLICIT_USINGS];
+
+// What C# highlighting colors (symbol_colors_apply_dotnet): the public
+// types of the assemblies by namespace and name, and the values of their
+// enums. The thread that owns a DotnetNamespaces and DotnetTypes builds it
+// from them whole; after that it is only read, so it can be handed to
+// another thread (the completion worker hands it to the editor).
+//
+// Namespaces are kept a part each ("IO" under "System"), so a dotted name
+// in a document is looked up one identifier at a time. Every type and
+// namespace of the sources fits; enum values beyond DOTNET_COLOR_VALUES, or
+// names beyond DOTNET_COLOR_BYTES, are dropped and `truncated` says so.
+#define DOTNET_COLOR_VALUES 65536
+#define DOTNET_COLOR_BYTES MB(1)
+#define DOTNET_COLOR_ROOT 0xFFFFu   // the parent of a top-level namespace
+// dotnet_colors_build's scratch: a u32 per DotnetTypes name.
+#define DOTNET_COLOR_SCRATCH ((u64)DOTNET_MAX_NAMES * sizeof(u32))
+
+struct DotnetColors {
+    char* chars;              // name parts and names, back to back (a type name once)
+    u32   chars_used;
+    // Namespaces, in DotnetNamespaces order (the same indices).
+    u32*  ns_start;
+    u16*  ns_len;
+    u16*  ns_parent;          // DOTNET_COLOR_ROOT for a top-level namespace
+    u32*  ns_slots;           // hash table by (parent, part): index + 1
+    u32   ns_count;
+    // Types ("List" for List`1).
+    u32*  type_start;
+    u8*   type_len;
+    u8*   type_kind;          // SymbolKind: class, struct, interface or enum
+    u16*  type_namespace;
+    u32*  type_slots;         // hash table by name: index + 1 (names repeat across namespaces)
+    u32   type_count;
+    // Enum values.
+    u32*  value_start;
+    u8*   value_len;
+    u32*  value_type;
+    u32*  value_slots;        // hash table by (type, name): index + 1
+    u32   value_count;
+    b32   truncated;          // a value or name did not fit
+};
+
+u64  dotnet_colors_memory_required(void);
+b32  dotnet_colors_init(DotnetColors* c, Arena* arena);
+// Replaces what `c` holds with the namespaces of `ns` and the types of
+// `types`. `scratch` is DOTNET_COLOR_SCRATCH bytes.
+void dotnet_colors_build(DotnetColors* c, const DotnetNamespaces* ns, const DotnetTypes* types, u32* scratch);
+// The namespace `part` ("IO") under `parent` (DOTNET_COLOR_ROOT, or a
+// namespace), or INVALID_INDEX.
+u32  dotnet_colors_namespace(const DotnetColors* c, u32 parent, String part);
+// The full namespace `name` ("System.IO"), or INVALID_INDEX.
+u32  dotnet_colors_namespace_named(const DotnetColors* c, String name);
+// The type `name` of a namespace whose bit is set in `visible` (a bit per
+// namespace; the first such type when several are), or INVALID_INDEX.
+u32  dotnet_colors_type(const DotnetColors* c, String name, const u64* visible);
+// The type `name` of namespace `ns`, or INVALID_INDEX.
+u32  dotnet_colors_type_in(const DotnetColors* c, u32 ns, String name);
+// Whether enum `type` has the value `name`.
+b32  dotnet_colors_value(const DotnetColors* c, u32 type, String name);
+
 // Adds the namespaces of the public and forwarded types of the assembly in
 // `image` (the bytes of a .dll), and with `types` its public types and
 // their members. Returns 0 when it is not a .NET assembly this can read.

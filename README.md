@@ -159,9 +159,19 @@ software rasterizer.
   directives in both themes, plus the types, functions, macros and enum
   values the solution's symbol index knows as it fills in (every declared
   name, wherever it is used; a class's constructor does not turn its name
-  into a function). Lexical highlighting covers
-  C/C++, C#, JS/TS/Java/Go/Rust, Python, JSON and XML/HTML/MSBuild markup;
-  other files are plain text.
+  into a function). C# documents also color the public types of the
+  assemblies their projects compile against (the same ones IntelliSense
+  reads, below), and the values of their enums, as Visual Studio does:
+  `Console`, `List`, `AnthropicClient`, `ConsoleColor.Red`. A type colors
+  where the document sees it: its namespace imported (a `using` directive,
+  a namespace the document declares, the SDK's implicit usings) or written
+  out (`System.Text.StringBuilder`, `global::`), and also at `new T(` and
+  in attributes (`[Obsolete]`). After a `.` only what follows a namespace
+  or an enum colors, so a member named like a type does not. The colors
+  come once the completion thread has read the assemblies (opening a C#
+  document starts it); the editor never waits for them. Lexical
+  highlighting covers C/C++, C#, JS/TS/Java/Go/Rust, Python, JSON and
+  XML/HTML/MSBuild markup; other files are plain text.
 * **IntelliSense** completes C/C++ and C# code from the solution's symbol
   index and the document itself. Typing the first letter of a word, `.`,
   `->` or `::` opens a list under the caret; more letters filter it (prefix
@@ -197,7 +207,7 @@ software rasterizer.
     the NuGet packages they reference once a restore has put them in the
     global packages folder, and the assembly files they reference. The
     namespaces are read straight from each assembly's .NET metadata on the
-    completion thread, once a C# document is edited, one assembly between
+    completion thread, once a C# document is shown, one assembly between
     requests; a list shown meanwhile fills in as they come. They are read
     again after a build, when a restore may have added packages, and on
     **Reload** or **Rebuild Index**; an assembly file a project references
