@@ -72,6 +72,7 @@ set(JOOBALLIN_CORE_SOURCES
     src/ui_widgets.cpp
     src/explorer.cpp
     src/workspace.cpp
+    src/reveal.cpp
     src/finder.cpp
     src/editor.cpp
     src/dock.cpp
