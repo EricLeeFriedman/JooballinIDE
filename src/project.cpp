@@ -720,6 +720,7 @@ static b32 is_shown_property(String name) {
         "Sdk", "TargetFramework", "TargetFrameworks", "OutputType", "ConfigurationType", "PlatformToolset",
         "RootNamespace", "AssemblyName", "ProjectGuid", "Keyword", "WindowsTargetPlatformVersion", "LangVersion",
         "Nullable", "CharacterSet", "UseOfMfc", "CLRSupport", "TargetFrameworkVersion", "ItemsProjectGuid",
+        "UseWPF", "UseWindowsForms",
     };
     for (u32 i = 0; i < ARRAY_COUNT(shown); ++i) {
         if (name == str_cstr(shown[i])) return 1;

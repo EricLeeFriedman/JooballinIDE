@@ -22,8 +22,9 @@ b32 workspace_init(Workspace* ws, Memory* memory, SearchIndex* search, Workspace
     ws->worker_create_path = (char*)arena_push_zero(&memory->permanent, WORKSPACE_PATH_CAPACITY, 1);
     ws->create_item_path = (char*)arena_push_zero(&memory->permanent, WORKSPACE_PATH_CAPACITY, 1);
     ws->worker_create_item_path = (char*)arena_push_zero(&memory->permanent, WORKSPACE_PATH_CAPACITY, 1);
+    ws->dotnet_spec = (char*)arena_push_zero(&memory->permanent, DOTNET_SPEC_CAPACITY, 1);
     if (!ws->path || !ws->worker_path || !ws->create_path || !ws->worker_create_path || !ws->create_item_path ||
-        !ws->worker_create_item_path) {
+        !ws->worker_create_item_path || !ws->dotnet_spec) {
         return 0;
     }
     ws->memory = memory;
@@ -51,10 +52,17 @@ static void workspace_loader(void* data) {
             ws->create_ok = scaffold_create_item(&memory->files, &memory->scratch, str_cstr(ws->worker_create_path),
                                                  str_cstr(ws->worker_create_item_path), ws->create_error,
                                                  sizeof(ws->create_error));
+        } else if (ws->worker_create == SCAFFOLD_PACKAGE_REFERENCE ||
+                   ws->worker_create == SCAFFOLD_ASSEMBLY_REFERENCE) {
+            ws->create_ok = scaffold_create_reference(&memory->files, &memory->scratch,
+                                                      str_cstr(ws->worker_create_path), ws->worker_create,
+                                                      str_cstr(ws->worker_create_item_path),
+                                                      str_cstr(ws->worker_create_version), ws->create_error,
+                                                      sizeof(ws->create_error));
         } else {
             ws->create_ok = scaffold_create(&memory->files, &memory->scratch, ws->worker_create, solution,
-                                            str_cstr(ws->worker_create_path), seed, ws->create_error,
-                                            sizeof(ws->create_error));
+                                            str_cstr(ws->worker_create_path), ws->worker_create_flags, seed,
+                                            ws->create_error, sizeof(ws->create_error));
         }
         // The load gets them as fresh as before (not even marked full).
         memory_reset_solution(memory);
@@ -68,11 +76,22 @@ static void workspace_loader(void* data) {
         ok = tree_build(&ws->tree, &ws->sol, memory) && explorer_init(&ws->explorer, &memory->scratch, &ws->tree);
         ws->tree_ms = platform_ticks_to_ms(platform_ticks() - start);
     }
-    if (ok && ws->worker_create != SCAFFOLD_SOLUTION && ws->create_ok) {
-        // The node the UI selects (the project, or the file in it), found
+    b32 project_created = ws->worker_create == SCAFFOLD_CPP_PROJECT || ws->worker_create == SCAFFOLD_CSHARP_PROJECT;
+    if (ok && ws->create_ok && (project_created || ws->worker_create == SCAFFOLD_ITEM)) {
+        // The node the UI selects (the project, or the file in it: a new C#
+        // project's Program.cs, which opens like Visual Studio's), found
         // here so the UI thread never scans the tree.
+        ArenaMark mark = arena_mark(&memory->scratch);
         b32 item = ws->worker_create == SCAFFOLD_ITEM;
         String created = str_cstr(item ? ws->worker_create_item_path : ws->worker_create_path);
+        if (ws->worker_create == SCAFFOLD_CSHARP_PROJECT && (ws->worker_create_flags & SCAFFOLD_PROGRAM)) {
+            String program = str_concat3(&memory->scratch, path_directory(created), STR(PATH_SEP_STR),
+                                         STR(SCAFFOLD_PROGRAM_FILE));
+            if (program.len) {
+                created = program;
+                item = 1;
+            }
+        }
         for (u32 node = 0; node < ws->tree.count; ++node) {
             const TreeNode* n = &ws->tree.nodes[node];
             b32 found = item ? n->kind == NODE_FILE && n->ref < ws->sol.item_count &&
@@ -84,6 +103,14 @@ static void workspace_loader(void* data) {
                 break;
             }
         }
+        arena_restore(mark);
+    }
+    // What C# completion reads namespaces from (the UI hands it on).
+    ws->dotnet_spec_len = 0;
+    ws->dotnet_spec_truncated = 0;
+    if (ok) {
+        ws->dotnet_spec_len = dotnet_solution_spec(&ws->sol, &memory->scratch, ws->dotnet_spec, DOTNET_SPEC_CAPACITY,
+                                                   &ws->dotnet_spec_truncated);
     }
     if (ok && ws->worker) ws->worker(ws, ws->user);
     if (ok && ws->search) {
@@ -118,6 +145,8 @@ static void workspace_start(Workspace* ws) {
     ws->create_kind = SCAFFOLD_NONE;
     memcpy(ws->worker_create_path, ws->create_path, strlen(ws->create_path) + 1);
     memcpy(ws->worker_create_item_path, ws->create_item_path, strlen(ws->create_item_path) + 1);
+    ws->worker_create_flags = ws->create_flags;
+    memcpy(ws->worker_create_version, ws->create_version, sizeof(ws->create_version));
     ws->create_ok = 0;
     ws->created = SCAFFOLD_NONE;
     ws->created_node = INVALID_INDEX;
@@ -165,17 +194,24 @@ b32 workspace_open(Workspace* ws, String path) {
     return workspace_request(ws, path);
 }
 
-b32 workspace_create(Workspace* ws, u32 kind, String solution_path, String project_path, String item_path) {
+b32 workspace_create(Workspace* ws, u32 kind, String solution_path, String project_path, String item_path,
+                     u32 flags, String version) {
     if (kind == SCAFFOLD_NONE || kind >= SCAFFOLD_KIND_COUNT) return 0;
+    b32 adds = kind == SCAFFOLD_ITEM || kind == SCAFFOLD_PACKAGE_REFERENCE || kind == SCAFFOLD_ASSEMBLY_REFERENCE;
     if (!solution_path.len || solution_path.len >= WORKSPACE_PATH_CAPACITY) return 0;
     if (kind != SCAFFOLD_SOLUTION && (!project_path.len || project_path.len >= WORKSPACE_PATH_CAPACITY)) return 0;
-    if (kind == SCAFFOLD_ITEM && (!item_path.len || item_path.len >= WORKSPACE_PATH_CAPACITY)) return 0;
+    if (adds && (!item_path.len || item_path.len >= WORKSPACE_PATH_CAPACITY)) return 0;
+    if (kind != SCAFFOLD_PACKAGE_REFERENCE) version = str_make("", 0);
+    if (version.len >= WORKSPACE_VERSION_CAPACITY) return 0;
     if (kind == SCAFFOLD_SOLUTION) project_path = str_make("", 0);
-    if (kind != SCAFFOLD_ITEM) item_path = str_make("", 0);
+    if (!adds) item_path = str_make("", 0);
     memmove(ws->create_path, project_path.data, project_path.len);
     ws->create_path[project_path.len] = 0;
     memmove(ws->create_item_path, item_path.data, item_path.len);
     ws->create_item_path[item_path.len] = 0;
+    memmove(ws->create_version, version.data, version.len);
+    ws->create_version[version.len] = 0;
+    ws->create_flags = flags;
     ws->create_kind = kind;
     return workspace_request(ws, solution_path);
 }
@@ -314,6 +350,9 @@ u32 workspace_status(Workspace* ws, char* out, u32 capacity) {
                      ws->pending ? "Waiting for the previous load; latest solution queued..."
                      : ws->worker_create == SCAFFOLD_SOLUTION ? "Creating the solution..."
                      : ws->worker_create == SCAFFOLD_ITEM     ? "Adding the file..."
+                     : ws->worker_create == SCAFFOLD_PACKAGE_REFERENCE ||
+                             ws->worker_create == SCAFFOLD_ASSEMBLY_REFERENCE
+                         ? "Adding the reference..."
                      : ws->worker_create != SCAFFOLD_NONE ? "Creating the project..."
                                                           : "Loading solution in background...");
         break;

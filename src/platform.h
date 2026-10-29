@@ -38,6 +38,9 @@ b32  platform_file_open_read(Arena* scratch, String path, PlatformFile* out, Pla
 // Creates or truncates `path` for writing.
 b32  platform_file_create(Arena* scratch, String path, PlatformFile* out);
 b32  platform_file_read(PlatformFile* file, void* dest, u64 size);
+// Reads exactly `size` bytes at `offset` (the next platform_file_read
+// continues after them).
+b32  platform_file_read_at(PlatformFile* file, u64 offset, void* dest, u64 size);
 b32  platform_file_write(PlatformFile* file, const void* data, u64 size);
 void platform_file_close(PlatformFile* file);
 // Creates a directory (hidden on Windows when `hidden`); succeeds if it

@@ -89,10 +89,11 @@ struct String {
     u32 len;
 };
 
-inline String str_make(const char* data, u32 len) {
-    String s;
-    s.data = data;
-    s.len = len;
+// constexpr, so tables of STR() literals are built at compile time (no
+// start-up initializers; MSVC's Release optimizer has been seen to put such
+// a table in read-only memory and still emit a store into it).
+inline constexpr String str_make(const char* data, u32 len) {
+    String s = { data, len };
     return s;
 }
 

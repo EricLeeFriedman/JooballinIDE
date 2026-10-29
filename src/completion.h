@@ -20,6 +20,11 @@
 //     bases, then symbols of the document's own file, keywords, other words
 //     of the document and every other symbol in scope. Within that order
 //     prefix matches rank above word-start and substring matches.
+//   * In a C# using directive (`using System.Col`, `global using`, `using
+//     static`, `using Alias = `) the items are namespaces, as in Visual
+//     Studio: the next part of every namespace under the one typed so far,
+//     from the solution's reference assemblies (dotnet.h) and from the
+//     namespaces its C# files declare.
 //   * completion_step scans the index for symbols in budgeted slices; items
 //     improve while it runs and while the index grows.
 //   * The completion worker (at the end of this file) runs all of this on
@@ -34,6 +39,7 @@
 
 #include "search.h"
 #include "platform.h"
+#include "dotnet.h"
 
 #define COMPLETION_MAX_ITEMS 256
 #define COMPLETION_NAME_CAP 128    // longer names are not offered
@@ -42,6 +48,7 @@
 #define COMPLETION_MAX_SCOPES 16   // a type and its bases
 #define COMPLETION_MAX_BASES 8
 #define COMPLETION_SIGNATURE_CAP 512
+#define COMPLETION_NOTE_CAP 128    // a longer note is cut short
 #define COMPLETION_MAX_OVERLOADS 16
 #define COMPLETION_MAX_CLASSES 256   // class bodies of the document before the caret
 #define COMPLETION_MAX_MEMBERS 2048  // ... and their members
@@ -181,6 +188,7 @@ struct CompletionSource {
     SourceLanguage   language;   // SOURCE_NONE offers the document's words only
     u32              file;       // the document's index file, or INVALID_INDEX
     CompletionFiles* files;      // other indexed files are read through it; may be null
+    const DotnetNamespaces* namespaces; // the reference assemblies' namespaces (C#); may be null
 };
 
 struct CompletionSession {
@@ -197,6 +205,12 @@ struct CompletionSession {
     b32  resolved;               // a member access whose type was found
     b32  own_class;              // ... the class whose body holds the caret (`this->`)
     b32  active;                 // there is something to complete here
+    // A C# using directive: the items are the namespaces under `qualifier`
+    // ("System.Collections" in `using System.Collections.Ge`, "" at the top).
+    b32  using_namespace;
+    b32  using_keywords;         // `static` can still come (right after `using`)
+    char qualifier[COMPLETION_NAME_CAP];
+    u32  qualifier_len;
     // Types whose members are listed (member access) or ranked first (the
     // enclosing class): [0] is the type itself, then its bases.
     u32  scope_count;
@@ -280,6 +294,13 @@ const char* completion_kind_name(u32 kind);
 // item and choosing an overload are small requests of their own. The
 // worker reads the index a slice at a time between search_read_begin and
 // search_read_end, and reads the files it needs from disk itself.
+//
+// The .NET namespaces are the worker's too: the UI hands it what the
+// solution's C# projects reference (dotnet_solution_spec) and, once a C#
+// document asks for completion, the worker finds those assemblies and
+// reads them one at a time between requests; a using directive's list
+// improves as they come in. A new spec replaces the old one (the
+// assemblies are read again only when the files it names changed).
 
 enum CompletionRequestFlags {
     COMPLETION_REQUEST_LIST = 1,       // complete at the caret
@@ -321,6 +342,10 @@ struct CompletionResult {
     u32  described;       // the describe request answered (0: none)
     u32  description_len;
     char description[COMPLETION_SIGNATURE_CAP];
+    // What a using directive's list leaves out because something did not
+    // fit ("Some namespaces are missing: ..."); 0 when nothing.
+    u32  note_len;
+    char note[COMPLETION_NOTE_CAP];
 };
 
 struct CompletionWorker {
@@ -352,6 +377,33 @@ struct CompletionWorker {
     u32               result_back;
     u32               result_front;
 
+    // The .NET references, under side_lock: the newest spec posted.
+    char*             spec_posted;    // DOTNET_SPEC_CAPACITY
+    u32               spec_posted_len;
+    b32               spec_posted_truncated;
+    volatile u32      spec_seq;       // 0: none posted
+
+    // The .NET namespaces (the worker's own).
+    char*             spec;           // the spec being loaded, DOTNET_SPEC_CAPACITY
+    u32               spec_len;
+    b32               spec_truncated; // lines of it did not fit
+    u32               spec_taken;     // spec_seq of `spec`
+    volatile u32      spec_done;      // spec_seq whose assemblies were all read
+    volatile u32      spec_published; // ... and whose list was published after that (tests)
+    volatile u32      dotnet_wanted;  // a C# document asked for completion
+    DotnetRoots       dotnet_roots;   // in dotnet_paths, before paths_base
+    b32               dotnet_rooted;  // dotnet_roots were found
+    ArenaMark         paths_base;
+    DotnetNamespaces  namespaces;
+    DotnetAssemblies  assemblies;     // in dotnet_paths
+    u32               assembly_next;  // the next one to read
+    u32               assemblies_read;     // .NET assemblies among those read
+    u32               assemblies_skipped;  // unreadable, not .NET, or too large
+    u32               assemblies_too_large; // ... of those, metadata over DOTNET_METADATA_BYTES
+    Arena             dotnet_paths;   // the assemblies' paths
+    Arena             dotnet_scratch; // directory listings, path conversion
+    Arena             dotnet_file;    // the assembly being read
+
     // The worker's own state.
     CompletionSession   session;
     CompletionContext   scratch;
@@ -375,10 +427,18 @@ u32  completion_worker_post(CompletionWorker* w);
 // Describe `item` of the newest list / show overload `overload`. Return the request number.
 u32  completion_worker_describe(CompletionWorker* w, const CompletionItem* item);
 u32  completion_worker_overload(CompletionWorker* w, u32 overload);
+// What the solution's C# projects compile against (dotnet_solution_spec;
+// "" for none), replacing what was posted before. A spec's S, N and X lines
+// put the .NET SDK, the NuGet packages and the .NET Framework reference
+// assemblies somewhere else than dotnet_default_roots finds them (tests).
+// `truncated`: the spec left references out (they did not fit); a using
+// directive's list then says its namespaces are incomplete.
+void completion_worker_references(CompletionWorker* w, String spec, b32 truncated);
 // The newest result when it changed since the last call (else null). It
 // stays valid until the next call that returns another one.
 const CompletionResult* completion_worker_take(CompletionWorker* w);
 // Whether requests posted are not yet answered in full.
 b32  completion_worker_busy(CompletionWorker* w);
-// Blocks until everything posted is answered (tests and tools only).
+// Blocks until everything posted is answered and the assemblies wanted are
+// read (tests and tools only).
 void completion_worker_wait(CompletionWorker* w);

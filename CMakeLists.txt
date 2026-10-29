@@ -85,6 +85,7 @@ set(JOOBALLIN_CORE_SOURCES
     src/build_eval.cpp
     src/debugger.cpp
     src/scaffold.cpp
+    src/dotnet.cpp
 )
 if(WIN32)
     list(APPEND JOOBALLIN_CORE_SOURCES src/platform_win32.cpp)

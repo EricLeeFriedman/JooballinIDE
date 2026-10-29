@@ -26,23 +26,30 @@ software rasterizer.
 * **File > New > Blank Solution...** (`Ctrl+Shift+N`) creates an empty
   solution and opens it, and **File > Add > New Project...** (also in the
   Solution Explorer's context menu) adds an empty project to the open one,
-  as Visual Studio's Blank Solution and Empty Project templates do. A dialog
-  asks for the format (`.slnx`, the default, or `.sln`) or the template (an
-  empty C++ project, or an empty SDK-style C# class library for `net10.0`),
-  the name and the location (typed or pasted; there is no Browse button,
+  as Visual Studio's Blank Solution, Empty Project and Console App templates
+  do. A dialog asks for the format (`.slnx`, the default, or `.sln`) or the
+  template (an empty C++ project, or an SDK-style C# console application
+  for `net10.0`, `<OutputType>Exe</OutputType>`, which Start runs), the
+  name and the location (typed or pasted; there is no Browse button,
   because a native folder picker would make the UI thread wait), and says
   what it will create: a solution or project named `Name` goes to
   `<location>\Name\Name.slnx` (or `.sln`, `.vcxproj` with Visual Studio's
   Source/Header/Resource Files filters, `.csproj`). Names Visual Studio
   refuses are refused the same way. A new C++ project builds with the
   toolset of the MSBuild that builds it (`$(DefaultPlatformToolset)`).
+  * A new C# project gets its `Program.cs` unless the dialog's check box
+    (checked by default) is cleared: `Console.WriteLine("Hello, World!");`
+    as a top-level statement, so the project builds and runs as created.
+    It opens once the solution has loaded. Without it the project needs a
+    file with an entry point before it builds.
   * A new C# project also gets a `NuGet.Config` in its folder that clears
     the package and audit sources (unless the folder has one), so building
     it never downloads anything: an SDK-style project still needs the
     restore that writes `obj\project.assets.json`, but without packages that
-    restore only uses the targeting packs that come with the .NET SDK. A
-    project that does reference a package then fails to restore instead of
-    downloading it; delete the file to use NuGet's sources again.
+    restore only uses the targeting packs that come with the .NET SDK (the
+    framework's assemblies, `System.IO` and the rest, need no reference).
+    **Add > Reference...** turns nuget.org on in that file when it adds a
+    package; a `NuGet.Config` written by hand is left alone.
   * The project is added to the solution file with Visual Studio's
     configuration mappings: in a `.sln`, a line pair for every solution
     configuration (Debug-like names build Debug, others Release; `x86`
@@ -80,6 +87,16 @@ software rasterizer.
   * As with a new project, nothing is overwritten, the files are written on
     the loader thread, the open documents are closed first, and the new file
     is selected and opened once the solution has loaded again.
+* **File > Add > Reference...** (also in the Solution Explorer's context
+  menu) adds a reference to the C# project holding the selection: a NuGet
+  package by its id (`Anthropic`) at the version typed, a floating version
+  or range, or the latest (`*`) when the version is left empty, written as
+  `<PackageReference Include="..." Version="..." />`; or an assembly file
+  by its full path, written as `<Reference>` with a `HintPath` relative to
+  the project. The project's `NuGet.Config` gets nuget.org (see above), so
+  the next build restores the package. A reference the project has is
+  refused; like Add New Item, the project is rewritten on the loader thread
+  and the solution loads again.
 * **File > Open Recent** lists the eight most recently opened solutions and
   persists them between runs in the user's local app-data directory.
 * **File > Reload Solution** re-reads everything from disk.
@@ -147,6 +164,18 @@ software rasterizer.
   at once when only one name matches). Class bodies the document declares
   are used before the index has them (unsaved, or no solution open); other
   text files complete the document's own words.
+  * In a C# `using` directive (`using`, `global using`, `using static`,
+    `using Alias =`) the list holds namespaces, one part at a time:
+    `using System.` lists `Collections`, `IO`, `Text`, ... They come from
+    the solution's C# files and from the assemblies its C# projects compile
+    against: the target framework's reference assemblies in the .NET SDK
+    (and those of the shared frameworks they use, such as ASP.NET Core),
+    the NuGet packages they reference once a restore has put them in the
+    global packages folder, and the assembly files they reference. The
+    namespaces are read straight from each assembly's .NET metadata on the
+    completion thread, once a C# document is edited, one assembly between
+    requests; a list shown meanwhile fills in as they come. They are read
+    again after a build, when a restore may have added packages.
 * **Edit > Find...** (`Ctrl+F`) opens a find bar over the active document: it
   highlights and counts the matches as you type, `Enter`/`F3` and
   `Shift+Enter`/`Shift+F3` step through them (wrapping), and `Escape` closes
@@ -525,6 +554,7 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
 | `src/editor.*` | editor document model: gap buffer, line index, multiple carets, undo |
 | `src/symbol_colors.*` | colors identifiers the index declares (types, functions, macros, enumerators) |
 | `src/completion.*` | IntelliSense analysis: context at the caret, type resolution, ranked items, parameter info |
+| `src/dotnet.*` | .NET namespaces from assembly metadata, and the assemblies a solution's C# projects compile against |
 | `src/search.*` | background file/symbol index, on-disk cache and search thread |
 | `src/platform_win32.cpp`, `src/platform_posix.cpp` | thin OS layer (POSIX is only for CI/tests) |
 | `src/font.*`, `src/glyph_atlas.*` | TrueType parser and rasterizer, glyph cache and atlas |

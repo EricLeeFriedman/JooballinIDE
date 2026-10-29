@@ -35,6 +35,7 @@
 #include "build.h"
 #include "debugger.h"
 #include "scaffold.h"
+#include "dotnet.h"
 
 static int g_checks = 0;
 static int g_failures = 0;
@@ -2542,19 +2543,19 @@ static void test_scaffold_creates_solutions_and_projects(void) {
     // A blank solution in folders that do not exist yet.
     String location = str_concat(&memory.permanent, root, STR(PATH_SEP_STR "New" PATH_SEP_STR "Deeper"));
     String sol_path = scaffold_path(&memory.permanent, location, STR("Game"), SCAFFOLD_SOLUTION, 1);
-    CHECK(scaffold_create(files, scratch, SCAFFOLD_SOLUTION, sol_path, STR(""), 1, error, sizeof(error)));
+    CHECK(scaffold_create(files, scratch, SCAFFOLD_SOLUTION, sol_path, STR(""), 0, 1, error, sizeof(error)));
     CHECK(error[0] == 0 && files->used == 0 && scratch->used == 0);
     CHECK(platform_file_exists(scratch, sol_path));
     // Nothing is overwritten.
-    CHECK(!scaffold_create(files, scratch, SCAFFOLD_SOLUTION, sol_path, STR(""), 2, error, sizeof(error)));
+    CHECK(!scaffold_create(files, scratch, SCAFFOLD_SOLUTION, sol_path, STR(""), 0, 2, error, sizeof(error)));
     CHECK(strstr(error, "already exists") != 0);
 
     // Projects next to the solution, and one in a folder of its own.
     String sol_dir = path_directory(sol_path);
     String core = scaffold_path(&memory.permanent, sol_dir, STR("Core"), SCAFFOLD_CPP_PROJECT, 1);
     String tools = scaffold_path(&memory.permanent, root, STR("Tools"), SCAFFOLD_CSHARP_PROJECT, 1);
-    CHECK(scaffold_create(files, scratch, SCAFFOLD_CPP_PROJECT, sol_path, core, 3, error, sizeof(error)));
-    CHECK(scaffold_create(files, scratch, SCAFFOLD_CSHARP_PROJECT, sol_path, tools, 4, error, sizeof(error)));
+    CHECK(scaffold_create(files, scratch, SCAFFOLD_CPP_PROJECT, sol_path, core, 0, 3, error, sizeof(error)));
+    CHECK(scaffold_create(files, scratch, SCAFFOLD_CSHARP_PROJECT, sol_path, tools, 0, 4, error, sizeof(error)));
     String filters = str_concat(&memory.permanent, core, STR(".filters"));
     CHECK(platform_file_exists(scratch, core) && platform_file_exists(scratch, filters) &&
           platform_file_exists(scratch, tools));
@@ -2569,7 +2570,7 @@ static void test_scaffold_creates_solutions_and_projects(void) {
     // The same project again is refused and leaves the solution alone.
     String before = str_make("", 0);
     CHECK(platform_read_file(&memory.permanent, scratch, sol_path, &before));
-    CHECK(!scaffold_create(files, scratch, SCAFFOLD_CPP_PROJECT, sol_path, core, 5, error, sizeof(error)));
+    CHECK(!scaffold_create(files, scratch, SCAFFOLD_CPP_PROJECT, sol_path, core, 0, 5, error, sizeof(error)));
     CHECK(strstr(error, "already exists") != 0);
     String after = str_make("", 0);
     CHECK(platform_read_file(&memory.permanent, scratch, sol_path, &after) && before == after);
@@ -2585,7 +2586,7 @@ static void test_scaffold_creates_solutions_and_projects(void) {
     CHECK(platform_file_write(&own_file, "<configuration />", 17));
     platform_file_close(&own_file);
     String own = scaffold_path(&memory.permanent, root, STR("Own"), SCAFFOLD_CSHARP_PROJECT, 1);
-    CHECK(scaffold_create(files, scratch, SCAFFOLD_CSHARP_PROJECT, sol_path, own, 10, error, sizeof(error)));
+    CHECK(scaffold_create(files, scratch, SCAFFOLD_CSHARP_PROJECT, sol_path, own, 0, 10, error, sizeof(error)));
     String own_text = str_make("", 0);
     CHECK(platform_read_file(&memory.permanent, scratch, own_nuget, &own_text) && own_text == STR("<configuration />"));
 
@@ -2611,15 +2612,15 @@ static void test_scaffold_creates_solutions_and_projects(void) {
     CHECK(tree_build(&tree, &sol, &memory));
     // The empty project shows Visual Studio's filters.
     b32 source_files = 0;
-    for (u32 i = 0; i < tree.count; ++i) source_files |= tree.nodes[i].label == STR("Source Files");
+    for (u32 i = 0; i < tree.count; ++i) if (tree.nodes[i].label == STR("Source Files")) source_files = 1;
     CHECK(source_files);
     memory_reset_solution(&memory);
 
     // A .sln: the project goes in with configuration mappings.
     String classic = scaffold_path(&memory.permanent, root, STR("Classic"), SCAFFOLD_SOLUTION, 0);
     String app = scaffold_path(&memory.permanent, path_directory(classic), STR("App"), SCAFFOLD_CPP_PROJECT, 0);
-    CHECK(scaffold_create(files, scratch, SCAFFOLD_SOLUTION, classic, STR(""), 6, error, sizeof(error)));
-    CHECK(scaffold_create(files, scratch, SCAFFOLD_CPP_PROJECT, classic, app, 7, error, sizeof(error)));
+    CHECK(scaffold_create(files, scratch, SCAFFOLD_SOLUTION, classic, STR(""), 0, 6, error, sizeof(error)));
+    CHECK(scaffold_create(files, scratch, SCAFFOLD_CPP_PROJECT, classic, app, 0, 7, error, sizeof(error)));
     CHECK(solution_load(&memory, classic, test_capacity(), &sol));
     CHECK(sol.format == SOLUTION_FORMAT_SLN && sol.project_count == 1 && sol.config_count == 4);
     CHECK(sol.diagnostic_count == 0);
@@ -2633,7 +2634,7 @@ static void test_scaffold_creates_solutions_and_projects(void) {
     // A missing or broken solution is reported, and nothing is created.
     String missing = str_concat(&memory.permanent, root, STR(PATH_SEP_STR "Missing.sln"));
     String lost = scaffold_path(&memory.permanent, root, STR("Lost"), SCAFFOLD_CPP_PROJECT, 0);
-    CHECK(!scaffold_create(files, scratch, SCAFFOLD_CPP_PROJECT, missing, lost, 8, error, sizeof(error)));
+    CHECK(!scaffold_create(files, scratch, SCAFFOLD_CPP_PROJECT, missing, lost, 0, 8, error, sizeof(error)));
     CHECK(strstr(error, "Unable to read") != 0 && !platform_file_exists(scratch, lost));
     String broken = str_concat(&memory.permanent, root, STR(PATH_SEP_STR "Broken.sln"));
     PlatformFile file;
@@ -2641,7 +2642,7 @@ static void test_scaffold_creates_solutions_and_projects(void) {
     CHECK(platform_file_create(scratch, broken, &file));
     CHECK(platform_file_write(&file, "garbage", 7));
     platform_file_close(&file);
-    CHECK(!scaffold_create(files, scratch, SCAFFOLD_CPP_PROJECT, broken, lost, 9, error, sizeof(error)));
+    CHECK(!scaffold_create(files, scratch, SCAFFOLD_CPP_PROJECT, broken, lost, 0, 9, error, sizeof(error)));
     CHECK(strstr(error, "Unable to add the project") != 0 && !platform_file_exists(scratch, lost));
     CHECK(!platform_directory_exists(scratch, path_directory(lost)));
 
@@ -2754,9 +2755,9 @@ static void test_scaffold_creates_items(void) {
     String sol_dir = path_directory(sol_path);
     String core = scaffold_path(&memory.permanent, sol_dir, STR("Core"), SCAFFOLD_CPP_PROJECT, 1);
     String tools = scaffold_path(&memory.permanent, sol_dir, STR("Tools"), SCAFFOLD_CSHARP_PROJECT, 1);
-    CHECK(scaffold_create(files, scratch, SCAFFOLD_SOLUTION, sol_path, STR(""), 1, error, sizeof(error)));
-    CHECK(scaffold_create(files, scratch, SCAFFOLD_CPP_PROJECT, sol_path, core, 2, error, sizeof(error)));
-    CHECK(scaffold_create(files, scratch, SCAFFOLD_CSHARP_PROJECT, sol_path, tools, 3, error, sizeof(error)));
+    CHECK(scaffold_create(files, scratch, SCAFFOLD_SOLUTION, sol_path, STR(""), 0, 1, error, sizeof(error)));
+    CHECK(scaffold_create(files, scratch, SCAFFOLD_CPP_PROJECT, sol_path, core, 0, 2, error, sizeof(error)));
+    CHECK(scaffold_create(files, scratch, SCAFFOLD_CSHARP_PROJECT, sol_path, tools, 0, 3, error, sizeof(error)));
     String core_dir = path_directory(core);
     String tools_dir = path_directory(tools);
     String filters = str_concat(&memory.permanent, core, STR(".filters"));
@@ -2899,12 +2900,21 @@ static void test_platform_cpu_usage(void) {
     Memory memory;
     CHECK(memory_init(&memory, memory_default_budget()));
     PlatformCpuUsage before, after;
+    memset(&before, 0, sizeof(before));
+    memset(&after, 0, sizeof(after));
     CHECK(platform_cpu_usage(&memory.scratch, &before));
+    // Spinning shows up as the process's CPU time. A busy machine gives the
+    // thread less of the wall clock, so it spins until it does (or 2 s).
     volatile u64 spin = 0;
     u64 start = platform_ticks();
-    while (platform_ticks_to_ms(platform_ticks() - start) < 50.0) spin += 1;
-    CHECK(platform_cpu_usage(&memory.scratch, &after));
-    CHECK(after.process_ms >= before.process_ms + 20);
+    b32 measured = 0;
+    while (!measured && platform_ticks_to_ms(platform_ticks() - start) < 2000.0) {
+        u64 slice = platform_ticks();
+        while (platform_ticks_to_ms(platform_ticks() - slice) < 25.0) spin += 1;
+        CHECK(platform_cpu_usage(&memory.scratch, &after));
+        measured = after.process_ms >= before.process_ms + 20;
+    }
+    CHECK(measured);
     CHECK(after.antimalware_ms >= before.antimalware_ms);
 #if !defined(_WIN32)
     CHECK(!after.antimalware_running && after.antimalware_ms == 0);
@@ -3899,9 +3909,12 @@ static void test_workspace_loading(void) {
     ExclusionEvidence evidence;
     CHECK(ws.index_watch);
     search_index_wait(&search);
-    CHECK(workspace_take_index_evidence(&ws, &memory.ui, &evidence));
-    CHECK(evidence.files_parsed == 4 && memory.ui.used == 0);
-    CHECK(!workspace_take_index_evidence(&ws, &memory.ui, &evidence));
+    // The process list takes room on a busy machine: the scratch arena, not
+    // the test's small UI arena.
+    u64 scratch_used = memory.scratch.used;
+    CHECK(workspace_take_index_evidence(&ws, &memory.scratch, &evidence));
+    CHECK(evidence.files_parsed == 4 && memory.scratch.used == scratch_used);
+    CHECK(!workspace_take_index_evidence(&ws, &memory.scratch, &evidence));
 
     // Details of the solution and of a file.
     ArenaMark mark = arena_mark(&memory.ui);
@@ -3982,7 +3995,7 @@ static void test_workspace_creates_solutions_and_projects(void) {
     // A blank solution is created, then loaded like any other.
     String sol = scaffold_path(&memory.permanent, root, STR("Blank"), SCAFFOLD_SOLUTION, 1);
     CHECK(!workspace_take_creation(&ws, &kind, &error, &node));
-    CHECK(workspace_create(&ws, SCAFFOLD_SOLUTION, sol, STR(""), STR("")));
+    CHECK(workspace_create(&ws, SCAFFOLD_SOLUTION, sol, STR(""), STR(""), 0, STR("")));
     char status[256];
     workspace_status(&ws, status, sizeof(status));
     CHECK(ws.state == WORKSPACE_READY || strcmp(status, "Creating the solution...") == 0);
@@ -3995,7 +4008,7 @@ static void test_workspace_creates_solutions_and_projects(void) {
     // A project is added and the solution loads again with it.
     String sol_dir = path_directory(sol);
     String core = scaffold_path(&memory.permanent, sol_dir, STR("Core"), SCAFFOLD_CPP_PROJECT, 1);
-    CHECK(workspace_create(&ws, SCAFFOLD_CPP_PROJECT, sol, core, STR("")));
+    CHECK(workspace_create(&ws, SCAFFOLD_CPP_PROJECT, sol, core, STR(""), 0, STR("")));
     workspace_wait(&ws);
     CHECK(workspace_ready(&ws) && ws.sol.project_count == 1);
     CHECK(workspace_take_creation(&ws, &kind, &error, &node) && kind == SCAFFOLD_CPP_PROJECT && error == 0);
@@ -4004,14 +4017,14 @@ static void test_workspace_creates_solutions_and_projects(void) {
     if (node != INVALID_INDEX) CHECK(ws.tree.nodes[node].kind == NODE_PROJECT);
 
     // A project that cannot be created leaves the solution loaded and says why.
-    CHECK(workspace_create(&ws, SCAFFOLD_CPP_PROJECT, sol, core, STR("")));
+    CHECK(workspace_create(&ws, SCAFFOLD_CPP_PROJECT, sol, core, STR(""), 0, STR("")));
     workspace_wait(&ws);
     CHECK(workspace_ready(&ws) && ws.sol.project_count == 1);
     CHECK(workspace_take_creation(&ws, &kind, &error, &node) && kind == SCAFFOLD_CPP_PROJECT && error &&
           strstr(error, "already exists") && node == INVALID_INDEX);
 
     // A solution that cannot be created leaves nothing open.
-    CHECK(workspace_create(&ws, SCAFFOLD_SOLUTION, sol, STR(""), STR("")));
+    CHECK(workspace_create(&ws, SCAFFOLD_SOLUTION, sol, STR(""), STR(""), 0, STR("")));
     workspace_wait(&ws);
     CHECK(ws.state == WORKSPACE_EMPTY && ws.path[0] == 0 && ws.tree.count == 0 && memory.model.used == 0);
     CHECK(workspace_take_creation(&ws, &kind, &error, &node) && kind == SCAFFOLD_SOLUTION && error);
@@ -4022,7 +4035,7 @@ static void test_workspace_creates_solutions_and_projects(void) {
     String queued = scaffold_path(&memory.permanent, sol_dir, STR("Queued"), SCAFFOLD_CSHARP_PROJECT, 1);
     probe.hold = 1;
     CHECK(workspace_open(&ws, sol));
-    CHECK(workspace_create(&ws, SCAFFOLD_CSHARP_PROJECT, sol, late, STR("")));
+    CHECK(workspace_create(&ws, SCAFFOLD_CSHARP_PROJECT, sol, late, STR(""), 0, STR("")));
     CHECK(workspace_open(&ws, sol));
     probe.hold = 0;
     workspace_wait(&ws);
@@ -4030,7 +4043,7 @@ static void test_workspace_creates_solutions_and_projects(void) {
     CHECK(!workspace_take_creation(&ws, &kind, &error, &node));
     probe.hold = 1;
     CHECK(workspace_open(&ws, sol));
-    CHECK(workspace_create(&ws, SCAFFOLD_CSHARP_PROJECT, sol, queued, STR("")));
+    CHECK(workspace_create(&ws, SCAFFOLD_CSHARP_PROJECT, sol, queued, STR(""), 0, STR("")));
     probe.hold = 0;
     workspace_wait(&ws);
     CHECK(workspace_ready(&ws) && ws.sol.project_count == 2);
@@ -4038,7 +4051,7 @@ static void test_workspace_creates_solutions_and_projects(void) {
     CHECK(node != INVALID_INDEX && ws.tree.nodes[node].label == STR("Queued"));
     // A file is added to a project and the loader finds its node.
     String source = str_concat(&memory.permanent, path_directory(core), STR(PATH_SEP_STR "Source.cpp"));
-    CHECK(workspace_create(&ws, SCAFFOLD_ITEM, sol, core, source));
+    CHECK(workspace_create(&ws, SCAFFOLD_ITEM, sol, core, source, 0, STR("")));
     workspace_status(&ws, status, sizeof(status));
     CHECK(ws.state == WORKSPACE_READY || strcmp(status, "Adding the file...") == 0);
     workspace_wait(&ws);
@@ -4047,16 +4060,16 @@ static void test_workspace_creates_solutions_and_projects(void) {
     CHECK(node != INVALID_INDEX && ws.tree.nodes[node].kind == NODE_FILE &&
           ws.tree.nodes[node].label == STR("Source.cpp"));
     // Again: refused, and the solution stays loaded.
-    CHECK(workspace_create(&ws, SCAFFOLD_ITEM, sol, core, source));
+    CHECK(workspace_create(&ws, SCAFFOLD_ITEM, sol, core, source, 0, STR("")));
     workspace_wait(&ws);
     CHECK(workspace_ready(&ws));
     CHECK(workspace_take_creation(&ws, &kind, &error, &node) && kind == SCAFFOLD_ITEM && error &&
           strstr(error, "already exists") && node == INVALID_INDEX);
     // Bad requests are refused.
-    CHECK(!workspace_create(&ws, SCAFFOLD_ITEM, sol, core, STR("")));
-    CHECK(!workspace_create(&ws, SCAFFOLD_NONE, sol, core, STR("")));
-    CHECK(!workspace_create(&ws, SCAFFOLD_CPP_PROJECT, sol, STR(""), STR("")));
-    CHECK(!workspace_create(&ws, SCAFFOLD_SOLUTION, STR(""), STR(""), STR("")));
+    CHECK(!workspace_create(&ws, SCAFFOLD_ITEM, sol, core, STR(""), 0, STR("")));
+    CHECK(!workspace_create(&ws, SCAFFOLD_NONE, sol, core, STR(""), 0, STR("")));
+    CHECK(!workspace_create(&ws, SCAFFOLD_CPP_PROJECT, sol, STR(""), STR(""), 0, STR("")));
+    CHECK(!workspace_create(&ws, SCAFFOLD_SOLUTION, STR(""), STR(""), STR(""), 0, STR("")));
     workspace_shutdown(&ws);
 
     String filters = str_concat(&memory.permanent, core, STR(".filters"));
@@ -7631,6 +7644,841 @@ static void test_build_runner_nmake(void) {
     test_remove_directory(dir);
 }
 
+// ---------------------------------------------------------------------------
+// C# projects: console apps, Program.cs, references and the namespaces
+// `using` completes.
+
+// A file under `root` at `relative` ('/' separated), with its folders.
+static String test_put_file(Memory* m, String root, const char* relative, const void* data, u32 size) {
+    char path[2048];
+    int length = snprintf(path, sizeof(path), "%.*s%c%s", (int)root.len, root.data, PATH_SEP, relative);
+    if (length <= 0 || (u32)length >= sizeof(path)) return str_make("", 0);
+    for (int i = (int)root.len + 1; i < length; ++i) {
+        if (path[i] != '/') continue;
+        path[i] = PATH_SEP;
+        platform_create_directory(&m->scratch, str_make(path, (u32)i), 0);
+    }
+    String result = str_copy(&m->permanent, str_make(path, (u32)length));
+    PlatformFile file;
+    memset(&file, 0, sizeof(file));
+    if (!platform_file_create(&m->scratch, result, &file)) return str_make("", 0);
+    b32 ok = platform_file_write(&file, data, size);
+    platform_file_close(&file);
+    return ok ? result : str_make("", 0);
+}
+
+struct TestTree {
+    char names[64][128];
+    b32  dirs[64];
+    u32  count;
+};
+
+static void test_tree_entry(void* user, String name, b32 is_directory) {
+    TestTree* t = (TestTree*)user;
+    if (t->count >= 64 || name.len >= 128) return;
+    memcpy(t->names[t->count], name.data, name.len);
+    t->names[t->count][name.len] = 0;
+    t->dirs[t->count++] = is_directory;
+}
+
+// Deletes `dir` and everything in it.
+static void test_remove_tree(Arena* scratch, String dir) {
+    TestTree* t = (TestTree*)malloc(sizeof(TestTree));
+    if (!t) return;
+    t->count = 0;
+    platform_list_directory(scratch, dir, test_tree_entry, t);
+    for (u32 i = 0; i < t->count; ++i) {
+        ArenaMark mark = arena_mark(scratch);
+        String path = str_concat3(scratch, dir, STR(PATH_SEP_STR), str_cstr(t->names[i]));
+        if (t->dirs[i]) test_remove_tree(scratch, path);
+        else platform_delete_file(scratch, path);
+        arena_restore(mark);
+    }
+    free(t);
+    char path[2048];
+    snprintf(path, sizeof(path), "%.*s", (int)dir.len, dir.data);
+#if defined(_WIN32)
+    _rmdir(path);
+#else
+    rmdir(path);
+#endif
+}
+
+static void tw16(u8* p, u32 v) {
+    p[0] = (u8)v;
+    p[1] = (u8)(v >> 8);
+}
+
+static void tw32(u8* p, u32 v) {
+    tw16(p, v & 0xFFFF);
+    tw16(p + 2, v >> 16);
+}
+
+// A minimal .NET assembly: one PE32 section with a CLI header and metadata
+// whose TypeDef table has a public type in each namespace of `defined` and
+// an internal one in "Hidden", and whose ExportedType table forwards a type
+// in each namespace of `forwarded`. Returns its size.
+static u32 test_assembly(u8* out, u32 capacity, const char* const* defined, u32 defined_count,
+                         const char* const* forwarded, u32 forwarded_count) {
+    if (capacity < 4096 || defined_count + forwarded_count > 16) return 0;
+    memset(out, 0, capacity);
+    // #Strings.
+    u8 strings[1024];
+    memset(strings, 0, sizeof(strings));
+    u32 slen = 1;
+    u32 type_name = slen;
+    memcpy(strings + slen, "T", 2);
+    slen += 2;
+    u32 hidden = slen;
+    memcpy(strings + slen, "Hidden", 7);
+    slen += 7;
+    u32 names[32];
+    for (u32 i = 0; i < defined_count + forwarded_count; ++i) {
+        const char* ns = i < defined_count ? defined[i] : forwarded[i - defined_count];
+        names[i] = slen;
+        u32 n = (u32)strlen(ns) + 1;
+        memcpy(strings + slen, ns, n);
+        slen += n;
+    }
+    slen = (slen + 3) & ~3u;
+    // #~: Module, TypeDef and (with forwarded types) ExportedType.
+    u8 tables[2048];
+    memset(tables, 0, sizeof(tables));
+    tables[4] = 2;    // major version
+    tables[7] = 1;
+    u64 valid = 1ull | (1ull << 2) | (forwarded_count ? 1ull << 0x27 : 0);
+    tw32(tables + 8, (u32)valid);
+    tw32(tables + 12, (u32)(valid >> 32));
+    u32 t = 24;
+    tw32(tables + t, 1);
+    t += 4;
+    tw32(tables + t, defined_count + 1);
+    t += 4;
+    if (forwarded_count) {
+        tw32(tables + t, forwarded_count);
+        t += 4;
+    }
+    tw16(tables + t + 2, type_name);  // Module: Generation, Name, Mvid, EncId, EncBaseId
+    t += 10;
+    for (u32 i = 0; i <= defined_count; ++i) {
+        // TypeDef: Flags, TypeName, TypeNamespace, Extends, FieldList, MethodList
+        tw32(tables + t, i < defined_count ? 1u : 0u);
+        tw16(tables + t + 4, type_name);
+        tw16(tables + t + 6, i < defined_count ? names[i] : hidden);
+        tw16(tables + t + 10, 1);
+        tw16(tables + t + 12, 1);
+        t += 14;
+    }
+    for (u32 i = 0; i < forwarded_count; ++i) {
+        // ExportedType: Flags (a forwarder), TypeDefId, TypeName, TypeNamespace, Implementation
+        tw32(tables + t, 0x00200000u);
+        tw16(tables + t + 8, type_name);
+        tw16(tables + t + 10, names[defined_count + i]);
+        t += 14;
+    }
+    t = (t + 3) & ~3u;
+    // The metadata root and its two streams.
+    const u32 header = 64;
+    u32 md_size = header + t + slen;
+    const u32 raw = 0x200, rva = 0x2000, md_at = 0x248;
+    u32 total = md_at + md_size;
+    if (total > capacity) return 0;
+    u8* md = out + md_at;
+    tw32(md, 0x424A5342u);
+    tw16(md + 4, 1);
+    tw16(md + 6, 1);
+    tw32(md + 12, 12);
+    memcpy(md + 16, "v4.0.30319", 10);
+    tw16(md + 30, 2);
+    tw32(md + 32, header);
+    tw32(md + 36, t);
+    memcpy(md + 40, "#~", 2);
+    tw32(md + 44, header + t);
+    tw32(md + 48, slen);
+    memcpy(md + 52, "#Strings", 8);
+    memcpy(md + header, tables, t);
+    memcpy(md + header + t, strings, slen);
+    // DOS header, PE signature, COFF header, PE32 optional header.
+    out[0] = 'M';
+    out[1] = 'Z';
+    tw32(out + 0x3C, 0x80);
+    memcpy(out + 0x80, "PE\0\0", 4);
+    tw16(out + 0x84, 0x14C);
+    tw16(out + 0x86, 1);
+    tw16(out + 0x94, 224);
+    tw16(out + 0x96, 0x2102);
+    tw16(out + 0x98, 0x10B);
+    tw32(out + 0x98 + 92, 16);
+    tw32(out + 0x98 + 96 + 14 * 8, rva);
+    tw32(out + 0x98 + 96 + 14 * 8 + 4, 72);
+    // The section, then the CLI header at its start.
+    u8* section = out + 0x98 + 224;
+    memcpy(section, ".text", 5);
+    tw32(section + 8, total - raw);
+    tw32(section + 12, rva);
+    tw32(section + 16, total - raw);
+    tw32(section + 20, raw);
+    tw32(out + raw, 72);
+    tw16(out + raw + 4, 2);
+    tw16(out + raw + 6, 5);
+    tw32(out + raw + 8, rva + (md_at - raw));
+    tw32(out + raw + 12, md_size);
+    return total;
+}
+
+static void test_dotnet_namespaces(void) {
+    Memory memory;
+    CHECK(memory_init(&memory, test_budget()));
+    DotnetNamespaces ns;
+    CHECK(dotnet_namespaces_init(&ns, &memory.permanent));
+    // A namespace brings its parents.
+    CHECK(dotnet_namespaces_add(&ns, STR("System.Collections.Generic")));
+    CHECK(ns.count == 3 && dotnet_namespaces_has(&ns, STR("System")) &&
+          dotnet_namespaces_has(&ns, STR("System.Collections")) && !dotnet_namespaces_has(&ns, STR("Collections")));
+    CHECK(dotnet_namespace(&ns, 0) == STR("System") && ns.parent_len[0] == 0);
+    CHECK(dotnet_namespace(&ns, 2) == STR("System.Collections.Generic") && ns.parent_len[2] == 18);
+    CHECK(dotnet_namespaces_add(&ns, STR("System.IO")) && ns.count == 4);
+    CHECK(dotnet_namespaces_add(&ns, STR("System.IO")) && ns.count == 4);   // once
+    // What is not a namespace is ignored.
+    static const char* const ignored[] = { "", ".A", "A.", "A..B", "<Module>", "1A", "A B", "A-B" };
+    for (u32 i = 0; i < ARRAY_COUNT(ignored); ++i) CHECK(dotnet_namespaces_add(&ns, str_cstr(ignored[i])));
+    CHECK(ns.count == 4 && !ns.truncated);
+    // Full is not fatal: what does not fit is dropped, and says so.
+    char name[32];
+    for (u32 i = 0; i < DOTNET_MAX_NAMESPACES + 10; ++i) {
+        snprintf(name, sizeof(name), "N%u", i);
+        dotnet_namespaces_add(&ns, str_cstr(name));
+    }
+    CHECK(ns.count == DOTNET_MAX_NAMESPACES && ns.truncated && dotnet_namespaces_has(&ns, STR("System.IO")));
+    dotnet_namespaces_clear(&ns);
+    CHECK(ns.count == 0 && !ns.truncated && !dotnet_namespaces_has(&ns, STR("System")));
+    memory_shutdown(&memory);
+}
+
+static void test_dotnet_reads_assemblies(void) {
+    Memory memory;
+    CHECK(memory_init(&memory, test_budget()));
+    DotnetNamespaces ns;
+    CHECK(dotnet_namespaces_init(&ns, &memory.permanent));
+    static u8 image[8192];
+    static const char* const defined[] = { "Demo.Core", "Demo.Core.Io", "Other" };
+    static const char* const forwarded[] = { "Fwd.Types" };
+    u32 size = test_assembly(image, sizeof(image), defined, 3, forwarded, 1);
+    CHECK(size > 0x248);
+    // Public types and forwarded types name namespaces; internal ones do not.
+    CHECK(dotnet_read_assembly(str_make((const char*)image, size), &ns));
+    CHECK(dotnet_namespaces_has(&ns, STR("Demo")) && dotnet_namespaces_has(&ns, STR("Demo.Core")) &&
+          dotnet_namespaces_has(&ns, STR("Demo.Core.Io")) && dotnet_namespaces_has(&ns, STR("Other")) &&
+          dotnet_namespaces_has(&ns, STR("Fwd")) && dotnet_namespaces_has(&ns, STR("Fwd.Types")));
+    CHECK(!dotnet_namespaces_has(&ns, STR("Hidden")) && ns.count == 6);
+    // Without an ExportedType table too.
+    dotnet_namespaces_clear(&ns);
+    size = test_assembly(image, sizeof(image), defined, 1, 0, 0);
+    CHECK(dotnet_read_assembly(str_make((const char*)image, size), &ns) && ns.count == 2);
+    // Not assemblies: nothing.
+    dotnet_namespaces_clear(&ns);
+    CHECK(!dotnet_read_assembly(STR(""), &ns) && !dotnet_read_assembly(STR("MZ"), &ns));
+    CHECK(!dotnet_read_assembly(STR("not an assembly at all, just some text that is long enough to have a header"),
+                                &ns));
+    // Every input is hostile: every cut and thousands of damaged copies are
+    // read or refused, never read past.
+    size = test_assembly(image, sizeof(image), defined, 3, forwarded, 1);
+    static u8 copy[8192];
+    for (u32 cut = 0; cut < size; ++cut) {
+        memcpy(copy, image, cut);
+        dotnet_read_assembly(str_make((const char*)copy, cut), &ns);
+    }
+    u32 seed = 12345;
+    for (u32 round = 0; round < 4000; ++round) {
+        memcpy(copy, image, size);
+        for (u32 k = 0; k < 4; ++k) {
+            seed = seed * 1103515245u + 12345u;
+            u32 at = (seed >> 8) % size;
+            seed = seed * 1103515245u + 12345u;
+            copy[at] = (u8)(seed >> 16);
+        }
+        dotnet_read_assembly(str_make((const char*)copy, size), &ns);
+    }
+    CHECK(ns.count <= DOTNET_MAX_NAMESPACES);
+    memory_shutdown(&memory);
+}
+
+static void test_dotnet_versions(void) {
+    CHECK(dotnet_version_compare(STR("10.0.2"), STR("9.0.11")) > 0);
+    CHECK(dotnet_version_compare(STR("9.0.11"), STR("9.0.2")) > 0);
+    CHECK(dotnet_version_compare(STR("1.2"), STR("1.2.0")) == 0);
+    CHECK(dotnet_version_compare(STR("1.2.0-rc.1"), STR("1.2.0")) < 0);
+    CHECK(dotnet_version_compare(STR("1.2.0-beta"), STR("1.2.0-alpha")) > 0);
+    CHECK(dotnet_version_compare(STR("13.0.3"), STR("13.0.3")) == 0);
+    CHECK(dotnet_version_compare(STR(""), STR("0")) == 0);
+}
+
+// What the C# projects compile against, and where those assemblies are.
+static void test_dotnet_references(void) {
+    Memory memory;
+    CHECK(memory_init(&memory, test_budget()));
+    char dir[128];
+    snprintf(dir, sizeof(dir), "jooballin_dotnet_test_%llu", (unsigned long long)platform_ticks());
+    CHECK(test_make_directory(dir));
+    String root = platform_absolute_path(&memory.permanent, &memory.scratch, str_cstr(dir));
+    const char* slnx = "<Solution>\n  <Project Path=\"App/App.csproj\" />\n  <Project Path=\"Old/Old.csproj\" />\n"
+                       "  <Project Path=\"Native/Native.vcxproj\" />\n</Solution>\n";
+    const char* app = "<Project Sdk=\"Microsoft.NET.Sdk.Web\">\n  <PropertyGroup>\n"
+                      "    <TargetFrameworks>net10.0;net8.0</TargetFrameworks>\n    <UseWPF>true</UseWPF>\n"
+                      "  </PropertyGroup>\n  <ItemGroup>\n    <PackageReference Include=\"Anthropic\" Version=\"1.2.0\" />\n"
+                      "    <PackageReference Include=\"Newtonsoft.Json\" />\n"
+                      "    <Reference Include=\"Lib\"><HintPath>..\\libs\\Lib.dll</HintPath></Reference>\n"
+                      "    <FrameworkReference Include=\"Microsoft.AspNetCore.App\" />\n  </ItemGroup>\n</Project>\n";
+    const char* old = "<Project ToolsVersion=\"15.0\">\n  <PropertyGroup>\n"
+                      "    <TargetFrameworkVersion>v4.7.2</TargetFrameworkVersion>\n  </PropertyGroup>\n"
+                      "  <ItemGroup>\n    <PackageReference Include=\"Anthropic\" Version=\"1.2.0\" />\n"
+                      "  </ItemGroup>\n</Project>\n";
+    String sol_path = test_put_file(&memory, root, "Game.slnx", slnx, (u32)strlen(slnx));
+    CHECK(test_put_file(&memory, root, "App/App.csproj", app, (u32)strlen(app)).len);
+    CHECK(test_put_file(&memory, root, "Old/Old.csproj", old, (u32)strlen(old)).len);
+    CHECK(test_put_file(&memory, root, "Native/Native.vcxproj", "<Project />", 11).len);
+    Solution sol;
+    CHECK(solution_load(&memory, sol_path, test_capacity(), &sol));
+    static char spec[DOTNET_SPEC_CAPACITY];
+    b32 truncated = 1;
+    u32 length = dotnet_solution_spec(&sol, &memory.scratch, spec, sizeof(spec), &truncated);
+    String s = str_make(spec, length);
+    String lib = str_concat(&memory.permanent, root, STR(PATH_SEP_STR "libs" PATH_SEP_STR "Lib.dll"));
+    String lib_line = str_concat3(&memory.permanent, STR("A "), lib, STR("\n"));
+    CHECK(!truncated && length == strlen(spec));
+    CHECK(str_find(s, STR("F net10.0\nF net8.0\n"), 0) != INVALID_INDEX);
+    CHECK(str_find(s, STR("R Microsoft.AspNetCore.App\n"), 0) != INVALID_INDEX);
+    CHECK(str_find(s, STR("R Microsoft.WindowsDesktop.App\n"), 0) != INVALID_INDEX);
+    CHECK(str_find(s, STR("P Anthropic 1.2.0\n"), 0) != INVALID_INDEX);
+    CHECK(str_find(s, STR("P Newtonsoft.Json\n"), 0) != INVALID_INDEX);
+    CHECK(str_find(s, lib_line, 0) != INVALID_INDEX);
+    CHECK(str_find(s, STR("F net472\n"), 0) != INVALID_INDEX);
+    // Once each, though two projects (and the Web SDK) name them.
+    u32 first = str_find(s, STR("P Anthropic"), 0);
+    CHECK(first != INVALID_INDEX && str_find(s, STR("P Anthropic"), first + 1) == INVALID_INDEX);
+    first = str_find(s, STR("R Microsoft.AspNetCore.App"), 0);
+    CHECK(first != INVALID_INDEX && str_find(s, STR("R Microsoft.AspNetCore.App"), first + 1) == INVALID_INDEX);
+    // Full is not fatal: what does not fit is left out whole.
+    static char small[40];
+    u32 small_length = dotnet_solution_spec(&sol, &memory.scratch, small, sizeof(small), &truncated);
+    CHECK(truncated && small_length < sizeof(small) && small[small_length] == 0 &&
+          (small_length == 0 || small[small_length - 1] == '\n'));
+    memory_reset_solution(&memory);
+
+    // The SDK's targeting packs, the global packages folder and assembly
+    // files, laid out like the real ones.
+    static const char* const files[] = {
+        "sdk/packs/Microsoft.NETCore.App.Ref/9.0.5/ref/net9.0/Old.dll",
+        "sdk/packs/Microsoft.NETCore.App.Ref/10.0.2/ref/net10.0/System.Runtime.dll",
+        "sdk/packs/Microsoft.NETCore.App.Ref/10.0.2/ref/net10.0/System.Runtime.xml",
+        "sdk/packs/Microsoft.NETCore.App.Ref/10.0.3-rc.1/ref/net10.0/Preview.dll",
+        "sdk/packs/Microsoft.AspNetCore.App.Ref/10.0.2/ref/net10.0/Web.dll",
+        "pkgs/anthropic/1.2.0/lib/net8.0/Anthropic.dll",
+        "pkgs/anthropic/1.2.0/lib/netstandard2.0/Anthropic.Old.dll",
+        "pkgs/anthropic/1.2.0/lib/net11.0/Anthropic.Future.dll",
+        "pkgs/anthropic/1.2.0/lib/net8.0-android/Anthropic.Android.dll",
+        "pkgs/newtonsoft.json/13.0.1/lib/netstandard2.0/Old.Json.dll",
+        "pkgs/newtonsoft.json/13.0.3/lib/netstandard2.0/Newtonsoft.Json.dll",
+        "pkgs/newtonsoft.json/14.0.0-beta/lib/netstandard2.0/Beta.Json.dll",
+        "pkgs/refs/2.0.0/ref/net6.0/Refs.dll",
+        "pkgs/refs/2.0.0/lib/net6.0/Refs.Impl.dll",
+        "libs/Lib.dll",
+    };
+    for (u32 i = 0; i < ARRAY_COUNT(files); ++i) CHECK(test_put_file(&memory, root, files[i], "x", 1).len);
+    char text[4096];
+    snprintf(text, sizeof(text),
+             "S %.*s%csdk\nN %.*s%cpkgs\nF net10.0\nF netstandard2.0\nR Microsoft.AspNetCore.App\n"
+             "P Anthropic 1.2.0\nP Newtonsoft.Json\nP Refs [2.0,3.0)\nP Missing 1.0.0\nA %.*s\nA %.*s%cnone.dll\n",
+             (int)root.len, root.data, PATH_SEP, (int)root.len, root.data, PATH_SEP, (int)lib.len, lib.data,
+             (int)root.len, root.data, PATH_SEP);
+    DotnetRoots roots;
+    memset(&roots, 0, sizeof(roots));
+    DotnetAssemblies found;
+    ArenaMark mark = arena_mark(&memory.permanent);
+    dotnet_resolve(&memory.permanent, &memory.scratch, str_cstr(text), &roots, &found);
+    CHECK(memory.scratch.used == 0 && !found.truncated);
+    static const char* const expected[] = { "System.Runtime.dll", "Web.dll", "Anthropic.dll", "Newtonsoft.Json.dll",
+                                            "Refs.dll", "Lib.dll" };
+    CHECK(found.count == ARRAY_COUNT(expected));
+    for (u32 i = 0; i < ARRAY_COUNT(expected) && i < found.count; ++i) {
+        CHECK(path_file_name(found.paths[i]) == str_cstr(expected[i]));
+    }
+    // The newest stable pack of the targeted .NET wins.
+    if (found.count) CHECK(str_find(found.paths[0], STR("10.0.2"), 0) != INVALID_INDEX);
+    // The same files hash the same.
+    DotnetAssemblies again;
+    dotnet_resolve(&memory.permanent, &memory.scratch, str_cstr(text), &roots, &again);
+    CHECK(again.count == found.count && again.hash == found.hash);
+    // Missing roots and names add nothing.
+    dotnet_resolve(&memory.permanent, &memory.scratch, STR("F net10.0\nP Anthropic 1.2.0\nA relative.dll\nQ\n"),
+                   &roots, &again);
+    CHECK(again.count == 0 && again.hash != found.hash);
+    // A project file's package id or shared framework is a name, never a
+    // path: one that climbs out of the packages or packs folder adds nothing.
+    CHECK(test_put_file(&memory, root, "outside/1.0.0/lib/net8.0/Outside.dll", "x", 1).len);
+    CHECK(test_put_file(&memory, root, "outside.Ref/10.0.2/ref/net10.0/Outside.Ref.dll", "x", 1).len);
+    snprintf(text, sizeof(text),
+             "S %.*s%csdk\nN %.*s%cpkgs\nF net10.0\nP ..%coutside 1.0.0\nP ../outside\nP %.*s%coutside\n"
+             "P a..b\nP C:x\nP .hidden\nR ..%c..%coutside\n",
+             (int)root.len, root.data, PATH_SEP, (int)root.len, root.data, PATH_SEP, PATH_SEP, (int)root.len,
+             root.data, PATH_SEP, PATH_SEP, PATH_SEP);
+    dotnet_resolve(&memory.permanent, &memory.scratch, str_cstr(text), &roots, &again);
+    CHECK(again.count == 1 && !again.truncated);
+    for (u32 i = 0; i < again.count; ++i) {
+        CHECK(str_find(again.paths[i], STR("Outside"), 0) == INVALID_INDEX);
+    }
+    // Full is not fatal: paths that do not fit are left out, and it says so.
+    static u8 tight[(u64)DOTNET_MAX_ASSEMBLIES * sizeof(String) + 64];
+    Arena small_arena;
+    arena_init(&small_arena, tight, sizeof(tight), "tight");
+    snprintf(text, sizeof(text), "S %.*s%csdk\nN %.*s%cpkgs\nF net10.0\nP Anthropic 1.2.0\n", (int)root.len, root.data,
+             PATH_SEP, (int)root.len, root.data, PATH_SEP);
+    dotnet_resolve(&small_arena, &memory.scratch, str_cstr(text), &roots, &again);
+    CHECK(again.truncated && again.count < 2 && memory.scratch.used == 0);
+    arena_restore(mark);
+    // The default roots name the usual folders.
+    DotnetRoots defaults;
+    dotnet_default_roots(&memory.permanent, &memory.scratch, &defaults);
+#if defined(_WIN32)
+    CHECK(str_ends_with_nocase(defaults.sdk, STR("dotnet")) && str_ends_with_nocase(defaults.packages, STR("packages")));
+#endif
+    test_remove_tree(&memory.scratch, root);
+    memory_shutdown(&memory);
+}
+
+static void test_scaffold_csharp_text(void) {
+    Fixture f;
+    CHECK(fixture_begin(&f, test_capacity()));
+    Arena* a = &f.memory.scratch;
+    // New C# projects are console applications, like Visual Studio's.
+    String csproj = scaffold_csproj_text(a);
+    CHECK(str_find(csproj, STR("    <OutputType>Exe</OutputType>\r\n    <TargetFramework>net10.0</TargetFramework>"), 0) !=
+          INVALID_INDEX);
+    CHECK_STR(scaffold_program_text(a), "// See https://aka.ms/new-console-template for more information\r\n"
+                                        "Console.WriteLine(\"Hello, World!\");\r\n");
+    // The NuGet.Config written with a project is recognized, however its
+    // line endings and byte order mark went; one with nuget.org is not.
+    String offline = scaffold_nuget_config_text(a);
+    CHECK(scaffold_is_offline_nuget_config(offline));
+    static char lf[1024];
+    u32 n = 0;
+    for (u32 i = 0; i < offline.len && n + 4 < sizeof(lf); ++i) {
+        if (offline.data[i] != '\r') lf[n++] = offline.data[i];
+    }
+    CHECK(scaffold_is_offline_nuget_config(str_make(lf, n)));
+    String bom = str_concat(a, STR("\xEF\xBB\xBF"), offline);
+    CHECK(scaffold_is_offline_nuget_config(bom));
+    CHECK(!scaffold_is_offline_nuget_config(str_make(lf, n - 2)));
+    CHECK(!scaffold_is_offline_nuget_config(STR("")));
+    String online = scaffold_nuget_online_text(a);
+    CHECK(!scaffold_is_offline_nuget_config(online));
+    CHECK(str_find(online, STR("<clear />\r\n    <add key=\"nuget.org\" value=\"https://api.nuget.org/v3/index.json\""),
+                   0) != INVALID_INDEX);
+
+    // Package ids, versions and assembly paths.
+    CHECK(!scaffold_check_package(STR("Anthropic")) && !scaffold_check_package(STR("Microsoft.Extensions.AI_1-x")));
+    CHECK(scaffold_check_package(STR("")) && scaffold_check_package(STR("a b")) && scaffold_check_package(STR(".a")) &&
+          scaffold_check_package(STR("a-")) && scaffold_check_package(STR("a\"b")));
+    static const char* const versions[] = { "", "1.2.3", "1.2.3-beta.1", "1.*", "*", "[1.0,2.0)", "(,1.0]" };
+    for (u32 i = 0; i < ARRAY_COUNT(versions); ++i) CHECK(!scaffold_check_package_version(str_cstr(versions[i])));
+    static const char* const bad_versions[] = { "v1", "1.0;x", "[1.0", "1.0\"", "latest", "1.0$(X)" };
+    for (u32 i = 0; i < ARRAY_COUNT(bad_versions); ++i) CHECK(scaffold_check_package_version(str_cstr(bad_versions[i])));
+    CHECK(scaffold_check_package_version(str_make("1\0", 2)));
+#if defined(_WIN32)
+    CHECK(!scaffold_check_assembly(STR("C:\\Libraries\\Lib.dll")));
+    CHECK(scaffold_check_assembly(STR("C:\\Libraries\\Lib.txt")) && scaffold_check_assembly(STR("C:\\a|b.dll")));
+#endif
+    CHECK(scaffold_check_assembly(STR("")) && scaffold_check_assembly(STR("Lib.dll")));
+
+    // References go in an <ItemGroup> of their own, as Visual Studio writes them.
+    String out = str_make("", 0);
+    const char* error = 0;
+    CHECK(scaffold_add_reference(a, csproj, SCAFFOLD_PACKAGE_REFERENCE, STR("Anthropic"), STR("1.*"), &out, &error));
+    CHECK(str_ends_with_nocase(out, STR("  <ItemGroup>\r\n    <PackageReference Include=\"Anthropic\" Version=\"1.*\" />"
+                                        "\r\n  </ItemGroup>\r\n</Project>\r\n")));
+    CHECK(scaffold_has_reference(a, out, SCAFFOLD_PACKAGE_REFERENCE, STR("anthropic")));
+    CHECK(!scaffold_has_reference(a, out, SCAFFOLD_ASSEMBLY_REFERENCE, STR("Anthropic")));
+    CHECK(scaffold_add_reference(a, out, SCAFFOLD_ASSEMBLY_REFERENCE, STR("Lib"), STR("..\\libs\\Lib.dll"), &out,
+                                 &error));
+    CHECK(str_ends_with_nocase(out, STR("  <ItemGroup>\r\n    <Reference Include=\"Lib\">\r\n"
+                                        "      <HintPath>..\\libs\\Lib.dll</HintPath>\r\n    </Reference>\r\n"
+                                        "  </ItemGroup>\r\n</Project>\r\n")));
+    CHECK(scaffold_has_reference(a, out, SCAFFOLD_ASSEMBLY_REFERENCE, STR("LIB")));
+    CHECK(scaffold_has_reference(a, STR("<Project><ItemGroup><Reference Include=\"Lib, Version=1.0.0.0\" />"
+                                        "</ItemGroup></Project>"),
+                                 SCAFFOLD_ASSEMBLY_REFERENCE, STR("Lib")));
+    CHECK(!scaffold_add_reference(a, STR("<Solution />"), SCAFFOLD_PACKAGE_REFERENCE, STR("A"), STR("1"), &out,
+                                  &error) && error);
+    CHECK(!scaffold_add_reference(a, csproj, SCAFFOLD_ITEM, STR("A"), STR("1"), &out, &error) && error);
+    memory_shutdown(&f.memory);
+}
+
+static void test_scaffold_creates_csharp_programs_and_references(void) {
+    Memory memory;
+    CHECK(memory_init(&memory, test_budget()));
+    char dir[128];
+    snprintf(dir, sizeof(dir), "jooballin_reference_test_%llu", (unsigned long long)platform_ticks());
+    CHECK(test_make_directory(dir));
+    String root = platform_absolute_path(&memory.permanent, &memory.scratch, str_cstr(dir));
+    char error[512];
+    Arena* files = &memory.files;
+    Arena* scratch = &memory.scratch;
+    String sol_path = scaffold_path(&memory.permanent, root, STR("Game"), SCAFFOLD_SOLUTION, 1);
+    String sol_dir = path_directory(sol_path);
+    CHECK(scaffold_create(files, scratch, SCAFFOLD_SOLUTION, sol_path, STR(""), 0, 1, error, sizeof(error)));
+
+    // A C# project with its Program.cs.
+    String tools = scaffold_path(&memory.permanent, sol_dir, STR("Tools"), SCAFFOLD_CSHARP_PROJECT, 1);
+    CHECK(scaffold_create(files, scratch, SCAFFOLD_CSHARP_PROJECT, sol_path, tools, SCAFFOLD_PROGRAM, 2, error,
+                          sizeof(error)));
+    String program = str_concat(&memory.permanent, path_directory(tools), STR(PATH_SEP_STR SCAFFOLD_PROGRAM_FILE));
+    String text = str_make("", 0);
+    CHECK(platform_read_file(&memory.permanent, scratch, program, &text) &&
+          str_find(text, STR("Console.WriteLine(\"Hello, World!\");"), 0) != INVALID_INDEX);
+    CHECK(platform_read_file(&memory.permanent, scratch, tools, &text) &&
+          str_find(text, STR("<OutputType>Exe</OutputType>"), 0) != INVALID_INDEX);
+    // A C++ project never gets one; without the flag a C# project does not.
+    String core = scaffold_path(&memory.permanent, sol_dir, STR("Core"), SCAFFOLD_CPP_PROJECT, 1);
+    String bare = scaffold_path(&memory.permanent, sol_dir, STR("Bare"), SCAFFOLD_CSHARP_PROJECT, 1);
+    CHECK(scaffold_create(files, scratch, SCAFFOLD_CPP_PROJECT, sol_path, core, SCAFFOLD_PROGRAM, 3, error,
+                          sizeof(error)));
+    CHECK(scaffold_create(files, scratch, SCAFFOLD_CSHARP_PROJECT, sol_path, bare, 0, 4, error, sizeof(error)));
+    CHECK(!platform_file_exists(scratch, str_concat(&memory.permanent, path_directory(core),
+                                                     STR(PATH_SEP_STR SCAFFOLD_PROGRAM_FILE))));
+    CHECK(!platform_file_exists(scratch, str_concat(&memory.permanent, path_directory(bare),
+                                                     STR(PATH_SEP_STR SCAFFOLD_PROGRAM_FILE))));
+    // A Program.cs that exists is never overwritten: nothing is created.
+    CHECK(test_put_file(&memory, sol_dir, "Taken/Program.cs", "// mine", 7).len);
+    String taken = scaffold_path(&memory.permanent, sol_dir, STR("Taken"), SCAFFOLD_CSHARP_PROJECT, 1);
+    String before = str_make("", 0);
+    CHECK(platform_read_file(&memory.permanent, scratch, sol_path, &before));
+    CHECK(!scaffold_create(files, scratch, SCAFFOLD_CSHARP_PROJECT, sol_path, taken, SCAFFOLD_PROGRAM, 5, error,
+                           sizeof(error)) &&
+          strstr(error, "already exists"));
+    CHECK(!platform_file_exists(scratch, taken) && platform_read_file(&memory.permanent, scratch, sol_path, &text) &&
+          text == before);
+    CHECK(files->used == 0 && scratch->used == 0);
+
+    // A package: latest when no version is typed, and the NuGet.Config
+    // written with the project now has nuget.org.
+    CHECK(scaffold_create_reference(files, scratch, tools, SCAFFOLD_PACKAGE_REFERENCE, STR("Anthropic"), STR(""), error,
+                                    sizeof(error)));
+    CHECK(error[0] == 0 && files->used == 0 && scratch->used == 0);
+    CHECK(platform_read_file(&memory.permanent, scratch, tools, &text) &&
+          str_find(text, STR("<PackageReference Include=\"Anthropic\" Version=\"*\" />"), 0) != INVALID_INDEX);
+    String nuget = str_concat(&memory.permanent, path_directory(tools), STR(PATH_SEP_STR "NuGet.Config"));
+    CHECK(platform_read_file(&memory.permanent, scratch, nuget, &text) &&
+          str_find(text, STR("api.nuget.org"), 0) != INVALID_INDEX);
+    // The same package again (in any case) is refused and changes nothing.
+    CHECK(platform_read_file(&memory.permanent, scratch, tools, &before));
+    CHECK(!scaffold_create_reference(files, scratch, tools, SCAFFOLD_PACKAGE_REFERENCE, STR("anthropic"), STR("2.0"),
+                                     error, sizeof(error)) &&
+          strstr(error, "already references"));
+    CHECK(platform_read_file(&memory.permanent, scratch, tools, &text) && text == before);
+    // Another package with a version; the user's own NuGet.Config is kept.
+    String own_config = str_concat(&memory.permanent, path_directory(bare), STR(PATH_SEP_STR "NuGet.Config"));
+    CHECK(platform_delete_file(scratch, own_config));
+    CHECK(test_put_file(&memory, path_directory(bare), "NuGet.Config", "<configuration />", 17).len);
+    CHECK(scaffold_create_reference(files, scratch, bare, SCAFFOLD_PACKAGE_REFERENCE, STR("Newtonsoft.Json"),
+                                    STR(" 13.0.3 "), error, sizeof(error)));
+    CHECK(platform_read_file(&memory.permanent, scratch, bare, &text) &&
+          str_find(text, STR("<PackageReference Include=\"Newtonsoft.Json\" Version=\"13.0.3\" />"), 0) !=
+              INVALID_INDEX);
+    CHECK(platform_read_file(&memory.permanent, scratch, own_config, &text) && text == STR("<configuration />"));
+    // An assembly file: by its name, with a HintPath relative to the project.
+    String lib = test_put_file(&memory, root, "libs/Lib.dll", "x", 1);
+    CHECK(scaffold_create_reference(files, scratch, tools, SCAFFOLD_ASSEMBLY_REFERENCE, lib, STR(""), error,
+                                    sizeof(error)));
+    CHECK(platform_read_file(&memory.permanent, scratch, tools, &text) &&
+          str_find(text, STR("<Reference Include=\"Lib\">\r\n      <HintPath>..\\..\\libs\\Lib.dll</HintPath>"), 0) !=
+              INVALID_INDEX);
+    // Refused: the same assembly, one that is missing, bad input, a C++
+    // project, a project that is missing.
+    CHECK(!scaffold_create_reference(files, scratch, tools, SCAFFOLD_ASSEMBLY_REFERENCE, lib, STR(""), error,
+                                     sizeof(error)) &&
+          strstr(error, "already references"));
+    String missing = str_concat(&memory.permanent, root, STR(PATH_SEP_STR "Missing.dll"));
+    CHECK(!scaffold_create_reference(files, scratch, tools, SCAFFOLD_ASSEMBLY_REFERENCE, missing, STR(""), error,
+                                     sizeof(error)) &&
+          strstr(error, "does not exist"));
+    CHECK(!scaffold_create_reference(files, scratch, tools, SCAFFOLD_ASSEMBLY_REFERENCE, STR("Lib.dll"), STR(""),
+                                     error, sizeof(error)));
+    CHECK(!scaffold_create_reference(files, scratch, tools, SCAFFOLD_PACKAGE_REFERENCE, STR("A B"), STR(""), error,
+                                     sizeof(error)));
+    CHECK(!scaffold_create_reference(files, scratch, tools, SCAFFOLD_PACKAGE_REFERENCE, STR("A"), STR("1;2"), error,
+                                     sizeof(error)));
+    CHECK(!scaffold_create_reference(files, scratch, core, SCAFFOLD_PACKAGE_REFERENCE, STR("A"), STR(""), error,
+                                     sizeof(error)) &&
+          strstr(error, "Only C# projects"));
+    String lost = str_concat(&memory.permanent, root, STR(PATH_SEP_STR "Lost.csproj"));
+    CHECK(!scaffold_create_reference(files, scratch, lost, SCAFFOLD_PACKAGE_REFERENCE, STR("A"), STR(""), error,
+                                     sizeof(error)));
+    CHECK(files->used == 0 && scratch->used == 0);
+
+    // The solution loads with the references.
+    Solution sol;
+    CHECK(solution_load(&memory, sol_path, test_capacity(), &sol));
+    CHECK(sol.project_count == 3);
+    u32 references = 0;
+    for (u32 i = 0; i < sol.reference_count; ++i) {
+        const ProjectReference* r = &sol.references[i];
+        if ((r->kind == REFERENCE_PACKAGE && r->name == STR("Anthropic") && r->detail == STR("*")) ||
+            (r->kind == REFERENCE_ASSEMBLY && r->name == STR("Lib"))) {
+            ++references;
+        }
+    }
+    CHECK(references == 2);
+    test_remove_tree(&memory.scratch, root);
+    memory_shutdown(&memory);
+}
+
+// Add New Project's Program.cs opens; Add Reference reloads with it.
+static void test_workspace_creates_programs_and_references(void) {
+    Memory memory;
+    CHECK(memory_init(&memory, test_budget()));
+    WorkspaceProbe probe;
+    memset(&probe, 0, sizeof(probe));
+    Workspace ws;
+    CHECK(workspace_init(&ws, &memory, 0, probe_worker, probe_notify, &probe));
+    ws.capacity = test_capacity();
+    char dir[128];
+    snprintf(dir, sizeof(dir), "jooballin_program_test_%llu", (unsigned long long)platform_ticks());
+    CHECK(test_make_directory(dir));
+    String root = platform_absolute_path(&memory.permanent, &memory.scratch, str_cstr(dir));
+    u32 kind = 0;
+    const char* error = 0;
+    u32 node = 0;
+    String sol = scaffold_path(&memory.permanent, root, STR("Apps"), SCAFFOLD_SOLUTION, 1);
+    CHECK(workspace_create(&ws, SCAFFOLD_SOLUTION, sol, STR(""), STR(""), 0, STR("")));
+    workspace_wait(&ws);
+    CHECK(workspace_take_creation(&ws, &kind, &error, &node) && error == 0);
+    // The new project's Program.cs is the node shown (and opened).
+    String hello = scaffold_path(&memory.permanent, path_directory(sol), STR("Hello"), SCAFFOLD_CSHARP_PROJECT, 1);
+    CHECK(workspace_create(&ws, SCAFFOLD_CSHARP_PROJECT, sol, hello, STR(""), SCAFFOLD_PROGRAM, STR("")));
+    workspace_wait(&ws);
+    CHECK(workspace_ready(&ws) && ws.sol.project_count == 1);
+    CHECK(workspace_take_creation(&ws, &kind, &error, &node) && kind == SCAFFOLD_CSHARP_PROJECT && error == 0);
+    CHECK(node != INVALID_INDEX && ws.tree.nodes[node].kind == NODE_FILE &&
+          ws.tree.nodes[node].label == STR(SCAFFOLD_PROGRAM_FILE));
+    // C# completion learns what the project compiles against.
+    String spec = str_make(ws.dotnet_spec, ws.dotnet_spec_len);
+    CHECK(spec == STR("F net10.0\n"));
+    // A package reference: the solution loads again with it.
+    char status[256];
+    CHECK(workspace_create(&ws, SCAFFOLD_PACKAGE_REFERENCE, sol, hello, STR("Anthropic"), 0, STR("1.2.0")));
+    workspace_status(&ws, status, sizeof(status));
+    CHECK(ws.state == WORKSPACE_READY || strcmp(status, "Adding the reference...") == 0);
+    workspace_wait(&ws);
+    CHECK(workspace_take_creation(&ws, &kind, &error, &node) && kind == SCAFFOLD_PACKAGE_REFERENCE && error == 0 &&
+          node == INVALID_INDEX);
+    spec = str_make(ws.dotnet_spec, ws.dotnet_spec_len);
+    CHECK(spec == STR("F net10.0\nP Anthropic 1.2.0\n"));
+    // Refused once it is there; the solution stays loaded.
+    CHECK(workspace_create(&ws, SCAFFOLD_PACKAGE_REFERENCE, sol, hello, STR("Anthropic"), 0, STR("")));
+    workspace_wait(&ws);
+    CHECK(workspace_ready(&ws) && workspace_take_creation(&ws, &kind, &error, &node) && error &&
+          strstr(error, "already references"));
+    // Bad requests are refused.
+    CHECK(!workspace_create(&ws, SCAFFOLD_PACKAGE_REFERENCE, sol, hello, STR(""), 0, STR("")));
+    char long_version[WORKSPACE_VERSION_CAPACITY + 8];
+    memset(long_version, '1', sizeof(long_version));
+    CHECK(!workspace_create(&ws, SCAFFOLD_PACKAGE_REFERENCE, sol, hello, STR("A"), 0,
+                            str_make(long_version, sizeof(long_version))));
+    workspace_shutdown(&ws);
+    test_remove_tree(&memory.scratch, root);
+    memory_shutdown(&memory);
+}
+
+static DotnetNamespaces g_using_namespaces;
+
+static CompletionSession* complete_using(const char* marked, SourceLanguage language = SOURCE_CSHARP) {
+    CompletionSource src;
+    memset(&src, 0, sizeof(src));
+    src.caret = caret_text(marked, g_completion_text, sizeof(g_completion_text));
+    src.text = g_completion_text;
+    src.length = (u32)strlen(g_completion_text);
+    src.language = language;
+    src.file = INVALID_INDEX;
+    src.namespaces = &g_using_namespaces;
+    completion_begin(&g_completion, 0, &src);
+    return &g_completion;
+}
+
+// `using ` completes namespaces, as Visual Studio does.
+static void test_completion_using_namespaces(void) {
+    Memory memory;
+    CHECK(memory_init(&memory, test_budget()));
+    CHECK(dotnet_namespaces_init(&g_using_namespaces, &memory.permanent));
+    static const char* const names[] = { "System.Collections.Generic", "System.IO", "System.Text.Json", "Anthropic",
+                                         "Anthropic.Models", "Microsoft.Win32" };
+    for (u32 i = 0; i < ARRAY_COUNT(names); ++i) dotnet_namespaces_add(&g_using_namespaces, str_cstr(names[i]));
+
+    CompletionSession* s = complete_using("using Sy|");
+    CHECK(s->using_namespace && first_item(s) == STR("System") && !has_item(s, "Collections") &&
+          !has_item(s, "Microsoft"));
+    const CompletionItem* it = completion_item(s, 0);
+    CHECK(it && it->kind == SYMBOL_NAMESPACE && str_make(it->detail, it->detail_len) == STR("namespace"));
+    // After a '.', the namespaces under the one typed; the list opens.
+    s = complete_using("using System.|");
+    CHECK(s->using_namespace && s->resolved && s->access == COMPLETION_ACCESS_MEMBER);
+    CHECK(s->count == 3 && has_item(s, "Collections") && has_item(s, "IO") && has_item(s, "Text") &&
+          !has_item(s, "Generic") && !has_item(s, "System"));
+    s = complete_using("using System.Collections.G|;");
+    CHECK(s->count == 1 && first_item(s) == STR("Generic"));
+    s = complete_using("using An|");
+    CHECK(first_item(s) == STR("Anthropic"));
+    s = complete_using("using Anthropic.|");
+    CHECK(s->count == 1 && first_item(s) == STR("Models"));
+    // Typing on keeps the namespaces.
+    CompletionSource more = s->source;
+    caret_text("using Anthropic.M|", g_completion_text, sizeof(g_completion_text));
+    more.length = (u32)strlen(g_completion_text);
+    more.caret = more.length;
+    CHECK(completion_refine(s, 0, &more) && s->using_namespace && s->count == 1 && first_item(s) == STR("Models"));
+    // global using, using static, an alias, after other directives and comments.
+    struct UsingCase {
+        const char* marked;
+        const char* item;
+    };
+    static const UsingCase directives[] = {
+        { "global using S|", "System" },
+        { "using static System.|", "IO" },
+        { "using IO = System.|", "IO" },
+        { "using Json=System.Text.|", "Json" },
+        { "// Tools\nusing S|", "System" },
+        { "using System;\nusing System.Collections;\n\nusing S|", "System" },
+        { "using A; using S|", "System" },
+        { "namespace Game\n{\n    using S|", "System" },
+        { "  \t using   System .  |", "IO" },
+    };
+    for (u32 i = 0; i < ARRAY_COUNT(directives); ++i) {
+        s = complete_using(directives[i].marked);
+        CHECK(s->using_namespace && has_item(s, directives[i].item));
+    }
+    // `static` can follow `using` alone.
+    s = complete_using("using |");
+    CHECK(s->using_namespace && has_item(s, "static") && has_item(s, "System") && has_item(s, "Anthropic"));
+    s = complete_using("using static |");
+    CHECK(s->using_namespace && !has_item(s, "static") && has_item(s, "System"));
+    // Not a using directive: a using statement or declaration, a member
+    // access, a string, a comment, C++.
+    static const char* const others[] = {
+        "class C { void M() { using var|",
+        "class C { void M() { using (var x = System.|",
+        "using (S|",
+        "x.using S|",
+        "var s = \"using S|",
+        "// using S|",
+    };
+    for (u32 i = 0; i < ARRAY_COUNT(others); ++i) {
+        s = complete_using(others[i]);
+        CHECK(!s->using_namespace || !s->active);
+    }
+    s = complete_using("using S|", SOURCE_C_FAMILY);
+    CHECK(!s->using_namespace);
+    // Without namespaces nothing breaks.
+    dotnet_namespaces_clear(&g_using_namespaces);
+    s = complete_using("using System.|");
+    CHECK(s->using_namespace && s->count == 0);
+    memory_shutdown(&memory);
+}
+
+static u32 worker_post_text(CompletionWorker* w, const char* marked, u32 language) {
+    CompletionRequest* r = completion_worker_request(w);
+    char text[256];
+    r->caret = caret_text(marked, text, sizeof(text));
+    r->length = (u32)strlen(text);
+    memcpy(r->text, text, r->length);
+    r->language = language;
+    r->file = INVALID_INDEX;
+    r->flags = COMPLETION_REQUEST_LIST;
+    r->refine_base = 0;
+    return completion_worker_post(w);
+}
+
+// The worker reads the solution's assemblies once C# asks, and a using
+// directive's list gets their namespaces.
+static void test_completion_worker_namespaces(void) {
+    Memory memory;
+    CHECK(memory_init(&memory, test_budget()));
+    char dir[128];
+    snprintf(dir, sizeof(dir), "jooballin_namespaces_test_%llu", (unsigned long long)platform_ticks());
+    CHECK(test_make_directory(dir));
+    String root = platform_absolute_path(&memory.permanent, &memory.scratch, str_cstr(dir));
+    static u8 image[8192];
+    static const char* const defined[] = { "Demo.Core", "Demo.Net" };
+    u32 size = test_assembly(image, sizeof(image), defined, 2, 0, 0);
+    CHECK(test_put_file(&memory, root, "sdk/packs/Microsoft.NETCore.App.Ref/10.0.1/ref/net10.0/Demo.dll", image, size)
+              .len);
+    CHECK(test_put_file(&memory, root, "sdk/packs/Microsoft.NETCore.App.Ref/10.0.1/ref/net10.0/Broken.dll", "MZ", 2)
+              .len);
+    char spec[1024];
+    snprintf(spec, sizeof(spec), "S %.*s%csdk\nN %.*s%cnone\nX %.*s%cnone\nF net10.0\n", (int)root.len, root.data,
+             PATH_SEP, (int)root.len, root.data, PATH_SEP, (int)root.len, root.data, PATH_SEP);
+
+    static CompletionWorker worker;
+    CompletionWorker* w = &worker;
+    u64 bytes = completion_worker_memory_required(4096);
+    void* block = malloc(bytes);
+    Arena arena;
+    arena_init(&arena, block, bytes, "worker");
+    CHECK(block && completion_worker_init(w, &arena, 0, 4096));
+    completion_worker_references(w, str_cstr(spec), 0);
+    // Nothing is read before C# is edited.
+    worker_post_text(w, "using |", SOURCE_C_FAMILY);
+    const CompletionResult* result = worker_result(w, 0);
+    CHECK(!w->dotnet_wanted && w->assemblies.count == 0);
+    // A C# using directive: the list has the assemblies' namespaces once
+    // they are read.
+    u32 seq = worker_post_text(w, "using Demo.|", SOURCE_CSHARP);
+    result = worker_result(w, result);
+    CHECK(result && result->list_seq == seq && result->active && result->resolved && !result->searching);
+    CHECK(result && result->count == 2 && result_item(result, 0) == STR("Core") && result_item(result, 1) == STR("Net"));
+    CHECK(w->assemblies.count == 2 && w->assemblies_read == 1 && w->assemblies_skipped == 1);
+    // A damaged file has no namespaces to miss.
+    CHECK(result && result->note_len == 0);
+    // Full is not fatal: when references did not fit, or an assembly is too
+    // large to read, the list says its namespaces are incomplete.
+    completion_worker_references(w, str_cstr(spec), 1);
+    seq = worker_post_text(w, "using Demo.|", SOURCE_CSHARP);
+    result = worker_result(w, result);
+    String note = result ? str_make(result->note, result->note_len) : str_make("", 0);
+    CHECK(result && result->list_seq == seq && result->count == 2);
+    CHECK(str_starts_with(note, STR("Some namespaces are missing:")) &&
+          str_find(note, STR("more references than fit"), 0) != INVALID_INDEX);
+    static u8 large[0x248 + DOTNET_METADATA_BYTES + 64];
+    u32 large_size = (u32)sizeof(large);
+    CHECK(test_assembly(large, large_size, defined, 1, 0, 0));
+    // Its metadata now runs to the end of a file just over the limit.
+    tw32(large + 0x178 + 8, large_size - 0x200);
+    tw32(large + 0x178 + 16, large_size - 0x200);
+    tw32(large + 0x200 + 12, large_size - 0x248);
+    CHECK(test_put_file(&memory, root, "sdk/packs/Microsoft.NETCore.App.Ref/10.0.1/ref/net10.0/Large.dll", large,
+                        large_size)
+              .len);
+    completion_worker_references(w, str_cstr(spec), 0);
+    seq = worker_post_text(w, "using Demo.|", SOURCE_CSHARP);
+    result = worker_result(w, result);
+    note = result ? str_make(result->note, result->note_len) : str_make("", 0);
+    CHECK(result && result->list_seq == seq && result->count == 2 && w->assemblies_too_large == 1);
+    CHECK(str_find(note, STR("1 assembly too large to read"), 0) != INVALID_INDEX &&
+          str_find(note, STR("references"), 0) == INVALID_INDEX);
+    // Not a using directive: no note.
+    seq = worker_post_text(w, "class C { D|", SOURCE_CSHARP);
+    result = worker_result(w, result);
+    CHECK(result && result->list_seq == seq && result->note_len == 0);
+    // Another spec replaces it: no assemblies, no namespaces.
+    snprintf(spec, sizeof(spec), "S %.*s%cnone\nF net10.0\n", (int)root.len, root.data, PATH_SEP);
+    completion_worker_references(w, str_cstr(spec), 0);
+    seq = worker_post_text(w, "using Demo.|", SOURCE_CSHARP);
+    result = worker_result(w, result);
+    CHECK(result && result->list_seq == seq && result->count == 0 && w->namespaces.count == 0);
+    completion_worker_shutdown(w);
+    free(block);
+    test_remove_tree(&memory.scratch, root);
+    memory_shutdown(&memory);
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && strcmp(argv[1], "--fake-msbuild") == 0) return fake_msbuild(argc, argv);
     if (argc > 1 && strcmp(argv[1], "--fake-program") == 0) return fake_program(argc, argv);
@@ -7699,6 +8547,13 @@ int main(int argc, char** argv) {
     test_scaffold_creates_solutions_and_projects();
     test_scaffold_item_text();
     test_scaffold_creates_items();
+    test_scaffold_csharp_text();
+    test_scaffold_creates_csharp_programs_and_references();
+    test_workspace_creates_programs_and_references();
+    test_dotnet_namespaces();
+    test_dotnet_reads_assemblies();
+    test_dotnet_versions();
+    test_dotnet_references();
     test_recent_list();
     test_finder();
     test_editor_basics();
@@ -7717,6 +8572,8 @@ int main(int argc, char** argv) {
     test_completion_document_classes();
     test_completion_survives_every_caret();
     test_completion_worker();
+    test_completion_using_namespaces();
+    test_completion_worker_namespaces();
     test_dock_layout_and_moves();
     test_dock_hide_and_float();
     test_dock_save_load();

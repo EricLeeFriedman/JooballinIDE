@@ -430,8 +430,9 @@ String scaffold_filters_text(Arena* arena) {
     return st_end(&t);
 }
 
-// An SDK-style class library without sources (it builds as it is), for the
-// .NET of Visual Studio 2026.
+// Visual Studio 2026's Console App: an SDK-style program for its .NET. It
+// needs an entry point to build (Program.cs, or any file with top-level
+// statements or a Main method).
 String scaffold_csproj_text(Arena* arena) {
     ScaffoldText t;
     st_begin(&t, arena);
@@ -439,6 +440,7 @@ String scaffold_csproj_text(Arena* arena) {
              "<Project Sdk=\"Microsoft.NET.Sdk\">\n"
              "\n"
              "  <PropertyGroup>\n"
+             "    <OutputType>Exe</OutputType>\n"
              "    <TargetFramework>net10.0</TargetFramework>\n"
              "    <ImplicitUsings>enable</ImplicitUsings>\n"
              "    <Nullable>enable</Nullable>\n"
@@ -470,6 +472,55 @@ String scaffold_nuget_config_text(Arena* arena) {
              "</configuration>\n",
              k_crlf);
     return st_end(&t);
+}
+
+// The Console App's Program.cs. ImplicitUsings brings in System.
+String scaffold_program_text(Arena* arena) {
+    ScaffoldText t;
+    st_begin(&t, arena);
+    st_lines(&t,
+             "// See https://aka.ms/new-console-template for more information\n"
+             "Console.WriteLine(\"Hello, World!\");\n",
+             k_crlf);
+    return st_end(&t);
+}
+
+// The NuGet.Config once the project references a package: nuget.org is its
+// only source (audits use it too), so a restore downloads what the project
+// asks for from there and nowhere else.
+String scaffold_nuget_online_text(Arena* arena) {
+    ScaffoldText t;
+    st_begin(&t, arena);
+    st_lines(&t,
+             "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+             "<configuration>\n"
+             "  <packageSources>\n"
+             "    <clear />\n"
+             "    <add key=\"nuget.org\" value=\"https://api.nuget.org/v3/index.json\" protocolVersion=\"3\" />\n"
+             "  </packageSources>\n"
+             "</configuration>\n",
+             k_crlf);
+    return st_end(&t);
+}
+
+b32 scaffold_is_offline_nuget_config(String text) {
+    if (text.len >= 3 && (u8)text.data[0] == 0xEF && (u8)text.data[1] == 0xBB && (u8)text.data[2] == 0xBF) {
+        text = str_skip(text, 3);
+    }
+    // The template, compared without its carriage returns.
+    char buffer[512];
+    Arena arena;
+    arena_init(&arena, buffer, sizeof(buffer), "nuget config");
+    String expected = scaffold_nuget_config_text(&arena);
+    u32 j = 0;
+    for (u32 i = 0; i < expected.len; ++i) {
+        if (expected.data[i] == '\r') continue;
+        while (j < text.len && text.data[j] == '\r') ++j;
+        if (j >= text.len || text.data[j] != expected.data[i]) return 0;
+        ++j;
+    }
+    while (j < text.len && text.data[j] == '\r') ++j;
+    return expected.len && j == text.len;
 }
 
 // ---------------------------------------------------------------------------
@@ -981,12 +1032,16 @@ static u32 scaffold_line_start(String text, u32 at, b32* own_line) {
     return *own_line ? start : at;
 }
 
-b32 scaffold_add_item(Arena* arena, String text, String item_type, String include, String filter, String* out,
-                      const char** error) {
+// Adds <item_type Include="include" attribute="attribute_value"> with a
+// <child>child_value</child> element (each left out when empty) in a new
+// <ItemGroup>.
+static b32 scaffold_add_element(Arena* arena, String text, String item_type, String include, const char* attribute,
+                                String attribute_value, const char* child, String child_value, String* out,
+                                const char** error) {
     *out = str_make("", 0);
     *error = 0;
     if (!item_type.len || !include.len) {
-        *error = "the file has no name";
+        *error = "the item has no name";
         return 0;
     }
     // A new <ItemGroup> goes before the import of the language's targets,
@@ -1039,18 +1094,30 @@ b32 scaffold_add_item(Arena* arena, String text, String item_type, String includ
     st_put(&t, item_type);
     st_cstr(&t, " Include=\"");
     st_item_spec(&t, include);
-    if (filter.len) {
-        st_cstr(&t, "\">");
+    st_cstr(&t, "\"");
+    if (attribute_value.len) {
+        st_cstr(&t, " ");
+        st_cstr(&t, attribute);
+        st_cstr(&t, "=\"");
+        st_item_spec(&t, attribute_value);
+        st_cstr(&t, "\"");
+    }
+    if (child_value.len) {
+        st_cstr(&t, ">");
         st_put(&t, nl);
-        st_cstr(&t, "      <Filter>");
-        st_xml(&t, filter);
-        st_cstr(&t, "</Filter>");
+        st_cstr(&t, "      <");
+        st_cstr(&t, child);
+        st_cstr(&t, ">");
+        st_item_spec(&t, child_value);
+        st_cstr(&t, "</");
+        st_cstr(&t, child);
+        st_cstr(&t, ">");
         st_put(&t, nl);
         st_cstr(&t, "    </");
         st_put(&t, item_type);
         st_cstr(&t, ">");
     } else {
-        st_cstr(&t, "\" />");
+        st_cstr(&t, " />");
     }
     st_put(&t, nl);
     st_cstr(&t, "  </ItemGroup>");
@@ -1063,6 +1130,115 @@ b32 scaffold_add_item(Arena* arena, String text, String item_type, String includ
         return 0;
     }
     return 1;
+}
+
+b32 scaffold_add_item(Arena* arena, String text, String item_type, String include, String filter, String* out,
+                      const char** error) {
+    if (!include.len) {
+        *out = str_make("", 0);
+        *error = "the file has no name";
+        return 0;
+    }
+    return scaffold_add_element(arena, text, item_type, include, "", str_make("", 0), "Filter", filter, out, error);
+}
+
+// ---------------------------------------------------------------------------
+// References.
+
+static b32 scaffold_digit(char c) {
+    return c >= '0' && c <= '9';
+}
+
+static b32 scaffold_alnum(char c) {
+    return scaffold_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+const char* scaffold_check_package(String id) {
+    if (!id.len) return "Enter the name of a package.";
+    if (id.len > 100) return "The package name is too long.";
+    for (u32 i = 0; i < id.len; ++i) {
+        char c = id.data[i];
+        if (!scaffold_alnum(c) && c != '.' && c != '_' && c != '-') {
+            return "Package names can only have letters, digits, periods, hyphens and underscores.";
+        }
+    }
+    char first = id.data[0], last = id.data[id.len - 1];
+    if (first == '.' || first == '-' || last == '.' || last == '-') {
+        return "Package names cannot start or end with a period or a hyphen.";
+    }
+    return 0;
+}
+
+const char* scaffold_check_package_version(String version) {
+    if (version.len > 64) return "The version is too long.";
+    // 1.2.3, 1.2.3-beta.1, 1.*, *, [1.0,2.0), (,1.0]
+    for (u32 i = 0; i < version.len; ++i) {
+        char c = version.data[i];
+        if (!scaffold_alnum(c) && (c == 0 || !strchr(".-+*[](), ", c))) {
+            return "Enter a version such as 1.2.3, a range such as [1.0,2.0), or leave it empty for the latest.";
+        }
+    }
+    String v = str_trim(version);
+    if (!v.len) return 0;
+    if (v.data[0] == '[' || v.data[0] == '(') {
+        char close = v.data[v.len - 1];
+        if (v.len < 3 || (close != ']' && close != ')')) return "A version range ends with ] or ).";
+        return 0;
+    }
+    if (!scaffold_digit(v.data[0]) && v.data[0] != '*') return "A version starts with a digit, such as 1.2.3.";
+    return 0;
+}
+
+const char* scaffold_check_assembly(String path) {
+    if (!path.len) return "Enter the path of an assembly (.dll).";
+    if (!path_is_absolute(path)) return "The path must be a full path, such as C:\\Libraries\\Example.dll.";
+    for (u32 i = 0; i < path.len; ++i) {
+        u8 c = (u8)path.data[i];
+        if (c < 32 || c == 127 || (c < 128 && strchr("<>\"|?*", (char)c))) {
+            return "The path cannot contain control characters or any of these: < > \" | ? *";
+        }
+    }
+    if (!str_eq_nocase(path_extension(path), STR(".dll"))) return "An assembly reference names a .dll file.";
+    if (!path_stem(path).len) return "Enter the path of an assembly (.dll).";
+    return 0;
+}
+
+b32 scaffold_add_reference(Arena* arena, String text, u32 kind, String name, String value, String* out,
+                           const char** error) {
+    if (kind == SCAFFOLD_PACKAGE_REFERENCE) {
+        return scaffold_add_element(arena, text, STR("PackageReference"), name, "Version", value, "",
+                                    str_make("", 0), out, error);
+    }
+    if (kind == SCAFFOLD_ASSEMBLY_REFERENCE) {
+        return scaffold_add_element(arena, text, STR("Reference"), name, "", str_make("", 0), "HintPath", value, out,
+                                    error);
+    }
+    *out = str_make("", 0);
+    *error = "it is not a kind of reference";
+    return 0;
+}
+
+b32 scaffold_has_reference(Arena* arena, String text, u32 kind, String name) {
+    String type = kind == SCAFFOLD_PACKAGE_REFERENCE ? STR("PackageReference") : STR("Reference");
+    XmlParser parser;
+    xml_init(&parser, text);
+    XmlToken token;
+    memset(&token, 0, sizeof(token));
+    String raw = str_make("", 0);
+    b32 items = 0;
+    while (xml_next(&parser, &token)) {
+        if (token.kind == XML_TOKEN_CLOSE && token.depth == 2) items = 0;
+        if (token.kind != XML_TOKEN_OPEN) continue;
+        if (token.depth == 2) items = xml_local_name(token.name) == STR("ItemGroup");
+        if (token.depth != 3 || !items || xml_local_name(token.name) != type) continue;
+        if (!xml_attr(token.attrs, STR("Include"), &raw)) continue;
+        String include = str_trim(xml_decode(arena, raw));
+        // "Name, Version=1.0.0.0, Culture=neutral, ..."
+        u32 comma = kind == SCAFFOLD_ASSEMBLY_REFERENCE ? str_find_char(include, ',', 0) : INVALID_INDEX;
+        if (comma != INVALID_INDEX) include = str_trim(str_prefix(include, comma));
+        if (str_eq_nocase(include, name)) return 1;
+    }
+    return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -1162,7 +1338,7 @@ static String scaffold_nuget_config_path(Arena* arena, Arena* scratch, String pr
 }
 
 static b32 scaffold_create_project(Arena* arena, Arena* scratch, u32 kind, String solution_path, String project_path,
-                                   u64 seed, char* error, u32 capacity) {
+                                   u32 flags, u64 seed, char* error, u32 capacity) {
     String text = str_make("", 0);
     b32 bom = 0;
     if (!scaffold_read_text(arena, scratch, solution_path, "Unable to read the solution ", &text, &bom, error,
@@ -1170,7 +1346,11 @@ static b32 scaffold_create_project(Arena* arena, Arena* scratch, u32 kind, Strin
         return 0;
     }
     String filters = kind == SCAFFOLD_CPP_PROJECT ? str_concat(arena, project_path, STR(".filters")) : str_make("", 0);
-    if (kind == SCAFFOLD_CPP_PROJECT && !filters.len) {
+    b32 with_program = kind == SCAFFOLD_CSHARP_PROJECT && (flags & SCAFFOLD_PROGRAM);
+    String program = with_program ? str_concat3(arena, path_directory(project_path), STR(PATH_SEP_STR),
+                                                STR(SCAFFOLD_PROGRAM_FILE))
+                                  : str_make("", 0);
+    if ((kind == SCAFFOLD_CPP_PROJECT && !filters.len) || (with_program && !program.len)) {
         scaffold_error(error, capacity, "Not enough memory to create ", project_path, ".");
         return 0;
     }
@@ -1180,6 +1360,10 @@ static b32 scaffold_create_project(Arena* arena, Arena* scratch, u32 kind, Strin
     }
     if (filters.len && scaffold_exists(scratch, filters)) {
         scaffold_error(error, capacity, "", filters, " already exists.");
+        return 0;
+    }
+    if (program.len && scaffold_exists(scratch, program)) {
+        scaffold_error(error, capacity, "", program, " already exists.");
         return 0;
     }
 
@@ -1202,8 +1386,9 @@ static b32 scaffold_create_project(Arena* arena, Arena* scratch, u32 kind, Strin
     String project = kind == SCAFFOLD_CPP_PROJECT ? scaffold_vcxproj_text(arena, path_stem(project_path), guid)
                                                   : scaffold_csproj_text(arena);
     String filters_text = kind == SCAFFOLD_CPP_PROJECT ? scaffold_filters_text(arena) : str_make("", 0);
+    String program_text = program.len ? scaffold_program_text(arena) : str_make("", 0);
     String saving = str_concat(arena, solution_path, STR(".jooballin-save"));
-    if (!project.len || (filters.len && !filters_text.len) || !saving.len) {
+    if (!project.len || (filters.len && !filters_text.len) || (program.len && !program_text.len) || !saving.len) {
         scaffold_error(error, capacity, "Not enough memory to create ", project_path, ".");
         return 0;
     }
@@ -1223,6 +1408,11 @@ static b32 scaffold_create_project(Arena* arena, Arena* scratch, u32 kind, Strin
         scaffold_error(error, capacity, "Unable to write ", filters, ".");
         return 0;
     }
+    if (program.len && !scaffold_write_new(scratch, program, none, program_text)) {
+        platform_delete_file(scratch, project_path);
+        scaffold_error(error, capacity, "Unable to write ", program, ".");
+        return 0;
+    }
     // A C# project restores without package sources (it builds without
     // downloading anything). Writing it is best effort: the project builds
     // without it too.
@@ -1237,6 +1427,7 @@ static b32 scaffold_create_project(Arena* arena, Arena* scratch, u32 kind, Strin
         platform_delete_file(scratch, saving);
         platform_delete_file(scratch, project_path);
         if (filters.len) platform_delete_file(scratch, filters);
+        if (program.len) platform_delete_file(scratch, program);
         if (nuget_written) platform_delete_file(scratch, nuget);
         scaffold_error(error, capacity, "Unable to write the solution ", solution_path, ".");
         return 0;
@@ -1349,8 +1540,104 @@ b32 scaffold_create_item(Arena* arena, Arena* scratch, String project_path, Stri
     return ok;
 }
 
-b32 scaffold_create(Arena* arena, Arena* scratch, u32 kind, String solution_path, String project_path, u64 seed,
-                    char* error, u32 error_capacity) {
+// The NuGet.Config in the project's folder that scaffold_create wrote (no
+// package sources), or "" when the folder has none or another one.
+static String scaffold_offline_nuget_config(Arena* arena, Arena* scratch, String project_path, b32* bom) {
+    static const String names[] = { STR("NuGet.Config"), STR("nuget.config"), STR("NuGet.config") };
+    String dir = path_directory(project_path);
+    for (u32 i = 0; i < ARRAY_COUNT(names); ++i) {
+        String path = str_concat3(arena, dir, STR(PATH_SEP_STR), names[i]);
+        if (!path.len || !platform_file_exists(scratch, path)) continue;
+        String raw = str_make("", 0);
+        if (!platform_read_file(arena, scratch, path, &raw)) return str_make("", 0);
+        *bom = raw.len >= 3 && (u8)raw.data[0] == 0xEF && (u8)raw.data[1] == 0xBB && (u8)raw.data[2] == 0xBF;
+        return scaffold_is_offline_nuget_config(raw) ? path : str_make("", 0);
+    }
+    return str_make("", 0);
+}
+
+static b32 scaffold_create_reference_files(Arena* arena, Arena* scratch, String project_path, u32 kind, String name,
+                                           String version, char* error, u32 capacity) {
+    if (!str_eq_nocase(path_extension(project_path), STR(".csproj"))) {
+        scaffold_error(error, capacity, "Only C# projects can have references added: ", project_path, ".");
+        return 0;
+    }
+    name = str_trim(name);
+    version = str_trim(version);
+    const char* why = kind == SCAFFOLD_PACKAGE_REFERENCE    ? scaffold_check_package(name)
+                      : kind == SCAFFOLD_ASSEMBLY_REFERENCE ? scaffold_check_assembly(name)
+                                                            : "Nothing to add.";
+    if (!why && kind == SCAFFOLD_PACKAGE_REFERENCE) why = scaffold_check_package_version(version);
+    if (why) {
+        scaffold_error(error, capacity, why, str_make("", 0), "");
+        return 0;
+    }
+    if (kind == SCAFFOLD_ASSEMBLY_REFERENCE && !platform_file_exists(scratch, name)) {
+        scaffold_error(error, capacity, "", name, " does not exist.");
+        return 0;
+    }
+    String project = str_make("", 0);
+    b32 project_bom = 0;
+    if (!scaffold_read_text(arena, scratch, project_path, "Unable to read the project ", &project, &project_bom, error,
+                            capacity)) {
+        return 0;
+    }
+    // A package is referenced by its id, an assembly by its file's name with
+    // a HintPath relative to the project, as Visual Studio writes them.
+    String include = kind == SCAFFOLD_PACKAGE_REFERENCE ? name : path_stem(name);
+    String value = kind == SCAFFOLD_PACKAGE_REFERENCE
+                       ? (version.len ? version : STR(SCAFFOLD_PACKAGE_LATEST))
+                       : scaffold_relative_path(arena, path_directory(project_path), name, '\\');
+    if (scaffold_has_reference(arena, project, kind, include)) {
+        scaffold_error(error, capacity, "The project already references ", include, ".");
+        return 0;
+    }
+    String edited = str_make("", 0);
+    why = 0;
+    if (!value.len || !scaffold_add_reference(arena, project, kind, include, value, &edited, &why)) {
+        char reason[256];
+        snprintf(reason, sizeof(reason), ": %s.", why ? why : "there is not enough memory");
+        scaffold_error(error, capacity, "Unable to add the reference to ", project_path, reason);
+        return 0;
+    }
+    // A package needs a source: the NuGet.Config written with the project
+    // (it has none) gets nuget.org. Another NuGet.Config is the user's.
+    b32 nuget_bom = 0;
+    String nuget = kind == SCAFFOLD_PACKAGE_REFERENCE ? scaffold_offline_nuget_config(arena, scratch, project_path,
+                                                                                      &nuget_bom)
+                                                      : str_make("", 0);
+    String online = nuget.len ? scaffold_nuget_online_text(arena) : str_make("", 0);
+    if (nuget.len && !online.len) {
+        scaffold_error(error, capacity, "Not enough memory to add the reference to ", project_path, ".");
+        return 0;
+    }
+    if (!scaffold_replace_text(arena, scratch, project_path, project_bom, edited)) {
+        scaffold_error(error, capacity, "Unable to write the project ", project_path, ".");
+        return 0;
+    }
+    if (nuget.len && !scaffold_replace_text(arena, scratch, nuget, nuget_bom, online)) {
+        // The project goes back to what it was (best effort).
+        scaffold_replace_text(arena, scratch, project_path, project_bom, project);
+        scaffold_error(error, capacity, "Unable to write ", nuget, ".");
+        return 0;
+    }
+    return 1;
+}
+
+b32 scaffold_create_reference(Arena* arena, Arena* scratch, String project_path, u32 kind, String name,
+                              String version, char* error, u32 error_capacity) {
+    if (error && error_capacity) error[0] = 0;
+    ArenaMark mark = arena_mark(arena);
+    ArenaMark scratch_mark = arena_mark(scratch);
+    b32 ok = scaffold_create_reference_files(arena, scratch, project_path, kind, name, version, error,
+                                             error_capacity);
+    arena_restore(scratch_mark);
+    arena_restore(mark);
+    return ok;
+}
+
+b32 scaffold_create(Arena* arena, Arena* scratch, u32 kind, String solution_path, String project_path, u32 flags,
+                    u64 seed, char* error, u32 error_capacity) {
     if (error && error_capacity) error[0] = 0;
     ArenaMark mark = arena_mark(arena);
     ArenaMark scratch_mark = arena_mark(scratch);
@@ -1358,7 +1645,8 @@ b32 scaffold_create(Arena* arena, Arena* scratch, u32 kind, String solution_path
     if (kind == SCAFFOLD_SOLUTION) {
         ok = scaffold_create_solution(arena, scratch, solution_path, seed, error, error_capacity);
     } else if (kind == SCAFFOLD_CPP_PROJECT || kind == SCAFFOLD_CSHARP_PROJECT) {
-        ok = scaffold_create_project(arena, scratch, kind, solution_path, project_path, seed, error, error_capacity);
+        ok = scaffold_create_project(arena, scratch, kind, solution_path, project_path, flags, seed, error,
+                                     error_capacity);
     } else {
         scaffold_error(error, error_capacity, "Nothing to create.", str_make("", 0), "");
     }

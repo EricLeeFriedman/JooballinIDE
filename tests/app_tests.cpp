@@ -916,10 +916,11 @@ static void test_shell_create(void) {
     }
     u32 selected = g_gpu.explorers[g_gpu.explorer_view].selected_node;
     CHECK(selected < ws->tree.count && ws->tree.nodes[selected].label == STR("Core"));
-    // A C# project, chosen with the keys; the next name is free.
+    // A C# project, chosen with the keys. Project1 is still free: the first
+    // one was named Core.
     gpu_execute(GPU_CMD_ADD_PROJECT);
     settle_shell();
-    CHECK(ui_text_field_string(&g_gpu.create.name) == STR("Project2"));
+    CHECK(ui_text_field_string(&g_gpu.create.name) == STR("Project1"));
     shell_shift_tab();
     shell_key(VK_DOWN);
     SendMessageW(w->hwnd, WM_KEYDOWN, VK_TAB, 0);
@@ -929,6 +930,9 @@ static void test_shell_create(void) {
     require(shell_wait_workspace(), "C# project");
     CHECK(workspace_ready(ws) && ws->sol.project_count == 2 && !g_gpu.error_open);
     if (ws->sol.project_count == 2) CHECK(ws->sol.projects[1].kind == PROJECT_KIND_CSHARP);
+    // Like Visual Studio's Console App it starts with its Program.cs, open.
+    CHECK(gpu_edit_document() &&
+          str_ends_with_nocase(str_cstr(gpu_edit_document()->path), STR("\\Tools\\" SCAFFOLD_PROGRAM_FILE)));
     // A name the solution has is refused in the dialog; Escape cancels.
     gpu_execute(GPU_CMD_ADD_PROJECT);
     settle_shell();
@@ -986,6 +990,35 @@ static void test_shell_create(void) {
     CHECK(workspace_ready(ws) && !g_gpu.error_open);
     selected = g_gpu.explorers[g_gpu.explorer_view].selected_node;
     CHECK(selected < ws->tree.count && ws->tree.nodes[selected].label == STR("CodeFile1.cs"));
+    // Add Reference: a NuGet package at its latest version.
+    for (u32 i = 0; i < ws->tree.count; ++i) {
+        if (ws->tree.nodes[i].kind == NODE_PROJECT && ws->tree.nodes[i].label == STR("Tools")) tools = i;
+    }
+    g_gpu.explorers[g_gpu.explorer_view].selected_node = tools;
+    gpu_execute(GPU_CMD_ADD_REFERENCE);
+    settle_shell();
+    CHECK(g_gpu.create.open && g_gpu.create_kind == SCAFFOLD_PACKAGE_REFERENCE && g_gpu.create.choice == 0);
+    shell_type("Anthropic");
+    shell_key(VK_RETURN);
+    CHECK(!g_gpu.create.open);
+    require(shell_wait_workspace(), "package reference");
+    CHECK(workspace_ready(ws) && !g_gpu.error_open);
+    b32 referenced = 0;
+    for (u32 i = 0; i < ws->sol.reference_count; ++i) {
+        const ProjectReference* r = &ws->sol.references[i];
+        referenced |= r->kind == REFERENCE_PACKAGE && r->name == STR("Anthropic") && r->detail == STR("*");
+    }
+    CHECK(referenced);
+    // A C++ project cannot have one.
+    for (u32 i = 0; i < ws->tree.count; ++i) {
+        if (ws->tree.nodes[i].kind == NODE_PROJECT && ws->tree.nodes[i].label == STR("Core")) core = i;
+    }
+    g_gpu.explorers[g_gpu.explorer_view].selected_node = core;
+    gpu_execute(GPU_CMD_ADD_REFERENCE);
+    settle_shell();
+    CHECK(!g_gpu.create.open && g_gpu.error_open && strstr(g_gpu.error_text, "C# projects") != 0);
+    shell_key(VK_RETURN);
+    CHECK(!g_gpu.error_open);
     // The next name is free once the item name finder has looked at the
     // folder; a file that exists (named without its extension, in another
     // case) is refused when creating, and the solution stays loaded.
@@ -1371,6 +1404,13 @@ static void test_shell_window(void) {
         if (info.hbmMask) DeleteObject(info.hbmMask);
     }
 
+    // The layout below is checked at 100%, whatever the monitor's scale (a
+    // 250% monitor leaves no room for the whole toolbar at 1000 pixels).
+    RECT unscaled = { 0, 0, 900, 600 };
+    SendMessageW(hwnd, WM_DPICHANGED, MAKEWPARAM(96, 96), (LPARAM)&unscaled);
+    settle_shell();
+    CHECK(w->dpi == 96 && w->viewport.scale == 1.0f);
+
     // Resizing draws immediately.
     u32 frames = w->frames;
     SetWindowPos(hwnd, 0, 0, 0, 1000, 640, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -1423,10 +1463,14 @@ static void test_shell_window(void) {
     CHECK(w->viewport.menu_bar_open == 2 && w->viewport.popup_count == 1);
     s32 item = (s32)m->popup_item_height;
     s32 sep = (s32)m->separator_height;
-    const u32 view_heights[] = { (u32)item, (u32)item, (u32)sep, (u32)item, (u32)item, (u32)sep, (u32)item,
-                                 (u32)item, (u32)item, (u32)sep, (u32)item, (u32)item, (u32)sep, (u32)item };
+    // Solution Explorer, New Solution Explorer View, Output, Find Results |
+    // Expand All, Collapse All | Zoom In, Zoom Out, Reset Zoom | Renderer
+    // Statistics, Dark Mode | Reset Layout.
+    const u32 view_heights[] = { (u32)item, (u32)item, (u32)item, (u32)item, (u32)sep, (u32)item,
+                                 (u32)item, (u32)sep, (u32)item, (u32)item, (u32)item, (u32)sep,
+                                 (u32)item, (u32)item, (u32)sep, (u32)item };
     s32 ix, iy;
-    shell_popup_item(0, view_heights, 11, &ix, &iy);
+    shell_popup_item(0, view_heights, 13, &ix, &iy);
     CHECK(!g_gpu.ui.light);
     shell_click(ix, iy);
     CHECK(g_gpu.ui.light && g_gpu.last_command == GPU_CMD_DARK_MODE);
@@ -1445,7 +1489,7 @@ static void test_shell_window(void) {
     SendMessageW(hwnd, WM_SYSKEYDOWN, 'H', 0);
     set_key_down(VK_MENU, 0);
     settle_shell();
-    CHECK(w->viewport.menu_bar_open == 3);
+    CHECK(w->viewport.menu_bar_open == 4);   // File, Edit, View, Build, Help
     shell_key(VK_RETURN);
     CHECK(g_gpu.about_open && w->viewport.modal != 0);
     shell_key(VK_RETURN);
@@ -1522,12 +1566,14 @@ static void test_shell_window(void) {
     SendMessageW(hwnd, WM_RBUTTONUP, 0, client_lparam(doc_x - 200, doc_y));
     settle_shell();
     CHECK(w->viewport.popup_count == 1 && w->viewport.menu_bar_open == -1);
-    const u32 context_heights[] = { (u32)item, (u32)sep, (u32)item, (u32)item, (u32)sep, (u32)item,
-                                    (u32)item, (u32)item, (u32)item, (u32)sep, (u32)item };
+    // Find All References, Toggle Header/Source File | Undo, Redo | Cut,
+    // Copy, Paste, Delete | Select All.
+    const u32 context_heights[] = { (u32)item, (u32)item, (u32)sep, (u32)item, (u32)item, (u32)sep,
+                                    (u32)item, (u32)item, (u32)item, (u32)item, (u32)sep, (u32)item };
     shell_popup_item(0, context_heights, 0, &ix, &iy);
     shell_click(ix, iy);
     CHECK(w->viewport.popup_count == 1 && !g_gpu.finder_open);
-    shell_popup_item(0, context_heights, 10, &ix, &iy);
+    shell_popup_item(0, context_heights, 11, &ix, &iy);
     shell_click(ix, iy);
     CHECK(w->viewport.popup_count == 0 && g_gpu.last_command == GPU_CMD_SELECT_ALL);
     CHECK(editor_caret_start(&big->editor.carets[0]) == 0 && editor_caret_end(&big->editor.carets[0]) == length);

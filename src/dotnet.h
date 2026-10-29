@@ -1,0 +1,126 @@
+// dotnet.h - the .NET namespaces C# completion offers after `using`.
+//
+// Visual Studio completes `using System.` with the namespaces of the
+// assemblies a project compiles against. Here those are, for the C#
+// projects of the solution together:
+//   * the reference assemblies of their target frameworks: the targeting
+//     packs in the .NET SDK's packs folder (Microsoft.NETCore.App.Ref for
+//     netcoreapp and net5.0 and later, NETStandard.Library.Ref for
+//     netstandard2.1, the netstandard.library package for netstandard2.0)
+//     or the Reference Assemblies folder (.NET Framework), and the packs of
+//     the shared frameworks they reference (FrameworkReference;
+//     Microsoft.AspNetCore.App for the Web SDK, Microsoft.WindowsDesktop.App
+//     for WPF and Windows Forms);
+//   * the NuGet packages they reference, from the global packages folder
+//     once a restore put them there: the package's ref\<framework> folder,
+//     else its lib\<framework> folder, for the nearest framework it has (the
+//     packages a package depends on are not followed);
+//   * the assembly files they reference (Reference with a HintPath).
+//
+// dotnet_solution_spec writes what the project files say (no disk work, so
+// the loader can do it with the solution in hand); dotnet_resolve turns that
+// into assembly files by listing a few folders; dotnet_read_assembly reads
+// the namespaces of one assembly straight from its ECMA-335 metadata: its
+// TypeDef table (public types) and ExportedType table (forwarded types).
+// The namespaces of a solution are the union of those, with every parent of
+// a namespace ("System" for "System.IO") in it too.
+//
+// Every input is hostile: reads are bounds checked and a damaged file adds
+// nothing. Nothing allocates: capacities are fixed, and what does not fit
+// is dropped (`truncated` says so).
+#pragma once
+
+#include "arena.h"
+
+struct Solution;
+
+#define DOTNET_MAX_NAMESPACES 4096
+#define DOTNET_NAMESPACE_BYTES KB(128)
+#define DOTNET_MAX_ASSEMBLIES 2048
+#define DOTNET_SPEC_CAPACITY KB(64)
+#define DOTNET_METADATA_BYTES MB(2)   // assemblies with more metadata are not read
+
+// A set of namespaces, in the order they were added.
+struct DotnetNamespaces {
+    char* chars;       // names, back to back
+    u32*  start;       // into chars
+    u16*  len;
+    u16*  parent_len;  // the length of the parent's name ("System" in "System.IO"), 0 for none
+    u32*  slots;       // hash table: index + 1, 0 when free
+    u32   slot_mask;
+    u32   count;
+    u32   chars_used;
+    b32   truncated;   // a namespace did not fit
+};
+
+u64  dotnet_namespaces_memory_required(void);
+b32  dotnet_namespaces_init(DotnetNamespaces* ns, Arena* arena);
+void dotnet_namespaces_clear(DotnetNamespaces* ns);
+// Adds `name` ("System.Collections.Generic") and its parents. Names that
+// are not dotted identifiers are ignored. Returns 0 when one did not fit.
+b32  dotnet_namespaces_add(DotnetNamespaces* ns, String name);
+b32  dotnet_namespaces_has(const DotnetNamespaces* ns, String name);
+inline String dotnet_namespace(const DotnetNamespaces* ns, u32 i) {
+    return str_make(ns->chars + ns->start[i], ns->len[i]);
+}
+
+// Adds the namespaces of the public and forwarded types of the assembly in
+// `image` (the bytes of a .dll). Returns 0 when it is not a .NET assembly
+// this can read.
+b32  dotnet_read_assembly(String image, DotnetNamespaces* out);
+
+// The same in pieces, so only the metadata of a large file is read: the
+// CLI header's offset from the file's first bytes (`head`: its headers,
+// DOTNET_HEAD_BYTES or all of a smaller file), the metadata's offset and
+// size from the CLI header's DOTNET_CLI_BYTES, then the metadata itself.
+// Offsets are checked against `file_size`.
+#define DOTNET_HEAD_BYTES KB(4)
+#define DOTNET_CLI_BYTES 72
+b32  dotnet_assembly_cli(String head, u64 file_size, u32* offset);
+b32  dotnet_assembly_metadata(String head, String cli, u64 file_size, u32* offset, u32* size);
+b32  dotnet_read_metadata(String metadata, DotnetNamespaces* out);
+
+// What the solution's C# projects compile against, one line each (no
+// duplicates), in solution order:
+//   F <target framework>     "net10.0", "net48", "netstandard2.0"
+//   R <shared framework>     "Microsoft.AspNetCore.App"
+//   P <package id> <version> the version may be missing ("*", a range ...)
+//   A <assembly file>        absolute
+// Returns the length written into `out` (zero terminated); lines that do not
+// fit are left out and *truncated is set.
+u32  dotnet_solution_spec(const Solution* sol, Arena* scratch, char* out, u32 capacity, b32* truncated);
+
+// Where the files are: the .NET SDK (its packs folder), the NuGet global
+// packages folder and the .NET Framework reference assemblies
+// (...\Reference Assemblies\Microsoft\Framework\.NETFramework).
+struct DotnetRoots {
+    String sdk;
+    String packages;
+    String framework;
+};
+
+// The roots the .NET tools use: DOTNET_ROOT, else %ProgramFiles%\dotnet
+// (/usr/share/dotnet or /usr/lib/dotnet elsewhere); NUGET_PACKAGES, else
+// %USERPROFILE%\.nuget\packages ($HOME/.nuget/packages); and
+// %ProgramFiles(x86)%\Reference Assemblies\Microsoft\Framework\.NETFramework.
+// Copied into `arena`; a root that cannot be known is "".
+void dotnet_default_roots(Arena* arena, Arena* scratch, DotnetRoots* out);
+
+struct DotnetAssemblies {
+    String* paths;     // absolute, copied into the arena given to dotnet_resolve
+    u32     count;
+    u32     capacity;
+    u64     hash;      // of the paths, in order: equal lists hash equally
+    b32     truncated;
+};
+
+// The assembly files a spec names, found under `roots` (folders that do not
+// exist add nothing). A spec's "S <folder>", "N <folder>" and "X <folder>"
+// lines replace the SDK, packages and framework roots. Reads directory
+// listings only.
+void dotnet_resolve(Arena* arena, Arena* scratch, String spec, const DotnetRoots* roots, DotnetAssemblies* out);
+
+// Orders NuGet versions ("10.0.2" > "9.0.11" > "9.0.11-rc.1"). Numeric parts
+// compare as numbers, a missing part is 0, and a pre-release sorts before
+// its release.
+s32  dotnet_version_compare(String a, String b);

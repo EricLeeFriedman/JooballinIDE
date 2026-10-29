@@ -2480,8 +2480,154 @@ static String cpl_kind_detail(u32 kind) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Namespaces in a C# using directive.
+
+// Whether the word at `word_start` is the namespace of a using directive:
+// `using A.B.wo`, `global using wo`, `using static A.wo`, `using X = A.wo`.
+// The namespace typed before the word ("A.B") goes into s->qualifier.
+static b32 cpl_using_directive(CompletionSession* s, const char* text, u32 word_start) {
+    u32 p = word_start;
+    u32 parts_start[COMPLETION_MAX_CHAIN], parts_len[COMPLETION_MAX_CHAIN];
+    u32 parts = 0;
+    for (;;) {
+        while (p > 0 && (text[p - 1] == ' ' || text[p - 1] == '\t')) --p;
+        if (p == 0 || text[p - 1] != '.') break;
+        --p;
+        while (p > 0 && (text[p - 1] == ' ' || text[p - 1] == '\t')) --p;
+        u32 end = p;
+        while (p > 0 && cpl_ident_char(text[p - 1])) --p;
+        if (p == end || !cpl_ident_start(text[p]) || parts == COMPLETION_MAX_CHAIN) return 0;
+        parts_start[parts] = p;
+        parts_len[parts] = end - p;
+        ++parts;
+    }
+    // The keyword before the name (an alias's `=` comes after `using X`).
+    b32 alias = 0;
+    while (p > 0 && char_is_space(text[p - 1])) --p;
+    if (p > 0 && text[p - 1] == '=') {
+        --p;
+        while (p > 0 && char_is_space(text[p - 1])) --p;
+        u32 end = p;
+        while (p > 0 && cpl_ident_char(text[p - 1])) --p;
+        if (p == end) return 0;
+        while (p > 0 && char_is_space(text[p - 1])) --p;
+        alias = 1;
+    }
+    u32 end = p;
+    while (p > 0 && cpl_ident_char(text[p - 1])) --p;
+    String word = str_make(text + p, end - p);
+    b32 is_static = word == STR("static") && !alias;
+    if (is_static) {
+        while (p > 0 && char_is_space(text[p - 1])) --p;
+        end = p;
+        while (p > 0 && cpl_ident_char(text[p - 1])) --p;
+        word = str_make(text + p, end - p);
+    }
+    if (word != STR("using")) return 0;
+    // The directive starts a line or follows another declaration (or
+    // `global`).
+    u32 q = p;
+    while (q > 0 && (text[q - 1] == ' ' || text[q - 1] == '\t')) --q;
+    b32 starts = q == 0 || text[q - 1] == '\n' || text[q - 1] == '\r' || text[q - 1] == ';' || text[q - 1] == '{' ||
+                 text[q - 1] == '}';
+    if (!starts) {
+        u32 global_end = q;
+        while (q > 0 && cpl_ident_char(text[q - 1])) --q;
+        starts = str_make(text + q, global_end - q) == STR("global");
+    }
+    if (!starts) return 0;
+    // "A.B": the parts were found last first.
+    u32 len = 0;
+    for (u32 i = parts; i-- > 0;) {
+        if (len + parts_len[i] + 1 >= COMPLETION_NAME_CAP) return 0;
+        if (len) s->qualifier[len++] = '.';
+        memcpy(s->qualifier + len, text + parts_start[i], parts_len[i]);
+        len += parts_len[i];
+    }
+    s->qualifier[len] = 0;
+    s->qualifier_len = len;
+    s->using_keywords = !parts && !alias && !is_static;
+    return 1;
+}
+
+// A namespace's next part under the qualifier.
+static void cpl_add_namespace_item(CompletionSession* s, const char* name, u32 len) {
+    if (cpl_quick_reject(s, name, len)) return;
+    s32 score = cpl_score(s, name, len);
+    if (score < 0 || cpl_hopeless(s, score)) return;
+    CplCandidate c;
+    c.name = name;
+    c.len = len;
+    c.score = score;
+    c.kind = SYMBOL_NAMESPACE;
+    c.symbol = c.file = c.decl = INVALID_INDEX;
+    c.line = 0;
+    c.detail = "namespace";
+    c.detail_len = 9;
+    cpl_insert(s, &c);
+}
+
+// `full` is a namespace ("System.Collections.Generic"): under the
+// qualifier ("System"), its next part ("Collections") is an item.
+static void cpl_add_namespace_under(CompletionSession* s, const char* full, u32 len) {
+    u32 q = s->qualifier_len;
+    if (q) {
+        if (len <= q + 1 || full[q] != '.' || memcmp(full, s->qualifier, q) != 0) return;
+        full += q + 1;
+        len -= q + 1;
+    }
+    u32 part = 0;
+    while (part < len && full[part] != '.') ++part;
+    if (part) cpl_add_namespace_item(s, full, part);
+}
+
+// The reference assemblies' namespaces under the qualifier.
+static void cpl_add_namespaces(CompletionSession* s) {
+    const DotnetNamespaces* ns = s->source.namespaces;
+    if (!ns) return;
+    u32 q = s->qualifier_len;
+    for (u32 i = 0; i < ns->count; ++i) {
+        // Every parent is in the set too: the children of the qualifier
+        // are the names whose parent it is.
+        if (ns->parent_len[i] != q) continue;
+        String name = dotnet_namespace(ns, i);
+        if (q && memcmp(name.data, s->qualifier, q) != 0) continue;
+        cpl_add_namespace_under(s, name.data, name.len);
+    }
+}
+
+// An index symbol in a using directive: the namespaces the solution's C#
+// files declare (`namespace A.B;`, or `namespace B` inside `namespace A`).
+static void cpl_consider_namespace(CompletionSession* s, u32 sym, u32 published) {
+    SearchIndex* x = s->index;
+    if (x->symbol_kind[sym] != SYMBOL_NAMESPACE || !search_symbol_alive(x, sym)) return;
+    if (!str_ends_with_nocase(search_file_name(x, x->symbol_file[sym]), STR(".cs"))) return;
+    // The full name, from the outermost namespace in.
+    u32 chain[8];
+    u32 depth = 0;
+    for (u32 at = sym; at != INVALID_INDEX && depth < ARRAY_COUNT(chain); at = cpl_parent(x, at, published)) {
+        if (x->symbol_kind[at] != SYMBOL_NAMESPACE) return;
+        chain[depth++] = at;
+    }
+    char full[COMPLETION_NAME_CAP];
+    u32 len = 0;
+    for (u32 i = depth; i-- > 0;) {
+        String name = cpl_symbol_name(x, chain[i]);
+        if (len && len + 1 < sizeof(full)) full[len++] = '.';
+        for (u32 k = 0; k < name.len && len + 1 < sizeof(full); ++k) {
+            if (!char_is_space(name.data[k])) full[len++] = name.data[k];
+        }
+    }
+    cpl_add_namespace_under(s, full, len);
+}
+
 // Considers index symbol `sym` (published and live).
 static void cpl_consider(CompletionSession* s, u32 sym, u32 published) {
+    if (s->using_namespace) {
+        cpl_consider_namespace(s, sym, published);
+        return;
+    }
     SearchIndex* x = s->index;
     u32 len = x->symbol_name_len[sym];
     if (len == 0 || len >= COMPLETION_NAME_CAP) return;
@@ -2723,6 +2869,13 @@ static void cpl_gather(CompletionSession* s) {
         cpl_add_words(s);
         return;
     }
+    if (s->using_namespace) {
+        // The index adds the solution's own namespaces as it is scanned.
+        static const char* const k_using_keywords[] = { "static" };
+        cpl_add_namespaces(s);
+        if (s->using_keywords) cpl_add_keywords(s, k_using_keywords, ARRAY_COUNT(k_using_keywords));
+        return;
+    }
     if (s->access != COMPLETION_ACCESS_NONE) {
         if (s->own_class) cpl_add_own_class_members(s);
         cpl_add_doc_scope_members(s);
@@ -2777,6 +2930,10 @@ b32 completion_begin(CompletionSession* s, SearchIndex* index, const CompletionS
     s->resolved = 0;
     s->own_class = 0;
     s->active = 0;
+    s->using_namespace = 0;
+    s->using_keywords = 0;
+    s->qualifier_len = 0;
+    s->qualifier[0] = 0;
     cpl_reset(s);
     CompletionContext* ctx = &s->context;
     completion_analyze(str_make(source->text, source->length), source->caret, source->language, ctx);
@@ -2786,7 +2943,15 @@ b32 completion_begin(CompletionSession* s, SearchIndex* index, const CompletionS
         return 0;
     }
     s->active = 1;
-    if (!ctx->directive_name && source->language != SOURCE_NONE) {
+    if (source->language == SOURCE_CSHARP && !ctx->directive_name && !ctx->in_function &&
+        (ctx->access == COMPLETION_ACCESS_NONE || ctx->access == COMPLETION_ACCESS_MEMBER) &&
+        cpl_using_directive(s, source->text, ctx->word_start)) {
+        // `using System.`: namespaces, not the members of a type. Like a
+        // member access whose type is known, '.' opens the list.
+        s->using_namespace = 1;
+        s->resolved = s->access == COMPLETION_ACCESS_MEMBER;
+    }
+    if (!ctx->directive_name && source->language != SOURCE_NONE && !s->using_namespace) {
         CplResolver r;
         memset(&r, 0, sizeof(r));
         r.s = s;
@@ -3258,10 +3423,57 @@ static b32 cpw_swap_out(volatile u32* middle, u32* mine) {
     return 1;
 }
 
+// Whether assemblies the spec names are still to be read.
+static b32 cpw_dotnet_pending(CompletionWorker* w) {
+    return atomic_load_u32(&w->dotnet_wanted) && atomic_load_u32(&w->spec_seq) != atomic_load_u32(&w->spec_done);
+}
+
+// The list may still improve: the index is being scanned, or a using
+// directive's namespaces are still coming in.
+static b32 cpw_searching(CompletionWorker* w) {
+    return w->scanning || (w->session.using_namespace && w->session.active && cpw_dotnet_pending(w));
+}
+
 static void cpw_publish(CompletionWorker* w) {
     memcpy(&w->results[w->result_back], w->current, sizeof(CompletionResult));
     w->result_back = cpw_swap_in(&w->result_middle, w->result_back);
     w->published_ticks = platform_ticks();
+}
+
+// What a using directive's list leaves out: the namespaces of references
+// that did not fit, of assemblies too large to read, and namespaces over
+// the set's capacity. (Files that are not .NET assemblies have none.)
+static u32 cpw_note_append(CompletionResult* out, u32 n, String text) {
+    u32 room = (u32)sizeof(out->note) - n;
+    u32 take = MIN(text.len, room);
+    memcpy(out->note + n, text.data, take);
+    return n + take;
+}
+
+static void cpw_fill_note(CompletionWorker* w, CompletionResult* out) {
+    out->note_len = 0;
+    if (!w->session.using_namespace) return;
+    b32 references = w->spec_truncated || w->assemblies.truncated;
+    u32 large = w->assemblies_too_large;
+    b32 names = w->namespaces.truncated;
+    if (!references && !large && !names) return;
+    u32 n = cpw_note_append(out, 0, STR("Some namespaces are missing:"));
+    String sep = STR(" ");
+    if (references) {
+        n = cpw_note_append(out, cpw_note_append(out, n, sep), STR("more references than fit"));
+        sep = STR("; ");
+    }
+    if (large) {
+        char digits[10];
+        u32 d = sizeof(digits);
+        for (u32 v = large; v || d == sizeof(digits); v /= 10) digits[--d] = (char)('0' + v % 10);
+        n = cpw_note_append(out, n, sep);
+        n = cpw_note_append(out, n, str_make(digits + d, (u32)sizeof(digits) - d));
+        n = cpw_note_append(out, n, large == 1 ? STR(" assembly too large to read") : STR(" assemblies too large to read"));
+        sep = STR("; ");
+    }
+    if (names) n = cpw_note_append(out, cpw_note_append(out, n, sep), STR("more namespaces than fit"));
+    out->note_len = n;
 }
 
 // The list of the session into the result.
@@ -3278,7 +3490,8 @@ static void cpw_fill_list(CompletionWorker* w, u32 seq) {
     memcpy(out->prefix, s->prefix, sizeof(out->prefix));
     out->count = s->count;
     for (u32 i = 0; i < s->count; ++i) out->items[i] = *completion_item(s, i);
-    out->searching = w->scanning;
+    out->searching = cpw_searching(w);
+    cpw_fill_note(w, out);
 }
 
 static CompletionSource cpw_source(CompletionWorker* w, const CompletionRequest* r) {
@@ -3289,6 +3502,7 @@ static CompletionSource cpw_source(CompletionWorker* w, const CompletionRequest*
     src.language = (SourceLanguage)r->language;
     src.file = r->file;
     src.files = &w->files;
+    src.namespaces = &w->namespaces;
     return src;
 }
 
@@ -3305,6 +3519,8 @@ static void cpw_leave(CompletionWorker* w) {
 static void cpw_text(CompletionWorker* w, const CompletionRequest* r) {
     CompletionResult* out = w->current;
     CompletionSource src = cpw_source(w, r);
+    // The .NET assemblies are read once C# is edited.
+    if (r->language == SOURCE_CSHARP) atomic_store_u32(&w->dotnet_wanted, 1);
     SearchIndex* x = cpw_enter(w, (r->flags & COMPLETION_REQUEST_INDEX) != 0);
     if (r->flags & COMPLETION_REQUEST_LIST) {
         if (r->refine_base && r->refine_base == w->analyzed) completion_refine(&w->session, x, &src);
@@ -3390,6 +3606,99 @@ static b32 cpw_scan(CompletionWorker* w) {
     return moved || done;
 }
 
+// The namespaces changed: a using directive's list is gathered again (its
+// index part is scanned again) and published, at most every
+// CPW_PUBLISH_MS while assemblies are still being read.
+static void cpw_namespaces_changed(CompletionWorker* w) {
+    CompletionSession* s = &w->session;
+    CompletionResult* out = w->current;
+    if (!s->active || !s->using_namespace || !w->analyzed || out->list_seq != w->analyzed) return;
+    cpl_reset(s);
+    cpl_gather(s);
+    cpl_sort(s);
+    w->scanning = !s->scan_done;
+    cpw_fill_list(w, out->list_seq);
+    if (!cpw_dotnet_pending(w) || platform_ticks_to_ms(platform_ticks() - w->published_ticks) >= CPW_PUBLISH_MS) {
+        cpw_publish(w);
+    }
+}
+
+// Reads an assembly's namespaces: its headers, its CLI header, then only
+// its metadata (not the code and resources around it).
+static b32 cpw_read_assembly(CompletionWorker* w, String path, b32* too_large) {
+    PlatformFile file;
+    memset(&file, 0, sizeof(file));
+    PlatformFileInfo info;
+    memset(&info, 0, sizeof(info));
+    if (!platform_file_open_read(&w->dotnet_scratch, path, &file, &info)) return 0;
+    u32 head_size = (u32)MIN(info.size, (u64)DOTNET_HEAD_BYTES);
+    char* head = (char*)arena_push(&w->dotnet_file, head_size + DOTNET_CLI_BYTES, 8);
+    char* cli = head ? head + head_size : 0;
+    u32 cli_at = 0, metadata_at = 0, metadata_size = 0;
+    String h = str_make(head, head_size);
+    b32 ok = head && platform_file_read(&file, head, head_size) && dotnet_assembly_cli(h, info.size, &cli_at) &&
+             platform_file_read_at(&file, cli_at, cli, DOTNET_CLI_BYTES) &&
+             dotnet_assembly_metadata(h, str_make(cli, DOTNET_CLI_BYTES), info.size, &metadata_at, &metadata_size);
+    *too_large = ok && metadata_size > DOTNET_METADATA_BYTES;
+    ok = ok && !*too_large;
+    char* metadata = ok ? (char*)arena_push(&w->dotnet_file, metadata_size, 8) : 0;
+    ok = metadata && platform_file_read_at(&file, metadata_at, metadata, metadata_size) &&
+         dotnet_read_metadata(str_make(metadata, metadata_size), &w->namespaces);
+    platform_file_close(&file);
+    return ok;
+}
+
+// One piece of the .NET work: take a new spec and find its assemblies, or
+// read the next assembly. Returns 0 when there was nothing to do.
+static b32 cpw_dotnet_step(CompletionWorker* w) {
+    if (!cpw_dotnet_pending(w)) return 0;
+    u32 before = w->namespaces.count;
+    u32 seq = atomic_load_u32(&w->spec_seq);
+    if (seq != w->spec_taken) {
+        cpw_lock(&w->side_lock);
+        seq = w->spec_seq;
+        memcpy(w->spec, w->spec_posted, w->spec_posted_len);
+        w->spec_len = w->spec_posted_len;
+        w->spec_truncated = w->spec_posted_truncated;
+        cpw_unlock(&w->side_lock);
+        w->spec_taken = seq;
+        if (!w->dotnet_rooted) {
+            dotnet_default_roots(&w->dotnet_paths, &w->dotnet_scratch, &w->dotnet_roots);
+            w->paths_base = arena_mark(&w->dotnet_paths);
+            w->dotnet_rooted = 1;
+        }
+        // The same files keep the namespaces read from them.
+        u64 previous = w->assemblies.hash;
+        u32 previous_count = w->assemblies.count;
+        arena_restore(w->paths_base);
+        dotnet_resolve(&w->dotnet_paths, &w->dotnet_scratch, str_make(w->spec, w->spec_len), &w->dotnet_roots,
+                       &w->assemblies);
+        arena_reset(&w->dotnet_scratch);
+        if (w->assemblies.hash != previous || w->assemblies.count != previous_count || !previous_count) {
+            dotnet_namespaces_clear(&w->namespaces);
+            w->assembly_next = 0;
+            w->assemblies_read = 0;
+            w->assemblies_skipped = 0;
+            w->assemblies_too_large = 0;
+        }
+    } else if (w->assembly_next < w->assemblies.count) {
+        String path = w->assemblies.paths[w->assembly_next++];
+        b32 too_large = 0;
+        b32 ok = cpw_read_assembly(w, path, &too_large);
+        if (ok) ++w->assemblies_read;
+        else ++w->assemblies_skipped;
+        if (too_large) ++w->assemblies_too_large;
+        arena_reset(&w->dotnet_file);
+        arena_reset(&w->dotnet_scratch);
+    }
+    b32 finished = w->assembly_next >= w->assemblies.count && w->spec_taken == atomic_load_u32(&w->spec_seq);
+    if (finished) atomic_store_u32(&w->spec_done, w->spec_taken);
+    // A list showing gets the new namespaces, and stops searching at the end.
+    if (w->namespaces.count != before || finished) cpw_namespaces_changed(w);
+    if (finished) atomic_store_u32(&w->spec_published, w->spec_taken);
+    return 1;
+}
+
 static void cpw_thread(void* data) {
     CompletionWorker* w = (CompletionWorker*)data;
     for (;;) {
@@ -3411,23 +3720,47 @@ static void cpw_thread(void* data) {
             cpw_publish(w);
             continue;
         }
+        // .NET assemblies are read one at a time, between index slices.
+        b32 worked = cpw_dotnet_step(w);
         if (w->scanning) {
             b32 moved = cpw_scan(w);
             if (!w->scanning || platform_ticks_to_ms(platform_ticks() - w->published_ticks) >= CPW_PUBLISH_MS) {
                 cpw_publish(w);
             }
-            if (!moved && w->scanning) platform_sleep_ms(CPW_IDLE_MS);
+            if (!moved && !worked && w->scanning) platform_sleep_ms(CPW_IDLE_MS);
             continue;
         }
         atomic_store_u32(&w->answered, w->seen);
-        if (atomic_load_u32(&w->posted) != w->seen) continue;
+        if (worked || atomic_load_u32(&w->posted) != w->seen) continue;
         platform_semaphore_wait(&w->wake);
     }
 }
 
+#define CPW_DOTNET_PATHS KB(384)    // the assemblies' paths (and the roots)
+#define CPW_DOTNET_SCRATCH KB(192)  // directory listings and path conversion
+#define CPW_DOTNET_FILE (DOTNET_METADATA_BYTES + DOTNET_HEAD_BYTES + 256) // an assembly's headers and metadata
+
+static u64 cpw_dotnet_memory_required(void) {
+    return 2 * (DOTNET_SPEC_CAPACITY + 64) + dotnet_namespaces_memory_required() + CPW_DOTNET_PATHS +
+           CPW_DOTNET_SCRATCH + CPW_DOTNET_FILE + 3 * 64;
+}
+
 u64 completion_worker_memory_required(u32 text_capacity) {
     return COMPLETION_BUFFERS * ((u64)text_capacity + 64) + (COMPLETION_BUFFERS + 1) * (sizeof(CompletionResult) + 64) +
-           completion_files_memory_required() + 64;
+           completion_files_memory_required() + cpw_dotnet_memory_required() + 64;
+}
+
+static b32 cpw_dotnet_init(CompletionWorker* w, Arena* arena) {
+    w->spec_posted = (char*)arena_push(arena, DOTNET_SPEC_CAPACITY, 64);
+    w->spec = (char*)arena_push(arena, DOTNET_SPEC_CAPACITY, 64);
+    void* paths = arena_push(arena, CPW_DOTNET_PATHS, 64);
+    void* scratch = arena_push(arena, CPW_DOTNET_SCRATCH, 64);
+    void* file = arena_push(arena, CPW_DOTNET_FILE, 64);
+    if (!w->spec_posted || !w->spec || !paths || !scratch || !file) return 0;
+    arena_init(&w->dotnet_paths, paths, CPW_DOTNET_PATHS, "completion .NET paths");
+    arena_init(&w->dotnet_scratch, scratch, CPW_DOTNET_SCRATCH, "completion .NET scratch");
+    arena_init(&w->dotnet_file, file, CPW_DOTNET_FILE, "completion .NET assembly");
+    return dotnet_namespaces_init(&w->namespaces, arena);
 }
 
 b32 completion_worker_init(CompletionWorker* w, Arena* arena, SearchIndex* index, u32 text_capacity) {
@@ -3440,7 +3773,9 @@ b32 completion_worker_init(CompletionWorker* w, Arena* arena, SearchIndex* index
     }
     w->results = (CompletionResult*)arena_push_zero(arena, COMPLETION_BUFFERS * sizeof(CompletionResult), 64);
     w->current = (CompletionResult*)arena_push_zero(arena, sizeof(CompletionResult), 64);
-    if (!w->results || !w->current || !completion_files_init(&w->files, arena)) return 0;
+    if (!w->results || !w->current || !completion_files_init(&w->files, arena) || !cpw_dotnet_init(w, arena)) {
+        return 0;
+    }
     w->request_back = 0;
     w->request_middle = 1;
     w->request_front = 2;
@@ -3486,6 +3821,23 @@ u32 completion_worker_describe(CompletionWorker* w, const CompletionItem* item) 
     return seq;
 }
 
+void completion_worker_references(CompletionWorker* w, String spec, b32 truncated) {
+    if (!w->spec_posted) return;
+    // A spec too long for the buffer keeps its whole lines.
+    if (spec.len >= DOTNET_SPEC_CAPACITY) {
+        truncated = 1;
+        spec.len = DOTNET_SPEC_CAPACITY - 1;
+        while (spec.len && spec.data[spec.len - 1] != '\n') --spec.len;
+    }
+    cpw_lock(&w->side_lock);
+    memcpy(w->spec_posted, spec.data, spec.len);
+    w->spec_posted_len = spec.len;
+    w->spec_posted_truncated = truncated;
+    w->spec_seq = w->spec_seq + 1;
+    cpw_unlock(&w->side_lock);
+    platform_semaphore_signal(&w->wake, 1);
+}
+
 u32 completion_worker_overload(CompletionWorker* w, u32 overload) {
     u32 seq = ++w->next_seq;
     cpw_lock(&w->side_lock);
@@ -3507,5 +3859,8 @@ b32 completion_worker_busy(CompletionWorker* w) {
 }
 
 void completion_worker_wait(CompletionWorker* w) {
-    while (completion_worker_busy(w)) platform_sleep_ms(1);
+    while (completion_worker_busy(w) ||
+           (atomic_load_u32(&w->dotnet_wanted) && atomic_load_u32(&w->spec_seq) != atomic_load_u32(&w->spec_published))) {
+        platform_sleep_ms(1);
+    }
 }

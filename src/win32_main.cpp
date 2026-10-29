@@ -164,6 +164,7 @@ enum GpuCommand {
     GPU_CMD_NEW_SOLUTION,         // File > New > Blank Solution (Ctrl+Shift+N)
     GPU_CMD_ADD_PROJECT,          // File > Add > New Project
     GPU_CMD_ADD_ITEM,             // File > Add > New Item (Ctrl+Shift+A)
+    GPU_CMD_ADD_REFERENCE,        // File > Add > Reference
     GPU_CMD_CREATE_RUN,           // create what the dialog asked for
     GPU_CMD_RECENT_BASE = 100,   // + index into the recent list
     GPU_CMD_CLOSE_WINDOW_BASE = 200,   // + floating window: close it and its panels
@@ -286,7 +287,8 @@ struct GpuApp {
     // (created once unsaved changes are settled) and the project to select
     // once the solution shows it.
     UiCreateDialog create;
-    u32         create_kind;     // SCAFFOLD_SOLUTION, SCAFFOLD_ITEM, or SCAFFOLD_CPP_PROJECT for any project
+    u32         create_kind;     // SCAFFOLD_SOLUTION, SCAFFOLD_ITEM, SCAFFOLD_PACKAGE_REFERENCE (Add Reference),
+                                 // or SCAFFOLD_CPP_PROJECT for any project
     u32         create_request;  // the ScaffoldKind GPU_CMD_CREATE_RUN creates, or SCAFFOLD_NONE
     char*       create_solution; // WORKSPACE_PATH_CAPACITY: the solution created or added to
     char*       create_project;  // WORKSPACE_PATH_CAPACITY: the project created or added to (empty for a solution)
@@ -305,6 +307,10 @@ struct GpuApp {
     char        item_folder[UI_CREATE_LOCATION_CAPACITY];
     u32         create_template; // the template chosen last
     char        create_location[UI_CREATE_LOCATION_CAPACITY];   // where the last solution went
+    u32         create_flags;    // ScaffoldFlags of the project created
+    char        create_version[WORKSPACE_VERSION_CAPACITY];     // the package's version (Add Reference)
+    // Add Reference: the project (an index into the loaded solution).
+    u32         reference_project;
     // Unsaved changes: the question asked before closing a tab or the solution.
     b32         prompt_open;
     s32         prompt_document; // the document slot being closed, or -1 for every document
@@ -358,6 +364,7 @@ struct GpuApp {
     BuildRequest* build_request;
     u32         build_timer;         // the interval of GPU_TIMER_BUILD, 0 when stopped
     u32         build_seen;          // phase, result and "program runs" the toolbar showed last
+    b32         build_was_busy;      // a build ran when it was polled last
     GpuDocument output;
     char*       output_chunk;        // GPU_OUTPUT_CHUNK
     b32         output_cr;           // the last chunk ended with a carriage return
@@ -1087,6 +1094,26 @@ static void gpu_refs_post(void);
 
 static void gpu_reveal_created(u32 node);
 
+// Hands C# completion what the loaded solution's C# projects compile
+// against: it reads their namespaces on its own thread.
+static void gpu_post_references(void) {
+    Workspace* ws = &g_gpu.workspace;
+    if (!g_gpu.completion.worker) return;
+    String spec = workspace_ready(ws) ? str_make(ws->dotnet_spec, ws->dotnet_spec_len) : str_make("", 0);
+    completion_worker_references(g_gpu.completion.worker, spec, workspace_ready(ws) && ws->dotnet_spec_truncated);
+}
+
+// The first line of the message that says creating `kind` failed.
+static const char* gpu_create_failure(u32 kind) {
+    switch (kind) {
+    case SCAFFOLD_SOLUTION: return "Unable to create the solution:\n";
+    case SCAFFOLD_ITEM: return "Unable to add the file:\n";
+    case SCAFFOLD_PACKAGE_REFERENCE:
+    case SCAFFOLD_ASSEMBLY_REFERENCE: return "Unable to add the reference:\n";
+    default: return "Unable to create the project:\n";
+    }
+}
+
 static void gpu_workspace_loaded(void) {
     Workspace* ws = &g_gpu.workspace;
     u32 created = SCAFFOLD_NONE;
@@ -1094,6 +1121,7 @@ static void gpu_workspace_loaded(void) {
     u32 created_node = INVALID_INDEX;
     b32 creation = workspace_take_creation(ws, &created, &create_error, &created_node);
     gpu_build_targets_reset();
+    gpu_post_references();
     if (ws->state == WORKSPACE_READY) {
         // Find Results finds its identifier in the solution loaded now.
         if (g_gpu.search_ready && g_gpu.refs_field.length) gpu_refs_post();
@@ -1121,12 +1149,7 @@ static void gpu_workspace_loaded(void) {
     } else if (ws->state == WORKSPACE_EMPTY && creation) {
         gpu_show_welcome();
     }
-    if (creation && create_error) {
-        gpu_show_error(created == SCAFFOLD_SOLUTION ? "Unable to create the solution:\n"
-                       : created == SCAFFOLD_ITEM   ? "Unable to add the file:\n"
-                                                    : "Unable to create the project:\n",
-                       str_cstr(create_error));
-    }
+    if (creation && create_error) gpu_show_error(gpu_create_failure(created), str_cstr(create_error));
     gpu_dirty();
 }
 
@@ -1836,6 +1859,9 @@ static void gpu_build_poll(void) {
                (atomic_load_u32(&r->errors) << 17);
     if (seen != g_gpu.build_seen) changed = 1;
     g_gpu.build_seen = seen;
+    // A build restores NuGet packages: their namespaces can now be read.
+    if (g_gpu.build_was_busy && !busy) gpu_post_references();
+    g_gpu.build_was_busy = busy;
     gpu_build_timer(busy ? GPU_BUILD_TIMER_MS : running ? 250 : 0);
     if (changed) gpu_dirty();
 }
@@ -2154,7 +2180,7 @@ static b32 gpu_file_dialog(const wchar_t* title, const wchar_t* filter, wchar_t*
 // New Blank Solution and Add New Project.
 
 // The dialog's choices, in the order of the ScaffoldKind they stand for.
-static const String g_create_templates[] = { STR("Empty Project (C++)"), STR("Empty Project (C#)") };
+static const String g_create_templates[] = { STR("Empty Project (C++)"), STR("Console App (C#)") };
 static const String g_create_formats[] = { STR("XML Solution File (.slnx)"), STR("Solution File (.sln)") };
 
 // Add New Item's templates: empty files named like Visual Studio's (Source.cpp,
@@ -2351,6 +2377,7 @@ static u32 gpu_add_item_frame(Ui* ui) {
                                  path.data, (int)MIN(project_file.len, 200u), project_file.data);
     }
     UiCreateText text;
+    memset(&text, 0, sizeof(text));
     text.title = STR("Add New Item");
     text.choice_label = STR("Template");
     text.choices = g_gpu.item_kind == SCAFFOLD_CSHARP_PROJECT ? g_csharp_item_labels : g_cpp_item_labels;
@@ -2398,6 +2425,97 @@ static u32 gpu_add_item_frame(Ui* ui) {
     return command;
 }
 
+// Add Reference's choices, in the order of the ScaffoldKind they stand for.
+static const String g_reference_kinds[] = { STR("NuGet Package"), STR("Assembly File (.dll)") };
+
+// Shows Add Reference for the C# project holding the selection: a NuGet
+// package (by its id, at a version or the latest) or an assembly file.
+static void gpu_show_add_reference(void) {
+    Workspace* ws = &g_gpu.workspace;
+    if (g_gpu.create.open || !workspace_ready(ws)) return;
+    u32 project = gpu_item_target_project();
+    if (project == INVALID_INDEX) {
+        gpu_show_error("Unable to add a reference:\n", STR("Select a project in the Solution Explorer."));
+        return;
+    }
+    const Project* p = &ws->sol.projects[project];
+    if (p->kind != PROJECT_KIND_CSHARP || !(p->flags & PROJECT_FLAG_LOADED)) {
+        gpu_show_error("Unable to add a reference:\n", STR("References can only be added to loaded C# projects."));
+        return;
+    }
+    gpu_close_finder();
+    g_gpu.create_kind = SCAFFOLD_PACKAGE_REFERENCE;
+    g_gpu.reference_project = project;
+    ui_create_dialog_open(&g_gpu.create, STR(""), STR(""), 0);
+    gpu_dirty();
+}
+
+// Add Reference's frame: draws the dialog; when Create is chosen with
+// usable fields, closes it and returns the command that adds the reference.
+static u32 gpu_add_reference_frame(Ui* ui) {
+    Workspace* ws = &g_gpu.workspace;
+    UiCreateDialog* d = &g_gpu.create;
+    if (!workspace_ready(ws) || g_gpu.reference_project >= ws->sol.project_count) {
+        // The solution went away (it is being reloaded).
+        ui_create_dialog_close(ui, d);
+        return 0;
+    }
+    const Project* p = &ws->sol.projects[g_gpu.reference_project];
+    b32 package = d->choice == 0;
+    u32 kind = package ? (u32)SCAFFOLD_PACKAGE_REFERENCE : (u32)SCAFFOLD_ASSEMBLY_REFERENCE;
+    String name = str_trim(ui_text_field_string(&d->name));
+    String version = package ? str_trim(ui_text_field_string(&d->location)) : str_make("", 0);
+    const char* error = package ? scaffold_check_package(name) : scaffold_check_assembly(name);
+    if (!error && package) error = scaffold_check_package_version(version);
+    if (!error && (name.len >= WORKSPACE_PATH_CAPACITY || version.len >= WORKSPACE_VERSION_CAPACITY)) {
+        error = "The name is too long.";
+    }
+    char detail[1024];
+    int detail_length = 0;
+    if (!error) {
+        String project_file = path_file_name(p->abs_path);
+        String shown = package ? name : path_file_name(name);
+        detail_length = snprintf(detail, sizeof(detail), "Adds %.*s%s%.*s%s to %.*s", (int)MIN(shown.len, 400u),
+                                 shown.data, package ? " " : "", (int)MIN(version.len, 100u), version.data,
+                                 package && !version.len ? "(latest version)" : "", (int)MIN(project_file.len, 200u),
+                                 project_file.data);
+    }
+    UiCreateText text;
+    memset(&text, 0, sizeof(text));
+    text.title = STR("Add Reference");
+    text.choice_label = STR("Type");
+    text.choices = g_reference_kinds;
+    text.choice_count = ARRAY_COUNT(g_reference_kinds);
+    text.detail = str_make(detail, (u32)MIN(MAX(detail_length, 0), (int)sizeof(detail) - 1));
+    text.name_label = package ? STR("Package") : STR("Path");
+    text.location_label = STR("Version");
+    text.location_hint = STR("Latest");
+    text.no_location = !package;
+    u32 command = 0;
+    if (ui_create_dialog(ui, ui_id(ui, STR("create")), d, &text) == UI_CREATE_OK) {
+        // A reference the project has is refused when adding, on the
+        // loader thread, which reads the project file.
+        if (error) {
+            snprintf(d->error, sizeof(d->error), "%s", error);
+        } else {
+            String sol_path = str_cstr(ws->path);
+            memcpy(g_gpu.create_solution, sol_path.data, sol_path.len);
+            g_gpu.create_solution[sol_path.len] = 0;
+            u32 project_length = MIN(p->abs_path.len, (u32)WORKSPACE_PATH_CAPACITY - 1);
+            memcpy(g_gpu.create_project, p->abs_path.data, project_length);
+            g_gpu.create_project[project_length] = 0;
+            memcpy(g_gpu.create_item, name.data, name.len);
+            g_gpu.create_item[name.len] = 0;
+            memcpy(g_gpu.create_version, version.data, version.len);
+            g_gpu.create_version[version.len] = 0;
+            g_gpu.create_request = kind;
+            ui_create_dialog_close(ui, d);
+            command = GPU_CMD_CREATE_RUN;
+        }
+    }
+    return command;
+}
+
 // Draws the dialog; when Create is chosen with usable fields, closes it and
 // returns the command that creates.
 static u32 gpu_create_frame(Ui* ui) {
@@ -2432,11 +2550,17 @@ static u32 gpu_create_frame(Ui* ui) {
                                             sol_name.data);
     }
     UiCreateText text;
+    memset(&text, 0, sizeof(text));
     text.title = solution ? STR("New Blank Solution") : STR("Add New Project");
     text.choice_label = solution ? STR("Format") : STR("Template");
     text.choices = solution ? g_create_formats : g_create_templates;
     text.choice_count = solution ? ARRAY_COUNT(g_create_formats) : ARRAY_COUNT(g_create_templates);
     text.detail = str_make(detail, (u32)MIN(MAX(detail_length, 0), (int)sizeof(detail) - 1));
+    // Like Visual Studio's Console App, a C# project starts with Program.cs.
+    if (!solution) {
+        text.option = STR("Add Program.cs (prints Hello, World! with a top-level statement)");
+        text.option_disabled = kind != SCAFFOLD_CSHARP_PROJECT;
+    }
     u32 command = 0;
     if (ui_create_dialog(ui, ui_id(ui, STR("create")), d, &text) == UI_CREATE_OK) {
         if (!error && !solution && gpu_find_project(name) != INVALID_INDEX) {
@@ -2452,6 +2576,7 @@ static u32 gpu_create_frame(Ui* ui) {
             memcpy(g_gpu.create_project, project.data, project.len);
             g_gpu.create_project[project.len] = 0;
             g_gpu.create_request = kind;
+            g_gpu.create_flags = kind == SCAFFOLD_CSHARP_PROJECT && d->option ? (u32)SCAFFOLD_PROGRAM : 0u;
             if (solution) {
                 snprintf(g_gpu.create_location, sizeof(g_gpu.create_location), "%.*s", (int)location.len, location.data);
             } else {
@@ -2484,11 +2609,10 @@ static void gpu_create_run(void) {
     gpu_close_document(&g_gpu.welcome);
     gpu_reset_views();
     g_gpu.details_node = INVALID_INDEX;
-    if (!workspace_create(ws, kind, solution, project, item)) {
-        gpu_show_error(kind == SCAFFOLD_SOLUTION ? "Unable to create the solution:\n"
-                       : kind == SCAFFOLD_ITEM   ? "Unable to add the file:\n"
-                                                 : "Unable to create the project:\n",
-                       kind == SCAFFOLD_SOLUTION ? solution : kind == SCAFFOLD_ITEM ? item : project);
+    u32 flags = kind == SCAFFOLD_CSHARP_PROJECT ? g_gpu.create_flags : 0u;
+    if (!workspace_create(ws, kind, solution, project, item, flags, str_cstr(g_gpu.create_version))) {
+        b32 adds = kind == SCAFFOLD_ITEM || kind == SCAFFOLD_PACKAGE_REFERENCE || kind == SCAFFOLD_ASSEMBLY_REFERENCE;
+        gpu_show_error(gpu_create_failure(kind), kind == SCAFFOLD_SOLUTION ? solution : adds ? item : project);
     }
     gpu_dirty();
 }
@@ -2544,6 +2668,7 @@ static void gpu_execute(u32 command) {
     case GPU_CMD_NEW_SOLUTION: gpu_show_create(SCAFFOLD_SOLUTION); break;
     case GPU_CMD_ADD_PROJECT: gpu_show_create(SCAFFOLD_CPP_PROJECT); break;
     case GPU_CMD_ADD_ITEM: gpu_show_add_item(); break;
+    case GPU_CMD_ADD_REFERENCE: gpu_show_add_reference(); break;
     case GPU_CMD_CREATE_RUN:
         if (g_gpu.create_request != SCAFFOLD_NONE && gpu_check_unsaved(command, -1)) gpu_create_run();
         break;
@@ -2988,6 +3113,7 @@ static const UiMenuItem g_explorer_context[] = {
     { STR("&Open"), STR("Enter"), GPU_CMD_OPEN_SELECTED, 0, 0, 0 },
     { STR("Add New &Project..."), STR(""), GPU_CMD_ADD_PROJECT, 0, 0, 0 },
     { STR("Add New &Item..."), STR("Ctrl+Shift+A"), GPU_CMD_ADD_ITEM, 0, 0, 0 },
+    { STR("Add &Reference..."), STR(""), GPU_CMD_ADD_REFERENCE, 0, 0, 0 },
     { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
     { STR("&Expand All"), STR(""), GPU_CMD_EXPAND_ALL, 0, 0, 0 },
     { STR("&Collapse All"), STR(""), GPU_CMD_COLLAPSE_ALL, 0, 0, 0 },
@@ -3681,6 +3807,7 @@ static u32 gpu_build_ui(Ui* ui, UiRect screen) {
     const UiMenuItem add_items[] = {
         { STR("New &Project..."), STR(""), GPU_CMD_ADD_PROJECT, unless_loaded, 0, 0 },
         { STR("New &Item..."), STR("Ctrl+Shift+A"), GPU_CMD_ADD_ITEM, unless_loaded, 0, 0 },
+        { STR("&Reference..."), STR(""), GPU_CMD_ADD_REFERENCE, unless_loaded, 0, 0 },
     };
     const UiMenuItem file_items[] = {
         { STR("&New"), STR(""), 0, 0, new_items, ARRAY_COUNT(new_items) },
@@ -3821,7 +3948,9 @@ static u32 gpu_build_ui(Ui* ui, UiRect screen) {
 
     static const String ok[] = { STR("OK") };
     if (g_gpu.create.open) {
-        u32 create_command = g_gpu.create_kind == SCAFFOLD_ITEM ? gpu_add_item_frame(ui) : gpu_create_frame(ui);
+        u32 create_command = g_gpu.create_kind == SCAFFOLD_ITEM                ? gpu_add_item_frame(ui)
+                             : g_gpu.create_kind == SCAFFOLD_PACKAGE_REFERENCE ? gpu_add_reference_frame(ui)
+                                                                               : gpu_create_frame(ui);
         if (create_command) command = create_command;
     } else if (g_gpu.about_open) {
         u32 chosen = ui_message_box(ui, ui_id(ui, STR("about")), STR("About Jooballin IDE"),
