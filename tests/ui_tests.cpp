@@ -11,15 +11,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#include "arena.h"
-#include "platform.h"
-#include "render_cpu.h"
-#include "ui.h"
-#include "ui_dock.h"
-#include "ui_completion.h"
-#include "ui_create.h"
-#include "ui_editor.h"
-#include "ui_terminal.h"
+#include "base/arena.h"
+#include "base/platform.h"
+#include "render/render_cpu.h"
+#include "ui/ui.h"
+#include "ui/ui_dock.h"
+#include "ui/ui_completion.h"
+#include "ui/ui_create.h"
+#include "ui/ui_editor.h"
+#include "ui/ui_terminal.h"
 
 #include "test_font.h"
 #include "test_png.h"

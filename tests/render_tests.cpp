@@ -10,13 +10,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#include "arena.h"
-#include "draw.h"
-#include "font.h"
-#include "glyph_atlas.h"
-#include "platform.h"
-#include "render_cpu.h"
-#include "ui_memory.h"
+#include "base/arena.h"
+#include "render/draw.h"
+#include "render/font.h"
+#include "render/glyph_atlas.h"
+#include "base/platform.h"
+#include "render/render_cpu.h"
+#include "ui/ui_memory.h"
 
 #include "test_font.h"
 #include "test_png.h"

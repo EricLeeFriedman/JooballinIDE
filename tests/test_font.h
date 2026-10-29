@@ -18,7 +18,7 @@
 
 #include <math.h>
 
-#include "base.h"
+#include "base/base.h"
 
 #define TEST_FONT_GLYPHS 7
 #define TEST_FONT_UNITS_PER_EM 1000

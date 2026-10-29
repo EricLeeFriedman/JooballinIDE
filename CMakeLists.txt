@@ -44,61 +44,109 @@ else()
     endif()
 endif()
 
+# Sources are grouped by layer: a folder uses only its own headers and those
+# of the folders listed before it (render/ uses only base/).
 set(JOOBALLIN_CORE_SOURCES
-    src/base.cpp
-    src/arena.cpp
-    src/hash.cpp
-    src/text.cpp
-    src/memory.cpp
-    src/jobs.cpp
-    src/xml.cpp
-    src/solution.cpp
-    src/solution_sln.cpp
-    src/solution_slnx.cpp
-    src/project.cpp
-    src/tree.cpp
-    src/symbols.cpp
-    src/syntax.cpp
-    src/search.cpp
-    src/exclusions.cpp
-    src/font.cpp
-    src/glyph_atlas.cpp
-    src/draw.cpp
-    src/render_cpu.cpp
-    src/ui_memory.cpp
-    src/ui.cpp
-    src/ui_menu.cpp
-    src/ui_chrome.cpp
-    src/ui_widgets.cpp
-    src/explorer.cpp
-    src/workspace.cpp
-    src/watch.cpp
-    src/reveal.cpp
-    src/finder.cpp
-    src/editor.cpp
-    src/dock.cpp
-    src/ui_dock.cpp
-    src/ui_editor.cpp
-    src/ui_completion.cpp
-    src/ui_create.cpp
-    src/symbol_colors.cpp
-    src/completion.cpp
-    src/build.cpp
-    src/build_eval.cpp
-    src/debugger.cpp
-    src/scaffold.cpp
-    src/dotnet.cpp
-    src/terminal.cpp
-    src/ui_terminal.cpp
+    # base/ - types, arenas, hash map, text, XML, memory layout, jobs, OS layer.
+    src/base/base.h
+    src/base/base.cpp
+    src/base/arena.h
+    src/base/arena.cpp
+    src/base/hash.h
+    src/base/hash.cpp
+    src/base/text.h
+    src/base/text.cpp
+    src/base/memory.h
+    src/base/memory.cpp
+    src/base/jobs.h
+    src/base/jobs.cpp
+    src/base/xml.h
+    src/base/xml.cpp
+    src/base/platform.h
+    # solution/ - the solution model, its loaders and the Solution Explorer tree.
+    src/solution/solution.h
+    src/solution/solution.cpp
+    src/solution/solution_sln.cpp
+    src/solution/solution_slnx.cpp
+    src/solution/project.cpp
+    src/solution/tree.h
+    src/solution/tree.cpp
+    # code/ - reading, indexing, completing and editing source text.
+    src/code/symbols.h
+    src/code/symbols.cpp
+    src/code/syntax.h
+    src/code/syntax.cpp
+    src/code/search.h
+    src/code/search.cpp
+    src/code/symbol_colors.h
+    src/code/symbol_colors.cpp
+    src/code/completion.h
+    src/code/completion.cpp
+    src/code/dotnet.h
+    src/code/dotnet.cpp
+    src/code/finder.h
+    src/code/finder.cpp
+    src/code/editor.h
+    src/code/editor.cpp
+    # ide/ - what the IDE does, without UI: workspace, build, debug, create, terminal.
+    src/ide/workspace.h
+    src/ide/workspace.cpp
+    src/ide/explorer.h
+    src/ide/explorer.cpp
+    src/ide/watch.h
+    src/ide/watch.cpp
+    src/ide/build.h
+    src/ide/build.cpp
+    src/ide/build_eval.cpp
+    src/ide/debugger.h
+    src/ide/debugger.cpp
+    src/ide/scaffold.h
+    src/ide/scaffold.cpp
+    src/ide/exclusions.h
+    src/ide/exclusions.cpp
+    src/ide/reveal.h
+    src/ide/reveal.cpp
+    src/ide/terminal.h
+    src/ide/terminal.cpp
+    # render/ - fonts, glyph atlas, draw lists and the reference renderer.
+    src/render/font.h
+    src/render/font.cpp
+    src/render/glyph_atlas.h
+    src/render/glyph_atlas.cpp
+    src/render/draw.h
+    src/render/draw.cpp
+    src/render/render_cpu.h
+    src/render/render_cpu.cpp
+    # ui/ - the immediate-mode UI and the views drawn with it.
+    src/ui/ui.h
+    src/ui/ui.cpp
+    src/ui/ui_menu.cpp
+    src/ui/ui_chrome.cpp
+    src/ui/ui_widgets.cpp
+    src/ui/ui_memory.h
+    src/ui/ui_memory.cpp
+    src/ui/dock.h
+    src/ui/dock.cpp
+    src/ui/ui_dock.h
+    src/ui/ui_dock.cpp
+    src/ui/ui_editor.h
+    src/ui/ui_editor.cpp
+    src/ui/ui_completion.h
+    src/ui/ui_completion.cpp
+    src/ui/ui_create.h
+    src/ui/ui_create.cpp
+    src/ui/ui_terminal.h
+    src/ui/ui_terminal.cpp
 )
 if(WIN32)
-    list(APPEND JOOBALLIN_CORE_SOURCES src/platform_win32.cpp)
+    list(APPEND JOOBALLIN_CORE_SOURCES src/base/platform_win32.cpp)
 else()
-    list(APPEND JOOBALLIN_CORE_SOURCES src/platform_posix.cpp)
+    list(APPEND JOOBALLIN_CORE_SOURCES src/base/platform_posix.cpp)
 endif()
 
 add_library(jooballin_core STATIC ${JOOBALLIN_CORE_SOURCES})
 target_include_directories(jooballin_core PUBLIC src)
+source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}/src" PREFIX src FILES ${JOOBALLIN_CORE_SOURCES})
 if(WIN32)
     target_compile_definitions(jooballin_core PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0601)
     target_link_libraries(jooballin_core PUBLIC ws2_32)
@@ -148,8 +196,8 @@ if(WIN32)
             COMMAND "${CMAKE_COMMAND}" -E make_directory "${JOOBALLIN_SHADER_DIR}"
             COMMAND "${JOOBALLIN_FXC}" /nologo /WX /O3 /Qstrip_reflect /Qstrip_debug
                     /T ${profile} /E ${entry} /Vn g_${name} /Fh "${header}"
-                    "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/ui.hlsl"
-            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/ui.hlsl"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/ui.hlsl"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/ui.hlsl"
             COMMENT "Compiling shader ${name} (${profile})"
             VERBATIM)
         set(JOOBALLIN_SHADER_HEADERS ${JOOBALLIN_SHADER_HEADERS} "${header}" PARENT_SCOPE)
@@ -158,16 +206,23 @@ if(WIN32)
     jooballin_shader(ui_ps ps_4_0 ps_main)
 
     # The Direct3D 11 draw list renderer.
-    add_library(jooballin_d3d11 STATIC src/render_d3d11.cpp ${JOOBALLIN_SHADER_HEADERS})
+    add_library(jooballin_d3d11 STATIC src/render/render_d3d11.h src/render/render_d3d11.cpp ${JOOBALLIN_SHADER_HEADERS})
     target_include_directories(jooballin_d3d11 PRIVATE "${JOOBALLIN_SHADER_DIR}")
     target_link_libraries(jooballin_d3d11 PUBLIC jooballin_core d3d11 dxgi)
 
     # Windows drawn by the GPU UI (input, custom frame, DPI).
-    add_library(jooballin_win32_ui STATIC src/win32_window.cpp src/win32_icons.cpp)
+    add_library(jooballin_win32_ui STATIC
+        src/win32/win32_window.h src/win32/win32_window.cpp
+        src/win32/win32_icons.h src/win32/win32_icons.cpp)
     target_link_libraries(jooballin_win32_ui PUBLIC jooballin_d3d11 user32 gdi32 comctl32 shell32 ole32)
 
     # The application: every window is drawn by the IDE's own renderer and UI.
-    add_executable(JooballinIDE WIN32 src/win32_main.cpp src/app.manifest)
+    add_executable(JooballinIDE WIN32 src/win32/win32_main.cpp src/win32/app.manifest)
+    source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}/src" PREFIX src FILES
+        src/render/render_d3d11.h src/render/render_d3d11.cpp
+        src/win32/win32_window.h src/win32/win32_window.cpp
+        src/win32/win32_icons.h src/win32/win32_icons.cpp
+        src/win32/win32_main.cpp src/win32/app.manifest)
     target_link_libraries(JooballinIDE PRIVATE jooballin_win32_ui comdlg32 shell32 ole32 dwmapi)
 endif()
 
@@ -198,7 +253,7 @@ if(BUILD_TESTING)
     add_test(NAME jooballin_ui_core_tests COMMAND jooballin_ui_core_tests)
     if(WIN32)
         # The Direct3D renderer on WARP and the application's windows.
-        add_executable(jooballin_app_tests tests/app_tests.cpp src/app.manifest)
+        add_executable(jooballin_app_tests tests/app_tests.cpp src/win32/app.manifest)
         target_link_libraries(jooballin_app_tests PRIVATE jooballin_win32_ui comdlg32 shell32 ole32 dwmapi)
         target_include_directories(jooballin_app_tests PRIVATE tests)
         target_compile_definitions(jooballin_app_tests PRIVATE JOOBALLIN_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/golden")

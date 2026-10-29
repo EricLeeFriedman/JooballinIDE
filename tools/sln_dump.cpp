@@ -40,13 +40,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#include "../src/build.h"
-#include "../src/jobs.h"
-#include "../src/memory.h"
-#include "../src/platform.h"
-#include "../src/search.h"
-#include "../src/solution.h"
-#include "../src/tree.h"
+#include "ide/build.h"
+#include "base/jobs.h"
+#include "base/memory.h"
+#include "base/platform.h"
+#include "code/search.h"
+#include "solution/solution.h"
+#include "solution/tree.h"
 static const char* const kind_names[NODE_KIND_COUNT] = {
     "solution", "solution-folder", "solution-file", "project", "unavailable", "folder", "file",
     "group", "reference", "target", "configuration", "property", "diagnostic",
