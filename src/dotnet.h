@@ -17,6 +17,9 @@
 //     packages a package depends on are not followed);
 //   * the assembly files they reference (Reference with a HintPath).
 //
+// Besides namespaces, an assembly's public types and their public members
+// are read by name (DotnetTypes), so completion can offer them.
+//
 // dotnet_solution_spec writes what the project files say (no disk work, so
 // the loader can do it with the solution in hand); dotnet_resolve turns that
 // into assembly files by listing a few folders; dotnet_read_assembly reads
@@ -60,14 +63,65 @@ void dotnet_namespaces_clear(DotnetNamespaces* ns);
 // are not dotted identifiers are ignored. Returns 0 when one did not fit.
 b32  dotnet_namespaces_add(DotnetNamespaces* ns, String name);
 b32  dotnet_namespaces_has(const DotnetNamespaces* ns, String name);
+// The index of `name`, or INVALID_INDEX.
+u32  dotnet_namespaces_find(const DotnetNamespaces* ns, String name);
 inline String dotnet_namespace(const DotnetNamespaces* ns, u32 i) {
     return str_make(ns->chars + ns->start[i], ns->len[i]);
 }
 
+// The public top-level types of the assemblies and their public members,
+// by name only (what completion lists after `using Ns;`, `Ns.`, `Type.`
+// and `value.`): no signatures, so the type of an expression is not
+// followed through an assembly member.
+#define DOTNET_MAX_TYPES 65536
+#define DOTNET_MAX_MEMBERS (1u << 19)
+#define DOTNET_MAX_NAMES (1u << 17)     // distinct names (types, members, base namespaces)
+#define DOTNET_NAME_BYTES MB(2)
+
+enum DotnetMemberFlags {
+    DOTNET_MEMBER_STATIC = 1,   // static (or const / an enum's value)
+};
+
+struct DotnetTypes {
+    // Distinct names, back to back, with search_char_mask of each.
+    char* chars;
+    u32*  name_start;
+    u8*   name_len;      // names are at most 255 bytes
+    u32*  name_mask;
+    u32*  name_slots;    // hash table: name + 1, 0 when free
+    u32   name_count;
+    u32   chars_used;
+    // Types, by namespace and name ("List" for List`1).
+    u32*  type_name;
+    u16*  type_namespace;      // DotnetNamespaces index
+    u8*   type_kind;           // SymbolKind: class, struct, interface or enum
+    u32*  type_base_name;      // the base type's name, INVALID_INDEX for none
+    u32*  type_base_namespace; // ... and its namespace's name
+    u32*  type_first;          // its members
+    u32*  type_member_count;
+    u32*  type_slots;          // hash table by (namespace, name): type + 1
+    u32   type_count;
+    // Members, each name once per type (overloads are one item).
+    u32*  member_name;
+    u8*   member_kind;         // SymbolKind: function, variable, property or enumerator
+    u8*   member_flags;        // DotnetMemberFlags
+    u32   member_count;
+    b32   truncated;           // a type or member did not fit
+};
+
+u64  dotnet_types_memory_required(void);
+b32  dotnet_types_init(DotnetTypes* t, Arena* arena);
+void dotnet_types_clear(DotnetTypes* t);
+inline String dotnet_name(const DotnetTypes* t, u32 name) {
+    return str_make(t->chars + t->name_start[name], t->name_len[name]);
+}
+// The type `name` of namespace `ns` (a DotnetNamespaces index), or INVALID_INDEX.
+u32  dotnet_types_find(const DotnetTypes* t, u32 ns, String name);
+
 // Adds the namespaces of the public and forwarded types of the assembly in
-// `image` (the bytes of a .dll). Returns 0 when it is not a .NET assembly
-// this can read.
-b32  dotnet_read_assembly(String image, DotnetNamespaces* out);
+// `image` (the bytes of a .dll), and with `types` its public types and
+// their members. Returns 0 when it is not a .NET assembly this can read.
+b32  dotnet_read_assembly(String image, DotnetNamespaces* out, DotnetTypes* types);
 
 // The same in pieces, so only the metadata of a large file is read: the
 // CLI header's offset from the file's first bytes (`head`: its headers,
@@ -78,7 +132,7 @@ b32  dotnet_read_assembly(String image, DotnetNamespaces* out);
 #define DOTNET_CLI_BYTES 72
 b32  dotnet_assembly_cli(String head, u64 file_size, u32* offset);
 b32  dotnet_assembly_metadata(String head, String cli, u64 file_size, u32* offset, u32* size);
-b32  dotnet_read_metadata(String metadata, DotnetNamespaces* out);
+b32  dotnet_read_metadata(String metadata, DotnetNamespaces* out, DotnetTypes* types);
 
 // What the solution's C# projects compile against, one line each (no
 // duplicates), in solution order:
@@ -110,7 +164,8 @@ struct DotnetAssemblies {
     String* paths;     // absolute, copied into the arena given to dotnet_resolve
     u32     count;
     u32     capacity;
-    u64     hash;      // of the paths, in order: equal lists hash equally
+    u64     hash;      // of the paths, in order, and of the size and write time of the
+                       // files the spec names itself ("A"): a rebuilt reference hashes anew
     b32     truncated;
 };
 

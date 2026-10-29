@@ -179,7 +179,19 @@ software rasterizer.
     namespaces are read straight from each assembly's .NET metadata on the
     completion thread, once a C# document is edited, one assembly between
     requests; a list shown meanwhile fills in as they come. They are read
-    again after a build, when a restore may have added packages.
+    again after a build, when a restore may have added packages, and on
+    **Reload** or **Rebuild Index**; an assembly file a project references
+    directly is read again whenever its size or write time changed (a
+    rebuilt library).
+  * The same assemblies' public types complete in C# code where their
+    namespace is imported (the document's `using` directives, the
+    namespaces it declares, and the SDK's implicit usings); `Ns.` lists a
+    namespace's namespaces and types, `Type.` a type's static members (an
+    enum's values), `value.` the instance members of a value whose declared
+    type is an assembly type (and of its bases), and `using static` types'
+    static members complete unqualified. Members are known by name only, so
+    nothing after an assembly member resolves. When more types or members
+    than fit are read, the list says some are missing.
 * **Edit > Find...** (`Ctrl+F`) opens a find bar over the active document: it
   highlights and counts the matches as you type, `Enter`/`F3` and
   `Shift+Enter`/`Shift+F3` step through them (wrapping), and `Escape` closes
@@ -558,7 +570,7 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
 | `src/editor.*` | editor document model: gap buffer, line index, multiple carets, undo |
 | `src/symbol_colors.*` | colors identifiers the index declares (types, functions, macros, enumerators) |
 | `src/completion.*` | IntelliSense analysis: context at the caret, type resolution, ranked items, parameter info |
-| `src/dotnet.*` | .NET namespaces from assembly metadata, and the assemblies a solution's C# projects compile against |
+| `src/dotnet.*` | .NET namespaces, types and members from assembly metadata, and the assemblies a solution's C# projects compile against |
 | `src/search.*` | background file/symbol index, on-disk cache and search thread |
 | `src/platform_win32.cpp`, `src/platform_posix.cpp` | thin OS layer (POSIX is only for CI/tests) |
 | `src/font.*`, `src/glyph_atlas.*` | TrueType parser and rasterizer, glyph cache and atlas |
