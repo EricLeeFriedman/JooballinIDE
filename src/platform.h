@@ -152,6 +152,41 @@ void platform_process_kill(PlatformProcess* p);
 // Releases the handles (a captured group is ended).
 void platform_process_close(PlatformProcess* p);
 
+// Pseudo terminals: a program whose console (Windows' ConPTY) or terminal
+// (a pty elsewhere) the IDE draws. What platform_terminal_write sends
+// arrives as typed input (VT key sequences); what the program shows comes
+// out of platform_terminal_read as VT text. The program and every process it
+// starts form a group that ends with the terminal.
+struct PlatformTerminal {
+    u64 process;
+    u64 input;     // write end of the input pipe (POSIX: the pty master)
+    u64 output;    // read end of the output pipe (POSIX: the pty master)
+    u64 console;   // the pseudo console (Windows)
+    u64 group;     // Windows job object; process group on POSIX
+};
+// Starts `command_line` (run as platform_process_start runs it) in
+// `working_dir` (may be empty: the IDE's) on a terminal of columns x rows.
+// The scratch arena holds conversions while it starts. Returns 0 when it
+// cannot start (on Windows also before Windows 10 version 1809, which has no
+// ConPTY).
+b32  platform_terminal_start(PlatformTerminal* t, Arena* scratch, String command_line, String working_dir,
+                             u32 columns, u32 rows);
+// Waits for output and reads what is there. Returns 0 once the terminal is
+// closed (platform_terminal_hangup) and everything it showed was read.
+u32  platform_terminal_read(PlatformTerminal* t, void* buffer, u32 capacity);
+// Sends all of `data` as input. Returns 0 when the terminal is gone.
+b32  platform_terminal_write(PlatformTerminal* t, const void* data, u32 size);
+void platform_terminal_resize(PlatformTerminal* t, u32 columns, u32 rows);
+// Waits until the program exits; returns its exit code.
+s32  platform_terminal_wait(PlatformTerminal* t);
+// Ends the program and every process it started (the wait returns).
+void platform_terminal_kill(PlatformTerminal* t);
+// Closes the terminal after the program exited: what still runs on it ends
+// and the reads end after the rest of the output.
+void platform_terminal_hangup(PlatformTerminal* t);
+// Releases the handles, once the reads ended.
+void platform_terminal_close(PlatformTerminal* t);
+
 // The directory holding the running executable (copied into `arena`).
 b32 platform_executable_directory(Arena* arena, Arena* scratch, String* out);
 

@@ -70,6 +70,7 @@ u16 win32_ui_key(WPARAM vk) {
     case VK_OEM_MINUS:
     case VK_SUBTRACT: return UI_KEY_MINUS;
     case VK_APPS: return UI_KEY_MENU;
+    case VK_OEM_3: return UI_KEY_BACKQUOTE;
     default: return UI_KEY_NONE;
     }
 }

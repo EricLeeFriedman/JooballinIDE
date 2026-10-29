@@ -220,9 +220,9 @@ software rasterizer.
   instead of the files, so the results are complete about a millisecond
   after the key press, even for millions of identifiers.
 * The references are listed in the **Find Results** panel (**View > Find
-  Results**), a tool panel docked along the bottom of the main window with
-  the Output panel (as another tab of its group when Output is open, and the
-  Output panel joins it the same way). There is only one: finding again
+  Results**), a tool panel docked under the documents with the Terminal and
+  Output panels (as another tab of their group, and the Output panel joins it
+  the same way). There is only one: finding again
   replaces its results, and the finder and other searches leave them alone.
   Its field takes another identifier (results follow as you type); arrows
   choose a result, `Enter` or a double click opens it with the identifier
@@ -334,8 +334,26 @@ software rasterizer.
     what the toolbar offers: configurations, platforms, every startup project
     with the configuration it builds in, and the NMake command line or the
     MSBuild command line Build runs.
+* **Terminal.** The **Terminal** panel (**View > Terminal**, ``Ctrl+` ``),
+  under the documents where the Output panel opens too, runs PowerShell
+  (PowerShell 7, `pwsh.exe`, when it is on `PATH`, else Windows PowerShell) in
+  the solution's folder, or in the user's profile without a solution. It
+  starts the first time the panel shows; a session nothing was typed into
+  moves to the folder of a solution that loads later. It is a real terminal
+  on Windows' pseudo console (ConPTY), so colors, PSReadLine's line editing
+  and history, and full-screen programs work; it keeps 5000 lines of
+  scrollback (the wheel, the scroll bar or `Shift+Page Up`/`Down`; typing
+  returns to the prompt). Keys go to the shell, `Ctrl` and `Alt` with letters
+  included, except the IDE's `Ctrl+Shift`, `Alt+Shift` and `Ctrl+Alt`
+  shortcuts, `F5`, `F9` and ``Ctrl+` ``. As in Windows Terminal, dragging
+  selects (a double click selects a word), `Ctrl+C` copies a selection and
+  interrupts otherwise, `Ctrl+V` or `Shift+Insert` pastes, and a right click
+  copies the selection or pastes. When the shell exits, `Enter` starts a new
+  session. `JOOBALLIN_TERMINAL` replaces the shell (a command line). Layouts
+  saved before the terminal existed get it once.
 * **Docking.** Every panel (documents, the Solution Explorers, Details,
-  Renderer Statistics, the welcome page) lives in a docking layout like
+  Renderer Statistics, the Output, Find Results and Terminal panels, the
+  welcome page) lives in a docking layout like
   Visual Studio's: drag a tab along its bar to reorder it, or away from it to
   move the panel; guides over the group under the mouse put it into that
   group or beside it, and guides at the window's edges dock it along the
@@ -539,6 +557,17 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
   through a fixed 1 MiB single-producer ring that the UI drains on a timer
   into the Output panel's read-only document, which drops its oldest lines
   beyond 4 MiB.
+* **Terminal** (`src/terminal.h`, `src/ui_terminal.h`). The shell runs on a
+  pseudo terminal (`platform_terminal_*`: ConPTY on Windows, looked up at run
+  time, a pty on POSIX) in a job object, so it and what it started end with
+  the IDE. Three threads made at start-up serve it: one starts, resizes and
+  ends sessions and writes the input the UI queues (a 64 KiB ring), one reads
+  the output into a 1 MiB ring (waiting while it is full, so nothing is
+  lost), and one waits for the shell to exit and closes the pseudo console.
+  The UI thread only posts requests and drains the ring when notified, at
+  most 256 KiB per message, into a VT/xterm emulator (`TerminalScreen`) whose
+  grid, 5000-line scrollback and alternate screen are carved once. The view
+  draws only the visible rows, in runs of one color.
 
 | Path | Purpose |
 | --- | --- |
@@ -570,6 +599,8 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
 | `src/finder.*` | search queries, streaming results and result text for the finder |
 | `src/build.*` | configuration mapping, startup project, MSBuild command lines, what Start runs, the build runner thread |
 | `src/debugger.*` | finding raddbg, its command lines, its text commands and the thread that sends them (locations, breakpoints) |
+| `src/terminal.*` | the terminal emulator (VT/xterm screen, scrollback, alternate screen), the default shell and the shell's runner threads |
+| `src/ui_terminal.*` | the terminal view: drawing, key encoding, selection, copy and paste |
 | `src/explorer.*`, `src/workspace.*` | Solution Explorer rows, background solution loading, details, text files, recent list |
 | `src/win32_window.*` | GPU-drawn Win32 windows (main and floating): input, custom caption, DPI, message loop |
 | `src/win32_icons.*` | shell file icons for the UI |
