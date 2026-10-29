@@ -8122,8 +8122,8 @@ static void test_dotnet_reads_types(void) {
     MemoryBudget budget = test_budget();
     budget.permanent = MB(16);   // the types
     CHECK(memory_init(&memory, budget));
-    DotnetNamespaces ns;
-    DotnetTypes types;
+    DotnetNamespaces ns = {};
+    DotnetTypes types = {};
     CHECK(dotnet_namespaces_init(&ns, &memory.permanent) && dotnet_types_init(&types, &memory.permanent));
     static u8 image[8192];
     u32 size = test_library(image, sizeof(image), "Acme.Widgets", 0);
@@ -8850,6 +8850,14 @@ static void test_completion_worker_assembly_reference(void) {
     memory_shutdown(&memory);
 }
 
+// An assembly of test_assembly in `image`, its metadata stretched to the
+// end of the image's `size` bytes (the rest of it unused).
+static void test_assembly_stretch(u8* image, u32 size) {
+    tw32(image + 0x178 + 8, size - 0x200);
+    tw32(image + 0x178 + 16, size - 0x200);
+    tw32(image + 0x200 + 12, size - 0x248);
+}
+
 // The worker reads the solution's assemblies once C# asks, and a using
 // directive's list gets their namespaces.
 static void test_completion_worker_namespaces(void) {
@@ -8900,13 +8908,25 @@ static void test_completion_worker_namespaces(void) {
     CHECK(result && result->list_seq == seq && result->count == 2);
     CHECK(str_starts_with(note, STR("Some namespaces are missing:")) &&
           str_find(note, STR("more references than fit"), 0) != INVALID_INDEX);
+    // Large libraries are read: NuGet packages such as Anthropic's have
+    // several MB of metadata.
+    static u8 wide[0x248 + MB(8)];
+    static const char* const wide_defined[] = { "Wide.Client" };
+    CHECK(test_assembly(wide, (u32)sizeof(wide), wide_defined, 1, 0, 0));
+    test_assembly_stretch(wide, (u32)sizeof(wide));
+    CHECK(test_put_file(&memory, root, "sdk/packs/Microsoft.NETCore.App.Ref/10.0.1/ref/net10.0/Wide.dll", wide,
+                        (u32)sizeof(wide))
+              .len);
+    completion_worker_references(w, str_cstr(spec), 0);
+    seq = worker_post_text(w, "using Wide.|", SOURCE_CSHARP);
+    result = worker_result(w, result);
+    CHECK(result && result->list_seq == seq && result->count == 1 && result_item(result, 0) == STR("Client"));
+    CHECK(w->assemblies_read == 2 && w->assemblies_too_large == 0 && result && result->note_len == 0);
     static u8 large[0x248 + DOTNET_METADATA_BYTES + 64];
     u32 large_size = (u32)sizeof(large);
     CHECK(test_assembly(large, large_size, defined, 1, 0, 0));
     // Its metadata now runs to the end of a file just over the limit.
-    tw32(large + 0x178 + 8, large_size - 0x200);
-    tw32(large + 0x178 + 16, large_size - 0x200);
-    tw32(large + 0x200 + 12, large_size - 0x248);
+    test_assembly_stretch(large, large_size);
     CHECK(test_put_file(&memory, root, "sdk/packs/Microsoft.NETCore.App.Ref/10.0.1/ref/net10.0/Large.dll", large,
                         large_size)
               .len);
@@ -8917,10 +8937,12 @@ static void test_completion_worker_namespaces(void) {
     CHECK(result && result->list_seq == seq && result->count == 2 && w->assemblies_too_large == 1);
     CHECK(str_find(note, STR("1 assembly too large to read"), 0) != INVALID_INDEX &&
           str_find(note, STR("references"), 0) == INVALID_INDEX);
-    // Not a using directive: no note.
+    // Elsewhere in C# the list says the assembly's types are missing too.
     seq = worker_post_text(w, "class C { D|", SOURCE_CSHARP);
     result = worker_result(w, result);
-    CHECK(result && result->list_seq == seq && result->note_len == 0);
+    note = result ? str_make(result->note, result->note_len) : str_make("", 0);
+    CHECK(result && result->list_seq == seq &&
+          note == STR("Some .NET types and members are missing: 1 assembly too large to read"));
     // Another spec replaces it: no assemblies, no namespaces.
     snprintf(spec, sizeof(spec), "S %.*s%cnone\nF net10.0\n", (int)root.len, root.data, PATH_SEP);
     completion_worker_references(w, str_cstr(spec), 0);
