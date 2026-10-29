@@ -40,6 +40,7 @@
 #include "memory.h"
 #include "platform.h"
 #include "render_d3d11.h"
+#include "reveal.h"
 #include "symbol_colors.h"
 #include "syntax.h"
 #include "terminal.h"
@@ -92,6 +93,8 @@
 #define GPU_WM_ITEM_NAMES (WM_APP + 6)
 // The icon thread put the file icons of a solution in place.
 #define GPU_WM_ICONS (WM_APP + 7)
+// The revealer could not open a folder in File Explorer or a terminal.
+#define GPU_WM_REVEAL (WM_APP + 8)
 #define GPU_TIMER_BUILD 3
 #define GPU_TIMER_REFERENCES 4
 #define GPU_BUILD_TIMER_MS 50
@@ -102,7 +105,7 @@
 #define GPU_TIMER_COMPLETION 5
 #define GPU_COMPLETION_TIMER_MS 16                        // polls the completion worker while it works
 // The terminal's shell wrote output or changed state.
-#define GPU_WM_TERMINAL (WM_APP + 8)
+#define GPU_WM_TERMINAL (WM_APP + 9)
 #define GPU_TERMINAL_COLUMNS 256                          // the widest terminal
 #define GPU_TERMINAL_ROWS 200                             // the highest
 #define GPU_TERMINAL_SCROLLBACK 5000                      // lines kept above the screen
@@ -160,6 +163,11 @@ enum GpuCommand {
     GPU_CMD_PANEL_DOCK,           // an auto-hidden panel docks again
     GPU_CMD_PANEL_GROUP_RIGHT,    // New Vertical Document Group
     GPU_CMD_PANEL_GROUP_BELOW,    // New Horizontal Document Group
+    GPU_CMD_PANEL_REVEAL_EXPLORER, // Open Containing Folder in File Explorer
+    GPU_CMD_PANEL_REVEAL_TERMINAL, // Open Containing Folder in Terminal
+    // The selected Solution Explorer node:
+    GPU_CMD_REVEAL_EXPLORER,
+    GPU_CMD_REVEAL_TERMINAL,
     GPU_CMD_BUILD_START,          // build the startup project, then start it (Ctrl+F5)
     GPU_CMD_BUILD_DEBUG,          // build it, then start it under raddbg (F5)
     GPU_CMD_TOGGLE_BREAKPOINT,    // in raddbg, on the caret's line (F9)
@@ -317,6 +325,8 @@ struct GpuApp {
     char        item_defaults[ITEM_NAME_MAX_TEMPLATES][ITEM_NAME_CAPACITY];
     ItemNameFinder item_names;
     b32         item_names_ready;
+    Revealer    revealer;        // Open Containing Folder
+    b32         revealer_ready;
     u32         item_request;
     char        item_folder[UI_CREATE_LOCATION_CAPACITY];
     u32         create_template; // the template chosen last
@@ -715,6 +725,13 @@ static GpuDocument* gpu_panel_document(u32 panel) {
     return 0;
 }
 
+// The document of a panel that shows a file on disk, or null.
+static GpuDocument* gpu_file_panel_document(u32 panel) {
+    Dock* d = &g_gpu.dock;
+    if (!dock_panel_used(d, panel) || d->panel_kind[panel] != GPU_PANEL_DOCUMENT) return 0;
+    return &g_gpu.documents[d->panel_instance[panel]];
+}
+
 // Documents nothing edits: the welcome page and the build's output.
 static b32 gpu_read_only(const GpuDocument* doc) {
     return doc == &g_gpu.welcome || doc == &g_gpu.output;
@@ -949,6 +966,29 @@ static void gpu_toggle_header_source(void) {
     }
     g_gpu.counterpart_request = 0;
     gpu_open_solution_counterpart(path);
+}
+
+// Runs on the revealer's thread when a folder could not be opened.
+static void gpu_reveal_notify(void* user) {
+    (void)user;
+    HWND hwnd = g_gpu.window.hwnd;
+    if (hwnd) PostMessageW(hwnd, GPU_WM_REVEAL, 0, 0);
+}
+
+static void gpu_reveal_poll(void) {
+    u32 kind = 0;
+    if (!revealer_take_failure(&g_gpu.revealer, &kind)) return;
+    gpu_show_error(kind == REVEAL_TERMINAL ? "Unable to open a terminal in the folder." :
+                                            "Unable to open the folder in File Explorer.", STR(""));
+}
+
+// Opens the folder that holds `path` (a file, project or solution) in File
+// Explorer or a terminal, on the revealer's thread.
+static void gpu_reveal(u32 kind, String path) {
+    if (!path.len) return;
+    if (!g_gpu.revealer_ready || !revealer_post(&g_gpu.revealer, kind, path)) {
+        gpu_show_error("The folder cannot be opened: ", path);
+    }
 }
 
 // Runs on the counterpart finder's thread when it has an answer.
@@ -2978,6 +3018,24 @@ static void gpu_execute(u32 command) {
         if (dock_panel_used(&g_gpu.dock, g_gpu.context_panel)) dock_auto_hide(&g_gpu.dock, g_gpu.dock.panel_node[g_gpu.context_panel]);
         break;
     case GPU_CMD_PANEL_DOCK: dock_restore(&g_gpu.dock, g_gpu.context_panel); break;
+    case GPU_CMD_PANEL_REVEAL_EXPLORER:
+    case GPU_CMD_PANEL_REVEAL_TERMINAL: {
+        GpuDocument* doc = gpu_file_panel_document(g_gpu.context_panel);
+        if (doc) {
+            gpu_reveal(command == GPU_CMD_PANEL_REVEAL_EXPLORER ? REVEAL_EXPLORER : REVEAL_TERMINAL,
+                       str_cstr(doc->path));
+        }
+        break;
+    }
+    case GPU_CMD_REVEAL_EXPLORER:
+    case GPU_CMD_REVEAL_TERMINAL: {
+        u32 node = g_gpu.explorers[g_gpu.explorer_view].selected_node;
+        if (workspace_ready(ws) && node < ws->tree.count) {
+            gpu_reveal(command == GPU_CMD_REVEAL_EXPLORER ? REVEAL_EXPLORER : REVEAL_TERMINAL,
+                       tree_node_path(&ws->tree, &ws->sol, node));
+        }
+        break;
+    }
     case GPU_CMD_PANEL_GROUP_RIGHT:
     case GPU_CMD_PANEL_GROUP_BELOW: {
         u32 panel = g_gpu.context_panel;
@@ -3344,6 +3402,9 @@ static const UiMenuItem g_explorer_context[] = {
     { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
     { STR("&Expand All"), STR(""), GPU_CMD_EXPAND_ALL, 0, 0, 0 },
     { STR("&Collapse All"), STR(""), GPU_CMD_COLLAPSE_ALL, 0, 0, 0 },
+    { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
+    { STR("Open Containing Folder in File E&xplorer"), STR(""), GPU_CMD_REVEAL_EXPLORER, 0, 0, 0 },
+    { STR("Open Containing Folder in &Terminal"), STR(""), GPU_CMD_REVEAL_TERMINAL, 0, 0, 0 },
 };
 
 static u32 gpu_explorer(Ui* ui, UiRect r, u32 view) {
@@ -3386,7 +3447,21 @@ static u32 gpu_explorer(Ui* ui, UiRect r, u32 view) {
         g_gpu.explorer_view = view;
         ui_open_context_menu(ui, id, result.context_x, result.context_y, result.context_keyboard);
     }
-    return ui_context_menu(ui, id, g_explorer_context, ARRAY_COUNT(g_explorer_context));
+    if (!ui_context_menu_open(ui, id)) return 0;
+    // Nodes without a file of their own (folders, references, ...) have no
+    // containing folder to open.
+    UiMenuItem items[ARRAY_COUNT(g_explorer_context)];
+    memcpy(items, g_explorer_context, sizeof(items));
+    u32 node = v->selected_node;
+    if (node >= ws->tree.count || tree_node_path(&ws->tree, &ws->sol, node).len == 0) {
+        for (u32 i = 0; i < ARRAY_COUNT(items); ++i) {
+            u32 command = items[i].command;
+            if (command == GPU_CMD_REVEAL_EXPLORER || command == GPU_CMD_REVEAL_TERMINAL) {
+                items[i].flags = UI_MENU_DISABLED;
+            }
+        }
+    }
+    return ui_context_menu(ui, id, items, ARRAY_COUNT(items));
 }
 
 // Draws a panel's content; returns the command chosen in it.
@@ -3758,6 +3833,8 @@ static u32 gpu_dock_area(Ui* ui, UiRect r, u32 window) {
         b32 hidden = d->panel_hidden[panel] != 0;
         b32 alone = d->panel_node[panel] == INVALID_INDEX || dock_tab_count(d, d->panel_node[panel]) < 2;
         u32 unless_split = document && !alone ? 0u : (u32)UI_MENU_DISABLED;
+        GpuDocument* doc = gpu_file_panel_document(panel);
+        u32 unless_file = doc && doc->path[0] ? 0u : (u32)UI_MENU_DISABLED;
         UiMenuItem items[] = {
             { STR("&Close"), document ? STR("Ctrl+W") : STR(""), GPU_CMD_PANEL_CLOSE, 0, 0, 0 },
             { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
@@ -3767,6 +3844,11 @@ static u32 gpu_dock_area(Ui* ui, UiRect r, u32 window) {
             { hidden ? STR("&Dock") : STR("&Auto Hide"), STR(""),
               hidden ? (u32)GPU_CMD_PANEL_DOCK : (u32)GPU_CMD_PANEL_AUTO_HIDE,
               !hidden && dock_group_has_documents(d, d->panel_node[panel]) ? (u32)UI_MENU_DISABLED : 0u, 0, 0 },
+            { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
+            { STR("Open Containing Folder in File E&xplorer"), STR(""), GPU_CMD_PANEL_REVEAL_EXPLORER,
+              unless_file, 0, 0 },
+            { STR("Open Containing Folder in &Terminal"), STR(""), GPU_CMD_PANEL_REVEAL_TERMINAL,
+              unless_file, 0, 0 },
         };
         u32 chosen = ui_context_menu(ui, menu, items, ARRAY_COUNT(items));
         if (chosen) command = chosen;
@@ -4371,6 +4453,10 @@ static b32 gpu_hook(Win32Window* window, UINT message, WPARAM wparam, LPARAM lpa
         gpu_item_names_poll();
         *result = 0;
         return 1;
+    case GPU_WM_REVEAL:
+        gpu_reveal_poll();
+        *result = 0;
+        return 1;
     case GPU_WM_ICONS:
         gpu_dirty();
         *result = 0;
@@ -4611,6 +4697,7 @@ static b32 gpu_init(HINSTANCE instance, b32 force_software, const wchar_t* path,
     g_gpu.debugger_sync_ready = debugger_sync_init(&g_gpu.debugger_sync, DEBUGGER_IPC_PORT);
     g_gpu.counterpart_ready = counterpart_finder_init(&g_gpu.counterpart, gpu_counterpart_notify, 0);
     g_gpu.item_names_ready = item_name_finder_init(&g_gpu.item_names, gpu_item_names_notify, 0);
+    g_gpu.revealer_ready = revealer_init(&g_gpu.revealer, gpu_reveal_notify, 0);
     gpu_debugger_find();
     gpu_layout_load();
     gpu_show_welcome();

@@ -760,7 +760,8 @@ b32 platform_process_start(PlatformProcess* p, Arena* scratch, String command_li
     PROCESS_INFORMATION pi;
     ZeroMemory(&pi, sizeof(pi));
     DWORD creation = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
-    creation |= capture ? (DWORD)(CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT) : (DWORD)CREATE_NEW_CONSOLE;
+    if (capture) creation |= (DWORD)(CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT);
+    else if (!(flags & PLATFORM_PROCESS_GUI)) creation |= (DWORD)CREATE_NEW_CONSOLE;
     if (ok) {
         // A file that is not a Windows program (no MZ header) fails here
         // instead of raising a hard-error box ("Unsupported 16-Bit

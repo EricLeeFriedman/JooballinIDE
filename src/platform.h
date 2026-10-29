@@ -126,6 +126,9 @@ enum PlatformProcessFlags {
     // the program ends (Windows), like Visual Studio's Start Without
     // Debugging. The group outlives the IDE.
     PLATFORM_PROCESS_PAUSE = 2,
+    // A windowed program (File Explorer, Windows Terminal): no console window
+    // is made for it (Windows).
+    PLATFORM_PROCESS_GUI = 4,
 };
 struct PlatformProcess {
     u64 process;

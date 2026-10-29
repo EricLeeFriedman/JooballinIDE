@@ -42,6 +42,7 @@
 #include "scaffold.h"
 #include "dotnet.h"
 #include "draw.h"
+#include "reveal.h"
 #include "terminal.h"
 
 static int g_checks = 0;
@@ -9100,6 +9101,78 @@ static void test_terminal_runner(void) {
     CHECK(!terminal_runner_start(&t.runner, str_make(long_command, TERMINAL_COMMAND_CAPACITY), STR(""), 80, 24));
 }
 
+// Open Containing Folder: File Explorer selects the file, a terminal opens in
+// its folder (Windows Terminal, else cmd.exe), and a path that could escape
+// its quotes is never run.
+static void test_reveal_commands(void) {
+    char line[REVEAL_COMMAND_CAPACITY];
+    u32 length = 0;
+    String dir;
+    memset(&dir, 0, sizeof(dir));
+    u32 flags = 0;
+    String file = STR("C:\\Code\\My Game\\Source\\main.cpp");
+    CHECK(reveal_command(REVEAL_EXPLORER, 0, file, line, &length, sizeof(line), &dir, &flags));
+    CHECK_STR(str_make(line, length), "explorer.exe /select,\"C:\\Code\\My Game\\Source\\main.cpp\"");
+    CHECK(line[length] == 0 && dir.len == 0);
+    CHECK(flags == PLATFORM_PROCESS_GUI);   // no console flashes up
+    CHECK(!reveal_command(REVEAL_EXPLORER, 1, file, line, &length, sizeof(line), &dir, &flags) && length == 0);
+
+    CHECK(reveal_command(REVEAL_TERMINAL, 0, file, line, &length, sizeof(line), &dir, &flags));
+    CHECK_STR(str_make(line, length), "wt.exe -d .");
+    CHECK(flags == PLATFORM_PROCESS_GUI);
+    CHECK_STR(dir, "C:\\Code\\My Game\\Source");
+    CHECK(reveal_command(REVEAL_TERMINAL, 1, file, line, &length, sizeof(line), &dir, &flags));
+    CHECK_STR(str_make(line, length), "cmd.exe");
+    CHECK(flags == 0);                      // a console of its own
+    CHECK_STR(dir, "C:\\Code\\My Game\\Source");
+    CHECK(!reveal_command(REVEAL_TERMINAL, 2, file, line, &length, sizeof(line), &dir, &flags));
+    // A file at the root of a drive opens the drive's root, not its current folder.
+    CHECK(reveal_command(REVEAL_TERMINAL, 0, STR("D:\\a.sln"), line, &length, sizeof(line), &dir, &flags));
+    CHECK_STR(dir, "D:\\");
+    // Network shares work too.
+    CHECK(reveal_command(REVEAL_EXPLORER, 0, STR("\\\\server\\share\\a.vcxproj"), line, &length, sizeof(line), &dir, &flags));
+    CHECK_STR(str_make(line, length), "explorer.exe /select,\"\\\\server\\share\\a.vcxproj\"");
+
+    CHECK(reveal_command(REVEAL_EXPLORER, 0, STR("C:/Code/a b.h"), line, &length, sizeof(line), &dir, &flags));
+    CHECK_STR(str_make(line, length), "explorer.exe /select,\"C:\\Code\\a b.h\"");
+
+    // Hostile or unusable paths give no command.
+    const char* bad[] = {
+        "", "a.cpp", "Source\\a.cpp", "C:", "C:a.cpp",
+        "C:\\x\" & calc & \".cpp", "C:\\x\\a\nb.cpp", "C:\\x\\a\tb.cpp",
+    };
+    for (u32 i = 0; i < ARRAY_COUNT(bad); ++i) {
+        for (u32 kind = 0; kind < REVEAL_KIND_COUNT; ++kind) {
+            CHECK(!reveal_command(kind, 0, str_cstr(bad[i]), line, &length, sizeof(line), &dir, &flags));
+            CHECK(length == 0 && line[0] == 0 && flags == 0);
+        }
+        CHECK(!reveal_path_usable(str_cstr(bad[i])));
+    }
+    CHECK(!reveal_command(REVEAL_KIND_COUNT, 0, file, line, &length, sizeof(line), &dir, &flags));
+    // Too long for the request buffer, or for the line: refused whole.
+    static char long_path[REVEAL_PATH_CAPACITY + 8];
+    memcpy(long_path, "C:\\", 3);
+    memset(long_path + 3, 'a', sizeof(long_path) - 4);
+    long_path[sizeof(long_path) - 1] = 0;
+    CHECK(!reveal_path_usable(str_cstr(long_path)));
+    CHECK(!reveal_command(REVEAL_EXPLORER, 0, str_cstr(long_path), line, &length, sizeof(line), &dir, &flags));
+    char small[16];
+    CHECK(!reveal_command(REVEAL_EXPLORER, 0, file, small, &length, sizeof(small), &dir, &flags));
+    CHECK(length == 0 && small[0] == 0);
+    CHECK(!reveal_command(REVEAL_EXPLORER, 0, file, small, &length, 0, &dir, &flags));
+
+    // The thread refuses what it cannot run before it ever starts a process.
+    Revealer revealer;
+    memset(&revealer, 0, sizeof(revealer));
+    CHECK(!revealer_post(&revealer, REVEAL_EXPLORER, file));   // not started
+    CHECK(revealer_init(&revealer, 0, 0));
+    CHECK(!revealer_post(&revealer, REVEAL_EXPLORER, STR("C:\\x\"y.cpp")));
+    CHECK(!revealer_post(&revealer, REVEAL_KIND_COUNT, file));
+    u32 kind = 0;
+    CHECK(!revealer_take_failure(&revealer, &kind));
+    revealer_shutdown(&revealer);
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && strcmp(argv[1], "--fake-msbuild") == 0) return fake_msbuild(argc, argv);
     if (argc > 1 && strcmp(argv[1], "--fake-program") == 0) return fake_program(argc, argv);
@@ -9206,6 +9279,7 @@ int main(int argc, char** argv) {
     test_build_command_lines();
     test_build_restores_nuget_projects();
     test_build_choose_launch();
+    test_reveal_commands();
     {
         static u8 self[4096];
         Arena arena;

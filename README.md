@@ -116,6 +116,10 @@ software rasterizer.
   or a middle click closes it); other nodes show their details (full path,
   item type, project properties, ...). **View > New Solution Explorer View**
   adds up to three more Solution Explorers that expand independently.
+  Right-clicking a file, project or solution (or a document's tab) offers
+  **Open Containing Folder in File Explorer** (the file selected) and **Open
+  Containing Folder in Terminal** (Windows Terminal, else `cmd.exe`); a
+  background thread starts them so the window never waits.
 * **The editor** keeps each document in a gap buffer with a line index, undo
   log and caret table allocated once per tab, and edits like Visual Studio:
   arrows, `Home`/`End`, `Page Up`/`Page Down` (`Shift` selects, `Ctrl` moves
