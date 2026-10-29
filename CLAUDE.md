@@ -21,13 +21,27 @@ Follow it for every task.
   ```
 - Profiling: `jooballin_dump --profile/--repeat/--reindex`
 - Code layout:
-  - `src/` - every module, in one flat folder. Each header opens with a
-    comment that states its contract. `win32_*.cpp`, `platform_win32.cpp` and
-    `render_d3d11.cpp` are Windows only; the rest is the platform independent
-    core (`platform_posix.cpp` exists only so the core builds and tests on
-    Linux).
-  - `src/shaders/` - the HLSL shaders, compiled at build time. Keep them in
-    sync with `src/render_cpu.cpp`.
+  - `src/` - every module, in one folder per layer. Each header opens with a
+    comment that states its contract. In order:
+    - `base/` - types, arenas, hash map, text, XML, memory, jobs, OS layer.
+    - `solution/` - the solution model, its loaders and the explorer tree.
+    - `code/` - indexing, search, syntax, completion, .NET metadata, finder
+      and the editor's document model.
+    - `ide/` - what the IDE does without UI: workspace, file watching,
+      build, debugger, new items, terminal, Open Containing Folder.
+    - `render/` - fonts, glyph atlas, draw lists, CPU and Direct3D
+      renderers; `render/shaders/` holds the HLSL shaders, compiled at build
+      time. Keep them in sync with `src/render/render_cpu.cpp`.
+    - `ui/` - the immediate-mode UI and every view drawn with it.
+    - `win32/` - the Windows application: entry point, windows, shell icons.
+  - Layering: a folder includes only its own headers and those of the
+    folders before it in that list; `render/` includes only `base/`.
+    Includes name the folder (`#include "base/arena.h"`); only `src/` is on
+    the include path. A new module goes in the lowest folder whose headers
+    it needs. Keep file names unique across `src/`.
+  - `win32/`, `platform_win32.cpp` and `render_d3d11.cpp` are Windows only;
+    the rest is the platform independent core (`platform_posix.cpp` exists
+    only so the core builds and tests on Linux).
   - `tests/` - the test programs; `tests/data/Sample` is the sample solution
     and `tests/golden` holds the reference images.
   - `tools/` - `jooballin_dump`, the command-line loader, indexer and
@@ -177,8 +191,8 @@ away for speed. Never crash, never read out of bounds, never corrupt state.
   them first, and GCC and Clang don't warn, so a Linux build can't catch them.
   Example: `CompletionDecl d;` filled by `ok = k > seg && parse(..., &d)`.
 - Use the existing arenas and handle allocation failure.
-- `src/render_cpu.*` defines the draw list rules; keep it and
-  `src/shaders/ui.hlsl` in sync. Regenerate golden images only for intended
+- `src/render/render_cpu.*` defines the draw list rules; keep it and
+  `src/render/shaders/ui.hlsl` in sync. Regenerate golden images only for intended
   rendering changes (see README) and review the diff.
 - CI (`.github/workflows/ci.yml`) runs on PRs, main pushes and merge groups,
   and can be dispatched manually. Its `Build verification` check passes only

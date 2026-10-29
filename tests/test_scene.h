@@ -7,7 +7,7 @@
 // are whole pixels except where fractional pen positions are the point.
 #pragma once
 
-#include "draw.h"
+#include "render/draw.h"
 
 #define TEST_SCENE_WIDTH 192
 #define TEST_SCENE_HEIGHT 96

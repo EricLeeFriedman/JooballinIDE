@@ -34,11 +34,11 @@ static BOOL test_terminate_process(HANDLE process, UINT code) {
 
 #define MessageBoxW test_message_box
 #define TerminateProcess test_terminate_process
-#include "../src/win32_main.cpp"
+#include "../src/win32/win32_main.cpp"
 #undef TerminateProcess
 #undef MessageBoxW
 
-#include "render_cpu.h"
+#include "render/render_cpu.h"
 #include "test_font.h"
 #include "test_png.h"
 #include "test_scene.h"

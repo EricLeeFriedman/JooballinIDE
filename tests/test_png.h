@@ -9,8 +9,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#include "arena.h"
-#include "draw.h"
+#include "base/arena.h"
+#include "render/draw.h"
 
 static inline u32 png_crc_update(u32 crc, const u8* data, u64 length) {
     static u32 table[256];

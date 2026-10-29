@@ -440,7 +440,7 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
 
 * **One allocation.** `memory_init` reserves and commits a single block at
   start-up and splits it into arenas, one per aspect of the program
-  (`src/memory.h`): `permanent`, `files` (raw file contents), `strings`
+  (`src/base/memory.h`): `permanent`, `files` (raw file contents), `strings`
   (constructed strings), `model` (the parsed solution), `tree` (the explorer
   tree), `scratch` (temporaries), `ui` and `search` (the file/symbol index,
   which lives across solution loads). Nothing is freed individually;
@@ -453,14 +453,14 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
 * **Fixed capacities, graceful degradation.** Arena pushes never crash when
   full; they return null and the loaders record a "truncated" diagnostic and
   show what fit.
-* **Flat data.** The solution model (`src/solution.h`) is a set of flat arrays
+* **Flat data.** The solution model (`src/solution/solution.h`) is a set of flat arrays
   (projects, items, references, targets, ...) with index ranges per project.
   Strings are zero-copy slices into the loaded file buffers wherever possible.
-  The explorer tree (`src/tree.h`) is one array of nodes linked by indices.
-* **GPU rendering** (`src/draw.h`, `src/render_d3d11.h`).
+  The explorer tree (`src/solution/tree.h`) is one array of nodes linked by indices.
+* **GPU rendering** (`src/render/draw.h`, `src/render/render_d3d11.h`).
   Every frame is recorded into a flat draw list of textured quads (rectangle,
   atlas texels, color), split into batches by clip rectangle, in one of two
-  alternating frame arenas carved from the UI arena (`src/ui_memory.h`). The
+  alternating frame arenas carved from the UI arena (`src/ui/ui_memory.h`). The
   Direct3D 11 backend copies the list into one dynamic instance buffer and
   issues one instanced draw per batch; solid rectangles sample an opaque
   corner of the glyph atlas and icons sample an RGBA image page next to it,
@@ -471,7 +471,7 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
   object together with input, so idle windows use no CPU or GPU and input
   reaches the next frame. One device serves every window surface; WARP is
   used when no hardware device exists. Shaders are compiled at build time.
-* **Fonts** (`src/font.h`, `src/glyph_atlas.h`). TrueType files (and
+* **Fonts** (`src/render/font.h`, `src/render/glyph_atlas.h`). TrueType files (and
   collections) are read in place from the font arena: `cmap` formats 4 and 12,
   `hmtx`, `kern` and simple and composite `glyf` outlines. Quadratic outlines
   are flattened to line segments and rasterized with exact signed-area
@@ -484,7 +484,7 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
   uploaded. Every read of font data is bounds checked; damaged fonts produce
   missing glyphs, never crashes. Coverage is shaped by a luminance-dependent
   gamma so light-on-dark and dark-on-light text have similar weight.
-* **Immediate-mode UI** (`src/ui.h`). Widgets are function calls made every
+* **Immediate-mode UI** (`src/ui/ui.h`). Widgets are function calls made every
   frame that cut rectangles for layout, record quads and report interaction;
   only state that must survive between frames is kept, in a fixed table keyed
   by widget id. Hit testing uses the previous frame's geometry (what is on
@@ -492,27 +492,27 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
   list per window, and popups and dialogs draw into higher layers that are hit
   first. Menus, context menus and dialogs take keys before everything else
   and handle keys typed ahead in order. Each OS window is a viewport with its
-  own input, hit lists, popups and DPI scale. `src/win32_window.h` turns window
+  own input, hit lists, popups and DPI scale. `src/win32/win32_window.h` turns window
   messages into UI input and answers non-client hit tests from the UI (the
   title bar background moves the window, the caption buttons report
   `HTMAXBUTTON` and friends so Windows offers snap layouts). Widgets that
-  show many items, like the tree view (`src/ui_widgets.cpp`), register one hit
+  show many items, like the tree view (`src/ui/ui_widgets.cpp`), register one hit
   rectangle and describe only their visible rows, so their cost does not
   depend on the number of items.
-* **Solution Explorer model** (`src/explorer.h`, `src/workspace.h`). The
+* **Solution Explorer model** (`src/ide/explorer.h`, `src/ide/workspace.h`). The
   explorer's visible rows are a flat array of node indices rebuilt in one pass
   when something is expanded or collapsed. A workspace loads a solution on a
   background thread (parse, tree, rows, index start) and owns the solution
   arenas only while it runs; requests made meanwhile are coalesced to the
-  newest. File icons (`src/win32_icons.h`) are extracted once per file type on
+  newest. File icons (`src/win32/win32_icons.h`) are extracted once per file type on
   the loader thread, with alpha, and resampled into the atlas for the window's
   DPI.
-* **Reference renderer** (`src/render_cpu.h`). A software implementation of
+* **Reference renderer** (`src/render/render_cpu.h`). A software implementation of
   the draw list rules (pixel centers, clipping, texel lookup, text gamma,
   straight alpha blending) defines what every backend must produce. Golden
   images in `tests/golden` are written by it and checked on every platform;
   the Windows tests require the Direct3D backend (on WARP) to match them.
-* **Parallel loading** (`src/jobs.h`). A job pool started with the program
+* **Parallel loading** (`src/base/jobs.h`). A job pool started with the program
   (one worker per logical processor, minus one) loads every project as a
   coarse job. Directory scans for globs and implicit SDK items fan out as one
   fine job per directory (pruned by the glob's literal segments), and each
@@ -523,7 +523,7 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
   solutions. Windows file and directory access goes straight to ntdll
   (`NtOpenFile`, `NtQueryDirectoryFile`) because the kernel32 wrappers allocate
   from the process heap.
-* **Search index** (`src/search.h`, `src/symbols.h`). A fast, non-allocating
+* **Search index** (`src/code/search.h`, `src/code/symbols.h`). A fast, non-allocating
   lexical scanner (not a compiler) finds declarations in C/C++ and C#. Index
   threads claim files with an atomic counter and append symbols to flat
   arrays (name offset, file, line, kind, parent) that are published with an
@@ -541,7 +541,7 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
   constructor), macro, enumerator, namespace or variable (which are only
   looked up, not colored). The UI thread only looks names up, lock-free, and
   colors again when the table changes; it never builds anything.
-* **Completion** (`src/completion.h`, `src/ui_completion.h`) is lexical
+* **Completion** (`src/code/completion.h`, `src/ui/ui_completion.h`) is lexical
   like the index and runs on a completion thread started with the program.
   The editor posts a snapshot of the document and what it wants (the list,
   parameter info, an item's declaration) and draws the newest result; it
@@ -593,7 +593,7 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
   arena, plus 32 MB of declared-name slots), sized for an Unreal Engine solution. A file whose symbols or
   references no longer fit keeps the other, is counted, and is left out of
   the cache so the next run scans it again.
-* **Building** (`src/build.h`). One build thread is started with the
+* **Building** (`src/ide/build.h`). One build thread is started with the
   program and takes one request at a time; the request is copied out of the
   solution, so reloading meanwhile is safe. MSBuild runs as a child process
   (`platform_process_*`) whose standard output and error share one pipe, in
@@ -603,7 +603,7 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
   through a fixed 1 MiB single-producer ring that the UI drains on a timer
   into the Output panel's read-only document, which drops its oldest lines
   beyond 4 MiB.
-* **Terminal** (`src/terminal.h`, `src/ui_terminal.h`). The shell runs on a
+* **Terminal** (`src/ide/terminal.h`, `src/ui/ui_terminal.h`). The shell runs on a
   pseudo terminal (`platform_terminal_*`: ConPTY on Windows, looked up at run
   time, a pty on POSIX) in a job object, so it and what it started end with
   the IDE. Three threads made at start-up serve it: one starts, resizes and
@@ -615,42 +615,59 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
   grid, 5000-line scrollback and alternate screen are carved once. The view
   draws only the visible rows, in runs of one color.
 
+Sources live in one folder per layer. A folder uses only its own headers and
+those of the folders above it in this table (`render/` uses only `base/`), and
+includes name the folder: `#include "base/arena.h"`. File names are unique
+across `src/`.
+
 | Path | Purpose |
 | --- | --- |
-| `src/base.*`, `src/arena.*`, `src/hash.*`, `src/memory.*` | types, strings, arenas, hash map, memory layout |
-| `src/text.*` | BOM / UTF-16 detection and conversion to UTF-8 |
-| `src/xml.*` | small non-allocating XML pull parser |
-| `src/solution*.cpp` | `.sln` and `.slnx` parsers, solution loading |
-| `src/project.cpp` | MSBuild project reader (items, globs, filters, references, targets, ...) |
-| `src/jobs.*` | job pool used by the loader |
-| `src/tree.*` | builds and sorts the Solution Explorer tree |
-| `src/symbols.*` | lexical C/C++/C# symbol scanner |
-| `src/syntax.*` | allocation-free syntax classification for editor text |
-| `src/editor.*` | editor document model: gap buffer, line index, multiple carets, undo |
-| `src/symbol_colors.*` | colors identifiers the index declares (types, functions, macros, enumerators) |
-| `src/completion.*` | IntelliSense analysis: context at the caret, type resolution, ranked items, parameter info |
-| `src/dotnet.*` | .NET namespaces, types and members from assembly metadata, and the assemblies a solution's C# projects compile against |
-| `src/search.*` | background file/symbol index, on-disk cache and search thread |
-| `src/platform_win32.cpp`, `src/platform_posix.cpp` | thin OS layer (POSIX is only for CI/tests) |
-| `src/font.*`, `src/glyph_atlas.*` | TrueType parser and rasterizer, glyph cache and atlas |
-| `src/draw.*`, `src/render_cpu.*` | draw lists, text layout, software reference renderer |
-| `src/ui_memory.*` | frame, font, glyph, scratch, renderer, widget and temporary arenas of the UI |
-| `src/render_d3d11.*`, `src/shaders/ui.hlsl` | Direct3D 11 backend and its shaders |
-| `src/ui.*`, `src/ui_menu.cpp`, `src/ui_chrome.cpp` | immediate-mode UI: layout, input, hit testing, menus, dialogs, title bar |
-| `src/ui_widgets.cpp` | images, scroll bars, splitters, tab bars, text fields, virtualized tree and list views |
-| `src/ui_editor.*` | the code editor view: drawing, keys, mouse, carets and selections |
-| `src/ui_completion.*` | the completion list and parameter info popups of the editor |
-| `src/dock.*` | docking layout: split tree of tab groups per window, auto-hidden panels, saved layouts |
-| `src/ui_dock.*` | docking UI: tab groups, splitters, auto-hide strips and flyouts, drag and drop guides |
-| `src/finder.*` | search queries, streaming results and result text for the finder |
-| `src/build.*` | configuration mapping, startup project, MSBuild command lines, what Start runs, the build runner thread |
-| `src/debugger.*` | finding raddbg, its command lines, its text commands and the thread that sends them (locations, breakpoints) |
-| `src/terminal.*` | the terminal emulator (VT/xterm screen, scrollback, alternate screen), the default shell and the shell's runner threads |
-| `src/ui_terminal.*` | the terminal view: drawing, key encoding, selection, copy and paste |
-| `src/explorer.*`, `src/workspace.*` | Solution Explorer rows, background solution loading, details, text files, recent list |
-| `src/win32_window.*` | GPU-drawn Win32 windows (main and floating): input, custom caption, DPI, message loop |
-| `src/win32_icons.*` | shell file icons for the UI |
-| `src/win32_main.cpp` | the Windows application |
+| `src/base/` | the foundation; uses nothing else |
+| `src/base/base.*`, `arena.*`, `hash.*`, `memory.*` | types, strings, arenas, hash map, memory layout |
+| `src/base/text.*` | BOM / UTF-16 detection and conversion to UTF-8 |
+| `src/base/xml.*` | small non-allocating XML pull parser |
+| `src/base/jobs.*` | job pool used by the loader |
+| `src/base/platform.h`, `platform_win32.cpp`, `platform_posix.cpp` | thin OS layer (POSIX is only for CI/tests) |
+| `src/solution/` | the solution model |
+| `src/solution/solution*` | `.sln` and `.slnx` parsers, solution loading |
+| `src/solution/project.cpp` | MSBuild project reader (items, globs, filters, references, targets, ...) |
+| `src/solution/tree.*` | builds and sorts the Solution Explorer tree |
+| `src/code/` | reading, indexing, completing and editing source text, without UI |
+| `src/code/symbols.*` | lexical C/C++/C# symbol scanner |
+| `src/code/syntax.*` | allocation-free syntax classification for editor text |
+| `src/code/search.*` | background file/symbol index, on-disk cache and search thread |
+| `src/code/symbol_colors.*` | colors identifiers the index declares (types, functions, macros, enumerators) |
+| `src/code/completion.*` | IntelliSense analysis: context at the caret, type resolution, ranked items, parameter info |
+| `src/code/dotnet.*` | .NET namespaces, types and members from assembly metadata, and the assemblies a solution's C# projects compile against |
+| `src/code/finder.*` | search queries, streaming results and result text for the finder |
+| `src/code/editor.*` | editor document model: gap buffer, line index, multiple carets, undo |
+| `src/ide/` | what the IDE does, without UI |
+| `src/ide/workspace.*`, `explorer.*` | background solution loading, Solution Explorer rows, details, text files, recent list |
+| `src/ide/watch.*` | noticing outside changes to the solution's own files |
+| `src/ide/build.*`, `build_eval.cpp` | configuration mapping, startup project, MSBuild command lines, what Start runs, the build runner thread |
+| `src/ide/debugger.*` | finding raddbg, its command lines, its text commands and the thread that sends them (locations, breakpoints) |
+| `src/ide/scaffold.*` | new solutions, projects and items |
+| `src/ide/exclusions.*` | the folders to suggest for an antivirus exclusion |
+| `src/ide/reveal.*` | Open Containing Folder in File Explorer or a terminal |
+| `src/ide/terminal.*` | the terminal emulator (VT/xterm screen, scrollback, alternate screen), the default shell and the shell's runner threads |
+| `src/render/` | drawing; uses only `base/` |
+| `src/render/font.*`, `glyph_atlas.*` | TrueType parser and rasterizer, glyph cache and atlas |
+| `src/render/draw.*`, `render_cpu.*` | draw lists, text layout, software reference renderer |
+| `src/render/render_d3d11.*`, `shaders/ui.hlsl` | Direct3D 11 backend and its shaders (Windows only) |
+| `src/ui/` | the immediate-mode UI and the views drawn with it |
+| `src/ui/ui.*`, `ui_menu.cpp`, `ui_chrome.cpp` | immediate-mode UI: layout, input, hit testing, menus, dialogs, title bar |
+| `src/ui/ui_widgets.cpp` | images, scroll bars, splitters, tab bars, text fields, virtualized tree and list views |
+| `src/ui/ui_memory.*` | frame, font, glyph, scratch, renderer, widget and temporary arenas of the UI |
+| `src/ui/dock.*` | docking layout: split tree of tab groups per window, auto-hidden panels, saved layouts |
+| `src/ui/ui_dock.*` | docking UI: tab groups, splitters, auto-hide strips and flyouts, drag and drop guides |
+| `src/ui/ui_editor.*` | the code editor view: drawing, keys, mouse, carets and selections |
+| `src/ui/ui_completion.*` | the completion list and parameter info popups of the editor |
+| `src/ui/ui_create.*` | the dialog that names a new solution, project or item |
+| `src/ui/ui_terminal.*` | the terminal view: drawing, key encoding, selection, copy and paste |
+| `src/win32/` | the Windows application (Windows only) |
+| `src/win32/win32_window.*` | GPU-drawn Win32 windows (main and floating): input, custom caption, DPI, message loop |
+| `src/win32/win32_icons.*` | shell file icons for the UI |
+| `src/win32/win32_main.cpp` | the Windows application |
 | `tools/sln_dump.cpp` | console tree dumper |
 | `tests/` | unit and integration tests with a sample solution; golden images in `tests/golden` |
 
