@@ -29,10 +29,12 @@ enum RevealKind {
 b32 reveal_path_usable(String path);
 // The command line of attempt `attempt` (0, 1, ...) to reveal `path` (a
 // file, project or solution) and the folder it runs in (*working_dir, a
-// slice of `path`; empty for the IDE's). Writes a zero-terminated line to
-// `line`. Returns 0 when there is no such attempt, the path is not usable
+// slice of `path`; empty for the IDE's) and *process_flags
+// (PlatformProcessFlags: PLATFORM_PROCESS_GUI for windowed programs, so no
+// console flashes). Writes a zero-terminated line to `line`. Returns 0 when there is no such attempt, the path is not usable
 // or the line does not fit `capacity` bytes.
-b32 reveal_command(u32 kind, u32 attempt, String path, char* line, u32* length, u32 capacity, String* working_dir);
+b32 reveal_command(u32 kind, u32 attempt, String path, char* line, u32* length, u32 capacity, String* working_dir,
+                   u32* process_flags);
 
 struct Revealer {
     PlatformThread    thread;
