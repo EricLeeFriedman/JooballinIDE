@@ -167,7 +167,26 @@ if(WIN32)
     target_link_libraries(jooballin_win32_ui PUBLIC jooballin_d3d11 user32 gdi32 comctl32 shell32 ole32)
 
     # The application: every window is drawn by the IDE's own renderer and UI.
-    add_executable(JooballinIDE WIN32 src/win32_main.cpp src/app.manifest)
+    # win32_main.cpp includes its win32_main_*.cpp parts, so they are listed
+    # (to show in the IDE) but not compiled on their own.
+    set(JOOBALLIN_APP_PARTS
+        src/win32_main_layout.cpp
+        src/win32_main_documents.cpp
+        src/win32_main_explorer.cpp
+        src/win32_main_finder.cpp
+        src/win32_main_defender.cpp
+        src/win32_main_build.cpp
+        src/win32_main_terminal.cpp
+        src/win32_main_commands.cpp
+        src/win32_main_dialogs.cpp
+        src/win32_main_execute.cpp
+        src/win32_main_views.cpp
+        src/win32_main_windows.cpp
+        src/win32_main_frame.cpp
+        src/win32_main_lifetime.cpp
+    )
+    set_source_files_properties(${JOOBALLIN_APP_PARTS} PROPERTIES HEADER_FILE_ONLY TRUE)
+    add_executable(JooballinIDE WIN32 src/win32_main.cpp ${JOOBALLIN_APP_PARTS} src/app.manifest)
     target_link_libraries(JooballinIDE PRIVATE jooballin_win32_ui comdlg32 shell32 ole32 dwmapi)
 endif()
 
@@ -178,7 +197,21 @@ target_link_libraries(jooballin_dump PRIVATE jooballin_core)
 # Tests.
 include(CTest)
 if(BUILD_TESTING)
-    add_executable(jooballin_tests tests/tests.cpp)
+    add_executable(jooballin_tests
+        tests/tests.cpp
+        tests/tests_base.cpp
+        tests/tests_build.cpp
+        tests/tests_completion.cpp
+        tests/tests_debugger.cpp
+        tests/tests_dock.cpp
+        tests/tests_dotnet.cpp
+        tests/tests_editor.cpp
+        tests/tests_scaffold.cpp
+        tests/tests_search.cpp
+        tests/tests_solution.cpp
+        tests/tests_symbols.cpp
+        tests/tests_terminal.cpp
+        tests/tests_workspace.cpp)
     target_link_libraries(jooballin_tests PRIVATE jooballin_core)
     target_compile_definitions(jooballin_tests PRIVATE JOOBALLIN_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
     add_test(NAME jooballin_tests COMMAND jooballin_tests)
