@@ -327,6 +327,14 @@ const char* completion_kind_name(u32 kind);
 // reads them one at a time between requests; a using directive's list
 // improves as they come in. A new spec replaces the old one (the
 // assemblies are read again only when the files it names changed).
+//
+// C# highlighting needs the assemblies' types too: the worker publishes
+// what it read as DotnetColors (dotnet.h) through a triple buffer of its
+// own, built whole from its namespaces and types once a spec's assemblies
+// are all read (and only when they changed), and calls `notify` so the
+// editor takes them and colors again. A C# document shown
+// (completion_worker_want_dotnet) has the assemblies read as one asking
+// for completion does.
 
 enum CompletionRequestFlags {
     COMPLETION_REQUEST_LIST = 1,       // complete at the caret
@@ -431,6 +439,20 @@ struct CompletionWorker {
     Arena             dotnet_scratch; // directory listings, path conversion
     Arena             dotnet_file;    // the assembly being read
 
+    // What C# highlighting colors: the worker builds colors[colors_back],
+    // the UI reads colors[colors_front]; colors_middle is the newest (+ 4
+    // when not yet taken).
+    DotnetColors      colors[COMPLETION_BUFFERS];
+    volatile u32      colors_middle;
+    u32               colors_back;
+    u32               colors_front;
+    u32*              colors_scratch; // DOTNET_COLOR_SCRATCH
+    b32               colors_stale;   // the namespaces or types changed since the last colors
+    b32               colors_truncated; // the newest colors left values out
+    volatile u32      colors_published; // colors published (tests)
+    void            (*notify)(void* user); // new colors; may be null
+    void*             notify_user;
+
     // The worker's own state.
     CompletionSession   session;
     CompletionContext   scratch;
@@ -444,8 +466,11 @@ struct CompletionWorker {
 };
 
 u64  completion_worker_memory_required(u32 text_capacity);
-// Carves every buffer from `arena` and starts the thread. `index` may be null.
-b32  completion_worker_init(CompletionWorker* w, Arena* arena, SearchIndex* index, u32 text_capacity);
+// Carves every buffer from `arena` and starts the thread. `index` may be
+// null. `notify` (may be null) is called on the worker's thread when it
+// published new colors.
+b32  completion_worker_init(CompletionWorker* w, Arena* arena, SearchIndex* index, u32 text_capacity,
+                            void (*notify)(void* user), void* user);
 // Stops and joins the thread (tests and tools; the IDE leaves it to the OS).
 void completion_worker_shutdown(CompletionWorker* w);
 // The request to fill; completion_worker_post sends it and returns its number.
@@ -464,6 +489,11 @@ void completion_worker_references(CompletionWorker* w, String spec, b32 truncate
 // The newest result when it changed since the last call (else null). It
 // stays valid until the next call that returns another one.
 const CompletionResult* completion_worker_take(CompletionWorker* w);
+// A C# document is shown: read the .NET assemblies (once; cheap to repeat).
+void completion_worker_want_dotnet(CompletionWorker* w);
+// The newest colors when they changed since the last call (else null),
+// the same way as completion_worker_take.
+const DotnetColors* completion_worker_colors(CompletionWorker* w);
 // Whether requests posted are not yet answered in full.
 b32  completion_worker_busy(CompletionWorker* w);
 // Blocks until everything posted is answered and the assemblies wanted are
