@@ -17,7 +17,9 @@ u64 win32_icons_memory_required(void) {
     u64 slots = WIN32_ICON_SLOTS;
     return slots * (sizeof(s32) + WIN32_ICON_SOURCES * (WIN32_ICON_SOURCE_PIXELS * sizeof(u32) + 1) +
                     sizeof(DrawImage) + 2 * sizeof(u32)) +
-           (u64)WIN32_ICON_EXTENSIONS * (sizeof(u64) + sizeof(u16)) + 8 * 64;
+           (u64)WIN32_ICON_EXTENSIONS * (sizeof(u64) + sizeof(u16) + WIN32_ICON_NAME_MAX * sizeof(wchar_t) +
+                                         sizeof(u32)) +
+           10 * 64;
 }
 
 // Everything one extraction batch needs: the shell's image lists and two
@@ -142,6 +144,8 @@ static u32 icons_stock(Win32Icons* icons, IconExtractor* x, SHSTOCKICONID id) {
     return icons_new_slot(icons, x, info.iSysImageIndex);
 }
 
+static void icons_thread(void* data);
+
 b32 win32_icons_init(Win32Icons* icons, Arena* arena) {
     memset(icons, 0, sizeof(*icons));
     icons->system_index = ARENA_PUSH_ARRAY(arena, s32, WIN32_ICON_SLOTS);
@@ -152,8 +156,11 @@ b32 win32_icons_init(Win32Icons* icons, Arena* arena) {
     icons->image_generation = ARENA_PUSH_ARRAY(arena, u32, WIN32_ICON_SLOTS);
     icons->extension_keys = ARENA_PUSH_ARRAY(arena, u64, WIN32_ICON_EXTENSIONS);
     icons->extension_slots = ARENA_PUSH_ARRAY(arena, u16, WIN32_ICON_EXTENSIONS);
+    icons->pending_names = ARENA_PUSH_ARRAY_NOZERO(arena, wchar_t, (u64)WIN32_ICON_EXTENSIONS * WIN32_ICON_NAME_MAX);
+    icons->pending_buckets = ARENA_PUSH_ARRAY_NOZERO(arena, u32, WIN32_ICON_EXTENSIONS);
     if (!icons->system_index || !icons->pixels || !icons->source_size || !icons->image || !icons->image_size ||
-        !icons->image_generation || !icons->extension_keys || !icons->extension_slots) {
+        !icons->image_generation || !icons->extension_keys || !icons->extension_slots || !icons->pending_names ||
+        !icons->pending_buckets) {
         memset(icons, 0, sizeof(*icons));
         return 0;
     }
@@ -176,6 +183,10 @@ b32 win32_icons_init(Win32Icons* icons, Arena* arena) {
         icons->stock[WIN32_ICON_INFO] = icons_stock(icons, &x, SIID_INFO);
     }
     extractor_end(&x);
+    if (platform_semaphore_init(&icons->wake)) {
+        icons->threaded = platform_thread_start(&icons->thread, icons_thread, icons);
+        if (!icons->threaded) platform_semaphore_destroy(&icons->wake);
+    }
     icons->ready = 1;
     return 1;
 }
@@ -200,17 +211,18 @@ static u32 icons_bucket(const Win32Icons* icons, u64 key) {
     return INVALID_INDEX;
 }
 
-// Looks the extension of `path` up in the shell (no disk access) and maps it
-// to a slot, extracting the icon when it is new.
-static void icons_add_extension(Win32Icons* icons, IconExtractor* x, String path) {
-    u64 key = icons_extension_key(path);
-    u32 bucket = icons_bucket(icons, key);
-    if (bucket == INVALID_INDEX || icons->extension_keys[bucket] == key) return;
-    wchar_t name[64];
+// The name the shell is asked about for the type of `path`: "x" and its
+// extension (WIN32_ICON_NAME_MAX wide characters).
+static void icons_extension_name(String path, wchar_t* name) {
     name[0] = L'x';
     String ext = path_extension(path);
     int length = ext.len && ext.len < 60 ? MultiByteToWideChar(CP_UTF8, 0, ext.data, (int)ext.len, name + 1, 62) : 0;
     name[1 + MAX(length, 0)] = 0;
+}
+
+// Looks `name` up in the shell (no disk access) and points `bucket` at its
+// slot, extracting the icon when it is new.
+static void icons_resolve(Win32Icons* icons, IconExtractor* x, const wchar_t* name, u32 bucket) {
     u32 slot = icons->stock[WIN32_ICON_FILE];
     SHFILEINFOW info;
     ZeroMemory(&info, sizeof(info));
@@ -219,25 +231,67 @@ static void icons_add_extension(Win32Icons* icons, IconExtractor* x, String path
         u32 found = icons_new_slot(icons, x, info.iIcon);
         if (found != INVALID_INDEX) slot = found;
     }
-    icons->extension_keys[bucket] = key;
     icons->extension_slots[bucket] = (u16)(slot == INVALID_INDEX ? 0xFFFF : slot);
+}
+
+// Queues the type of `path` when it is new; until it is resolved it maps to
+// the generic file icon.
+static void icons_queue_extension(Win32Icons* icons, String path) {
+    u64 key = icons_extension_key(path);
+    u32 bucket = icons_bucket(icons, key);
+    if (bucket == INVALID_INDEX || icons->extension_keys[bucket] == key) return;
+    u32 n = icons->pending_count;
+    icons_extension_name(path, icons->pending_names + (u64)n * WIN32_ICON_NAME_MAX);
+    icons->pending_buckets[n] = bucket;
+    icons->pending_count = n + 1;
+    u32 fallback = icons->stock[WIN32_ICON_FILE];
+    icons->extension_keys[bucket] = key;
+    icons->extension_slots[bucket] = (u16)(fallback == INVALID_INDEX ? 0xFFFF : fallback);
+}
+
+static void icons_resolve_pending(Win32Icons* icons) {
+    IconExtractor x;
+    if (extractor_begin(&x)) {
+        for (u32 i = 0; i < icons->pending_count; ++i) {
+            icons_resolve(icons, &x, icons->pending_names + (u64)i * WIN32_ICON_NAME_MAX, icons->pending_buckets[i]);
+        }
+    }
+    extractor_end(&x);
+    icons->pending_count = 0;
+}
+
+static void icons_thread(void* data) {
+    Win32Icons* icons = (Win32Icons*)data;
+    (void)CoInitializeEx(0, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    // It ends with the process.
+    for (;;) {
+        platform_semaphore_wait(&icons->wake);
+        icons_resolve_pending(icons);
+        atomic_store_u32(&icons->busy, 0);
+        if (icons->window) PostMessageW((HWND)icons->window, icons->message, 0, 0);
+    }
 }
 
 void win32_icons_add_solution(Win32Icons* icons, const Solution* sol) {
     if (!icons->ready) return;
+    // The queue is the icon thread's until it is done with it.
+    while (atomic_load_u32(&icons->busy)) platform_sleep_ms(1);
     atomic_store_u32(&icons->busy, 1);
-    HRESULT com = CoInitializeEx(0, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    IconExtractor x;
-    if (extractor_begin(&x)) {
-        for (u32 i = 0; i < sol->file_count; ++i) icons_add_extension(icons, &x, sol->files[i].path);
-        for (u32 i = 0; i < sol->item_count; ++i) {
-            const ProjectItem* item = &sol->items[i];
-            if (!(item->flags & (ITEM_FLAG_FOLDER | ITEM_FLAG_REMOVED))) icons_add_extension(icons, &x, item->include);
-        }
+    for (u32 i = 0; i < sol->file_count; ++i) icons_queue_extension(icons, sol->files[i].path);
+    for (u32 i = 0; i < sol->item_count; ++i) {
+        const ProjectItem* item = &sol->items[i];
+        if (!(item->flags & (ITEM_FLAG_FOLDER | ITEM_FLAG_REMOVED))) icons_queue_extension(icons, item->include);
     }
-    extractor_end(&x);
-    if (SUCCEEDED(com)) CoUninitialize();
-    atomic_store_u32(&icons->busy, 0);
+    if (!icons->pending_count) {
+        atomic_store_u32(&icons->busy, 0);
+    } else if (icons->threaded) {
+        platform_semaphore_signal(&icons->wake, 1);
+    } else {
+        HRESULT com = CoInitializeEx(0, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        icons_resolve_pending(icons);
+        if (SUCCEEDED(com)) CoUninitialize();
+        atomic_store_u32(&icons->busy, 0);
+    }
 }
 
 u32 win32_icons_file(Win32Icons* icons, String path, b32 extract) {
@@ -249,7 +303,12 @@ u32 win32_icons_file(Win32Icons* icons, String path, b32 extract) {
     if (icons->extension_keys[bucket] != key) {
         if (!extract) return fallback;
         IconExtractor x;
-        if (extractor_begin(&x)) icons_add_extension(icons, &x, path);
+        if (extractor_begin(&x)) {
+            wchar_t name[WIN32_ICON_NAME_MAX];
+            icons_extension_name(path, name);
+            icons_resolve(icons, &x, name, bucket);
+            icons->extension_keys[bucket] = key;
+        }
         extractor_end(&x);
         if (icons->extension_keys[bucket] != key) return fallback;
     }

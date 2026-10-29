@@ -87,6 +87,8 @@
 #define GPU_WM_COUNTERPART (WM_APP + 5)
 // The item name finder answered an Add New Item request.
 #define GPU_WM_ITEM_NAMES (WM_APP + 6)
+// The icon thread put the file icons of a solution in place.
+#define GPU_WM_ICONS (WM_APP + 7)
 #define GPU_TIMER_BUILD 3
 #define GPU_TIMER_REFERENCES 4
 #define GPU_BUILD_TIMER_MS 50
@@ -4134,6 +4136,10 @@ static b32 gpu_hook(Win32Window* window, UINT message, WPARAM wparam, LPARAM lpa
         gpu_item_names_poll();
         *result = 0;
         return 1;
+    case GPU_WM_ICONS:
+        gpu_dirty();
+        *result = 0;
+        return 1;
     case WM_TIMER:
         if (wparam == GPU_TIMER_BUILD) {
             gpu_build_poll();
@@ -4392,6 +4398,9 @@ static b32 gpu_init(HINSTANCE instance, b32 force_software, const wchar_t* path,
         return 0;
     }
     DragAcceptFiles(g_gpu.window.hwnd, TRUE);
+    // No solution has loaded yet, so the icon thread has not looked at these.
+    g_gpu.icons.window = g_gpu.window.hwnd;
+    g_gpu.icons.message = GPU_WM_ICONS;
     // The taskbar and Alt+Tab show the title bar's mark. Made once, here at
     // start-up (no GDI objects later): on a monitor of another DPI Windows
     // scales these.

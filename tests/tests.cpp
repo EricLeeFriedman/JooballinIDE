@@ -7,9 +7,13 @@
 #include <stdlib.h>
 #if defined(_WIN32)
 #include <direct.h>
+#include <sys/types.h>
+#include <sys/stat.h>
+#include <sys/utime.h>
 #else
 #include <sys/stat.h>
 #include <unistd.h>
+#include <utime.h>
 #endif
 
 #include "arena.h"
@@ -2197,6 +2201,90 @@ static void test_search_index_cache_is_reused_and_invalidated(void) {
             search_progress(&s.index, &progress);
             CHECK(progress.state == SEARCH_STATE_EMPTY && progress.files == 0);
             CHECK(search_now(&s.index, SEARCH_FILES, "widget", r, ARRAY_COUNT(r)) == 0);
+        }
+        search_session_close(&s);
+    }
+    search_fixture_destroy(&fx);
+}
+
+// The modification time of `path` in seconds (0 when it is missing), and
+// setting it to 2001, long before any test writes it.
+static u64 test_file_modified(const char* path) {
+#if defined(_WIN32)
+    struct _stat64 st;
+    return _stat64(path, &st) == 0 ? (u64)st.st_mtime : 0;
+#else
+    struct stat st;
+    return stat(path, &st) == 0 ? (u64)st.st_mtime : 0;
+#endif
+}
+
+#define TEST_OLD_FILE_TIME 978307200ull
+
+static b32 test_backdate_file(const char* path) {
+#if defined(_WIN32)
+    struct _utimbuf times;
+    times.actime = times.modtime = (time_t)TEST_OLD_FILE_TIME;
+    return _utime(path, &times) == 0;
+#else
+    struct utimbuf times;
+    times.actime = times.modtime = (time_t)TEST_OLD_FILE_TIME;
+    return utime(path, &times) == 0;
+#endif
+}
+
+// Opening a solution again writes nothing to disk while its cache is current,
+// even with a listed source file that cannot be read (the cache never held
+// it). Once that file can be indexed, the cache is written again.
+static void test_search_index_cache_is_not_rewritten_without_changes(void) {
+    SearchFixture fx;
+    CHECK(search_fixture_create(&fx));
+    remove_test_file(fx.dir, "Widget.cpp");
+    SearchSession s;
+    SearchProgress progress;
+    {
+        search_session_open(&s, &fx);
+        if (s.ok) {
+            search_index_begin(&s.index, &s.tree, &s.sol, str_cstr(fx.cache));
+            search_index_wait(&s.index);
+            search_progress(&s.index, &progress);
+            CHECK(progress.files_parsed == 3 && progress.files_skipped == 1);
+        }
+        search_session_close(&s);
+    }
+    CHECK(test_file_modified(fx.cache) != 0);
+    CHECK(test_backdate_file(fx.cache));
+    for (u32 run = 0; run < 2; ++run) {
+        search_session_open(&s, &fx);
+        if (s.ok) {
+            search_index_begin(&s.index, &s.tree, &s.sol, str_cstr(fx.cache));
+            search_index_wait(&s.index);
+            search_progress(&s.index, &progress);
+            CHECK(progress.cache_loaded && progress.files_reused == 3 && progress.files_parsed == 0);
+            CHECK(progress.files_skipped == 1);
+        }
+        search_session_close(&s);
+        CHECK(test_file_modified(fx.cache) == TEST_OLD_FILE_TIME);
+    }
+    CHECK(write_test_file(fx.dir, "Widget.cpp", "int g_widget_count = 0;\n"));
+    {
+        search_session_open(&s, &fx);
+        if (s.ok) {
+            search_index_begin(&s.index, &s.tree, &s.sol, str_cstr(fx.cache));
+            search_index_wait(&s.index);
+            search_progress(&s.index, &progress);
+            CHECK(progress.files_reused == 3 && progress.files_parsed == 1 && progress.files_skipped == 0);
+        }
+        search_session_close(&s);
+    }
+    CHECK(test_file_modified(fx.cache) > TEST_OLD_FILE_TIME);
+    {
+        search_session_open(&s, &fx);
+        if (s.ok) {
+            search_index_begin(&s.index, &s.tree, &s.sol, str_cstr(fx.cache));
+            search_index_wait(&s.index);
+            search_progress(&s.index, &progress);
+            CHECK(progress.files_reused == 4 && progress.files_parsed == 0);
         }
         search_session_close(&s);
     }
@@ -8535,6 +8623,7 @@ int main(int argc, char** argv) {
     test_search_source_previews();
     test_content_search_streams_cancels_and_reuses_workers();
     test_search_index_cache_is_reused_and_invalidated();
+    test_search_index_cache_is_not_rewritten_without_changes();
     test_find_all_references();
     test_find_all_references_when_full();
     test_find_all_references_at_scale();
