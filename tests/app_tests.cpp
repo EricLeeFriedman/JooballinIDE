@@ -345,11 +345,14 @@ static b32 shell_write_file(const wchar_t* dir, const wchar_t* name, const char*
     return ok && written == strlen(text);
 }
 
-// Pumps messages until the solution load ends (or 20 seconds pass).
+// Pumps messages until the solution load ends and its file icons are in place
+// (or 20 seconds pass). The icons come after the solution shows, from the
+// shell, which uses the heap: frames measured later must not see that.
 static b32 shell_wait_workspace(void) {
     for (u32 i = 0; i < 2000; ++i) {
         pump_messages();
-        if (!g_gpu.workspace.thread_running && g_gpu.workspace.state != WORKSPACE_LOADING) {
+        if (!g_gpu.workspace.thread_running && g_gpu.workspace.state != WORKSPACE_LOADING &&
+            !atomic_load_u32(&g_gpu.icons.busy)) {
             settle_shell();
             return 1;
         }
@@ -519,6 +522,16 @@ static void test_shell_solution(void) {
     CHECK(dock_find(&g_gpu.dock, GPU_PANEL_WELCOME, 0) == INVALID_INDEX);
     CHECK(str_find(str_make(g_gpu.details, g_gpu.details_length), STR("Kind: Solution"), 0) != INVALID_INDEX);
     CHECK(!g_gpu.overflowed);
+    // The file icons arrived on their own (no input) and the window drew them:
+    // every file type of the solution has an icon, nothing waits to be drawn.
+    CHECK(!atomic_load_u32(&g_gpu.icons.busy) && !shell_any_dirty());
+    const char* const types[] = { "file_000.cpp", "Widget.h", "notes.txt", "logo.png" };
+    for (u32 i = 0; i < ARRAY_COUNT(types); ++i) {
+        u32 node = shell_find_node(types[i]);
+        CHECK(node != INVALID_INDEX);
+        u32 slot = node != INVALID_INDEX ? gpu_node_icon(node, 0) : INVALID_INDEX;
+        CHECK(slot != INVALID_INDEX && slot < g_gpu.icons.slot_count);
+    }
 
     printf("shell: explorer keyboard\n");
     // The explorer has the focus: Down selects the configurations group,

@@ -194,7 +194,7 @@ u64 search_memory_required(SearchConfig c) {
     c.threads = MIN(c.threads, (u32)SEARCH_MAX_THREADS);
     if (c.max_files > 0x40000000u || c.file_chars > 0xFFFFFFFFull || c.name_chars > 0xFFFFFFFFull)
         return ~(u64)0;
-    u64 per_file = 9 * sizeof(u32) + 3 + sizeof(u32) + 4 * sizeof(u64);
+    u64 per_file = 9 * sizeof(u32) + 3 + 2 * sizeof(u32) + 6 * sizeof(u64);
     u64 per_symbol = 5 * sizeof(u32) + 2;
     u64 per_reference = 2 * sizeof(u32) + sizeof(u16);
     u64 per_result = sizeof(u64) + SEARCH_REFERENCE_PREVIEW + 2 * sizeof(u32);
@@ -243,6 +243,9 @@ b32 search_init(SearchIndex* x, Arena* arena, SearchConfig config) {
     x->file_refs = ARENA_PUSH_ARRAY_NOZERO(arena, u64, nf);
     x->file_size = ARENA_PUSH_ARRAY_NOZERO(arena, u64, nf);
     x->file_modified = ARENA_PUSH_ARRAY_NOZERO(arena, u64, nf);
+    x->stat_size = ARENA_PUSH_ARRAY_NOZERO(arena, u64, nf);
+    x->stat_modified = ARENA_PUSH_ARRAY_NOZERO(arena, u64, nf);
+    x->file_stat = ARENA_PUSH_ARRAY_NOZERO(arena, u32, nf);
     x->file_chars = (char*)arena_push(arena, config.file_chars, 1);
     b32 map_ok = strmap_init(&x->file_map, arena, nf);
     u32 stem_slots = stem_slot_count(nf);
@@ -274,7 +277,8 @@ b32 search_init(SearchIndex* x, Arena* arena, SearchConfig config) {
              x->file_node && x->file_name_mask && x->file_path_mask && x->file_lang && x->file_state &&
              x->file_symbols && x->file_size && x->file_modified && x->file_chars && x->symbol_name &&
              x->symbol_name_len && x->symbol_kind && x->symbol_file && x->symbol_line && x->symbol_parent &&
-             x->symbol_mask && x->name_chars && x->name_slots && x->file_tier && x->file_incomplete && x->find_order;
+             x->symbol_mask && x->name_chars && x->name_slots && x->file_tier && x->file_incomplete && x->find_order &&
+             x->stat_size && x->stat_modified && x->file_stat;
     for (u32 i = 0; ok && i < config.threads; ++i) {
         SearchWorker* w = &x->workers[i];
         w->index = x;
@@ -295,12 +299,14 @@ b32 search_init(SearchIndex* x, Arena* arena, SearchConfig config) {
         return 0;
     }
     ok = platform_semaphore_init(&x->start_main) && platform_semaphore_init(&x->start_others) &&
+         platform_semaphore_init(&x->cache_ready) &&
          platform_semaphore_init(&x->search_wake);
     for (u32 i = 0; ok && i < config.threads; ++i)
         ok = platform_semaphore_init(&x->find_workers[i].wake);
     if (!ok) {
         platform_semaphore_destroy(&x->start_main);
         platform_semaphore_destroy(&x->start_others);
+        platform_semaphore_destroy(&x->cache_ready);
         platform_semaphore_destroy(&x->search_wake);
         for (u32 i = 0; i < config.threads; ++i)
             platform_semaphore_destroy(&x->find_workers[i].wake);
@@ -353,6 +359,7 @@ void search_shutdown(SearchIndex* x) {
     if (x->search_thread.handle) platform_thread_join(&x->search_thread);
     platform_semaphore_destroy(&x->start_main);
     platform_semaphore_destroy(&x->start_others);
+    platform_semaphore_destroy(&x->cache_ready);
     platform_semaphore_destroy(&x->search_wake);
     x->initialized = 0;
 }
@@ -1005,10 +1012,18 @@ static void index_files(SearchIndex* x, SearchWorker* w, Arena* path_arena) {
         if (lang == SOURCE_NONE) continue;
         String path = search_file_path(x, f);
         ArenaMark mark = arena_mark(path_arena);
-        if (x->file_state[f] == SEARCH_FILE_CACHED) {
-            PlatformFileInfo info;
-            if (platform_file_info(path_arena, path, &info) && info.size == x->file_size[f] &&
-                info.modified == x->file_modified[f]) {
+        b32 cached = x->file_state[f] == SEARCH_FILE_CACHED;
+        if (cached) {
+            PlatformFileInfo info = {};
+            u32 stat = atomic_load_u32(&x->file_stat[f]);
+            b32 known = stat == SEARCH_STAT_READ;
+            if (known) {
+                info.size = x->stat_size[f];
+                info.modified = x->stat_modified[f];
+            } else if (stat == SEARCH_STAT_UNKNOWN) {
+                known = platform_file_info(path_arena, path, &info);
+            }
+            if (known && info.size == x->file_size[f] && info.modified == x->file_modified[f]) {
                 arena_restore(mark);
                 atomic_store_u32(&x->file_state[f], SEARCH_FILE_DONE);
                 atomic_add_u32(&x->files_reused, 1);
@@ -1016,7 +1031,6 @@ static void index_files(SearchIndex* x, SearchWorker* w, Arena* path_arena) {
                 continue;
             }
         }
-        atomic_store_u32(&x->dirty, 1);
         PlatformFile file;
         PlatformFileInfo info;
         b32 ok = platform_file_open_read(path_arena, path, &file, &info);
@@ -1064,7 +1078,29 @@ static void index_files(SearchIndex* x, SearchWorker* w, Arena* path_arena) {
             atomic_store_u32(&x->file_state[f], SEARCH_FILE_FAILED);
             atomic_add_u32(&x->files_skipped, 1);
         }
+        // The cache changes when its record of the file went stale or the file
+        // gets one. A file that still cannot be read (or still does not fit
+        // whole) leaves it as it is, so it is not rewritten on every load.
+        if (cached || (ok && !x->file_incomplete[f])) atomic_store_u32(&x->dirty, 1);
         atomic_add_u32(&x->files_done, 1);
+    }
+}
+
+// Index threads 1..N-1 while thread 0 loads the cache: the size and time of
+// each source file, in file order, until the cache is loaded. Checking a
+// cached file is then a compare; the files not reached are checked as before.
+static void stat_files(SearchIndex* x, Arena* path_arena) {
+    while (!atomic_load_u32(&x->cache_done) && !atomic_load_u32(&x->cancel)) {
+        u32 f = atomic_add_u32(&x->next_stat, 1);
+        if (f >= x->file_count) break;
+        if (x->file_lang[f] == SOURCE_NONE) continue;
+        ArenaMark mark = arena_mark(path_arena);
+        PlatformFileInfo info;
+        b32 found = platform_file_info(path_arena, search_file_path(x, f), &info);
+        arena_restore(mark);
+        x->stat_size[f] = info.size;
+        x->stat_modified[f] = info.modified;
+        atomic_store_u32(&x->file_stat[f], found ? SEARCH_STAT_READ : SEARCH_STAT_MISSING);
     }
 }
 
@@ -1076,14 +1112,21 @@ static void index_thread(void* data) {
     for (;;) {
         platform_semaphore_wait(w->id == 0 ? &x->start_main : &x->start_others);
         if (atomic_load_u32(&x->shutdown)) break;
+        u32 others = x->config.threads - 1;
         if (w->id == 0) {
+            // The others read the source files' sizes and times meanwhile.
+            if (others) platform_semaphore_signal(&x->start_others, others);
             index_stems(x);
             if (x->discard_cache) {
                 if (x->cache_path_len) platform_delete_file(&path_arena, str_make(x->cache_path, x->cache_path_len));
             } else if (!atomic_load_u32(&x->cancel)) {
                 load_cache(x, w, &path_arena);
             }
-            if (x->config.threads > 1) platform_semaphore_signal(&x->start_others, x->config.threads - 1);
+            atomic_store_u32(&x->cache_done, 1);
+            if (others) platform_semaphore_signal(&x->cache_ready, others);
+        } else {
+            if (!x->discard_cache) stat_files(x, &path_arena);
+            platform_semaphore_wait(&x->cache_ready);
         }
         index_files(x, w, &path_arena);
         if (atomic_add_u32(&x->active, (u32)-1) == 1) {
@@ -1123,6 +1166,8 @@ static void reset_index(SearchIndex* x, u32 state) {
     atomic_store_u32(&x->symbol_count, 0);
     atomic_store_u32(&x->ref_count, 0);
     atomic_store_u32(&x->next_file, 0);
+    atomic_store_u32(&x->next_stat, 0);
+    atomic_store_u32(&x->cache_done, 0);
     atomic_store_u32(&x->files_done, 0);
     atomic_store_u32(&x->files_parsed, 0);
     atomic_store_u64(&x->bytes_parsed, 0);
@@ -1283,6 +1328,7 @@ static void index_begin(SearchIndex* x, Tree* tree, Solution* sol, String cache_
         x->file_refs[f] = 0;
         x->file_size[f] = 0;
         x->file_modified[f] = 0;
+        x->file_stat[f] = SEARCH_STAT_UNKNOWN;
         x->source_file_count += x->file_lang[f] != SOURCE_NONE;
         x->file_count = f + 1;
     }

@@ -8,13 +8,16 @@
 //      project, tree node). File search works from this moment on.
 //   2. Index thread 0 streams the on-disk cache of the previous run straight
 //      into the symbol arrays, so symbols are searchable almost immediately
-//      (search_index_rebuild deletes the cache here instead).
+//      (search_index_rebuild deletes the cache here instead). Meanwhile the
+//      other index threads read each source file's size and last-write time.
 //   3. All index threads then walk the file list: a file whose size and
 //      last-write time still match its cached entry is kept, every other
 //      source file is read and scanned (symbols.h) and its symbols appended.
 //      Symbols of a file that changed are retired, never moved.
 //   4. The last thread to finish rewrites the cache (only when something
-//      changed) through a temporary file that atomically replaces the old one.
+//      changed: a file got scanned or its cached entry went stale; a file
+//      that still cannot be read changes nothing) through a temporary file
+//      that atomically replaces the old one.
 //
 // Appends are published with a release store of the symbol count, so
 // readers (the search thread) always see a consistent prefix of the arrays
@@ -74,6 +77,13 @@ enum SearchFileState {
     SEARCH_FILE_CACHED,   // symbols came from the cache, not yet verified
     SEARCH_FILE_DONE,
     SEARCH_FILE_FAILED,   // unreadable, too large or out of capacity
+};
+
+// What is known about a source file on disk before it is indexed.
+enum SearchFileStat {
+    SEARCH_STAT_UNKNOWN = 0,
+    SEARCH_STAT_READ,      // stat_size and stat_modified hold its size and time
+    SEARCH_STAT_MISSING,   // it could not be found
 };
 
 struct SearchConfig {
@@ -167,6 +177,12 @@ struct SearchIndex {
     volatile u64* file_symbols; // (first << 32) | count of the live symbols
     u64*  file_size;
     u64*  file_modified;
+    // Each source file's size and time on disk, read by index threads 1..N-1
+    // while thread 0 loads the cache (they have nothing else to do then), so
+    // checking a cached file is a compare. file_stat: SEARCH_STAT_*.
+    u64*  stat_size;
+    u64*  stat_modified;
+    volatile u32* file_stat;
     char* file_chars;
     u64   file_chars_used;
     u32   file_count;
@@ -235,6 +251,9 @@ struct SearchIndex {
     SearchWorker  workers[SEARCH_MAX_THREADS];
     PlatformSemaphore start_main;    // wakes index thread 0
     PlatformSemaphore start_others;  // wakes index threads 1..N-1
+    PlatformSemaphore cache_ready;   // thread 0 loaded the cache: threads 1..N-1 index
+    volatile u32  next_stat;
+    volatile u32  cache_done;
 
     // Search thread.
     PlatformThread    search_thread;
