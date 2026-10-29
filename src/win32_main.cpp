@@ -73,8 +73,6 @@
 #define GPU_FIND_BYTES 256
 #define GPU_DETAILS_BYTES KB(64)
 #define GPU_STATUS_BYTES 1024
-#define GPU_WM_COMMAND (WM_APP + 1)
-#define GPU_WM_WORKSPACE (WM_APP + 2)
 #define GPU_TIMER_INDEX 1
 #define GPU_INDEX_TIMER_MS 250
 #define GPU_TIMER_FINDER 2
@@ -86,16 +84,6 @@
 #define GPU_KINDS_CACHE 4
 #define GPU_MAIN_HITS 8192
 #define GPU_FLOAT_HITS 2048
-#define GPU_WM_SYNC_WINDOWS (WM_APP + 3)
-#define GPU_WM_BUILD (WM_APP + 4)
-// The counterpart finder answered a Toggle Header/Source request.
-#define GPU_WM_COUNTERPART (WM_APP + 5)
-// The item name finder answered an Add New Item request.
-#define GPU_WM_ITEM_NAMES (WM_APP + 6)
-// The icon thread put the file icons of a solution in place.
-#define GPU_WM_ICONS (WM_APP + 7)
-// The revealer could not open a folder in File Explorer or a terminal.
-#define GPU_WM_REVEAL (WM_APP + 8)
 #define GPU_TIMER_BUILD 3
 #define GPU_TIMER_REFERENCES 4
 #define GPU_BUILD_TIMER_MS 50
@@ -105,17 +93,27 @@
 #define GPU_BUILD_CONFIGS 1024                            // configuration names and platforms listed
 #define GPU_TIMER_COMPLETION 5
 #define GPU_COMPLETION_TIMER_MS 16                        // polls the completion worker while it works
-// The terminal's shell wrote output or changed state.
-#define GPU_WM_TERMINAL (WM_APP + 9)
-// The completion worker read a C# solution's assemblies: new colors.
-#define GPU_WM_DOTNET_COLORS (WM_APP + 10)
 #define GPU_TERMINAL_COLUMNS 256                          // the widest terminal
 #define GPU_TERMINAL_ROWS 200                             // the highest
 #define GPU_TERMINAL_SCROLLBACK 5000                      // lines kept above the screen
 #define GPU_TERMINAL_CHUNK KB(64)                         // output read per step
 #define GPU_TERMINAL_INPUT KB(64)                         // input one frame can send (a paste)
-// The solution watcher noticed that another program changed the solution's files.
-#define GPU_WM_WATCH (WM_APP + 10)
+
+// Messages posted to the main window. They are numbered in this one list so
+// that two features can never pick the same number.
+enum GpuMessage {
+    GPU_WM_COMMAND = WM_APP + 1,  // a command chosen while building a frame
+    GPU_WM_WORKSPACE,             // the loader thread finished loading the solution
+    GPU_WM_SYNC_WINDOWS,          // the floating windows must match the layout
+    GPU_WM_BUILD,                 // the build changed phase
+    GPU_WM_COUNTERPART,           // the counterpart finder answered a Toggle Header/Source request
+    GPU_WM_ITEM_NAMES,            // the item name finder answered an Add New Item request
+    GPU_WM_ICONS,                 // the icon thread put the file icons of a solution in place
+    GPU_WM_REVEAL,                // the revealer could not open a folder in File Explorer or a terminal
+    GPU_WM_TERMINAL,              // the terminal's shell wrote output or changed state
+    GPU_WM_DOTNET_COLORS,         // the completion worker read a C# solution's assemblies: new colors
+    GPU_WM_WATCH,                 // another program changed the solution's files
+};
 
 enum GpuCommand {
     GPU_CMD_NONE = 0,
