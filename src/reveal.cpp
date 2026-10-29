@@ -21,8 +21,10 @@ static b32 reveal_append(char* line, u32* length, u32 capacity, String text) {
     return 1;
 }
 
-b32 reveal_command(u32 kind, u32 attempt, String path, char* line, u32* length, u32 capacity, String* working_dir) {
+b32 reveal_command(u32 kind, u32 attempt, String path, char* line, u32* length, u32 capacity, String* working_dir,
+                   u32* process_flags) {
     *length = 0;
+    *process_flags = 0;
     *working_dir = str_make(path.data, 0);
     if (capacity) line[0] = 0;
     if (!capacity || !reveal_path_usable(path)) return 0;
@@ -37,16 +39,20 @@ b32 reveal_command(u32 kind, u32 attempt, String path, char* line, u32* length, 
         for (u32 i = start; ok && i < *length; ++i) {
             if (line[i] == '/') line[i] = '\\';
         }
+        *process_flags = PLATFORM_PROCESS_GUI;
     } else if (kind == REVEAL_TERMINAL && attempt < 2) {
         // The folder is the working directory, so no quoting rules apply to it.
         String folder = path_directory(path);
         if (folder.len == 0) return 0;
         *working_dir = folder;
         ok = reveal_append(line, length, capacity, attempt == 0 ? STR("wt.exe -d .") : STR("cmd.exe"));
+        // Windows Terminal is a windowed program; cmd.exe needs a console of its own.
+        *process_flags = attempt == 0 ? (u32)PLATFORM_PROCESS_GUI : 0u;
     }
     if (!ok) {
         *length = 0;
         *working_dir = str_make(path.data, 0);
+        *process_flags = 0;
         line[0] = 0;
     }
     return ok;
@@ -77,14 +83,15 @@ static void revealer_thread(void* data) {
         String path = str_make(r->path, path_length);
         b32 started = 0;
         u32 length = 0;
+        u32 flags = 0;
         String dir;
         memset(&dir, 0, sizeof(dir));
         for (u32 attempt = 0; !started && reveal_command(kind, attempt, path, r->line, &length,
-                                                         sizeof(r->line), &dir); ++attempt) {
+                                                         sizeof(r->line), &dir, &flags); ++attempt) {
             ArenaMark mark = arena_mark(&r->scratch);
             PlatformProcess process;
             memset(&process, 0, sizeof(process));
-            started = platform_process_start(&process, &r->scratch, str_make(r->line, length), dir, 0);
+            started = platform_process_start(&process, &r->scratch, str_make(r->line, length), dir, flags);
             // The folder's window is the user's now; nothing waits for it.
             if (started) platform_process_close(&process);
             arena_restore(mark);
