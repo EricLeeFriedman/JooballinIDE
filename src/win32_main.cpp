@@ -51,6 +51,7 @@
 #include "ui_editor.h"
 #include "ui_memory.h"
 #include "ui_terminal.h"
+#include "watch.h"
 #include "win32_icons.h"
 #include "win32_window.h"
 #include "workspace.h"
@@ -111,6 +112,8 @@
 #define GPU_TERMINAL_SCROLLBACK 5000                      // lines kept above the screen
 #define GPU_TERMINAL_CHUNK KB(64)                         // output read per step
 #define GPU_TERMINAL_INPUT KB(64)                         // input one frame can send (a paste)
+// The solution watcher noticed that another program changed the solution's files.
+#define GPU_WM_WATCH (WM_APP + 10)
 
 enum GpuCommand {
     GPU_CMD_NONE = 0,
@@ -187,6 +190,8 @@ enum GpuCommand {
     GPU_CMD_ADD_ITEM,             // File > Add > New Item (Ctrl+Shift+A)
     GPU_CMD_ADD_REFERENCE,        // File > Add > Reference
     GPU_CMD_CREATE_RUN,           // create what the dialog asked for
+    GPU_CMD_REMOVE_REFERENCE,     // the selected reference of a C# project (Del in the Solution Explorer)
+    GPU_CMD_RELOAD_CHANGED,       // the solution's files changed on disk
     GPU_CMD_RECENT_BASE = 100,   // + index into the recent list
     GPU_CMD_CLOSE_WINDOW_BASE = 200,   // + floating window: close it and its panels
 };
@@ -335,6 +340,12 @@ struct GpuApp {
     char        create_version[WORKSPACE_VERSION_CAPACITY];     // the package's version (Add Reference)
     // Add Reference: the project (an index into the loaded solution).
     u32         reference_project;
+    u32         remove_kind;     // the ReferenceKind of the reference GPU_CMD_CREATE_RUN removes
+    // Another program changed the solution's files: the watcher's thread
+    // noticed, and the reload waits until nothing is in its way.
+    SolutionWatcher watch;
+    b32         watch_ready;
+    b32         watch_pending;
     // Unsaved changes: the question asked before closing a tab or the solution.
     b32         prompt_open;
     s32         prompt_document; // the document slot being closed, or -1 for every document
@@ -893,6 +904,8 @@ static b32 gpu_open_file(String path, u32 node, const char** error) {
     for (u32 i = 0; i < GPU_DOCUMENT_SLOTS; ++i) {
         GpuDocument* doc = &g_gpu.documents[i];
         if (doc->used && ((node != INVALID_INDEX && doc->node == node) || str_cstr(doc->path) == path)) {
+            // A reload forgot the node: the path finds it again.
+            if (node != INVALID_INDEX) doc->node = node;
             gpu_activate_panel(doc->panel);
             return 1;
         }
@@ -1153,7 +1166,8 @@ static void gpu_set_details(u32 node, const char* error) {
     gpu_dirty();
 }
 
-// Shows a node: text files open in a tab, anything else shows its details.
+// Shows a node: text files and project files open in a tab, anything else
+// shows its details.
 static void gpu_select_node(u32 node) {
     Workspace* ws = &g_gpu.workspace;
     g_gpu.selected_node = node;
@@ -1163,6 +1177,10 @@ static void gpu_select_node(u32 node) {
     if (n->kind == NODE_FILE || n->kind == NODE_SOLUTION_FILE) {
         String path = tree_node_path(&ws->tree, &ws->sol, node);
         if (workspace_is_text_file(path) && gpu_open_file(path, node, &error)) return;
+    } else if (n->kind == NODE_PROJECT || n->kind == NODE_PROJECT_UNAVAILABLE) {
+        // Project files are MSBuild XML, whatever their extension.
+        String path = tree_node_path(&ws->tree, &ws->sol, node);
+        if (path.len && gpu_open_file(path, node, &error)) return;
     }
     gpu_set_details(node, error);
     gpu_show_document_panel(GPU_PANEL_DETAILS);
@@ -1234,6 +1252,7 @@ static const char* gpu_create_failure(u32 kind) {
     case SCAFFOLD_ITEM: return "Unable to add the file:\n";
     case SCAFFOLD_PACKAGE_REFERENCE:
     case SCAFFOLD_ASSEMBLY_REFERENCE: return "Unable to add the reference:\n";
+    case SCAFFOLD_REMOVE_REFERENCE: return "Unable to remove the reference:\n";
     default: return "Unable to create the project:\n";
     }
 }
@@ -1244,26 +1263,47 @@ static void gpu_workspace_loaded(void) {
     const char* create_error = 0;
     u32 created_node = INVALID_INDEX;
     b32 creation = workspace_take_creation(ws, &created, &create_error, &created_node);
+    u32 kept_node = INVALID_INDEX;
+    b32 kept = workspace_take_kept(ws, &kept_node);
     gpu_build_targets_reset();
     gpu_post_references();
+    // The loader watches the files of a solution it loaded (a load thrown
+    // away may have too).
+    if (ws->state != WORKSPACE_READY && g_gpu.watch_ready) watch_clear(&g_gpu.watch);
     if (ws->state == WORKSPACE_READY) {
         // Find Results finds its identifier in the solution loaded now.
         if (g_gpu.search_ready && g_gpu.refs_field.length) gpu_refs_post();
         recent_add(&g_gpu.recent, str_cstr(ws->path));
         gpu_recent_save();
         ++g_gpu.symbols_epoch;
+        // A reload with documents open stays on the one being edited: its
+        // node is selected (and shown) in the Solution Explorer and the
+        // keyboard stays where it was. Otherwise the solution is selected
+        // and its details show.
+        GpuDocument* active = gpu_active_document();
+        b32 stay = kept && active != 0;
+        u32 node = stay && kept_node != INVALID_INDEX ? kept_node : 0;
+        if (stay) active->node = kept_node;
         for (u32 v = 0; v < GPU_EXPLORER_VIEWS; ++v) {
-            ui_tree_view_init(&g_gpu.explorers[v].tree);
-            g_gpu.explorers[v].tree.selected = 0;
-            g_gpu.explorers[v].selected_node = 0;
+            GpuExplorerView* view = &g_gpu.explorers[v];
+            ui_tree_view_init(&view->tree);
+            Explorer* e = gpu_view_explorer(v);
+            u32 row = e && node ? explorer_reveal(e, node) : INVALID_INDEX;
+            view->tree.selected = row != INVALID_INDEX ? row : 0;
+            view->tree.reveal = row;
+            view->selected_node = row != INVALID_INDEX ? node : 0;
         }
-        g_gpu.selected_node = 0;
-        gpu_set_details(0, 0);
-        gpu_show_document_panel(GPU_PANEL_DETAILS);
-        u32 explorer = dock_find(&g_gpu.dock, GPU_PANEL_EXPLORER, g_gpu.explorer_view);
-        if (explorer == INVALID_INDEX) explorer = dock_find(&g_gpu.dock, GPU_PANEL_EXPLORER, 0);
-        if (explorer != INVALID_INDEX) gpu_activate_panel(explorer);
-        ui_set_focus(&g_gpu.ui, gpu_explorer_id(g_gpu.explorer_view));
+        g_gpu.selected_node = node;
+        if (!stay) {
+            gpu_set_details(0, 0);
+            gpu_show_document_panel(GPU_PANEL_DETAILS);
+            u32 explorer = dock_find(&g_gpu.dock, GPU_PANEL_EXPLORER, g_gpu.explorer_view);
+            if (explorer == INVALID_INDEX) explorer = dock_find(&g_gpu.dock, GPU_PANEL_EXPLORER, 0);
+            if (explorer != INVALID_INDEX) gpu_activate_panel(explorer);
+            ui_set_focus(&g_gpu.ui, gpu_explorer_id(g_gpu.explorer_view));
+        } else if (dock_find(&g_gpu.dock, GPU_PANEL_DETAILS, 0) != INVALID_INDEX) {
+            gpu_set_details(node, 0);
+        }
         if (g_gpu.window.hwnd && !g_gpu.index_timer) {
             g_gpu.index_timer = SetTimer(g_gpu.window.hwnd, GPU_TIMER_INDEX, GPU_INDEX_TIMER_MS, 0) != 0;
         }
@@ -1278,6 +1318,54 @@ static void gpu_workspace_loaded(void) {
     gpu_dirty();
 }
 
+static void gpu_close_finder(void);
+
+// Before a load of the solution that is open (Reload, Rebuild Index, a
+// change on disk, adding or removing something): the documents stay open
+// and the load keeps the user's place. What refers to the old tree goes;
+// documents find their nodes again by path.
+static void gpu_prepare_reload(void) {
+    GpuDocument* active = gpu_active_document();
+    workspace_keep(&g_gpu.workspace, active ? str_cstr(active->path) : str_make("", 0));
+    gpu_close_finder();
+    finder_reset(&g_gpu.finder);
+    for (u32 i = 0; i < GPU_DOCUMENT_SLOTS; ++i) g_gpu.documents[i].node = INVALID_INDEX;
+    gpu_reset_views();
+    g_gpu.details_node = INVALID_INDEX;
+    // The load's own writes are not news; the files are watched again once
+    // it is done.
+    if (g_gpu.watch_ready) watch_clear(&g_gpu.watch);
+    g_gpu.watch_pending = 0;
+}
+
+// Reloads the solution when the watcher said its files changed, once no
+// load, dialog or question is in the way.
+static void gpu_reload_changed(void) {
+    Workspace* ws = &g_gpu.workspace;
+    if (!g_gpu.watch_pending || !workspace_ready(ws) || ws->thread_running) return;
+    if (g_gpu.create.open || g_gpu.prompt_open || g_gpu.error_open) return;
+    gpu_prepare_reload();
+    workspace_reload(ws, 0);
+    gpu_dirty();
+}
+
+// Runs on the watcher's thread.
+static void gpu_watch_notify(void* user) {
+    (void)user;
+    HWND hwnd = g_gpu.window.hwnd;
+    if (hwnd) PostMessageW(hwnd, GPU_WM_WATCH, 0, 0);
+}
+
+static void gpu_watch_poll(void) {
+    if (!g_gpu.watch_ready || !watch_take_change(&g_gpu.watch)) return;
+    // News from a load's own list while it runs (or from one thrown away)
+    // is not about the solution shown.
+    Workspace* ws = &g_gpu.workspace;
+    if (!workspace_ready(ws) || ws->thread_running) return;
+    g_gpu.watch_pending = 1;
+    gpu_reload_changed();
+}
+
 static void gpu_poll_workspace(void) {
     if (workspace_poll(&g_gpu.workspace) && g_gpu.workspace.state != WORKSPACE_LOADING) gpu_workspace_loaded();
 }
@@ -1285,6 +1373,8 @@ static void gpu_poll_workspace(void) {
 static void gpu_close_finder(void);
 
 static void gpu_open_solution(String path) {
+    if (g_gpu.watch_ready) watch_clear(&g_gpu.watch);
+    g_gpu.watch_pending = 0;
     gpu_close_finder();
     finder_reset(&g_gpu.finder);
     gpu_close_all_documents();
@@ -1327,6 +1417,9 @@ static void gpu_open_path(const wchar_t* path) {
 static void gpu_workspace_worker(Workspace* ws, void* user) {
     (void)user;
     win32_icons_add_solution(&g_gpu.icons, &ws->sol);
+    // Another program changing the solution's files reloads it; the files
+    // as they are now are what this load read.
+    if (g_gpu.watch_ready) watch_solution(&g_gpu.watch, &ws->sol);
     // The other Solution Explorer views get their own expanded nodes.
     for (u32 v = 1; v < GPU_EXPLORER_VIEWS; ++v) {
         GpuExplorerView* view = &g_gpu.explorers[v];
@@ -2869,22 +2962,33 @@ static void gpu_create_run(void) {
     String item = str_cstr(g_gpu.create_item);
     // A project (or file) goes into the solution the dialog was shown for.
     if (kind != SCAFFOLD_SOLUTION && (!workspace_ready(ws) || strcmp(ws->path, g_gpu.create_solution) != 0)) return;
-    gpu_close_finder();
-    finder_reset(&g_gpu.finder);
-    gpu_close_all_documents();
-    gpu_close_document(&g_gpu.welcome);
-    gpu_reset_views();
-    g_gpu.details_node = INVALID_INDEX;
-    u32 flags = kind == SCAFFOLD_CSHARP_PROJECT ? g_gpu.create_flags : 0u;
+    if (kind == SCAFFOLD_SOLUTION) {
+        if (g_gpu.watch_ready) watch_clear(&g_gpu.watch);
+        g_gpu.watch_pending = 0;
+        gpu_close_finder();
+        finder_reset(&g_gpu.finder);
+        gpu_close_all_documents();
+        gpu_close_document(&g_gpu.welcome);
+        gpu_reset_views();
+        g_gpu.details_node = INVALID_INDEX;
+    } else {
+        // The solution that is open changes: the documents stay.
+        gpu_prepare_reload();
+    }
+    u32 flags = kind == SCAFFOLD_CSHARP_PROJECT     ? g_gpu.create_flags
+                : kind == SCAFFOLD_REMOVE_REFERENCE ? g_gpu.remove_kind
+                                                    : 0u;
     if (!workspace_create(ws, kind, solution, project, item, flags, str_cstr(g_gpu.create_version))) {
-        b32 adds = kind == SCAFFOLD_ITEM || kind == SCAFFOLD_PACKAGE_REFERENCE || kind == SCAFFOLD_ASSEMBLY_REFERENCE;
+        b32 adds = kind == SCAFFOLD_ITEM || kind == SCAFFOLD_PACKAGE_REFERENCE || kind == SCAFFOLD_ASSEMBLY_REFERENCE ||
+                   kind == SCAFFOLD_REMOVE_REFERENCE;
         gpu_show_error(gpu_create_failure(kind), kind == SCAFFOLD_SOLUTION ? solution : adds ? item : project);
     }
     gpu_dirty();
 }
 
 // Selects the project or file just added (its tree node, found by the
-// loader) in the Solution Explorer; a file also opens.
+// loader) in the Solution Explorer; a file also opens, a project shows its
+// details (like Visual Studio, which does not open the project file).
 static void gpu_reveal_created(u32 node) {
     u32 view = g_gpu.explorer_view;
     Explorer* e = gpu_view_explorer(view);
@@ -2894,7 +2998,69 @@ static void gpu_reveal_created(u32 node) {
     v->tree.selected = row;
     v->tree.reveal = row;
     v->selected_node = node;
-    gpu_select_node(node);
+    if (g_gpu.workspace.tree.nodes[node].kind != NODE_PROJECT) {
+        gpu_select_node(node);
+        return;
+    }
+    g_gpu.selected_node = node;
+    gpu_set_details(node, 0);
+    gpu_show_document_panel(GPU_PANEL_DETAILS);
+}
+
+// The reference selected in the Solution Explorer when it can be removed (a
+// package, assembly or project reference of a loaded C# project), with its
+// project in *project; else INVALID_INDEX.
+static u32 gpu_selected_reference(u32* project) {
+    Workspace* ws = &g_gpu.workspace;
+    *project = INVALID_INDEX;
+    if (!workspace_ready(ws)) return INVALID_INDEX;
+    u32 node = g_gpu.explorers[g_gpu.explorer_view].selected_node;
+    if (node >= ws->tree.count || ws->tree.nodes[node].kind != NODE_REFERENCE) return INVALID_INDEX;
+    u32 reference = ws->tree.nodes[node].ref;
+    if (reference >= ws->sol.reference_count) return INVALID_INDEX;
+    u32 kind = ws->sol.references[reference].kind;
+    if (kind != REFERENCE_PACKAGE && kind != REFERENCE_ASSEMBLY && kind != REFERENCE_PROJECT) return INVALID_INDEX;
+    u32 p = gpu_item_target_project();
+    if (p >= ws->sol.project_count) return INVALID_INDEX;
+    const Project* owner = &ws->sol.projects[p];
+    if (owner->kind != PROJECT_KIND_CSHARP || !(owner->flags & PROJECT_FLAG_LOADED)) return INVALID_INDEX;
+    if (reference < owner->first_reference || reference - owner->first_reference >= owner->reference_count) {
+        return INVALID_INDEX;
+    }
+    *project = p;
+    return reference;
+}
+
+// Removes the reference selected in the Solution Explorer from its project
+// (on the loader thread, which then shows the solution again).
+static void gpu_remove_reference(void) {
+    Workspace* ws = &g_gpu.workspace;
+    if (g_gpu.create.open || !workspace_ready(ws)) return;
+    u32 project = INVALID_INDEX;
+    u32 reference = gpu_selected_reference(&project);
+    if (reference == INVALID_INDEX) {
+        MessageBeep(MB_OK);
+        return;
+    }
+    const ProjectReference* r = &ws->sol.references[reference];
+    // A project reference is found by the path it was written with.
+    String name = r->kind == REFERENCE_PROJECT ? r->detail : r->name;
+    String sol_path = str_cstr(ws->path);
+    String project_path = ws->sol.projects[project].abs_path;
+    if (!name.len || name.len >= WORKSPACE_PATH_CAPACITY || project_path.len >= WORKSPACE_PATH_CAPACITY) {
+        gpu_show_error("Unable to remove the reference:\n", name);
+        return;
+    }
+    memcpy(g_gpu.create_solution, sol_path.data, sol_path.len);
+    g_gpu.create_solution[sol_path.len] = 0;
+    memcpy(g_gpu.create_project, project_path.data, project_path.len);
+    g_gpu.create_project[project_path.len] = 0;
+    memcpy(g_gpu.create_item, name.data, name.len);
+    g_gpu.create_item[name.len] = 0;
+    g_gpu.create_version[0] = 0;
+    g_gpu.remove_kind = r->kind;
+    g_gpu.create_request = SCAFFOLD_REMOVE_REFERENCE;
+    gpu_create_run();
 }
 
 static void gpu_execute(u32 command) {
@@ -2936,24 +3102,27 @@ static void gpu_execute(u32 command) {
     case GPU_CMD_ADD_ITEM: gpu_show_add_item(); break;
     case GPU_CMD_ADD_REFERENCE: gpu_show_add_reference(); break;
     case GPU_CMD_CREATE_RUN:
-        if (g_gpu.create_request != SCAFFOLD_NONE && gpu_check_unsaved(command, -1)) gpu_create_run();
+        // Only a new solution closes the documents.
+        if (g_gpu.create_request == SCAFFOLD_SOLUTION && !gpu_check_unsaved(command, -1)) break;
+        if (g_gpu.create_request != SCAFFOLD_NONE) gpu_create_run();
         break;
+    case GPU_CMD_REMOVE_REFERENCE: gpu_remove_reference(); break;
+    case GPU_CMD_RELOAD_CHANGED: gpu_reload_changed(); break;
     case GPU_CMD_OPEN_FILE:
         if (gpu_file_dialog(L"Open File", L"All Files (*.*)\0*.*\0", g_gpu.wide)) gpu_open_path(g_gpu.wide);
         break;
     case GPU_CMD_RELOAD:
     case GPU_CMD_REBUILD_INDEX:
-        if (ws->path[0] && gpu_check_unsaved(command, -1)) {
-            gpu_close_finder();
-            finder_reset(&g_gpu.finder);
-            gpu_close_all_documents();
-            gpu_reset_views();
-            g_gpu.details_node = INVALID_INDEX;
+        // The documents stay open, unsaved changes and all.
+        if (ws->path[0]) {
+            gpu_prepare_reload();
             workspace_reload(ws, command == GPU_CMD_REBUILD_INDEX);
         }
         break;
     case GPU_CMD_CLOSE_SOLUTION:
         if (!gpu_check_unsaved(command, -1)) break;
+        if (g_gpu.watch_ready) watch_clear(&g_gpu.watch);
+        g_gpu.watch_pending = 0;
         gpu_close_finder();
         finder_reset(&g_gpu.finder);
         gpu_close_all_documents();
@@ -3399,6 +3568,7 @@ static const UiMenuItem g_explorer_context[] = {
     { STR("Add New &Project..."), STR(""), GPU_CMD_ADD_PROJECT, 0, 0, 0 },
     { STR("Add New &Item..."), STR("Ctrl+Shift+A"), GPU_CMD_ADD_ITEM, 0, 0, 0 },
     { STR("Add &Reference..."), STR(""), GPU_CMD_ADD_REFERENCE, 0, 0, 0 },
+    { STR("Re&move"), STR("Del"), GPU_CMD_REMOVE_REFERENCE, 0, 0, 0 },
     { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
     { STR("&Expand All"), STR(""), GPU_CMD_EXPAND_ALL, 0, 0, 0 },
     { STR("&Collapse All"), STR(""), GPU_CMD_COLLAPSE_ALL, 0, 0, 0 },
@@ -3447,18 +3617,27 @@ static u32 gpu_explorer(Ui* ui, UiRect r, u32 view) {
         g_gpu.explorer_view = view;
         ui_open_context_menu(ui, id, result.context_x, result.context_y, result.context_keyboard);
     }
-    if (!ui_context_menu_open(ui, id)) return 0;
+    if (!ui_context_menu_open(ui, id)) {
+        // Del removes the selected reference, like Visual Studio's.
+        if (ui_has_focus(ui, id) && ui_key(ui, UI_KEY_DELETE, 0)) {
+            g_gpu.explorer_view = view;
+            return GPU_CMD_REMOVE_REFERENCE;
+        }
+        return 0;
+    }
     // Nodes without a file of their own (folders, references, ...) have no
-    // containing folder to open.
+    // containing folder to open; only references can be removed.
     UiMenuItem items[ARRAY_COUNT(g_explorer_context)];
     memcpy(items, g_explorer_context, sizeof(items));
     u32 node = v->selected_node;
-    if (node >= ws->tree.count || tree_node_path(&ws->tree, &ws->sol, node).len == 0) {
-        for (u32 i = 0; i < ARRAY_COUNT(items); ++i) {
-            u32 command = items[i].command;
-            if (command == GPU_CMD_REVEAL_EXPLORER || command == GPU_CMD_REVEAL_TERMINAL) {
-                items[i].flags = UI_MENU_DISABLED;
-            }
+    b32 no_path = node >= ws->tree.count || tree_node_path(&ws->tree, &ws->sol, node).len == 0;
+    u32 owner = INVALID_INDEX;
+    b32 removable = gpu_selected_reference(&owner) != INVALID_INDEX;
+    for (u32 i = 0; i < ARRAY_COUNT(items); ++i) {
+        u32 command = items[i].command;
+        if ((no_path && (command == GPU_CMD_REVEAL_EXPLORER || command == GPU_CMD_REVEAL_TERMINAL)) ||
+            (!removable && command == GPU_CMD_REMOVE_REFERENCE)) {
+            items[i].flags = UI_MENU_DISABLED;
         }
     }
     return ui_context_menu(ui, id, items, ARRAY_COUNT(items));
@@ -4295,6 +4474,11 @@ static u32 gpu_build_ui(Ui* ui, UiRect screen) {
 
     u32 shortcut = gpu_shortcuts(ui);
     if (shortcut) command = shortcut;
+    // A change on disk that waited for a dialog reloads once it is closed.
+    if (!command && g_gpu.watch_pending && workspace_ready(ws) && !ws->thread_running && !g_gpu.create.open &&
+        !g_gpu.prompt_open && !g_gpu.error_open) {
+        command = GPU_CMD_RELOAD_CHANGED;
+    }
     return command;
 }
 
@@ -4461,6 +4645,15 @@ static b32 gpu_hook(Win32Window* window, UINT message, WPARAM wparam, LPARAM lpa
         gpu_dirty();
         *result = 0;
         return 1;
+    case GPU_WM_WATCH:
+        gpu_watch_poll();
+        *result = 0;
+        return 1;
+    case WM_ACTIVATEAPP:
+        // Files are checked while the IDE is the active application; coming
+        // back checks at once. The window handles the message too.
+        if (g_gpu.watch_ready) watch_set_active(&g_gpu.watch, wparam != 0);
+        return 0;
     case WM_TIMER:
         if (wparam == GPU_TIMER_BUILD) {
             gpu_build_poll();
@@ -4698,6 +4891,7 @@ static b32 gpu_init(HINSTANCE instance, b32 force_software, const wchar_t* path,
     g_gpu.counterpart_ready = counterpart_finder_init(&g_gpu.counterpart, gpu_counterpart_notify, 0);
     g_gpu.item_names_ready = item_name_finder_init(&g_gpu.item_names, gpu_item_names_notify, 0);
     g_gpu.revealer_ready = revealer_init(&g_gpu.revealer, gpu_reveal_notify, 0);
+    g_gpu.watch_ready = watch_init(&g_gpu.watch, &g_gpu.memory.permanent, WATCH_INTERVAL_MS, gpu_watch_notify, 0);
     gpu_debugger_find();
     gpu_layout_load();
     gpu_show_welcome();

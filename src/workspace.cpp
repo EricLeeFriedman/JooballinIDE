@@ -23,13 +23,18 @@ b32 workspace_init(Workspace* ws, Memory* memory, SearchIndex* search, Workspace
     ws->create_item_path = (char*)arena_push_zero(&memory->permanent, WORKSPACE_PATH_CAPACITY, 1);
     ws->worker_create_item_path = (char*)arena_push_zero(&memory->permanent, WORKSPACE_PATH_CAPACITY, 1);
     ws->dotnet_spec = (char*)arena_push_zero(&memory->permanent, DOTNET_SPEC_CAPACITY, 1);
+    ws->keep_path = (char*)arena_push_zero(&memory->permanent, WORKSPACE_PATH_CAPACITY, 1);
+    ws->worker_keep_path = (char*)arena_push_zero(&memory->permanent, WORKSPACE_PATH_CAPACITY, 1);
+    ws->worker_keep_expanded = ARENA_PUSH_ARRAY(&memory->permanent, u64, WORKSPACE_KEEP_EXPANDED);
     if (!ws->path || !ws->worker_path || !ws->create_path || !ws->worker_create_path || !ws->create_item_path ||
-        !ws->worker_create_item_path || !ws->dotnet_spec) {
+        !ws->worker_create_item_path || !ws->dotnet_spec || !ws->keep_path || !ws->worker_keep_path ||
+        !ws->worker_keep_expanded) {
         return 0;
     }
     ws->memory = memory;
     ws->search = search;
     ws->created_node = INVALID_INDEX;
+    ws->kept_node = INVALID_INDEX;
     ws->capacity = solution_default_capacity();
     ws->worker = worker;
     ws->notify = notify;
@@ -40,10 +45,42 @@ b32 workspace_init(Workspace* ws, Memory* memory, SearchIndex* search, Workspace
 // ---------------------------------------------------------------------------
 // Loading.
 
+// The MSBuild item a reference of `kind` (ReferenceKind) is written as, or
+// "" for one that cannot be removed.
+static String workspace_reference_item(u32 kind) {
+    switch (kind) {
+    case REFERENCE_PACKAGE: return STR("PackageReference");
+    case REFERENCE_ASSEMBLY: return STR("Reference");
+    case REFERENCE_PROJECT: return STR("ProjectReference");
+    default: return str_make("", 0);
+    }
+}
+
+// The node of the file at `path` (a project, solution or solution item
+// too), or INVALID_INDEX.
+static u32 workspace_find_node(Workspace* ws, String path) {
+    if (!path.len) return INVALID_INDEX;
+    for (u32 node = 0; node < ws->tree.count; ++node) {
+        String found = tree_node_path(&ws->tree, &ws->sol, node);
+        if (found.len == path.len && path_eq(found, path)) return node;
+    }
+    return INVALID_INDEX;
+}
+
 static void workspace_loader(void* data) {
     Workspace* ws = (Workspace*)data;
     Memory* memory = ws->memory;
     b32 ok = 1;
+    if (ws->worker_save) {
+        // The tree shown until now is still in the solution arenas (nothing
+        // else reads it while the load runs): what was expanded in it is
+        // saved before they are reset for this load.
+        ws->worker_keep_expanded_count = explorer_save_expanded(&ws->old_explorer, ws->worker_keep_expanded,
+                                                                WORKSPACE_KEEP_EXPANDED);
+        memset(&ws->old_tree, 0, sizeof(ws->old_tree));
+        memset(&ws->old_explorer, 0, sizeof(ws->old_explorer));
+        memory_reset_solution(memory);
+    }
     if (ws->worker_create != SCAFFOLD_NONE) {
         // The solution arenas are empty until the load: borrow them.
         String solution = str_cstr(ws->worker_path);
@@ -58,6 +95,12 @@ static void workspace_loader(void* data) {
                                                       str_cstr(ws->worker_create_path), ws->worker_create,
                                                       str_cstr(ws->worker_create_item_path),
                                                       str_cstr(ws->worker_create_version), ws->create_error,
+                                                      sizeof(ws->create_error));
+        } else if (ws->worker_create == SCAFFOLD_REMOVE_REFERENCE) {
+            ws->create_ok = scaffold_delete_reference(&memory->files, &memory->scratch,
+                                                      str_cstr(ws->worker_create_path),
+                                                      workspace_reference_item(ws->worker_create_flags),
+                                                      str_cstr(ws->worker_create_item_path), ws->create_error,
                                                       sizeof(ws->create_error));
         } else {
             ws->create_ok = scaffold_create(&memory->files, &memory->scratch, ws->worker_create, solution,
@@ -75,6 +118,14 @@ static void workspace_loader(void* data) {
         u64 start = platform_ticks();
         ok = tree_build(&ws->tree, &ws->sol, memory) && explorer_init(&ws->explorer, &memory->scratch, &ws->tree);
         ws->tree_ms = platform_ticks_to_ms(platform_ticks() - start);
+    }
+    if (ok && ws->worker_keep) {
+        // The user's place in the solution that was open: what was expanded
+        // and the file being edited, found here so the UI thread never scans
+        // the tree.
+        explorer_restore_expanded(&ws->explorer, &memory->scratch, ws->worker_keep_expanded,
+                                  ws->worker_keep_expanded_count);
+        ws->kept_node = workspace_find_node(ws, str_cstr(ws->worker_keep_path));
     }
     b32 project_created = ws->worker_create == SCAFFOLD_CPP_PROJECT || ws->worker_create == SCAFFOLD_CSHARP_PROJECT;
     if (ok && ws->create_ok && (project_created || ws->worker_create == SCAFFOLD_ITEM)) {
@@ -147,6 +198,22 @@ static void workspace_start(Workspace* ws) {
     memcpy(ws->worker_create_item_path, ws->create_item_path, strlen(ws->create_item_path) + 1);
     ws->worker_create_flags = ws->create_flags;
     memcpy(ws->worker_create_version, ws->create_version, sizeof(ws->create_version));
+    ws->worker_keep = ws->keep;
+    ws->keep = 0;
+    ws->worker_keep_path[0] = 0;
+    if (ws->worker_keep) memcpy(ws->worker_keep_path, ws->keep_path, strlen(ws->keep_path) + 1);
+    // The expansion of the tree shown now is saved by the loader; a load
+    // started after another one (nothing is shown) keeps what that one saved.
+    ws->worker_save = ws->worker_keep && ws->state == WORKSPACE_READY && ws->explorer.rows != 0;
+    if (ws->worker_save) {
+        ws->old_tree = ws->tree;
+        ws->old_explorer = ws->explorer;
+        ws->old_explorer.tree = &ws->old_tree;
+    } else if (!ws->worker_keep) {
+        ws->worker_keep_expanded_count = 0;
+    }
+    ws->kept = 0;
+    ws->kept_node = INVALID_INDEX;
     ws->create_ok = 0;
     ws->created = SCAFFOLD_NONE;
     ws->created_node = INVALID_INDEX;
@@ -160,19 +227,25 @@ static void workspace_start(Workspace* ws) {
     memset(&ws->sol, 0, sizeof(ws->sol));
     memset(&ws->tree, 0, sizeof(ws->tree));
     memset(&ws->explorer, 0, sizeof(ws->explorer));
-    memory_reset_solution(ws->memory);
+    if (!ws->worker_save) memory_reset_solution(ws->memory);
     ws->state = WORKSPACE_LOADING;
     if (platform_thread_start(&ws->thread, workspace_loader, ws)) {
         ws->thread_running = 1;
     } else {
+        if (ws->worker_save) memory_reset_solution(ws->memory);
+        ws->worker_save = 0;
         ws->state = WORKSPACE_FAILED;
     }
 }
 
 // Loads `path` now, or once the running load ends.
 static b32 workspace_request(Workspace* ws, String path) {
-    // A queued index rebuild only survives a reload of the same solution.
-    if (strlen(ws->path) != path.len || memcmp(ws->path, path.data, path.len) != 0) ws->rebuild_index = 0;
+    // A queued index rebuild and the user's place only survive a reload of
+    // the same solution.
+    if (strlen(ws->path) != path.len || memcmp(ws->path, path.data, path.len) != 0) {
+        ws->rebuild_index = 0;
+        ws->keep = 0;
+    }
     memmove(ws->path, path.data, path.len);
     ws->path[path.len] = 0;
     ws->request_start = platform_ticks();
@@ -197,7 +270,8 @@ b32 workspace_open(Workspace* ws, String path) {
 b32 workspace_create(Workspace* ws, u32 kind, String solution_path, String project_path, String item_path,
                      u32 flags, String version) {
     if (kind == SCAFFOLD_NONE || kind >= SCAFFOLD_KIND_COUNT) return 0;
-    b32 adds = kind == SCAFFOLD_ITEM || kind == SCAFFOLD_PACKAGE_REFERENCE || kind == SCAFFOLD_ASSEMBLY_REFERENCE;
+    b32 adds = kind == SCAFFOLD_ITEM || kind == SCAFFOLD_PACKAGE_REFERENCE || kind == SCAFFOLD_ASSEMBLY_REFERENCE ||
+               kind == SCAFFOLD_REMOVE_REFERENCE;
     if (!solution_path.len || solution_path.len >= WORKSPACE_PATH_CAPACITY) return 0;
     if (kind != SCAFFOLD_SOLUTION && (!project_path.len || project_path.len >= WORKSPACE_PATH_CAPACITY)) return 0;
     if (adds && (!item_path.len || item_path.len >= WORKSPACE_PATH_CAPACITY)) return 0;
@@ -225,6 +299,20 @@ b32 workspace_take_creation(Workspace* ws, u32* kind, const char** error, u32* n
     return 1;
 }
 
+void workspace_keep(Workspace* ws, String path) {
+    ws->keep = 1;
+    if (path.len >= WORKSPACE_PATH_CAPACITY) path = str_make("", 0);
+    memmove(ws->keep_path, path.data, path.len);
+    ws->keep_path[path.len] = 0;
+}
+
+b32 workspace_take_kept(Workspace* ws, u32* node) {
+    if (!ws->kept) return 0;
+    *node = ws->kept_node < ws->tree.count ? ws->kept_node : INVALID_INDEX;
+    ws->kept = 0;
+    return 1;
+}
+
 b32 workspace_reload(Workspace* ws, b32 rebuild_index) {
     if (!ws->path[0]) return 0;
     ws->rebuild_index = rebuild_index;
@@ -239,6 +327,8 @@ void workspace_close(Workspace* ws) {
     ws->create_kind = SCAFFOLD_NONE;
     ws->index_watch = 0;
     ws->rebuild_index = 0;
+    ws->keep = 0;
+    ws->kept = 0;
     ws->state = WORKSPACE_EMPTY;
     if (ws->thread_running) {
         ws->pending = 0;
@@ -269,6 +359,7 @@ b32 workspace_poll(Workspace* ws) {
         return 1;
     }
     ws->created = ws->worker_create;
+    ws->kept = ws->worker_keep && ws->load_ok;
     // A solution that could not be created leaves nothing open.
     b32 nothing = ws->worker_create == SCAFFOLD_SOLUTION && !ws->create_ok;
     if (nothing) {
@@ -353,6 +444,7 @@ u32 workspace_status(Workspace* ws, char* out, u32 capacity) {
                      : ws->worker_create == SCAFFOLD_PACKAGE_REFERENCE ||
                              ws->worker_create == SCAFFOLD_ASSEMBLY_REFERENCE
                          ? "Adding the reference..."
+                     : ws->worker_create == SCAFFOLD_REMOVE_REFERENCE ? "Removing the reference..."
                      : ws->worker_create != SCAFFOLD_NONE ? "Creating the project..."
                                                           : "Loading solution in background...");
         break;

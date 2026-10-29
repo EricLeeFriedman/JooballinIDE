@@ -111,3 +111,77 @@ u32 explorer_row(const Explorer* explorer, u32 node) {
     if (!explorer->tree || node >= explorer->tree->count || !explorer->node_rows) return INVALID_INDEX;
     return explorer->node_rows[node];
 }
+
+// ---------------------------------------------------------------------------
+// Expansion kept across reloads.
+
+// A node's key from its parent's key, its kind and its label; never 0 (an
+// empty slot of the set below).
+static u64 explorer_key(u64 parent, u32 kind, String label) {
+    u64 h = (parent * 0x9E3779B97F4A7C15ull) ^ str_hash_nocase(label) ^ ((u64)kind << 56);
+    h ^= h >> 31;
+    h *= 0xBF58476D1CE4E5B9ull;
+    h ^= h >> 29;
+    return h | 1;
+}
+
+u32 explorer_save_expanded(const Explorer* explorer, u64* keys, u32 capacity) {
+    const Tree* tree = explorer->tree;
+    if (!tree || !tree->count || !explorer->rows) return 0;
+    u64 path[EXPLORER_KEEP_DEPTH];
+    memset(path, 0, sizeof(path));
+    u32 count = 0;
+    for (u32 row = 0; row < explorer->row_count && count < capacity; ++row) {
+        u32 node = explorer->rows[row];
+        u32 depth = explorer->depths[row];
+        if (node >= tree->count || depth >= EXPLORER_KEEP_DEPTH) continue;
+        const TreeNode* n = &tree->nodes[node];
+        path[depth] = explorer_key(depth ? path[depth - 1] : 0, n->kind, n->label);
+        if (explorer->expanded[node] && n->child_count) keys[count++] = path[depth];
+    }
+    return count;
+}
+
+void explorer_restore_expanded(Explorer* explorer, Arena* scratch, const u64* keys, u32 count) {
+    const Tree* tree = explorer->tree;
+    if (!tree || !tree->count || !explorer->rows || !count) return;
+    u32 slots = 16;
+    while (slots < count * 2 && slots < (1u << 30)) slots *= 2;
+    ArenaMark mark = arena_mark(scratch);
+    u64* set = ARENA_PUSH_ARRAY(scratch, u64, slots);
+    u64* node_keys = ARENA_PUSH_ARRAY_NOZERO(scratch, u64, tree->count);
+    if (set && node_keys) {
+        u32 mask = slots - 1;
+        for (u32 i = 0; i < count; ++i) {
+            u64 key = keys[i] | 1;
+            for (u32 s = (u32)(key ^ (key >> 32)) & mask;; s = (s + 1) & mask) {
+                if (set[s] == key) break;
+                if (!set[s]) {
+                    set[s] = key;
+                    break;
+                }
+            }
+        }
+        // Parents come before their children in the node array; only nodes
+        // with children can be expanded (and be parents).
+        for (u32 node = 0; node < tree->count; ++node) {
+            const TreeNode* n = &tree->nodes[node];
+            node_keys[node] = 0;
+            if (!n->child_count) continue;
+            u64 parent = 0;
+            if (node) {
+                if (n->parent >= node || !node_keys[n->parent]) continue;
+                parent = node_keys[n->parent];
+            }
+            u64 key = explorer_key(parent, n->kind, n->label);
+            node_keys[node] = key;
+            for (u32 s = (u32)(key ^ (key >> 32)) & mask; set[s]; s = (s + 1) & mask) {
+                if (set[s] != key) continue;
+                explorer->expanded[node] = 1;
+                break;
+            }
+        }
+        explorer_rebuild(explorer);
+    }
+    arena_restore(mark);
+}

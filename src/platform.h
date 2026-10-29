@@ -76,6 +76,8 @@ void platform_thread_join(PlatformThread* thread);
 b32  platform_semaphore_init(PlatformSemaphore* semaphore);
 void platform_semaphore_signal(PlatformSemaphore* semaphore, u32 count);
 void platform_semaphore_wait(PlatformSemaphore* semaphore);
+// Waits at most `timeout_ms`; returns 1 when the semaphore was signaled.
+b32  platform_semaphore_wait_ms(PlatformSemaphore* semaphore, u32 timeout_ms);
 void platform_semaphore_destroy(PlatformSemaphore* semaphore);
 void platform_yield(void);
 void platform_sleep_ms(u32 ms);

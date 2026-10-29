@@ -1241,6 +1241,154 @@ b32 scaffold_has_reference(Arena* arena, String text, u32 kind, String name) {
     return 0;
 }
 
+// Whether the Include of a reference item of `item_type` names `name`: a
+// package by its id, an assembly by its name (up to the first comma), a
+// project by its path or else its file name (ignoring case).
+static b32 scaffold_reference_matches(String item_type, String include, String name) {
+    include = str_trim(include);
+    if (item_type == STR("Reference")) {
+        u32 comma = str_find_char(include, ',', 0);
+        if (comma != INVALID_INDEX) include = str_trim(str_prefix(include, comma));
+        return str_eq_nocase(include, name);
+    }
+    if (item_type == STR("ProjectReference")) {
+        return path_eq(include, name) || str_eq_nocase(path_file_name(include), path_file_name(name));
+    }
+    return str_eq_nocase(include, name);
+}
+
+static b32 scaffold_blank(String text, u32 start, u32 end) {
+    for (u32 i = start; i < end; ++i) {
+        if (!char_is_space(text.data[i])) return 0;
+    }
+    return 1;
+}
+
+// Widens [*start, *end) to its whole lines when nothing but spaces shares
+// them, so removing it leaves no blank line behind.
+static void scaffold_widen_to_lines(String text, u32* start, u32* end) {
+    u32 a = *start;
+    while (a > 0 && (text.data[a - 1] == ' ' || text.data[a - 1] == '\t')) --a;
+    if (a > 0 && text.data[a - 1] != '\n') return;
+    u32 b = *end;
+    while (b < text.len && (text.data[b] == ' ' || text.data[b] == '\t')) ++b;
+    if (b < text.len && text.data[b] == '\r') ++b;
+    if (b < text.len && text.data[b] != '\n') return;
+    if (b < text.len) ++b;
+    *start = a;
+    *end = b;
+}
+
+b32 scaffold_remove_reference(Arena* arena, String text, String item_type, String name, String* out,
+                              const char** error) {
+    *out = str_make("", 0);
+    *error = 0;
+    name = str_trim(name);
+    if (!item_type.len || !name.len) {
+        *error = "the reference has no name";
+        return 0;
+    }
+    XmlParser parser;
+    xml_init(&parser, text);
+    XmlToken token;
+    memset(&token, 0, sizeof(token));
+    String raw = str_make("", 0);
+    b32 root = 0;
+    b32 shared = 0;              // the matching item lists other items too
+    b32 found = 0;
+    u32 remove_start = 0, remove_end = 0;
+    // The <ItemGroup> being read: where it starts, where its content starts
+    // and how many elements it has.
+    b32 group = 0;
+    u32 group_start = 0, group_inner = 0, group_children = 0;
+    b32 group_has_match = 0;
+    while (!found && xml_next(&parser, &token)) {
+        u32 at = token.name.data ? (u32)(token.name.data - text.data) : 0;
+        if (token.kind == XML_TOKEN_CLOSE && token.depth == 2 && group) {
+            group = 0;
+            if (!group_has_match) continue;
+            found = 1;
+            // An <ItemGroup> left without items (nothing but spaces in it)
+            // goes too, as Visual Studio removes it.
+            u32 close = at >= 2 ? at - 2 : at;
+            if (group_children == 1 && scaffold_blank(text, group_inner, remove_start) &&
+                scaffold_blank(text, remove_end, close)) {
+                remove_start = group_start;
+                remove_end = (u32)(parser.at - text.data);
+            }
+            continue;
+        }
+        if (token.kind != XML_TOKEN_OPEN) continue;
+        String element = xml_local_name(token.name);
+        if (token.depth == 1) {
+            root = element == STR("Project");
+            if (!root) break;
+            continue;
+        }
+        if (token.depth == 2) {
+            group = element == STR("ItemGroup") && !token.self_closing && at >= 1;
+            if (!group) {
+                xml_skip_element(&parser, &token);
+                continue;
+            }
+            group_start = at - 1;
+            group_inner = (u32)(parser.at - text.data);
+            group_children = 0;
+            group_has_match = 0;
+            continue;
+        }
+        if (token.depth != 3 || !group || at < 1) {
+            xml_skip_element(&parser, &token);
+            continue;
+        }
+        ++group_children;
+        b32 match = !group_has_match && element == item_type && xml_attr(token.attrs, STR("Include"), &raw);
+        if (match) {
+            String include = xml_decode(arena, raw);
+            match = 0;
+            String list = include;
+            String piece;
+            u32 pieces = 0;
+            while (str_next_token(&list, ';', &piece)) {
+                if (!str_trim(piece).len) continue;
+                ++pieces;
+                if (scaffold_reference_matches(item_type, piece, name)) match = 1;
+            }
+            if (match && pieces > 1) {
+                shared = 1;
+                match = 0;
+            }
+        }
+        u32 start = at - 1;
+        xml_skip_element(&parser, &token);
+        if (match) {
+            group_has_match = 1;
+            remove_start = start;
+            remove_end = (u32)(parser.at - text.data);
+        }
+    }
+    if (!root || parser.error) {
+        *error = "it is not an MSBuild project file this can edit";
+        return 0;
+    }
+    if (!found) {
+        *error = shared ? "the reference is listed together with others in one item; edit the project file to remove it"
+                        : "the project file does not list it (it may come from an imported file)";
+        return 0;
+    }
+    scaffold_widen_to_lines(text, &remove_start, &remove_end);
+    ScaffoldText t;
+    st_begin(&t, arena);
+    st_put(&t, str_prefix(text, remove_start));
+    st_put(&t, str_skip(text, remove_end));
+    *out = st_end(&t);
+    if (!out->len && text.len > remove_end - remove_start) {
+        *error = "there is not enough memory";
+        return 0;
+    }
+    return 1;
+}
+
 // ---------------------------------------------------------------------------
 // Disk.
 
@@ -1631,6 +1779,33 @@ b32 scaffold_create_reference(Arena* arena, Arena* scratch, String project_path,
     ArenaMark scratch_mark = arena_mark(scratch);
     b32 ok = scaffold_create_reference_files(arena, scratch, project_path, kind, name, version, error,
                                              error_capacity);
+    arena_restore(scratch_mark);
+    arena_restore(mark);
+    return ok;
+}
+
+b32 scaffold_delete_reference(Arena* arena, Arena* scratch, String project_path, String item_type, String name,
+                              char* error, u32 error_capacity) {
+    if (error && error_capacity) error[0] = 0;
+    ArenaMark mark = arena_mark(arena);
+    ArenaMark scratch_mark = arena_mark(scratch);
+    String project = str_make("", 0);
+    b32 bom = 0;
+    b32 ok = scaffold_read_text(arena, scratch, project_path, "Unable to read the project ", &project, &bom, error,
+                                error_capacity);
+    String edited = str_make("", 0);
+    const char* why = 0;
+    if (ok && !scaffold_remove_reference(arena, project, item_type, name, &edited, &why)) {
+        char reason[256];
+        snprintf(reason, sizeof(reason), " from %.*s: %s.", (int)MIN(path_file_name(project_path).len, 200u),
+                 path_file_name(project_path).data, why ? why : "there is not enough memory");
+        scaffold_error(error, error_capacity, "Unable to remove ", str_trim(name), reason);
+        ok = 0;
+    }
+    if (ok && !scaffold_replace_text(arena, scratch, project_path, bom, edited)) {
+        scaffold_error(error, error_capacity, "Unable to write the project ", project_path, ".");
+        ok = 0;
+    }
     arena_restore(scratch_mark);
     arena_restore(mark);
     return ok;
