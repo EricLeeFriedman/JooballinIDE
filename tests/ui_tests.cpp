@@ -19,6 +19,7 @@
 #include "ui_completion.h"
 #include "ui_create.h"
 #include "ui_editor.h"
+#include "ui_terminal.h"
 
 #include "test_font.h"
 #include "test_png.h"
@@ -2568,6 +2569,248 @@ static void test_combo(void) {
     arena_restore(mark);
 }
 
+// ---------------------------------------------------------------------------
+// Terminal view
+
+static TerminalScreen g_terminal;
+static char g_terminal_out[4096];
+static u32 g_terminal_length;
+
+// Builds a frame with the terminal in (10, 10)-(410, 210); the keys the view
+// left are checked by the caller before the frame ends.
+static UiTerminalResult build_terminal_begin(Rig* rig, UiTerminalView* view) {
+    Ui* ui = rig_begin(rig);
+    UiTerminalResult result;
+    ui_terminal(ui, ui_id(ui, STR("terminal")), ui_rect(10.0f, 10.0f, 410.0f, 210.0f), &g_terminal, view,
+                g_terminal_out, &g_terminal_length, sizeof(g_terminal_out), &result);
+    return result;
+}
+
+static UiTerminalResult build_terminal(Rig* rig, UiTerminalView* view) {
+    UiTerminalResult result = build_terminal_begin(rig, view);
+    rig_end(rig);
+    return result;
+}
+
+static void test_feed_terminal(const char* text) {
+    terminal_screen_feed(&g_terminal, text, (u32)strlen(text));
+}
+
+static b32 terminal_sent(const char* text, u32 length) {
+    b32 same = g_terminal_length == length && memcmp(g_terminal_out, text, length) == 0;
+    g_terminal_length = 0;
+    return same;
+}
+
+#define TERMINAL_SENT(literal) terminal_sent((literal), (u32)sizeof(literal) - 1)
+
+// The middle of a cell of the terminal drawn by build_terminal.
+static void terminal_cell(Rig* rig, u32 column, u32 row, f32* x, f32* y) {
+    const DrawFont* font = &rig->ui.font[UI_FONT_CODE];
+    f32 cell_w = draw_text_width(font, STR(" "));
+    f32 line_h = ceilf(font->line_height);
+    f32 pad = rig->ui.m.padding * 0.5f;
+    *x = 10.0f + pad + ((f32)column + 0.5f) * cell_w;
+    *y = 10.0f + pad + ((f32)row + 0.5f) * line_h;
+}
+
+static void test_terminal_keys(void) {
+    char out[32];
+    u32 n;
+#define KEY_IS(key, mods, modes, expected) \
+    (n = ui_terminal_key_bytes((key), (mods), (modes), out, sizeof(out)), \
+     n == sizeof(expected) - 1 && memcmp(out, (expected), n) == 0)
+    CHECK(KEY_IS(UI_KEY_UP, 0, 0, "\x1b[A") && KEY_IS(UI_KEY_LEFT, 0, 0, "\x1b[D"));
+    CHECK(KEY_IS(UI_KEY_UP, 0, TERMINAL_MODE_CURSOR_KEYS, "\x1bOA"));
+    CHECK(KEY_IS(UI_KEY_RIGHT, UI_MOD_CTRL, 0, "\x1b[1;5C") && KEY_IS(UI_KEY_HOME, UI_MOD_SHIFT, 0, "\x1b[1;2H"));
+    CHECK(KEY_IS(UI_KEY_END, 0, 0, "\x1b[F") && KEY_IS(UI_KEY_DELETE, 0, 0, "\x1b[3~"));
+    CHECK(KEY_IS(UI_KEY_DELETE, UI_MOD_CTRL, 0, "\x1b[3;5~") && KEY_IS(UI_KEY_PAGE_UP, 0, 0, "\x1b[5~"));
+    CHECK(KEY_IS(UI_KEY_F1, 0, 0, "\x1bOP") && KEY_IS(UI_KEY_F1 + 11, 0, 0, "\x1b[24~"));
+    CHECK(KEY_IS(UI_KEY_F1 + 2, UI_MOD_SHIFT, 0, "\x1b[1;2R") && KEY_IS(UI_KEY_F1 + 7, 0, 0, "\x1b[19~"));
+    CHECK(KEY_IS(UI_KEY_ENTER, 0, 0, "\r") && KEY_IS(UI_KEY_ENTER, UI_MOD_ALT, 0, "\x1b\r"));
+    CHECK(KEY_IS(UI_KEY_BACKSPACE, 0, 0, "\x7f") && KEY_IS(UI_KEY_BACKSPACE, UI_MOD_CTRL, 0, "\x08"));
+    CHECK(KEY_IS(UI_KEY_TAB, 0, 0, "\t") && KEY_IS(UI_KEY_TAB, UI_MOD_SHIFT, 0, "\x1b[Z"));
+    CHECK(KEY_IS(UI_KEY_ESCAPE, 0, 0, "\x1b"));
+    CHECK(KEY_IS('A', UI_MOD_CTRL, 0, "\x01") && KEY_IS('C', UI_MOD_CTRL, 0, "\x03") && KEY_IS('Z', UI_MOD_CTRL, 0, "\x1a"));
+    CHECK(KEY_IS('X', UI_MOD_ALT, 0, "\x1bx") && KEY_IS('7', UI_MOD_ALT, 0, "\x1b" "7"));
+    CHECK(ui_terminal_key_bytes(UI_KEY_SPACE, UI_MOD_CTRL, 0, out, sizeof(out)) == 1 && out[0] == 0);
+    // Typed text comes as characters, not keys.
+    CHECK(ui_terminal_key_bytes('A', 0, 0, out, sizeof(out)) == 0);
+    CHECK(ui_terminal_key_bytes('A', UI_MOD_SHIFT, 0, out, sizeof(out)) == 0);
+    CHECK(ui_terminal_key_bytes(UI_KEY_SPACE, 0, 0, out, sizeof(out)) == 0);
+    // The application's keys: F5, F9, Ctrl+Shift, Alt+Shift and Ctrl+Alt
+    // with letters, Ctrl with digits, plus and minus, Ctrl+`.
+    CHECK(ui_terminal_key_bytes(UI_KEY_F1 + 4, 0, 0, out, sizeof(out)) == 0);
+    CHECK(ui_terminal_key_bytes(UI_KEY_F1 + 4, UI_MOD_CTRL, 0, out, sizeof(out)) == 0);
+    CHECK(ui_terminal_key_bytes(UI_KEY_F1 + 8, 0, 0, out, sizeof(out)) == 0);
+    CHECK(ui_terminal_key_bytes('B', UI_MOD_CTRL | UI_MOD_SHIFT, 0, out, sizeof(out)) == 0);
+    CHECK(ui_terminal_key_bytes('O', UI_MOD_ALT | UI_MOD_SHIFT, 0, out, sizeof(out)) == 0);
+    CHECK(ui_terminal_key_bytes('O', UI_MOD_CTRL | UI_MOD_ALT, 0, out, sizeof(out)) == 0);
+    CHECK(ui_terminal_key_bytes('0', UI_MOD_CTRL, 0, out, sizeof(out)) == 0);
+    CHECK(ui_terminal_key_bytes(UI_KEY_PLUS, UI_MOD_CTRL, 0, out, sizeof(out)) == 0);
+    CHECK(ui_terminal_key_bytes(UI_KEY_BACKQUOTE, UI_MOD_CTRL, 0, out, sizeof(out)) == 0);
+    // Nothing is written past the buffer.
+    CHECK(ui_terminal_key_bytes(UI_KEY_DELETE, UI_MOD_CTRL, 0, out, 3) == 0);
+#undef KEY_IS
+}
+
+static void test_terminal_view(void) {
+    ArenaMark mark = arena_mark(&g_arena);
+    Rig rig;
+    rig_init(&rig, 420.0f, 220.0f);
+    rig.ui.clipboard_get = test_clipboard_get;
+    rig.ui.clipboard_set = test_clipboard_set;
+    CHECK(terminal_screen_init(&g_terminal, &g_arena, 200, 100, 200, 80, 24));
+    UiTerminalView view;
+    ui_terminal_view_init(&view);
+    g_terminal_length = 0;
+    // The screen gets the size that fits.
+    UiTerminalResult result = build_terminal(&rig, &view);
+    u32 columns = 0, rows = 0;
+    ui_terminal_fit(&rig.ui, ui_rect(10.0f, 10.0f, 410.0f, 210.0f), &columns, &rows);
+    CHECK(result.resized && view.columns == columns && view.rows == rows);
+    CHECK(g_terminal.columns == columns && g_terminal.rows == rows && columns > 10 && rows > 3);
+    CHECK(!build_terminal(&rig, &view).resized);
+    // Nothing goes to the program without the focus; a click gives it.
+    ui_input_char(&rig.vp.input, 'q');
+    build_terminal(&rig, &view);
+    CHECK(g_terminal_length == 0);
+    f32 x, y;
+    terminal_cell(&rig, 2, 1, &x, &y);
+    click(&rig, x, y);
+    result = build_terminal(&rig, &view);
+    CHECK(ui_has_focus(&rig.ui, ui_id(&rig.ui, STR("terminal"))) && g_terminal_length == 0);
+    CHECK(rig.vp.cursor == UI_CURSOR_TEXT);
+    // Text and keys, in typing order.
+    ui_input_char(&rig.vp.input, 'l');
+    ui_input_char(&rig.vp.input, 's');
+    rig_key(&rig, UI_KEY_LEFT, 0);
+    ui_input_char(&rig.vp.input, 0xE9);
+    rig_key(&rig, UI_KEY_ENTER, 0);
+    result = build_terminal(&rig, &view);
+    CHECK(result.typed && TERMINAL_SENT("ls\x1b[D\xC3\xA9\r"));
+    // A key that types a character sends only the character (letters,
+    // AltGr); Ctrl+letters are control characters.
+    rig_key(&rig, 'Q', 0);
+    ui_input_char(&rig.vp.input, 'q');
+    rig_key(&rig, 'Q', UI_MOD_CTRL | UI_MOD_ALT);
+    ui_input_char(&rig.vp.input, '@');
+    rig_key(&rig, 'C', UI_MOD_CTRL);
+    rig_key(&rig, UI_KEY_SPACE, UI_MOD_CTRL);
+    ui_input_char(&rig.vp.input, ' ');
+    build_terminal(&rig, &view);
+    CHECK(terminal_sent("q@\x03\0", 4));
+    // The application's keys stay for its shortcuts.
+    rig_key(&rig, 'B', UI_MOD_CTRL | UI_MOD_SHIFT);
+    rig_key(&rig, UI_KEY_F1 + 4, 0);
+    rig_key(&rig, 'P', UI_MOD_CTRL);
+    build_terminal_begin(&rig, &view);
+    CHECK(!rig.vp.input.keys[0].consumed && !rig.vp.input.keys[1].consumed && rig.vp.input.keys[2].consumed);
+    rig_end(&rig);
+    CHECK(TERMINAL_SENT("\x10"));
+
+    // Output shows; the cursor follows it.
+    const char* text = "hello world\r\nsecond line";
+    terminal_screen_feed(&g_terminal, text, (u32)strlen(text));
+    build_terminal(&rig, &view);
+    CHECK(g_terminal.cursor.x == 11 && g_terminal.cursor.y == 1);
+    // Dragging selects; Ctrl+C copies the selection (not an interrupt).
+    f32 x2, y2;
+    terminal_cell(&rig, 0, 0, &x, &y);
+    terminal_cell(&rig, 4, 0, &x2, &y2);
+    rig_move(&rig, x, y);
+    build_terminal(&rig, &view);
+    rig_press(&rig, UI_BUTTON_LEFT);
+    build_terminal(&rig, &view);
+    rig_move(&rig, x2, y2);
+    build_terminal(&rig, &view);
+    rig_release(&rig, UI_BUTTON_LEFT);
+    build_terminal(&rig, &view);
+    CHECK(view.selected);
+    g_clipboard[0] = 0;
+    rig_key(&rig, 'C', UI_MOD_CTRL);
+    build_terminal(&rig, &view);
+    CHECK(strcmp(g_clipboard, "hello") == 0 && g_terminal_length == 0 && !view.selected);
+    // Selections across lines end lines with CRLF and drop trailing spaces.
+    view.selected = 1;
+    view.anchor_line = g_terminal.lines_dropped;
+    view.anchor_column = 6;
+    view.head_line = g_terminal.lines_dropped + 1;
+    view.head_column = 5;
+    char copied[64];
+    u32 n = ui_terminal_selection_text(&g_terminal, &view, copied, sizeof(copied));
+    CHECK(str_make(copied, n) == STR("world\r\nsecond"));
+    CHECK(ui_terminal_selection_text(&g_terminal, &view, copied, 4) <= 4);
+    // A double click selects a word; a right click copies it.
+    terminal_cell(&rig, 8, 0, &x, &y);
+    rig_move(&rig, x, y);
+    ui_input_button(&rig.vp.input, UI_BUTTON_LEFT, 1, 1);
+    rig_release(&rig, UI_BUTTON_LEFT);
+    build_terminal(&rig, &view);
+    CHECK(view.selected && view.anchor_column == 6 && view.head_column == 10);
+    ui_input_button(&rig.vp.input, UI_BUTTON_RIGHT, 1, 0);
+    ui_input_button(&rig.vp.input, UI_BUTTON_RIGHT, 0, 0);
+    build_terminal(&rig, &view);
+    CHECK(strcmp(g_clipboard, "world") == 0 && !view.selected && g_terminal_length == 0);
+    // Without a selection a right click pastes; line breaks become Enter.
+    strcpy(g_clipboard, "dir\r\ncd ..\n");
+    ui_input_button(&rig.vp.input, UI_BUTTON_RIGHT, 1, 0);
+    ui_input_button(&rig.vp.input, UI_BUTTON_RIGHT, 0, 0);
+    build_terminal(&rig, &view);
+    CHECK(TERMINAL_SENT("dir\rcd ..\r"));
+    // With bracketed paste the text is framed and keeps no escapes.
+    test_feed_terminal("\x1b[?2004h");
+    strcpy(g_clipboard, "a\x1b[201~b");
+    rig_key(&rig, 'V', UI_MOD_CTRL);
+    build_terminal(&rig, &view);
+    CHECK(TERMINAL_SENT("\x1b[200~a[201~b\x1b[201~"));
+    test_feed_terminal("\x1b[?2004l");
+    // A paste that does not fit is refused whole.
+    g_terminal_length = sizeof(g_terminal_out) - 4;
+    strcpy(g_clipboard, "too long");
+    rig_key(&rig, 'V', UI_MOD_CTRL);
+    build_terminal(&rig, &view);
+    CHECK(g_terminal_length == sizeof(g_terminal_out) - 4);
+    g_terminal_length = 0;
+
+    // The wheel scrolls into the scrollback; output keeps the view in place;
+    // typing returns to the screen.
+    for (u32 i = 0; i < 60; ++i) {
+        char line[32];
+        int len = snprintf(line, sizeof(line), "\r\nline %u", i);
+        terminal_screen_feed(&g_terminal, line, (u32)len);
+    }
+    build_terminal(&rig, &view);
+    CHECK(terminal_scrollback_count(&g_terminal) > 40 && view.scroll_back == 0);
+    rig_move(&rig, 200.0f, 100.0f);
+    ui_input_wheel(&rig.vp.input, 1.0f, 0.0f);
+    build_terminal(&rig, &view);
+    CHECK(view.scroll_back == 3);
+    test_feed_terminal("\r\nmore\r\nlines");
+    build_terminal(&rig, &view);
+    CHECK(view.scroll_back == 5);
+    rig_key(&rig, UI_KEY_PAGE_UP, UI_MOD_SHIFT);
+    build_terminal(&rig, &view);
+    CHECK(view.scroll_back == 5 + rows && g_terminal_length == 0);
+    ui_input_char(&rig.vp.input, 'x');
+    build_terminal(&rig, &view);
+    CHECK(view.scroll_back == 0 && TERMINAL_SENT("x"));
+
+    // Steady frames use the same memory and no heap.
+    build_terminal(&rig, &view);
+    build_terminal(&rig, &view);
+    u64 used = rig.frames[rig.frame_index].used;
+    PlatformMemoryCounters before, after;
+    platform_memory_counters(&before);
+    for (u32 i = 0; i < 10; ++i) {
+        build_terminal(&rig, &view);
+        CHECK(rig.frames[rig.frame_index].used == used);
+    }
+    platform_memory_counters(&after);
+    CHECK(after.heap_bytes == before.heap_bytes);
+    arena_restore(mark);
+}
+
 int main(void) {
     const u64 size = MB(64);
     void* block = platform_alloc_block(size);
@@ -2611,6 +2854,8 @@ int main(void) {
     test_dock_view();
     test_dock_locate();
     test_dock_golden();
+    test_terminal_keys();
+    test_terminal_view();
 
     platform_free_block(block, size);
     printf("%d checks, %d failures\n", g_checks, g_failures);
