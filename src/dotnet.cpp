@@ -1,9 +1,11 @@
-// dotnet.cpp - .NET namespaces from assembly metadata, and the assemblies a
-// solution's C# projects compile against.
+// dotnet.cpp - .NET namespaces, types and members from assembly metadata, and
+// the assemblies a solution's C# projects compile against.
 #include "dotnet.h"
 #include "hash.h"
 #include "platform.h"
+#include "search.h"
 #include "solution.h"
+#include "symbols.h"
 
 #include <stdio.h>
 
@@ -55,8 +57,13 @@ static u32 dn_slot(const DotnetNamespaces* ns, const char* name, u32 len) {
 }
 
 b32 dotnet_namespaces_has(const DotnetNamespaces* ns, String name) {
-    if (!ns->slots || !name.len || name.len > DOTNET_NAME_MAX) return 0;
-    return ns->slots[dn_slot(ns, name.data, name.len)] != 0;
+    return dotnet_namespaces_find(ns, name) != INVALID_INDEX;
+}
+
+u32 dotnet_namespaces_find(const DotnetNamespaces* ns, String name) {
+    if (!ns->slots || !name.len || name.len > DOTNET_NAME_MAX) return INVALID_INDEX;
+    u32 v = ns->slots[dn_slot(ns, name.data, name.len)];
+    return v ? v - 1 : INVALID_INDEX;
 }
 
 static b32 dn_add_one(DotnetNamespaces* ns, String name, u32 parent_len) {
@@ -101,6 +108,98 @@ b32 dotnet_namespaces_add(DotnetNamespaces* ns, String name) {
         parent = i;
     }
     return 1;
+}
+
+// ---------------------------------------------------------------------------
+// Types and members.
+
+#define DOTNET_NAME_SLOTS (DOTNET_MAX_NAMES * 2)   // powers of two
+#define DOTNET_TYPE_SLOTS (DOTNET_MAX_TYPES * 2)
+
+u64 dotnet_types_memory_required(void) {
+    return DOTNET_NAME_BYTES + (u64)DOTNET_MAX_NAMES * (2 * sizeof(u32) + sizeof(u8)) +
+           (u64)DOTNET_NAME_SLOTS * sizeof(u32) +
+           (u64)DOTNET_MAX_TYPES * (5 * sizeof(u32) + sizeof(u16) + sizeof(u8)) +
+           (u64)DOTNET_TYPE_SLOTS * sizeof(u32) + (u64)DOTNET_MAX_MEMBERS * (sizeof(u32) + 2 * sizeof(u8)) + 16 * 64;
+}
+
+b32 dotnet_types_init(DotnetTypes* t, Arena* arena) {
+    memset(t, 0, sizeof(*t));
+    t->chars = (char*)arena_push(arena, DOTNET_NAME_BYTES, 64);
+    t->name_start = (u32*)arena_push(arena, (u64)DOTNET_MAX_NAMES * sizeof(u32), 64);
+    t->name_len = (u8*)arena_push(arena, (u64)DOTNET_MAX_NAMES * sizeof(u8), 64);
+    t->name_mask = (u32*)arena_push(arena, (u64)DOTNET_MAX_NAMES * sizeof(u32), 64);
+    t->name_slots = (u32*)arena_push_zero(arena, (u64)DOTNET_NAME_SLOTS * sizeof(u32), 64);
+    t->type_name = (u32*)arena_push(arena, (u64)DOTNET_MAX_TYPES * sizeof(u32), 64);
+    t->type_namespace = (u16*)arena_push(arena, (u64)DOTNET_MAX_TYPES * sizeof(u16), 64);
+    t->type_kind = (u8*)arena_push(arena, (u64)DOTNET_MAX_TYPES * sizeof(u8), 64);
+    t->type_base_name = (u32*)arena_push(arena, (u64)DOTNET_MAX_TYPES * sizeof(u32), 64);
+    t->type_base_namespace = (u32*)arena_push(arena, (u64)DOTNET_MAX_TYPES * sizeof(u32), 64);
+    t->type_first = (u32*)arena_push(arena, (u64)DOTNET_MAX_TYPES * sizeof(u32), 64);
+    t->type_member_count = (u32*)arena_push(arena, (u64)DOTNET_MAX_TYPES * sizeof(u32), 64);
+    t->type_slots = (u32*)arena_push_zero(arena, (u64)DOTNET_TYPE_SLOTS * sizeof(u32), 64);
+    t->member_name = (u32*)arena_push(arena, (u64)DOTNET_MAX_MEMBERS * sizeof(u32), 64);
+    t->member_kind = (u8*)arena_push(arena, (u64)DOTNET_MAX_MEMBERS * sizeof(u8), 64);
+    t->member_flags = (u8*)arena_push(arena, (u64)DOTNET_MAX_MEMBERS * sizeof(u8), 64);
+    return t->chars && t->name_start && t->name_len && t->name_mask && t->name_slots && t->type_name &&
+           t->type_namespace && t->type_kind && t->type_base_name && t->type_base_namespace && t->type_first &&
+           t->type_member_count && t->type_slots && t->member_name && t->member_kind && t->member_flags;
+}
+
+void dotnet_types_clear(DotnetTypes* t) {
+    if (!t->chars) return;
+    if (t->name_count) memset(t->name_slots, 0, (u64)DOTNET_NAME_SLOTS * sizeof(u32));
+    if (t->type_count) memset(t->type_slots, 0, (u64)DOTNET_TYPE_SLOTS * sizeof(u32));
+    t->name_count = 0;
+    t->chars_used = 0;
+    t->type_count = 0;
+    t->member_count = 0;
+    t->truncated = 0;
+}
+
+// The name's index, added when new; INVALID_INDEX when it does not fit.
+static u32 dn_name(DotnetTypes* t, String name) {
+    if (!name.len || name.len > 255) return INVALID_INDEX;
+    u32 at = dn_hash(name.data, name.len) & (DOTNET_NAME_SLOTS - 1);
+    for (;;) {
+        u32 v = t->name_slots[at];
+        if (!v) break;
+        u32 i = v - 1;
+        if (t->name_len[i] == name.len && memcmp(t->chars + t->name_start[i], name.data, name.len) == 0) return i;
+        at = (at + 1) & (DOTNET_NAME_SLOTS - 1);
+    }
+    if (t->name_count >= DOTNET_MAX_NAMES || name.len > DOTNET_NAME_BYTES - t->chars_used) {
+        t->truncated = 1;
+        return INVALID_INDEX;
+    }
+    u32 i = t->name_count++;
+    memcpy(t->chars + t->chars_used, name.data, name.len);
+    t->name_start[i] = t->chars_used;
+    t->name_len[i] = (u8)name.len;
+    t->name_mask[i] = search_char_mask(name.data, name.len);
+    t->chars_used += name.len;
+    t->name_slots[at] = i + 1;
+    return i;
+}
+
+static u32 dn_type_hash(u32 ns, String name) {
+    return (dn_hash(name.data, name.len) ^ (ns * 2654435761u)) & (DOTNET_TYPE_SLOTS - 1);
+}
+
+u32 dotnet_types_find(const DotnetTypes* t, u32 ns, String name) {
+    if (!t->type_slots || !name.len || ns == INVALID_INDEX) return INVALID_INDEX;
+    for (u32 at = dn_type_hash(ns, name);; at = (at + 1) & (DOTNET_TYPE_SLOTS - 1)) {
+        u32 v = t->type_slots[at];
+        if (!v) return INVALID_INDEX;
+        u32 i = v - 1;
+        if (t->type_namespace[i] == ns && dotnet_name(t, t->type_name[i]) == name) return i;
+    }
+}
+
+// "List`1" is "List".
+static String dn_type_name(String name) {
+    u32 tick = str_find_char(name, '`', 0);
+    return tick == INVALID_INDEX ? name : str_prefix(name, tick);
 }
 
 // ---------------------------------------------------------------------------
@@ -295,12 +394,12 @@ b32 dotnet_assembly_metadata(String head, String cli, u64 file_size, u32* offset
     return *offset != INVALID_INDEX && *size >= 20;
 }
 
-b32 dotnet_read_assembly(String image, DotnetNamespaces* out) {
+b32 dotnet_read_assembly(String image, DotnetNamespaces* out, DotnetTypes* types) {
     u32 cli = 0, metadata = 0, size = 0;
     if (!dotnet_assembly_cli(image, image.len, &cli)) return 0;
     String cli_bytes = str_make(image.data + cli, DOTNET_CLI_BYTES);
     if (!dotnet_assembly_metadata(image, cli_bytes, image.len, &metadata, &size)) return 0;
-    return dotnet_read_metadata(str_make(image.data + metadata, size), out);
+    return dotnet_read_metadata(str_make(image.data + metadata, size), out, types);
 }
 
 // A zero terminated string of the #Strings heap.
@@ -316,7 +415,190 @@ static u32 dn_index(const u8* p, u32 size) {
     return size == 2 ? dn_u16(p) : dn_u32(p);
 }
 
-b32 dotnet_read_metadata(String metadata_bytes, DotnetNamespaces* out) {
+// The tables stream, laid out.
+struct DnMeta {
+    const u8* t;
+    u64       len;
+    String    strings;
+    DnTables  info;
+    u64       sorted;                      // which tables are sorted
+    u64       at[T_EXPORTEDTYPE + 1];      // where each table's rows start
+};
+
+// Whether all rows of `table` are in the stream.
+static b32 dn_table_ok(const DnMeta* m, u32 table) {
+    return dn_in(m->at[table], (u64)m->info.rows[table] * dn_row_size(&m->info, table), m->len);
+}
+
+// Column `column` of 1-based row `row` of `table`, which dn_table_ok checked.
+static u32 dn_cell(const DnMeta* m, u32 table, u32 row, u32 column) {
+    u32 offset = 0;
+    for (u32 i = 0; i < column; ++i) offset += dn_column_size(&m->info, k_columns[table][i]);
+    u32 size = dn_column_size(&m->info, k_columns[table][column]);
+    const u8* p = m->t + m->at[table] + (u64)(row - 1) * dn_row_size(&m->info, table) + offset;
+    return size == 2 ? dn_u16(p) : dn_u32(p);
+}
+
+static String dn_cell_string(const DnMeta* m, u32 table, u32 row, u32 column) {
+    return dn_heap_string(m->strings, dn_cell(m, table, row, column));
+}
+
+// A list column's range [*first, *end) of `target` rows: from this row's
+// value to the next row's (or the end of the target table).
+static void dn_list_range(const DnMeta* m, u32 table, u32 row, u32 column, u32 target, u32* first, u32* end) {
+    u32 last = m->info.rows[target] + 1;
+    *first = MIN(MAX(dn_cell(m, table, row, column), 1u), last);
+    *end = row < m->info.rows[table] ? MIN(dn_cell(m, table, row + 1, column), last) : last;
+    if (*end < *first) *end = *first;
+}
+
+// The first row of sorted `table` whose `column` is at least `key`.
+static u32 dn_lower_bound(const DnMeta* m, u32 table, u32 column, u32 key) {
+    u32 lo = 1, hi = m->info.rows[table] + 1;
+    while (lo < hi) {
+        u32 mid = lo + (hi - lo) / 2;
+        if (dn_cell(m, table, mid, column) < key) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+// A property's or event's visibility, from its accessors (MethodSemantics):
+// public when one of them is, static when that one is.
+static b32 dn_accessor_public(const DnMeta* m, u32 association, b32* is_static) {
+    if (!(m->sorted & (1ull << T_METHODSEMANTICS))) return 0;
+    u32 rows = m->info.rows[T_METHODSEMANTICS];
+    for (u32 r = dn_lower_bound(m, T_METHODSEMANTICS, 2, association); r <= rows; ++r) {
+        if (dn_cell(m, T_METHODSEMANTICS, r, 2) != association) break;
+        u32 semantics = dn_cell(m, T_METHODSEMANTICS, r, 0);
+        u32 method = dn_cell(m, T_METHODSEMANTICS, r, 1);
+        if (!(semantics & (1 | 2 | 8)) || method == 0 || method > m->info.rows[T_METHOD]) continue;   // set, get, add
+        u32 flags = dn_cell(m, T_METHOD, method, 2);
+        if ((flags & 7) != 6) continue;
+        *is_static = (flags & 0x10) != 0;
+        return 1;
+    }
+    return 0;
+}
+
+// The row of map `table` (PropertyMap, EventMap) whose parent is TypeDef
+// `type`, or 0.
+static u32 dn_map_row(const DnMeta* m, u32 table, u32 type) {
+    if (!(m->sorted & (1ull << table))) return 0;   // unsorted maps would need a scan per type
+    u32 r = dn_lower_bound(m, table, 0, type);
+    return r <= m->info.rows[table] && dn_cell(m, table, r, 0) == type ? r : 0;
+}
+
+static void dn_add_member(DotnetTypes* out, String name, u8 kind, u8 flags) {
+    if (!name.len || !dn_ident_char(name.data[0]) || (name.data[0] >= '0' && name.data[0] <= '9')) return;
+    for (u32 i = 0; i < name.len; ++i) {
+        if (!dn_ident_char(name.data[i])) return;   // explicit implementations, compiler names
+    }
+    u32 n = dn_name(out, name);
+    if (n == INVALID_INDEX) return;
+    // Overloads are next to each other: one item.
+    if (out->member_count && out->member_name[out->member_count - 1] == n) return;
+    if (out->member_count >= DOTNET_MAX_MEMBERS) {
+        out->truncated = 1;
+        return;
+    }
+    u32 i = out->member_count++;
+    out->member_name[i] = n;
+    out->member_kind[i] = kind;
+    out->member_flags[i] = flags;
+}
+
+// TypeDef row `type`'s public fields, methods, properties and events.
+static void dn_read_members(const DnMeta* m, u32 type, b32 is_enum, DotnetTypes* out) {
+    u32 first = 0, end = 0;
+    dn_list_range(m, T_TYPEDEF, type, 4, T_FIELD, &first, &end);
+    for (u32 f = first; f < end; ++f) {
+        u32 flags = dn_cell(m, T_FIELD, f, 0);
+        if ((flags & 7) != 6 || (flags & 0x600)) continue;   // public, not special (an enum's value__)
+        b32 is_static = (flags & (0x10 | 0x40)) != 0;
+        u8 kind = is_enum && is_static ? (u8)SYMBOL_ENUMERATOR : (u8)SYMBOL_VARIABLE;
+        dn_add_member(out, dn_cell_string(m, T_FIELD, f, 1), kind, is_static ? DOTNET_MEMBER_STATIC : 0);
+    }
+    dn_list_range(m, T_TYPEDEF, type, 5, T_METHOD, &first, &end);
+    for (u32 f = first; f < end; ++f) {
+        u32 flags = dn_cell(m, T_METHOD, f, 2);
+        if ((flags & 7) != 6 || (flags & 0x800)) continue;   // public, not accessors, operators or constructors
+        dn_add_member(out, dn_cell_string(m, T_METHOD, f, 3), SYMBOL_FUNCTION,
+                      (flags & 0x10) ? DOTNET_MEMBER_STATIC : 0);
+    }
+    static const u32 maps[2][3] = { { T_PROPERTYMAP, T_PROPERTY, SYMBOL_PROPERTY },
+                                    { T_EVENTMAP, T_EVENT, SYMBOL_VARIABLE } };
+    for (u32 k = 0; k < 2; ++k) {
+        u32 map = dn_map_row(m, maps[k][0], type);
+        if (!map) continue;
+        dn_list_range(m, maps[k][0], map, 1, maps[k][1], &first, &end);
+        for (u32 p = first; p < end; ++p) {
+            b32 is_static = 0;
+            // HasSemantics: an event is tag 0, a property tag 1.
+            if (!dn_accessor_public(m, (p << 1) | (maps[k][1] == T_PROPERTY ? 1u : 0u), &is_static)) continue;
+            dn_add_member(out, dn_cell_string(m, maps[k][1], p, 1), (u8)maps[k][2],
+                          is_static ? DOTNET_MEMBER_STATIC : 0);
+        }
+    }
+}
+
+// The public top-level types, with their members.
+static void dn_read_types(const DnMeta* m, const DotnetNamespaces* ns, DotnetTypes* out) {
+    static const u32 needed[] = { T_TYPEREF, T_TYPEDEF, T_FIELD, T_METHOD, T_PROPERTYMAP, T_PROPERTY, T_EVENTMAP,
+                                  T_EVENT, T_METHODSEMANTICS };
+    for (u32 i = 0; i < ARRAY_COUNT(needed); ++i) {
+        if (!dn_table_ok(m, needed[i])) return;
+    }
+    // The indirection tables of unoptimized metadata are not followed.
+    b32 members = !m->info.rows[T_FIELDPTR] && !m->info.rows[T_METHODPTR] && !m->info.rows[T_PROPERTYPTR] &&
+                  !m->info.rows[T_EVENTPTR];
+    u32 rows = m->info.rows[T_TYPEDEF];
+    for (u32 r = 1; r <= rows; ++r) {
+        u32 flags = dn_cell(m, T_TYPEDEF, r, 0);
+        if ((flags & 7) != 1) continue;
+        String name = dn_type_name(dn_cell_string(m, T_TYPEDEF, r, 1));
+        u32 space = dotnet_namespaces_find(ns, dn_cell_string(m, T_TYPEDEF, r, 2));
+        if (!name.len || space == INVALID_INDEX || space > 0xFFFF || !dn_ident_char(name.data[0])) continue;
+        if (dotnet_types_find(out, space, name) != INVALID_INDEX) continue;   // the first assembly's
+        if (out->type_count >= DOTNET_MAX_TYPES) {
+            out->truncated = 1;
+            return;
+        }
+        u32 n = dn_name(out, name);
+        if (n == INVALID_INDEX) continue;
+        // The base type: System.Enum makes an enum, System.ValueType a struct.
+        u32 extends = dn_cell(m, T_TYPEDEF, r, 3);
+        u32 tag = extends & 3, base = extends >> 2;
+        String base_name = str_make("", 0), base_space = str_make("", 0);
+        if (tag == 0 && base && base <= rows) {
+            base_name = dn_cell_string(m, T_TYPEDEF, base, 1);
+            base_space = dn_cell_string(m, T_TYPEDEF, base, 2);
+        } else if (tag == 1 && base && base <= m->info.rows[T_TYPEREF]) {
+            base_name = dn_cell_string(m, T_TYPEREF, base, 1);
+            base_space = dn_cell_string(m, T_TYPEREF, base, 2);
+        }
+        base_name = dn_type_name(base_name);
+        b32 system = base_space == STR("System");
+        u8 kind = (flags & 0x20) ? (u8)SYMBOL_INTERFACE
+                : system && base_name == STR("Enum") ? (u8)SYMBOL_ENUM
+                : system && base_name == STR("ValueType") ? (u8)SYMBOL_STRUCT
+                : (u8)SYMBOL_CLASS;
+        u32 t = out->type_count++;
+        out->type_name[t] = n;
+        out->type_namespace[t] = (u16)space;
+        out->type_kind[t] = kind;
+        out->type_base_name[t] = base_name.len ? dn_name(out, base_name) : INVALID_INDEX;
+        out->type_base_namespace[t] = base_space.len ? dn_name(out, base_space) : INVALID_INDEX;
+        out->type_first[t] = out->member_count;
+        if (members) dn_read_members(m, r, kind == SYMBOL_ENUM, out);
+        out->type_member_count[t] = out->member_count - out->type_first[t];
+        u32 at = dn_type_hash(space, name);
+        while (out->type_slots[at]) at = (at + 1) & (DOTNET_TYPE_SLOTS - 1);
+        out->type_slots[at] = t + 1;
+    }
+}
+
+b32 dotnet_read_metadata(String metadata_bytes, DotnetNamespaces* out, DotnetTypes* types) {
     // The metadata root and its streams.
     const u8* m = (const u8*)metadata_bytes.data;
     u32 metadata_size = metadata_bytes.len;
@@ -361,13 +643,19 @@ b32 dotnet_read_metadata(String metadata_bytes, DotnetNamespaces* out) {
         at += 4;
     }
     if (heaps & 0x40) at += 4;   // extra data some compilers write
+    DnMeta meta;
+    memset(&meta, 0, sizeof(meta));
+    meta.t = t;
+    meta.len = tables.len;
+    meta.strings = strings;
+    meta.info = info;
+    meta.sorted = (u64)dn_u32(t + 16) | ((u64)dn_u32(t + 20) << 32);
     u64 offset = at;
-    u64 typedef_at = 0, exported_at = 0;
     for (u32 i = 0; i <= T_EXPORTEDTYPE; ++i) {
-        if (i == T_TYPEDEF) typedef_at = offset;
-        if (i == T_EXPORTEDTYPE) exported_at = offset;
+        meta.at[i] = offset;
         offset += (u64)info.rows[i] * dn_row_size(&info, i);
     }
+    u64 typedef_at = meta.at[T_TYPEDEF], exported_at = meta.at[T_EXPORTEDTYPE];
 
     // TypeDef: Flags, TypeName, TypeNamespace, ... Public types only (the
     // visibility is the low three bits: 1 is public, nested types have no
@@ -380,6 +668,7 @@ b32 dotnet_read_metadata(String metadata_bytes, DotnetNamespaces* out) {
         String ns = dn_heap_string(strings, dn_index(at_row + 4 + info.string_size, info.string_size));
         if (ns.len) dotnet_namespaces_add(out, ns);
     }
+    if (types && types->type_slots) dn_read_types(&meta, out, types);
     // ExportedType: Flags, TypeDefId, TypeName, TypeNamespace, ...: the
     // types a facade forwards to another assembly (System.Runtime's to
     // System.Private.CoreLib) and public types of other modules.
@@ -907,9 +1196,17 @@ void dotnet_resolve(Arena* arena, Arena* scratch, String spec, const DotnetRoots
             dn_add_package(&r, id, version, target);
             break;
         }
-        case 'A':
-            if (platform_file_exists(scratch, rest)) dn_add_path(&r, str_copy(arena, rest));
+        case 'A': {
+            // A file the projects name themselves may be rebuilt: its size
+            // and write time are in the hash, so a new build is read again.
+            PlatformFileInfo info;
+            memset(&info, 0, sizeof(info));
+            if (!platform_file_info(scratch, rest, &info)) break;
+            dn_add_path(&r, str_copy(arena, rest));
+            out->hash = (out->hash ^ info.size) * 1099511628211ull;
+            out->hash = (out->hash ^ info.modified) * 1099511628211ull;
             break;
+        }
         default: break;
         }
     }

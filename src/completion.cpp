@@ -2548,6 +2548,7 @@ static b32 cpl_using_directive(CompletionSession* s, const char* text, u32 word_
     s->qualifier[len] = 0;
     s->qualifier_len = len;
     s->using_keywords = !parts && !alias && !is_static;
+    s->namespace_access = is_static;
     return 1;
 }
 
@@ -2620,6 +2621,275 @@ static void cpl_consider_namespace(CompletionSession* s, u32 sym, u32 published)
         }
     }
     cpl_add_namespace_under(s, full, len);
+}
+
+// ---------------------------------------------------------------------------
+// The reference assemblies' types and members (C#).
+
+static void cpl_add_import(CompletionSession* s, const char* name, u32 len, b32 is_static) {
+    if (!len || s->import_count >= COMPLETION_MAX_IMPORTS || len > COMPLETION_IMPORT_BYTES - s->import_used) return;
+    for (u32 i = 0; i < s->import_count; ++i) {
+        if (s->import_len[i] == len && s->import_static[i] == (u8)is_static &&
+            memcmp(s->import_chars + s->import_start[i], name, len) == 0) {
+            return;
+        }
+    }
+    u32 i = s->import_count++;
+    memcpy(s->import_chars + s->import_used, name, len);
+    s->import_start[i] = s->import_used;
+    s->import_len[i] = (u16)len;
+    s->import_static[i] = (u8)is_static;
+    s->import_used += len;
+}
+
+static String cpl_import(const CompletionSession* s, u32 i) {
+    return str_make(s->import_chars + s->import_start[i], s->import_len[i]);
+}
+
+// The usings Microsoft.NET.Sdk adds to a project with ImplicitUsings.
+static const char* const k_implicit_usings[] = {
+    "System", "System.Collections.Generic", "System.IO", "System.Linq", "System.Net.Http", "System.Threading",
+    "System.Threading.Tasks",
+};
+
+// The namespaces the document imports before the caret: its using
+// directives and the namespaces it declares (with their parents), read up
+// to its first type declaration, where they end.
+static void cpl_read_imports(CompletionSession* s) {
+    s->import_count = 0;
+    s->import_used = 0;
+    for (u32 i = 0; i < ARRAY_COUNT(k_implicit_usings); ++i) {
+        cpl_add_import(s, k_implicit_usings[i], (u32)strlen(k_implicit_usings[i]), 0);
+    }
+    const CompletionSource* src = &s->source;
+    CplLex lx;
+    cpl_lex_init(&lx, src->text, 0, src->caret, src->language);
+    CplTok t;
+    b32 starts = 1;   // a directive can start here
+    for (;;) {
+        cpl_next(&lx, &t);
+        if (t.type == CT_EOF) break;
+        if (t.type != CT_IDENT) {
+            starts = cpl_punct(&t, ';') || cpl_punct(&t, '{') || cpl_punct(&t, '}') || cpl_punct(&t, ']');
+            continue;
+        }
+        if (cpl_tok_is(&lx, &t, "class") || cpl_tok_is(&lx, &t, "struct") || cpl_tok_is(&lx, &t, "interface") ||
+            cpl_tok_is(&lx, &t, "enum") || cpl_tok_is(&lx, &t, "record") || cpl_tok_is(&lx, &t, "delegate")) {
+            break;
+        }
+        b32 is_namespace = cpl_tok_is(&lx, &t, "namespace");
+        if (!starts || (!is_namespace && !cpl_tok_is(&lx, &t, "using"))) {
+            starts = cpl_tok_is(&lx, &t, "global");
+            continue;
+        }
+        // `using A.B;`, `using static A.B.T;`, `namespace A.B` (not an
+        // alias, `using (...)` or `using var`).
+        b32 is_static = 0;
+        cpl_next(&lx, &t);
+        if (!is_namespace && t.type == CT_IDENT && cpl_tok_is(&lx, &t, "static")) {
+            is_static = 1;
+            cpl_next(&lx, &t);
+        }
+        char name[COMPLETION_NAME_CAP];
+        u32 len = 0;
+        while (t.type == CT_IDENT && len + t.len + 1 < sizeof(name)) {
+            if (len) name[len++] = '.';
+            memcpy(name + len, src->text + t.start, t.len);
+            len += t.len;
+            if (is_namespace) cpl_add_import(s, name, len, 0);
+            cpl_next(&lx, &t);
+            if (!cpl_punct(&t, '.')) break;
+            cpl_next(&lx, &t);
+        }
+        if (!is_namespace && len && cpl_punct(&t, ';')) cpl_add_import(s, name, len, is_static);
+        if (t.type == CT_EOF) break;
+        starts = cpl_punct(&t, ';') || cpl_punct(&t, '{');
+    }
+}
+
+// The assembly type that `name` ("List", or "System.Collections.Generic.List")
+// names in the document, or INVALID_INDEX.
+static u32 cpl_dotnet_type(const CompletionSession* s, const char* name, u32 len) {
+    const DotnetTypes* types = s->source.types;
+    const DotnetNamespaces* ns = s->source.namespaces;
+    if (!types || !ns || !types->type_count || !len) return INVALID_INDEX;
+    String n = str_make(name, len);
+    u32 dot = len;
+    while (dot > 0 && name[dot - 1] != '.') --dot;
+    if (dot) return dotnet_types_find(types, dotnet_namespaces_find(ns, str_prefix(n, dot - 1)), str_skip(n, dot));
+    for (u32 i = 0; i < s->import_count; ++i) {
+        if (s->import_static[i]) continue;
+        u32 found = dotnet_types_find(types, dotnet_namespaces_find(ns, cpl_import(s, i)), n);
+        if (found != INVALID_INDEX) return found;
+    }
+    return INVALID_INDEX;
+}
+
+// The base of assembly type `type`, when the assemblies have it.
+static u32 cpl_dotnet_base(const CompletionSession* s, u32 type) {
+    const DotnetTypes* types = s->source.types;
+    u32 name = types->type_base_name[type], space = types->type_base_namespace[type];
+    if (name == INVALID_INDEX || space == INVALID_INDEX) return INVALID_INDEX;
+    u32 found = dotnet_namespaces_find(s->source.namespaces, dotnet_name(types, space));
+    return dotnet_types_find(types, found, dotnet_name(types, name));
+}
+
+static void cpl_add_dotnet_type(CompletionSession* s, u32 type) {
+    const DotnetTypes* types = s->source.types;
+    u32 n = types->type_name[type];
+    u32 len = types->name_len[n];
+    if (s->prefix_len && (len < s->prefix_len || (s->prefix_mask & ~types->name_mask[n]))) return;
+    const char* name = types->chars + types->name_start[n];
+    s32 score = cpl_score(s, name, len);
+    if (score < 0 || cpl_hopeless(s, score)) return;
+    String space = dotnet_namespace(s->source.namespaces, types->type_namespace[type]);
+    CplCandidate c;
+    c.name = name;
+    c.len = len;
+    c.score = score;
+    c.kind = types->type_kind[type];
+    c.symbol = c.file = c.decl = INVALID_INDEX;
+    c.line = 0;
+    c.detail = space.data;
+    c.detail_len = space.len;
+    cpl_insert(s, &c);
+}
+
+// The types of the imported namespaces, or with `only` of that namespace.
+static void cpl_add_dotnet_types(CompletionSession* s, u32 only) {
+    const DotnetTypes* types = s->source.types;
+    const DotnetNamespaces* ns = s->source.namespaces;
+    if (!types || !ns || !types->type_count) return;
+    u64 wanted[DOTNET_MAX_NAMESPACES / 64];
+    memset(wanted, 0, sizeof(wanted));
+    b32 any = 0;
+    for (u32 i = 0; i < s->import_count + 1; ++i) {
+        u32 space = i < s->import_count ? (only == INVALID_INDEX && !s->import_static[i]
+                                               ? dotnet_namespaces_find(ns, cpl_import(s, i))
+                                               : INVALID_INDEX)
+                                        : only;
+        if (space >= DOTNET_MAX_NAMESPACES) continue;
+        wanted[space >> 6] |= 1ull << (space & 63);
+        any = 1;
+    }
+    if (!any) return;
+    for (u32 i = 0; i < types->type_count; ++i) {
+        u32 space = types->type_namespace[i];
+        if (space < ns->count && (wanted[space >> 6] & (1ull << (space & 63)))) cpl_add_dotnet_type(s, i);
+    }
+}
+
+// The members of assembly type `type` that `want` (CompletionDotnetMembers) asks for.
+static void cpl_add_dotnet_type_members(CompletionSession* s, u32 type, u32 want, s32 bonus) {
+    const DotnetTypes* types = s->source.types;
+    String owner = dotnet_name(types, types->type_name[type]);
+    u32 first = types->type_first[type];
+    u32 end = first + types->type_member_count[type];
+    for (u32 m = first; m < end && m < types->member_count; ++m) {
+        b32 is_static = (types->member_flags[m] & DOTNET_MEMBER_STATIC) != 0;
+        if (!(want & (is_static ? COMPLETION_DOTNET_STATIC : COMPLETION_DOTNET_INSTANCE))) continue;
+        u32 n = types->member_name[m];
+        u32 len = types->name_len[n];
+        if (s->prefix_len && (len < s->prefix_len || (s->prefix_mask & ~types->name_mask[n]))) continue;
+        const char* name = types->chars + types->name_start[n];
+        s32 score = cpl_score(s, name, len);
+        if (score < 0 || cpl_hopeless(s, score + bonus)) continue;
+        CplCandidate c;
+        c.name = name;
+        c.len = len;
+        c.score = score + bonus;
+        c.kind = types->member_kind[m];
+        c.symbol = c.file = c.decl = INVALID_INDEX;
+        c.line = 0;
+        c.detail = owner.data;
+        c.detail_len = owner.len;
+        cpl_insert(s, &c);
+    }
+}
+
+// The members of the listed scopes that are assembly types, and of their
+// bases; and unqualified, the static members of `using static` types.
+static void cpl_add_dotnet_members(CompletionSession* s) {
+    if (!s->source.types || !s->source.types->type_count) return;
+    b32 unqualified = s->access == COMPLETION_ACCESS_NONE;
+    for (u32 i = 0; s->dotnet_members && i < s->scope_count; ++i) {
+        if (s->scope_symbol[i] != INVALID_INDEX) continue;   // the solution's own type
+        u32 type = cpl_dotnet_type(s, s->scope[i], s->scope_len[i]);
+        for (u32 depth = 0; type != INVALID_INDEX && depth < 16; ++depth) {
+            cpl_add_dotnet_type_members(s, type, s->dotnet_members, unqualified ? CPL_BONUS_BASE_MEMBER : 0);
+            type = cpl_dotnet_base(s, type);
+        }
+    }
+    for (u32 i = 0; unqualified && i < s->import_count; ++i) {
+        if (!s->import_static[i]) continue;
+        String name = cpl_import(s, i);
+        u32 type = cpl_dotnet_type(s, name.data, name.len);
+        if (type != INVALID_INDEX) cpl_add_dotnet_type_members(s, type, COMPLETION_DOTNET_STATIC, 0);
+    }
+}
+
+// The top-level namespaces of the assemblies (`Sys` completes `System`).
+static void cpl_add_root_namespaces(CompletionSession* s) {
+    const DotnetNamespaces* ns = s->source.namespaces;
+    if (!ns || !s->prefix_len) return;
+    for (u32 i = 0; i < ns->count; ++i) {
+        if (ns->parent_len[i] != 0) continue;
+        String name = dotnet_namespace(ns, i);
+        cpl_add_namespace_item(s, name.data, name.len);
+    }
+}
+
+// Whether the document declares a local, parameter or member `name` in scope.
+static b32 cpl_doc_value(const CompletionSession* s, const char* name, u32 len) {
+    const CompletionContext* ctx = &s->context;
+    for (u32 i = 0; i < ctx->decl_count; ++i) {
+        const CompletionDecl* d = &ctx->decls[i];
+        if (cpl_name_is_raw(s->source.text + d->name_start, d->name_len, name, len)) return 1;
+    }
+    return 0;
+}
+
+// After '.' in C# when the index does not know the expression: `Ns.` lists
+// a namespace, `Type.` an assembly type's static members, and `value.`
+// (whose declared type is an assembly type) its instance members.
+static void cpl_dotnet_access(CompletionSession* s) {
+    const CompletionChain* chain = &s->context.access_chain;
+    const char* text = s->source.text;
+    const DotnetNamespaces* ns = s->source.namespaces;
+    char name[COMPLETION_NAME_CAP];
+    u32 len = 0;
+    b32 dotted = chain->count > 0 && !chain->constructed && ns &&
+                 !cpl_doc_value(s, text + chain->start[0], chain->len[0]);
+    for (u32 i = 0; dotted && i < chain->count; ++i) {
+        dotted = !chain->flags[i] && !chain->arg_len[i] && !chain->arrow[i] &&
+                 (i + 1 == chain->count || chain->sep[i] == COMPLETION_ACCESS_MEMBER) &&
+                 len + chain->len[i] + 1 < sizeof(name);
+        if (!dotted) break;
+        if (len) name[len++] = '.';
+        memcpy(name + len, text + chain->start[i], chain->len[i]);
+        len += chain->len[i];
+    }
+    if (dotted && dotnet_namespaces_find(ns, str_make(name, len)) != INVALID_INDEX) {
+        memcpy(s->qualifier, name, len);
+        s->qualifier[len] = 0;
+        s->qualifier_len = len;
+        s->using_namespace = 1;
+        s->namespace_access = 1;
+        s->scope_count = 0;
+        s->resolved = 1;
+        return;
+    }
+    if (dotted && cpl_dotnet_type(s, name, len) != INVALID_INDEX) {
+        s->scope_count = 0;
+        cpl_add_scope(s, name, len, INVALID_INDEX);
+        s->dotnet_members = COMPLETION_DOTNET_STATIC;
+        s->resolved = 1;
+        return;
+    }
+    if (s->scope_count && cpl_dotnet_type(s, s->scope[0], s->scope_len[0]) != INVALID_INDEX) {
+        s->dotnet_members = COMPLETION_DOTNET_INSTANCE;
+        s->resolved = 1;
+    }
 }
 
 // Considers index symbol `sym` (published and live).
@@ -2855,6 +3125,18 @@ static void cpl_add_own_class_members(CompletionSession* s) {
     }
 }
 
+// The reference assemblies' items of a C# list outside using directives.
+static void cpl_add_dotnet_items(CompletionSession* s) {
+    if (s->context.directive_name || s->context.in_directive) return;
+    if (s->access != COMPLETION_ACCESS_NONE) {
+        cpl_add_dotnet_members(s);
+        return;
+    }
+    cpl_add_dotnet_types(s, INVALID_INDEX);
+    cpl_add_dotnet_members(s);
+    cpl_add_root_namespaces(s);
+}
+
 // Fills the items for the analysis and scopes the session has.
 static void cpl_gather(CompletionSession* s) {
     const CompletionContext* ctx = &s->context;
@@ -2874,11 +3156,17 @@ static void cpl_gather(CompletionSession* s) {
         static const char* const k_using_keywords[] = { "static" };
         cpl_add_namespaces(s);
         if (s->using_keywords) cpl_add_keywords(s, k_using_keywords, ARRAY_COUNT(k_using_keywords));
+        // `Ns.` and `using static Ns.`: its types too.
+        if (s->namespace_access && s->source.namespaces) {
+            u32 space = dotnet_namespaces_find(s->source.namespaces, str_make(s->qualifier, s->qualifier_len));
+            if (space != INVALID_INDEX) cpl_add_dotnet_types(s, space);
+        }
         return;
     }
     if (s->access != COMPLETION_ACCESS_NONE) {
         if (s->own_class) cpl_add_own_class_members(s);
         cpl_add_doc_scope_members(s);
+        if (language == SOURCE_CSHARP) cpl_add_dotnet_items(s);
         if (s->resolved) cpl_add_scope_members(s);
         else cpl_add_words(s);
         return;
@@ -2890,6 +3178,7 @@ static void cpl_gather(CompletionSession* s) {
         if (language == SOURCE_CSHARP) cpl_add_keywords(s, k_csharp_keywords, ARRAY_COUNT(k_csharp_keywords));
         else cpl_add_keywords(s, k_cpp_keywords, ARRAY_COUNT(k_cpp_keywords));
     }
+    if (language == SOURCE_CSHARP) cpl_add_dotnet_items(s);
     cpl_add_words(s);
 }
 
@@ -2934,6 +3223,10 @@ b32 completion_begin(CompletionSession* s, SearchIndex* index, const CompletionS
     s->using_keywords = 0;
     s->qualifier_len = 0;
     s->qualifier[0] = 0;
+    s->import_count = 0;
+    s->import_used = 0;
+    s->namespace_access = 0;
+    s->dotnet_members = 0;
     cpl_reset(s);
     CompletionContext* ctx = &s->context;
     completion_analyze(str_make(source->text, source->length), source->caret, source->language, ctx);
@@ -2978,6 +3271,13 @@ b32 completion_begin(CompletionSession* s, SearchIndex* index, const CompletionS
                               (s->scope_symbol[0] != INVALID_INDEX || s->own_class ||
                                cpl_doc_class(ctx, text, s->scope[0], s->scope_len[0]));
             }
+            if (source->language == SOURCE_CSHARP && s->access == COMPLETION_ACCESS_MEMBER) {
+                // The reference assemblies: a solution type's assembly bases,
+                // or what the index does not know at all.
+                cpl_read_imports(s);
+                if (s->resolved) s->dotnet_members = COMPLETION_DOTNET_INSTANCE;
+                else cpl_dotnet_access(s);
+            }
         } else if (ctx->class_len) {
             // In a member function: its class's members (and its bases') first.
             cpl_add_type_scopes(&r, text + ctx->class_start, ctx->class_len);
@@ -2985,6 +3285,10 @@ b32 completion_begin(CompletionSession* s, SearchIndex* index, const CompletionS
                 r.steps = 0;
                 cpl_add_type_scopes(&r, text + ctx->base_start[b], ctx->base_len[b]);
             }
+        }
+        if (source->language == SOURCE_CSHARP && s->access == COMPLETION_ACCESS_NONE) {
+            cpl_read_imports(s);
+            s->dotnet_members = COMPLETION_DOTNET_STATIC | COMPLETION_DOTNET_INSTANCE;
         }
     }
     cpl_gather(s);
@@ -3428,10 +3732,11 @@ static b32 cpw_dotnet_pending(CompletionWorker* w) {
     return atomic_load_u32(&w->dotnet_wanted) && atomic_load_u32(&w->spec_seq) != atomic_load_u32(&w->spec_done);
 }
 
-// The list may still improve: the index is being scanned, or a using
-// directive's namespaces are still coming in.
+// The list may still improve: the index is being scanned, or a C# list's
+// namespaces and types are still coming in.
 static b32 cpw_searching(CompletionWorker* w) {
-    return w->scanning || (w->session.using_namespace && w->session.active && cpw_dotnet_pending(w));
+    return w->scanning ||
+           (w->session.active && w->session.source.language == SOURCE_CSHARP && cpw_dotnet_pending(w));
 }
 
 static void cpw_publish(CompletionWorker* w) {
@@ -3452,7 +3757,13 @@ static u32 cpw_note_append(CompletionResult* out, u32 n, String text) {
 
 static void cpw_fill_note(CompletionWorker* w, CompletionResult* out) {
     out->note_len = 0;
-    if (!w->session.using_namespace) return;
+    if (!w->session.using_namespace) {
+        // Full is not fatal: a C# list says when assembly types were dropped.
+        if (w->session.active && w->session.source.language == SOURCE_CSHARP && w->types.truncated) {
+            out->note_len = cpw_note_append(out, 0, STR("Some .NET types and members are missing: more than fit"));
+        }
+        return;
+    }
     b32 references = w->spec_truncated || w->assemblies.truncated;
     u32 large = w->assemblies_too_large;
     b32 names = w->namespaces.truncated;
@@ -3503,6 +3814,7 @@ static CompletionSource cpw_source(CompletionWorker* w, const CompletionRequest*
     src.file = r->file;
     src.files = &w->files;
     src.namespaces = &w->namespaces;
+    src.types = &w->types;
     return src;
 }
 
@@ -3612,11 +3924,20 @@ static b32 cpw_scan(CompletionWorker* w) {
 static void cpw_namespaces_changed(CompletionWorker* w) {
     CompletionSession* s = &w->session;
     CompletionResult* out = w->current;
-    if (!s->active || !s->using_namespace || !w->analyzed || out->list_seq != w->analyzed) return;
-    cpl_reset(s);
-    cpl_gather(s);
-    cpl_sort(s);
-    w->scanning = !s->scan_done;
+    if (!s->active || !w->analyzed || out->list_seq != w->analyzed) return;
+    if (s->using_namespace) {
+        cpl_reset(s);
+        cpl_gather(s);
+        cpl_sort(s);
+        w->scanning = !s->scan_done;
+    } else if (s->source.language == SOURCE_CSHARP) {
+        // Other C# lists gain the new types and members (the rest of the
+        // list stays: the next keystroke gathers it anew).
+        cpl_add_dotnet_items(s);
+        cpl_sort(s);
+    } else {
+        return;
+    }
     cpw_fill_list(w, out->list_seq);
     if (!cpw_dotnet_pending(w) || platform_ticks_to_ms(platform_ticks() - w->published_ticks) >= CPW_PUBLISH_MS) {
         cpw_publish(w);
@@ -3643,7 +3964,7 @@ static b32 cpw_read_assembly(CompletionWorker* w, String path, b32* too_large) {
     ok = ok && !*too_large;
     char* metadata = ok ? (char*)arena_push(&w->dotnet_file, metadata_size, 8) : 0;
     ok = metadata && platform_file_read_at(&file, metadata_at, metadata, metadata_size) &&
-         dotnet_read_metadata(str_make(metadata, metadata_size), &w->namespaces);
+         dotnet_read_metadata(str_make(metadata, metadata_size), &w->namespaces, &w->types);
     platform_file_close(&file);
     return ok;
 }
@@ -3653,6 +3974,7 @@ static b32 cpw_read_assembly(CompletionWorker* w, String path, b32* too_large) {
 static b32 cpw_dotnet_step(CompletionWorker* w) {
     if (!cpw_dotnet_pending(w)) return 0;
     u32 before = w->namespaces.count;
+    u32 types_before = w->types.type_count + w->types.member_count;
     u32 seq = atomic_load_u32(&w->spec_seq);
     if (seq != w->spec_taken) {
         cpw_lock(&w->side_lock);
@@ -3676,6 +3998,7 @@ static b32 cpw_dotnet_step(CompletionWorker* w) {
         arena_reset(&w->dotnet_scratch);
         if (w->assemblies.hash != previous || w->assemblies.count != previous_count || !previous_count) {
             dotnet_namespaces_clear(&w->namespaces);
+            dotnet_types_clear(&w->types);
             w->assembly_next = 0;
             w->assemblies_read = 0;
             w->assemblies_skipped = 0;
@@ -3693,8 +4016,10 @@ static b32 cpw_dotnet_step(CompletionWorker* w) {
     }
     b32 finished = w->assembly_next >= w->assemblies.count && w->spec_taken == atomic_load_u32(&w->spec_seq);
     if (finished) atomic_store_u32(&w->spec_done, w->spec_taken);
-    // A list showing gets the new namespaces, and stops searching at the end.
-    if (w->namespaces.count != before || finished) cpw_namespaces_changed(w);
+    // A list showing gets the new namespaces and types, and stops searching
+    // at the end.
+    b32 grew = w->namespaces.count != before || w->types.type_count + w->types.member_count != types_before;
+    if (grew || finished) cpw_namespaces_changed(w);
     if (finished) atomic_store_u32(&w->spec_published, w->spec_taken);
     return 1;
 }
@@ -3741,7 +4066,8 @@ static void cpw_thread(void* data) {
 #define CPW_DOTNET_FILE (DOTNET_METADATA_BYTES + DOTNET_HEAD_BYTES + 256) // an assembly's headers and metadata
 
 static u64 cpw_dotnet_memory_required(void) {
-    return 2 * (DOTNET_SPEC_CAPACITY + 64) + dotnet_namespaces_memory_required() + CPW_DOTNET_PATHS +
+    return 2 * (DOTNET_SPEC_CAPACITY + 64) + dotnet_namespaces_memory_required() + dotnet_types_memory_required() +
+           CPW_DOTNET_PATHS +
            CPW_DOTNET_SCRATCH + CPW_DOTNET_FILE + 3 * 64;
 }
 
@@ -3760,7 +4086,7 @@ static b32 cpw_dotnet_init(CompletionWorker* w, Arena* arena) {
     arena_init(&w->dotnet_paths, paths, CPW_DOTNET_PATHS, "completion .NET paths");
     arena_init(&w->dotnet_scratch, scratch, CPW_DOTNET_SCRATCH, "completion .NET scratch");
     arena_init(&w->dotnet_file, file, CPW_DOTNET_FILE, "completion .NET assembly");
-    return dotnet_namespaces_init(&w->namespaces, arena);
+    return dotnet_namespaces_init(&w->namespaces, arena) && dotnet_types_init(&w->types, arena);
 }
 
 b32 completion_worker_init(CompletionWorker* w, Arena* arena, SearchIndex* index, u32 text_capacity) {

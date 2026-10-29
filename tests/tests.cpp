@@ -7806,6 +7806,8 @@ static void tw32(u8* p, u32 v) {
     tw16(p + 2, v >> 16);
 }
 
+static u32 test_image(u8* out, u32 capacity, const u8* tables, u32 t, const u8* strings, u32 slen);
+
 // A minimal .NET assembly: one PE32 section with a CLI header and metadata
 // whose TypeDef table has a public type in each namespace of `defined` and
 // an internal one in "Hidden", and whose ExportedType table forwards a type
@@ -7868,7 +7870,14 @@ static u32 test_assembly(u8* out, u32 capacity, const char* const* defined, u32 
         tw16(tables + t + 10, names[defined_count + i]);
         t += 14;
     }
+    return test_image(out, capacity, tables, t, strings, slen);
+}
+
+// An assembly image around a #~ stream and a #Strings heap.
+static u32 test_image(u8* out, u32 capacity, const u8* tables, u32 t, const u8* strings, u32 slen) {
+    memset(out, 0, capacity);
     t = (t + 3) & ~3u;
+    slen = (slen + 3) & ~3u;
     // The metadata root and its two streams.
     const u32 header = 64;
     u32 md_size = header + t + slen;
@@ -7947,6 +7956,116 @@ static void test_dotnet_namespaces(void) {
     memory_shutdown(&memory);
 }
 
+// Adds a zero terminated string to a #Strings heap; returns its index.
+static u32 test_heap_string(u8* heap, u32* used, const char* text) {
+    u32 at = *used;
+    u32 n = (u32)strlen(text) + 1;
+    memcpy(heap + at, text, n);
+    *used += n;
+    return at;
+}
+
+// A class library as a C# compiler writes one (namespace Acme.Widgets, or
+// `space`), with `extra` naming one more public class (a rebuilt library):
+//   public class Gadget { public static Gadget Default; int secret;
+//       public void Spin(); public void Spin(int); public static Gadget Create();
+//       public int Size { get; } void Hidden(); public Gadget(); }
+//   public class FancyGadget : Gadget { public void Polish(); }
+//   public enum Color { Red, Blue }
+//   class Internal { }
+//   public interface IThing { void Touch(); }
+static u32 test_library(u8* out, u32 capacity, const char* space, const char* extra) {
+    if (capacity < 4096) return 0;
+    u8 strings[1024];
+    memset(strings, 0, sizeof(strings));
+    u32 used = 1;
+    u32 s_module = test_heap_string(strings, &used, "<Module>");
+    u32 s_object = test_heap_string(strings, &used, "Object");
+    u32 s_system = test_heap_string(strings, &used, "System");
+    u32 s_enum = test_heap_string(strings, &used, "Enum");
+    u32 s_space = test_heap_string(strings, &used, space);
+    u32 s_gadget = test_heap_string(strings, &used, "Gadget");
+    u32 s_fancy = test_heap_string(strings, &used, "FancyGadget");
+    u32 s_color = test_heap_string(strings, &used, "Color");
+    u32 s_internal = test_heap_string(strings, &used, "Internal");
+    u32 s_thing = test_heap_string(strings, &used, "IThing");
+    u32 s_extra = test_heap_string(strings, &used, extra ? extra : "Unused");
+    static const char* const field_names[] = { "Default", "secret", "value__", "Red", "Blue" };
+    static const u32 field_flags[] = { 0x16, 0x01, 0x0606, 0x8056, 0x8056 };
+    static const char* const method_names[] = { "Spin", "Spin", "Create", "get_Size", "Hidden", ".ctor", "Polish",
+                                                "Touch" };
+    static const u32 method_flags[] = { 0x06, 0x06, 0x16, 0x0806, 0x01, 0x1806, 0x06, 0x05C6 };
+    u32 s_fields[5], s_methods[8];
+    for (u32 i = 0; i < 5; ++i) s_fields[i] = test_heap_string(strings, &used, field_names[i]);
+    for (u32 i = 0; i < 8; ++i) s_methods[i] = test_heap_string(strings, &used, method_names[i]);
+    u32 s_size = test_heap_string(strings, &used, "Size");
+
+    // #~: Module, TypeRef, TypeDef, Field, MethodDef, PropertyMap, Property,
+    // MethodSemantics; every index two bytes.
+    u8 tables[2048];
+    memset(tables, 0, sizeof(tables));
+    tables[4] = 2;
+    tables[7] = 1;
+    static const u32 present[] = { 0x00, 0x01, 0x02, 0x04, 0x06, 0x15, 0x17, 0x18 };
+    u32 type_rows = extra ? 7 : 6;
+    const u32 rows[] = { 1, 2, type_rows, 5, 8, 1, 1, 1 };
+    u64 valid = 0;
+    for (u32 i = 0; i < ARRAY_COUNT(present); ++i) valid |= 1ull << present[i];
+    u64 sorted = (1ull << 0x15) | (1ull << 0x18);
+    tw32(tables + 8, (u32)valid);
+    tw32(tables + 12, (u32)(valid >> 32));
+    tw32(tables + 16, (u32)sorted);
+    tw32(tables + 20, (u32)(sorted >> 32));
+    u32 t = 24;
+    for (u32 i = 0; i < ARRAY_COUNT(rows); ++i, t += 4) tw32(tables + t, rows[i]);
+    tw16(tables + t + 2, s_module);   // Module
+    t += 10;
+    // TypeRef: ResolutionScope, Name, Namespace.
+    tw16(tables + t + 2, s_object);
+    tw16(tables + t + 4, s_system);
+    tw16(tables + t + 8, s_enum);
+    tw16(tables + t + 10, s_system);
+    t += 12;
+    // TypeDef: Flags, Name, Namespace, Extends (TypeDefOrRef), FieldList, MethodList.
+    struct Row { u32 flags, name, space, extends, fields, methods; };
+    const Row types[] = {
+        { 0, s_module, 0, 0, 1, 1 },
+        { 0x100001, s_gadget, s_space, (1 << 2) | 1, 1, 1 },
+        { 0x100001, s_fancy, s_space, (2 << 2) | 0, 3, 7 },
+        { 0x101, s_color, s_space, (2 << 2) | 1, 3, 8 },
+        { 0x100000, s_internal, s_space, (1 << 2) | 1, 6, 8 },
+        { 0xA1, s_thing, s_space, 0, 6, 8 },
+        { 0x100001, s_extra, s_space, (1 << 2) | 1, 6, 9 },
+    };
+    for (u32 i = 0; i < type_rows; ++i, t += 14) {
+        tw32(tables + t, types[i].flags);
+        tw16(tables + t + 4, types[i].name);
+        tw16(tables + t + 6, types[i].space);
+        tw16(tables + t + 8, types[i].extends);
+        tw16(tables + t + 10, types[i].fields);
+        tw16(tables + t + 12, types[i].methods);
+    }
+    for (u32 i = 0; i < 5; ++i, t += 6) {   // Field: Flags, Name, Signature
+        tw16(tables + t, field_flags[i]);
+        tw16(tables + t + 2, s_fields[i]);
+    }
+    for (u32 i = 0; i < 8; ++i, t += 14) {   // MethodDef: RVA, ImplFlags, Flags, Name, Signature, ParamList
+        tw16(tables + t + 6, method_flags[i]);
+        tw16(tables + t + 8, s_methods[i]);
+        tw16(tables + t + 12, 1);
+    }
+    tw16(tables + t, 2);   // PropertyMap: Gadget's properties start at 1
+    tw16(tables + t + 2, 1);
+    t += 4;
+    tw16(tables + t + 2, s_size);   // Property: Flags, Name, Type
+    t += 6;
+    tw16(tables + t, 2);   // MethodSemantics: a getter, get_Size, of property 1
+    tw16(tables + t + 2, 4);
+    tw16(tables + t + 4, (1 << 1) | 1);
+    t += 6;
+    return test_image(out, capacity, tables, t, strings, used);
+}
+
 static void test_dotnet_reads_assemblies(void) {
     Memory memory;
     CHECK(memory_init(&memory, test_budget()));
@@ -7958,7 +8077,7 @@ static void test_dotnet_reads_assemblies(void) {
     u32 size = test_assembly(image, sizeof(image), defined, 3, forwarded, 1);
     CHECK(size > 0x248);
     // Public types and forwarded types name namespaces; internal ones do not.
-    CHECK(dotnet_read_assembly(str_make((const char*)image, size), &ns));
+    CHECK(dotnet_read_assembly(str_make((const char*)image, size), &ns, 0));
     CHECK(dotnet_namespaces_has(&ns, STR("Demo")) && dotnet_namespaces_has(&ns, STR("Demo.Core")) &&
           dotnet_namespaces_has(&ns, STR("Demo.Core.Io")) && dotnet_namespaces_has(&ns, STR("Other")) &&
           dotnet_namespaces_has(&ns, STR("Fwd")) && dotnet_namespaces_has(&ns, STR("Fwd.Types")));
@@ -7966,19 +8085,19 @@ static void test_dotnet_reads_assemblies(void) {
     // Without an ExportedType table too.
     dotnet_namespaces_clear(&ns);
     size = test_assembly(image, sizeof(image), defined, 1, 0, 0);
-    CHECK(dotnet_read_assembly(str_make((const char*)image, size), &ns) && ns.count == 2);
+    CHECK(dotnet_read_assembly(str_make((const char*)image, size), &ns, 0) && ns.count == 2);
     // Not assemblies: nothing.
     dotnet_namespaces_clear(&ns);
-    CHECK(!dotnet_read_assembly(STR(""), &ns) && !dotnet_read_assembly(STR("MZ"), &ns));
+    CHECK(!dotnet_read_assembly(STR(""), &ns, 0) && !dotnet_read_assembly(STR("MZ"), &ns, 0));
     CHECK(!dotnet_read_assembly(STR("not an assembly at all, just some text that is long enough to have a header"),
-                                &ns));
+                                &ns, 0));
     // Every input is hostile: every cut and thousands of damaged copies are
     // read or refused, never read past.
     size = test_assembly(image, sizeof(image), defined, 3, forwarded, 1);
     static u8 copy[8192];
     for (u32 cut = 0; cut < size; ++cut) {
         memcpy(copy, image, cut);
-        dotnet_read_assembly(str_make((const char*)copy, cut), &ns);
+        dotnet_read_assembly(str_make((const char*)copy, cut), &ns, 0);
     }
     u32 seed = 12345;
     for (u32 round = 0; round < 4000; ++round) {
@@ -7989,9 +8108,107 @@ static void test_dotnet_reads_assemblies(void) {
             seed = seed * 1103515245u + 12345u;
             copy[at] = (u8)(seed >> 16);
         }
-        dotnet_read_assembly(str_make((const char*)copy, size), &ns);
+        dotnet_read_assembly(str_make((const char*)copy, size), &ns, 0);
     }
     CHECK(ns.count <= DOTNET_MAX_NAMESPACES);
+    memory_shutdown(&memory);
+}
+
+// A class library's public types and their public members are read by
+// name; what is private, compiler made or special (accessors, constructors,
+// an enum's value__) is not.
+static void test_dotnet_reads_types(void) {
+    Memory memory;
+    MemoryBudget budget = test_budget();
+    budget.permanent = MB(16);   // the types
+    CHECK(memory_init(&memory, budget));
+    DotnetNamespaces ns;
+    DotnetTypes types;
+    CHECK(dotnet_namespaces_init(&ns, &memory.permanent) && dotnet_types_init(&types, &memory.permanent));
+    static u8 image[8192];
+    u32 size = test_library(image, sizeof(image), "Acme.Widgets", 0);
+    CHECK(size && dotnet_read_assembly(str_make((const char*)image, size), &ns, &types));
+    u32 space = dotnet_namespaces_find(&ns, STR("Acme.Widgets"));
+    CHECK(space != INVALID_INDEX && types.type_count == 4 && !types.truncated);
+    u32 gadget = dotnet_types_find(&types, space, STR("Gadget"));
+    u32 fancy = dotnet_types_find(&types, space, STR("FancyGadget"));
+    u32 color = dotnet_types_find(&types, space, STR("Color"));
+    u32 thing = dotnet_types_find(&types, space, STR("IThing"));
+    CHECK(gadget != INVALID_INDEX && fancy != INVALID_INDEX && color != INVALID_INDEX && thing != INVALID_INDEX);
+    CHECK(dotnet_types_find(&types, space, STR("Internal")) == INVALID_INDEX &&
+          dotnet_types_find(&types, space, STR("<Module>")) == INVALID_INDEX);
+    if (gadget == INVALID_INDEX || fancy == INVALID_INDEX || color == INVALID_INDEX || thing == INVALID_INDEX) {
+        memory_shutdown(&memory);
+        return;
+    }
+    CHECK(types.type_kind[gadget] == SYMBOL_CLASS && types.type_kind[color] == SYMBOL_ENUM &&
+          types.type_kind[thing] == SYMBOL_INTERFACE);
+    // Bases by name: FancyGadget's is Gadget, Gadget's System.Object.
+    CHECK(dotnet_name(&types, types.type_base_name[fancy]) == STR("Gadget") &&
+          dotnet_name(&types, types.type_base_namespace[fancy]) == STR("Acme.Widgets"));
+    CHECK(dotnet_name(&types, types.type_base_name[gadget]) == STR("Object") &&
+          dotnet_name(&types, types.type_base_namespace[gadget]) == STR("System"));
+    CHECK(types.type_base_name[thing] == INVALID_INDEX);
+    struct Expected {
+        u32 type;
+        const char* name;
+        u8 kind;
+        u8 flags;
+    };
+    const Expected members[] = {
+        { gadget, "Default", SYMBOL_VARIABLE, DOTNET_MEMBER_STATIC },
+        { gadget, "Spin", SYMBOL_FUNCTION, 0 },
+        { gadget, "Create", SYMBOL_FUNCTION, DOTNET_MEMBER_STATIC },
+        { gadget, "Size", SYMBOL_PROPERTY, 0 },
+        { fancy, "Polish", SYMBOL_FUNCTION, 0 },
+        { color, "Red", SYMBOL_ENUMERATOR, DOTNET_MEMBER_STATIC },
+        { color, "Blue", SYMBOL_ENUMERATOR, DOTNET_MEMBER_STATIC },
+        { thing, "Touch", SYMBOL_FUNCTION, 0 },
+    };
+    CHECK(types.member_count == ARRAY_COUNT(members));   // Spin once; no secret, Hidden, get_Size, .ctor, value__
+    for (u32 i = 0; i < ARRAY_COUNT(members) && i < types.member_count; ++i) {
+        const Expected* e = &members[i];
+        u32 first = types.type_first[e->type];
+        b32 found = 0;
+        for (u32 m = first; m < first + types.type_member_count[e->type]; ++m) {
+            if (dotnet_name(&types, types.member_name[m]) != str_cstr(e->name)) continue;
+            found = types.member_kind[m] == e->kind && types.member_flags[m] == e->flags;
+        }
+        CHECK(found);
+    }
+    // The first assembly's type wins; clearing empties.
+    CHECK(dotnet_read_assembly(str_make((const char*)image, size), &ns, &types) && types.type_count == 4 &&
+          types.member_count == ARRAY_COUNT(members));
+    dotnet_types_clear(&types);
+    CHECK(types.type_count == 0 && types.member_count == 0 &&
+          dotnet_types_find(&types, space, STR("Gadget")) == INVALID_INDEX);
+    // Every input is hostile: every cut and thousands of damaged copies are
+    // read or refused, never read past, and what is read stays in bounds.
+    static u8 copy[8192];
+    for (u32 cut = 0; cut < size; cut += 7) {
+        dotnet_namespaces_clear(&ns);
+        dotnet_types_clear(&types);
+        memcpy(copy, image, cut);
+        dotnet_read_assembly(str_make((const char*)copy, cut), &ns, &types);
+    }
+    u32 seed = 12345;
+    for (u32 round = 0; round < 4000; ++round) {
+        memcpy(copy, image, size);
+        for (u32 k = 0; k < 4; ++k) {
+            seed = seed * 1103515245u + 12345u;
+            u32 at = 0x248 + (seed >> 8) % (size - 0x248);
+            seed = seed * 1103515245u + 12345u;
+            copy[at] = (u8)(seed >> 16);
+        }
+        dotnet_namespaces_clear(&ns);
+        dotnet_types_clear(&types);
+        dotnet_read_assembly(str_make((const char*)copy, size), &ns, &types);
+        for (u32 i = 0; i < types.type_count; ++i) {
+            CHECK(types.type_namespace[i] < ns.count && types.type_name[i] < types.name_count &&
+                  types.type_first[i] + types.type_member_count[i] <= types.member_count);
+        }
+        for (u32 m = 0; m < types.member_count; ++m) CHECK(types.member_name[m] < types.name_count);
+    }
     memory_shutdown(&memory);
 }
 
@@ -8456,7 +8673,7 @@ static void test_completion_using_namespaces(void) {
     // access, a string, a comment, C++.
     static const char* const others[] = {
         "class C { void M() { using var|",
-        "class C { void M() { using (var x = System.|",
+        "class C { void M() { using (var x = Unknown.|",
         "using (S|",
         "x.using S|",
         "var s = \"using S|",
@@ -8475,6 +8692,86 @@ static void test_completion_using_namespaces(void) {
     memory_shutdown(&memory);
 }
 
+static DotnetTypes g_using_types;
+
+static CompletionSession* complete_types(const char* marked) {
+    CompletionSource src;
+    memset(&src, 0, sizeof(src));
+    src.caret = caret_text(marked, g_completion_text, sizeof(g_completion_text));
+    src.text = g_completion_text;
+    src.length = (u32)strlen(g_completion_text);
+    src.language = SOURCE_CSHARP;
+    src.file = INVALID_INDEX;
+    src.namespaces = &g_using_namespaces;
+    src.types = &g_using_types;
+    completion_begin(&g_completion, 0, &src);
+    return &g_completion;
+}
+
+// A referenced assembly's types complete where their namespace is
+// imported, and their members after `Type.` and `value.`, as in Visual
+// Studio.
+static void test_completion_assembly_types(void) {
+    Memory memory;
+    MemoryBudget budget = test_budget();
+    budget.permanent = MB(16);   // the types
+    CHECK(memory_init(&memory, budget));
+    CHECK(dotnet_namespaces_init(&g_using_namespaces, &memory.permanent) &&
+          dotnet_types_init(&g_using_types, &memory.permanent));
+    static u8 image[8192];
+    u32 size = test_library(image, sizeof(image), "Acme.Widgets", 0);
+    CHECK(dotnet_read_assembly(str_make((const char*)image, size), &g_using_namespaces, &g_using_types));
+
+    // Types: in the namespaces the document imports or declares.
+    CompletionSession* s = complete_types("using Acme.Widgets;\nclass C { void M() { Gad| } }");
+    CHECK(first_item(s) == STR("Gadget") && has_item(s, "FancyGadget") && !has_item(s, "Internal"));
+    const CompletionItem* it = completion_item(s, 0);
+    CHECK(it && it->kind == SYMBOL_CLASS && str_make(it->detail, it->detail_len) == STR("Acme.Widgets"));
+    s = complete_types("class C { void M() { Gad| } }");
+    CHECK(!has_item(s, "Gadget"));
+    s = complete_types("namespace Acme.Widgets;\nclass C { void M() { Gad| } }");
+    CHECK(has_item(s, "Gadget"));
+    s = complete_types("namespace Acme.Widgets.Tests\n{\n    class C { void M() { Col| } }\n}");
+    CHECK(has_item(s, "Color"));
+    s = complete_types("global using Acme.Widgets;\nclass C { void M() { ITh| } }");
+    CHECK(has_item(s, "IThing"));
+    s = complete_types("using W = Acme.Widgets;\nclass C { void M() { Gad| } }");
+    CHECK(!has_item(s, "Gadget"));   // an alias imports nothing
+    s = complete_types("class C { void M() { Acm| } }");
+    CHECK(has_item(s, "Acme"));
+    // `Ns.`: its namespaces and types; the list opens.
+    s = complete_types("class C { void M() { var x = Acme.|");
+    CHECK(s->resolved && has_item(s, "Widgets"));
+    s = complete_types("class C { void M() { var x = Acme.Widgets.|");
+    CHECK(s->resolved && has_item(s, "Gadget") && has_item(s, "Color") && has_item(s, "IThing") &&
+          !has_item(s, "Internal"));
+    s = complete_types("using static Acme.Widgets.|");
+    CHECK(s->using_namespace && has_item(s, "Gadget"));
+    // `Type.`: its static members.
+    s = complete_types("using Acme.Widgets;\nclass C { void M() { Gadget.|");
+    CHECK(s->resolved && has_item(s, "Default") && has_item(s, "Create") && !has_item(s, "Spin") &&
+          !has_item(s, "Size") && !has_item(s, "secret") && !has_item(s, "get_Size"));
+    s = complete_types("class C { void M() { Acme.Widgets.Color.|");
+    CHECK(s->resolved && s->count == 2 && has_item(s, "Red") && has_item(s, "Blue"));
+    // `value.`: its instance members, and its bases'.
+    s = complete_types("using Acme.Widgets;\nclass C { void M() { Gadget g = Gadget.Create(); g.|");
+    CHECK(s->resolved && has_item(s, "Spin") && has_item(s, "Size") && !has_item(s, "Create"));
+    s = complete_types("using Acme.Widgets;\nclass C { void M() { var g = new FancyGadget(); g.|");
+    CHECK(s->resolved && has_item(s, "Polish") && has_item(s, "Spin"));
+    s = complete_types("using Acme.Widgets;\nclass C { void M(Gadget Gadget) { Gadget.|");
+    CHECK(has_item(s, "Spin") && !has_item(s, "Create"));   // a parameter named like its type
+    // Unqualified: the members of an assembly base, and of `using static` types.
+    s = complete_types("using Acme.Widgets;\nclass C : FancyGadget { void M() { Sp| } }");
+    CHECK(has_item(s, "Spin"));
+    s = complete_types("using static Acme.Widgets.Gadget;\nclass C { void M() { Cre| } }");
+    CHECK(has_item(s, "Create"));
+    // Without types nothing breaks.
+    dotnet_types_clear(&g_using_types);
+    s = complete_types("using Acme.Widgets;\nclass C { void M() { Gadget g; g.|");
+    CHECK(!has_item(s, "Spin"));
+    memory_shutdown(&memory);
+}
+
 static u32 worker_post_text(CompletionWorker* w, const char* marked, u32 language) {
     CompletionRequest* r = completion_worker_request(w);
     char text[256];
@@ -8486,6 +8783,71 @@ static u32 worker_post_text(CompletionWorker* w, const char* marked, u32 languag
     r->flags = COMPLETION_REQUEST_LIST;
     r->refine_base = 0;
     return completion_worker_post(w);
+}
+
+static b32 result_has(const CompletionResult* r, const char* name) {
+    for (u32 i = 0; r && i < r->count; ++i) {
+        if (result_item(r, i) == str_cstr(name)) return 1;
+    }
+    return 0;
+}
+
+// A project's own assembly reference (Reference with a HintPath): its types
+// complete once read, and after the library is rebuilt the next Reload or
+// Rebuild Index (the same references posted again) reads it again.
+static void test_completion_worker_assembly_reference(void) {
+    Memory memory;
+    CHECK(memory_init(&memory, test_budget()));
+    char dir[128];
+    snprintf(dir, sizeof(dir), "jooballin_reference_test_%llu", (unsigned long long)platform_ticks());
+    CHECK(test_make_directory(dir));
+    String root = platform_absolute_path(&memory.permanent, &memory.scratch, str_cstr(dir));
+    static u8 image[8192];
+    u32 size = test_library(image, sizeof(image), "Acme.Widgets", 0);
+    String path = test_put_file(&memory, root, "libs/Acme.dll", image, size);
+    CHECK(path.len);
+    char spec[1024];
+    snprintf(spec, sizeof(spec), "S %.*s%cnone\nN %.*s%cnone\nX %.*s%cnone\nF net10.0\nA %.*s\n", (int)root.len,
+             root.data, PATH_SEP, (int)root.len, root.data, PATH_SEP, (int)root.len, root.data, PATH_SEP,
+             (int)path.len, path.data);
+
+    static CompletionWorker worker;
+    CompletionWorker* w = &worker;
+    u64 bytes = completion_worker_memory_required(4096);
+    void* block = malloc(bytes);
+    Arena arena;
+    arena_init(&arena, block, bytes, "worker");
+    CHECK(block && completion_worker_init(w, &arena, 0, 4096));
+    completion_worker_references(w, str_cstr(spec), 0);
+    worker_post_text(w, "class C { }", SOURCE_CSHARP);   // C# asks for the assemblies
+    const CompletionResult* result = worker_result(w, 0);
+    u32 seq = worker_post_text(w, "using Acme.Widgets;\nclass C { void M() { Gad| } }", SOURCE_CSHARP);
+    result = worker_result(w, result);
+    CHECK(result && result->list_seq == seq && result_has(result, "Gadget") && !result_has(result, "Sprocket"));
+    seq = worker_post_text(w, "using Acme.Widgets;\nclass C { void M() { Gadget.|", SOURCE_CSHARP);
+    result = worker_result(w, result);
+    CHECK(result && result->list_seq == seq && result->resolved && result_has(result, "Create"));
+    seq = worker_post_text(w, "using |", SOURCE_CSHARP);
+    result = worker_result(w, result);
+    CHECK(result && result->list_seq == seq && result_has(result, "Acme"));
+    // The library is rebuilt with a new class; Rebuild Index posts the same
+    // references again.
+    size = test_library(image, sizeof(image), "Acme.Widgets", "Sprocket");
+    CHECK(test_put_file(&memory, root, "libs/Acme.dll", image, size).len);
+    completion_worker_references(w, str_cstr(spec), 0);
+    seq = worker_post_text(w, "using Acme.Widgets;\nclass C { void M() { Spr| } }", SOURCE_CSHARP);
+    result = worker_result(w, result);
+    CHECK(result && result->list_seq == seq && result_has(result, "Sprocket") && result->note_len == 0);
+    // Full is not fatal: a list says when types did not fit.
+    w->types.truncated = 1;
+    seq = worker_post_text(w, "using Acme.Widgets;\nclass C { void M() { Gad| } }", SOURCE_CSHARP);
+    result = worker_result(w, result);
+    CHECK(result && result->list_seq == seq && result_has(result, "Gadget") &&
+          str_starts_with(str_make(result->note, result->note_len), STR("Some .NET types and members are missing")));
+    completion_worker_shutdown(w);
+    free(block);
+    test_remove_tree(&memory.scratch, root);
+    memory_shutdown(&memory);
 }
 
 // The worker reads the solution's assemblies once C# asks, and a using
@@ -9248,6 +9610,7 @@ int main(int argc, char** argv) {
     test_workspace_creates_programs_and_references();
     test_dotnet_namespaces();
     test_dotnet_reads_assemblies();
+    test_dotnet_reads_types();
     test_dotnet_versions();
     test_dotnet_references();
     test_recent_list();
@@ -9269,7 +9632,9 @@ int main(int argc, char** argv) {
     test_completion_survives_every_caret();
     test_completion_worker();
     test_completion_using_namespaces();
+    test_completion_assembly_types();
     test_completion_worker_namespaces();
+    test_completion_worker_assembly_reference();
     test_dock_layout_and_moves();
     test_dock_hide_and_float();
     test_dock_save_load();

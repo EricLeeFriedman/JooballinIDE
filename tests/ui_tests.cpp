@@ -2846,7 +2846,7 @@ int main(void) {
     test_goldens();
     {
         u64 worker_size = completion_worker_memory_required(65536);
-        CHECK(completion_worker_init(&g_worker, &g_arena, 0, 65536) && worker_size < MB(8));
+        CHECK(completion_worker_init(&g_worker, &g_arena, 0, 65536) && worker_size < MB(20));   // most of it the assemblies' types and members
     }
     test_completion_view();
     test_completion_golden();

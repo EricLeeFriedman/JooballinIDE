@@ -25,6 +25,11 @@
 //     Studio: the next part of every namespace under the one typed so far,
 //     from the solution's reference assemblies (dotnet.h) and from the
 //     namespaces its C# files declare.
+//   * In C# the public types of the reference assemblies complete in the
+//     namespaces the document imports, `Ns.` lists a namespace's namespaces
+//     and types, and `Type.` and `value.` (a value whose declared type is
+//     an assembly type) list the type's public members and its bases'.
+//     Assembly members have names only: nothing after them resolves.
 //   * completion_step scans the index for symbols in budgeted slices; items
 //     improve while it runs and while the index grows.
 //   * The completion worker (at the end of this file) runs all of this on
@@ -52,6 +57,8 @@
 #define COMPLETION_MAX_OVERLOADS 16
 #define COMPLETION_MAX_CLASSES 256   // class bodies of the document before the caret
 #define COMPLETION_MAX_MEMBERS 2048  // ... and their members
+#define COMPLETION_MAX_IMPORTS 64   // C# namespaces imported by a document
+#define COMPLETION_IMPORT_BYTES 4096
 #define COMPLETION_DECL_MEMBER 0x80000000u // CompletionItem::decl names CompletionContext::members[decl & ~this]
 
 // What an item is. Index symbols use their SymbolKind.
@@ -61,6 +68,11 @@ enum CompletionKind {
     COMPLETION_KIND_KEYWORD,
     COMPLETION_KIND_WORD,       // another identifier of the document
     COMPLETION_KIND_COUNT,
+};
+
+enum CompletionDotnetMembers {
+    COMPLETION_DOTNET_STATIC = 1,    // `Type.`
+    COMPLETION_DOTNET_INSTANCE = 2,  // `value.` (both unqualified in a class)
 };
 
 enum CompletionAccess {
@@ -189,6 +201,7 @@ struct CompletionSource {
     u32              file;       // the document's index file, or INVALID_INDEX
     CompletionFiles* files;      // other indexed files are read through it; may be null
     const DotnetNamespaces* namespaces; // the reference assemblies' namespaces (C#); may be null
+    const DotnetTypes* types;    // ... and their types and members (C#); may be null
 };
 
 struct CompletionSession {
@@ -211,6 +224,19 @@ struct CompletionSession {
     b32  using_keywords;         // `static` can still come (right after `using`)
     char qualifier[COMPLETION_NAME_CAP];
     u32  qualifier_len;
+    // C# code: the reference assemblies' types complete in the namespaces
+    // the document imports (its using directives, the namespaces it
+    // declares and the SDK's implicit usings), names back to back; `using
+    // static` types' static members complete too.
+    u32  import_count;
+    u32  import_start[COMPLETION_MAX_IMPORTS];
+    u16  import_len[COMPLETION_MAX_IMPORTS];
+    u8   import_static[COMPLETION_MAX_IMPORTS];
+    u32  import_used;
+    char import_chars[COMPLETION_IMPORT_BYTES];
+    b32  namespace_access;       // `System.Collections.`: the qualifier's namespaces and types
+    u32  dotnet_members;         // which members of the scopes that are assembly types:
+                                 // CompletionDotnetMembers
     // Types whose members are listed (member access) or ranked first (the
     // enclosing class): [0] is the type itself, then its bases.
     u32  scope_count;
@@ -395,6 +421,7 @@ struct CompletionWorker {
     b32               dotnet_rooted;  // dotnet_roots were found
     ArenaMark         paths_base;
     DotnetNamespaces  namespaces;
+    DotnetTypes       types;
     DotnetAssemblies  assemblies;     // in dotnet_paths
     u32               assembly_next;  // the next one to read
     u32               assemblies_read;     // .NET assemblies among those read
