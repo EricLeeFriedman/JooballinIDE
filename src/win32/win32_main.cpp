@@ -15,7 +15,9 @@
 // solution configuration, platform and startup project and builds and starts
 // it with MSBuild (build.h); the build's output streams into the Output
 // panel. The Terminal panel, under the documents with the Output panel,
-// runs PowerShell in the solution's folder (terminal.h).
+// runs PowerShell in the solution's folder (terminal.h). The Git menu and
+// the branch on the status bar work on the Git repository holding the
+// solution (git.h); Git's output goes to the Output panel too.
 //
 // Frames are drawn only when something changed, right after the swap chain is
 // ready for a new one (win32_window.h), into one of two alternating frame
@@ -35,6 +37,7 @@
 #include "code/editor.h"
 #include "ide/exclusions.h"
 #include "code/finder.h"
+#include "ide/git.h"
 #include "base/jobs.h"
 #include "base/memory.h"
 #include "base/platform.h"
@@ -98,6 +101,7 @@
 #define APP_TERMINAL_SCROLLBACK 5000                      // lines kept above the screen
 #define APP_TERMINAL_CHUNK KB(64)                         // output read per step
 #define APP_TERMINAL_INPUT KB(64)                         // input one frame can send (a paste)
+#define APP_GIT_MENU_BRANCHES 30                          // branches a menu lists (local ones first)
 
 // Messages posted to the main window. They are numbered in this one list so
 // that two features can never pick the same number.
@@ -113,6 +117,7 @@ enum AppMessage {
     APP_WM_TERMINAL,              // the terminal's shell wrote output or changed state
     APP_WM_DOTNET_COLORS,         // the completion worker read a C# solution's assemblies: new colors
     APP_WM_WATCH,                 // another program changed the solution's files
+    APP_WM_GIT,                   // the Git worker has output, a new state, or a file read
 };
 
 enum AppCommand {
@@ -193,8 +198,17 @@ enum AppCommand {
     APP_CMD_CREATE_RUN,           // create what the dialog asked for
     APP_CMD_REMOVE_REFERENCE,     // the selected reference of a C# project (Del in the Solution Explorer)
     APP_CMD_RELOAD_CHANGED,       // the solution's files changed on disk
+    APP_CMD_GIT_FETCH,
+    APP_CMD_GIT_PULL,
+    APP_CMD_GIT_PUSH,
+    APP_CMD_GIT_SYNC,             // pull, then push
+    APP_CMD_GIT_REFRESH,          // read the repository again, with git status
+    APP_CMD_GIT_CANCEL,           // end the Git command that runs
+    APP_CMD_GIT_SIGN_IN,          // GitHub, through Git Credential Manager
     APP_CMD_RECENT_BASE = 100,   // + index into the recent list
     APP_CMD_CLOSE_WINDOW_BASE = 200,   // + floating window: close it and its panels
+    APP_CMD_GIT_SIGN_OUT_BASE = 300,   // + index into the GitHub accounts
+    APP_CMD_GIT_BRANCH_BASE = 1000,    // + branch index: switch to it
 };
 
 // Kinds of docking panels (Dock::panel_kind).
@@ -447,6 +461,28 @@ struct App {
     b32         counterpart_ready;
     u32         counterpart_request;
     char        counterpart_file[APP_DOCUMENT_PATH];
+
+    // Git: the worker, the newest state and report it gave, the folder of
+    // the solution its requests are about, and the open documents read
+    // again (one at a time, on its thread) after the working tree changed.
+    GitWorker   git;
+    b32         git_ready;
+    GitState    git_state;
+    GitReport   git_report;
+    u32         git_version;
+    u32         git_tree_changes;
+    char        git_folder[GIT_PATH_CAPACITY];   // empty without a loaded solution
+    b32         git_cr;              // Git's output ended with a carriage return
+    u32         git_reload_slot;     // the next document slot to read again, APP_DOCUMENT_SLOTS when done
+    u32         git_read_request;    // the read waiting for its answer, 0 when none
+    u32         git_read_slot;       // ... and the document it is for
+    char        git_read_path[APP_DOCUMENT_PATH];   // ... and its path then
+    // The Switch Branch menu (the Git menu's and the status bar's), made
+    // when the state changes.
+    UiMenuItem  git_branch_items[APP_GIT_MENU_BRANCHES + 3];
+    u32         git_branch_item_count;
+    char        git_labels[APP_GIT_MENU_BRANCHES][2 * GIT_NAME_CAPACITY];   // '&' doubled
+    char        git_more[64];        // "N more branches not shown"
 
     // Microsoft Defender exclusion offer.
     char*       defender_text;   // APP_DEFENDER_BYTES
@@ -1282,6 +1318,8 @@ static const char* app_create_failure(u32 kind) {
     }
 }
 
+static void app_git_follow_solution(void);
+
 static void app_workspace_loaded(void) {
     Workspace* ws = &g_app.workspace;
     u32 created = SCAFFOLD_NONE;
@@ -1340,6 +1378,7 @@ static void app_workspace_loaded(void) {
         app_show_welcome();
     }
     if (creation && create_error) app_show_error(app_create_failure(created), str_cstr(create_error));
+    app_git_follow_solution();
     app_dirty();
 }
 
@@ -2254,6 +2293,192 @@ static void app_build_stop(void) {
     if (build_runner_busy(&g_app.build)) build_runner_cancel(&g_app.build);
     else build_runner_stop_program(&g_app.build);
     app_build_poll();
+}
+
+// ---------------------------------------------------------------------------
+// Git.
+
+static void app_menu_item(UiMenuItem* item, String label, u32 command, u32 flags);
+
+// Runs on the Git worker's thread when it has output, a new state or a file.
+static void app_git_notify(void* user) {
+    (void)user;
+    HWND hwnd = g_app.window.hwnd;
+    if (hwnd) PostMessageW(hwnd, APP_WM_GIT, 0, 0);
+}
+
+// Appends to the Output panel, which follows the end while its caret is there.
+static void app_output_append(String text) {
+    EditorBuffer* out = &g_app.output.editor;
+    u32 length = editor_length(out);
+    b32 follow = out->caret_count == 1 && out->carets[0].head == length && out->carets[0].anchor == length;
+    editor_append(out, text);
+    if (follow) {
+        u32 end = editor_length(out);
+        editor_set_caret(out, end, end);
+        g_app.output.view.reveal = 1;
+    }
+    app_dirty();
+}
+
+// Posts a Git op on the repository holding the solution. What changes the
+// working tree waits until no document has unsaved changes: Git works with
+// the files on disk, and a document with edits is not read again after it.
+// (Saving here would write on the UI thread.)
+static void app_git_command(u32 op, String arg) {
+    if (!g_app.git_ready) {
+        app_show_error("Git cannot be used: its thread did not start.", STR(""));
+        return;
+    }
+    if ((op == GIT_OP_PULL || op == GIT_OP_SYNC || op == GIT_OP_SWITCH) && app_any_unsaved()) {
+        app_show_error("Save the open documents first (File > Save All): Pull, Sync and switching branches change "
+                       "the files on disk.", STR(""));
+        return;
+    }
+    git_worker_post(&g_app.git, op, str_cstr(g_app.git_folder), arg);
+    app_dirty();
+}
+
+// The Git repository followed is the one holding the loaded solution (none
+// without one). Reading it costs a few small file reads on the worker.
+static void app_git_follow_solution(void) {
+    Workspace* ws = &g_app.workspace;
+    String dir = workspace_ready(ws) ? ws->sol.dir : str_make("", 0);
+    if (dir.len >= sizeof(g_app.git_folder)) dir.len = 0;
+    memcpy(g_app.git_folder, dir.data, dir.len);
+    g_app.git_folder[dir.len] = 0;
+    if (g_app.git_ready) git_worker_post(&g_app.git, GIT_OP_REFRESH, dir, STR(""));
+}
+
+// Makes the Switch Branch menu from the state: local branches, then remote
+// ones, the current one checked. What does not fit is counted in a last
+// line ("Full is not fatal").
+static void app_git_branch_menu(void) {
+    const GitState* git = &g_app.git_state;
+    UiMenuItem* items = g_app.git_branch_items;
+    u32 count = 0, listed = 0;
+    b32 remote_seen = 0;
+    for (u32 i = 0; i < git->branch_count && listed < APP_GIT_MENU_BRANCHES; ++i) {
+        b32 remote = (git->branch_flags[i] & GIT_BRANCH_REMOTE) != 0;
+        if (remote && !remote_seen && count) app_menu_item(&items[count++], STR(""), 0, UI_MENU_SEPARATOR);
+        remote_seen |= remote;
+        // '&' marks a mnemonic in menus; "&&" shows one.
+        String name = git_branch_name(git, i);
+        char* label = g_app.git_labels[listed];
+        u32 n = 0;
+        for (u32 k = 0; k < name.len && n + 2 < sizeof(g_app.git_labels[0]); ++k) {
+            if (name.data[k] == '&') label[n++] = '&';
+            label[n++] = name.data[k];
+        }
+        app_menu_item(&items[count++], str_make(label, n), APP_CMD_GIT_BRANCH_BASE + i,
+                      (git->branch_flags[i] & GIT_BRANCH_CURRENT) ? (u32)UI_MENU_CHECKED : 0u);
+        ++listed;
+    }
+    u32 hidden = git->branch_count - listed + git->dropped;
+    if (hidden) {
+        int n = snprintf(g_app.git_more, sizeof(g_app.git_more), "%u more branch%s not shown", hidden,
+                         hidden == 1 ? " is" : "es are");
+        app_menu_item(&items[count++], str_make(g_app.git_more, (u32)MIN(MAX(n, 0), (int)sizeof(g_app.git_more) - 1)),
+                      0, UI_MENU_DISABLED);
+    }
+    if (!count) app_menu_item(&items[count++], git->found ? STR("No Branches") : STR("No Git Repository"), 0,
+                              UI_MENU_DISABLED);
+    g_app.git_branch_item_count = count;
+}
+
+// Reads the next open document without unsaved changes again, on the
+// worker's thread.
+static void app_git_reload_next(void) {
+    g_app.git_read_request = 0;
+    while (g_app.git_ready && g_app.git_reload_slot < APP_DOCUMENT_SLOTS) {
+        u32 slot = g_app.git_reload_slot++;
+        AppDocument* doc = &g_app.documents[slot];
+        if (!doc->used || !doc->path[0] || editor_dirty(&doc->editor)) continue;
+        u32 request = git_worker_post_read(&g_app.git, str_cstr(doc->path));
+        if (!request) continue;
+        g_app.git_read_request = request;
+        g_app.git_read_slot = slot;
+        snprintf(g_app.git_read_path, sizeof(g_app.git_read_path), "%s", doc->path);
+        return;
+    }
+}
+
+// A document's text as it is on disk now (called by the worker's take).
+// One edited meanwhile, closed, or whose file is gone (a branch without it)
+// is left as it is.
+static void app_git_take_document(void* user, String text, b32 ok) {
+    (void)user;
+    AppDocument* doc = &g_app.documents[g_app.git_read_slot];
+    if (!ok || !doc->used || editor_dirty(&doc->editor) || strcmp(doc->path, g_app.git_read_path) != 0) return;
+    EditorBuffer* e = &doc->editor;
+    if (text.len > APP_DOCUMENT_BYTES || editor_text(e) == text) return;
+    // The caret stays on its line (as far as the new text goes).
+    u32 line = editor_line_of(e, e->carets[e->primary].head);
+    if (!editor_set_text(e, text)) return;
+    editor_mark_saved(e);
+    line = MIN(line, e->line_count ? e->line_count - 1 : 0);
+    u32 at = editor_line_start(e, line);
+    editor_set_caret(e, at, at);
+    app_dirty();
+}
+
+// HEAD moved (a branch was switched or pulled, here or by another program):
+// like Visual Studio, the solution loads again, keeping the user's place,
+// and the open documents without unsaved changes are read again.
+static void app_git_tree_changed(void) {
+    if (workspace_ready(&g_app.workspace)) {
+        g_app.watch_pending = 1;
+        app_reload_changed();
+    }
+    g_app.git_reload_slot = 0;
+    if (!g_app.git_read_request) app_git_reload_next();
+}
+
+// Takes what the Git worker has: output for the Output panel, the newest
+// state and how the last command went, and documents read again.
+static void app_git_poll(void) {
+    if (!g_app.git_ready) return;
+    char* chunk = g_app.output_chunk;
+    u32 dropped = 0;
+    u32 n = git_worker_take_output(&g_app.git, chunk, APP_OUTPUT_CHUNK, &dropped);
+    if (n) {
+        // Line breaks become "\n"; a carriage return on its own ends a line.
+        u32 kept = 0;
+        b32 cr = g_app.git_cr;
+        for (u32 i = 0; i < n; ++i) {
+            char ch = chunk[i];
+            b32 skip = ch == '\n' && cr;
+            cr = ch == '\r';
+            if (!skip) chunk[kept++] = cr ? '\n' : ch;
+        }
+        g_app.git_cr = cr;
+        app_output_append(str_make(chunk, kept));
+    }
+    if (dropped) {
+        char text[96];
+        int k = snprintf(text, sizeof(text), "(%u bytes of Git's output were not kept)\n", dropped);
+        if (k > 0) app_output_append(str_make(text, MIN((u32)k, (u32)sizeof(text) - 1)));
+    }
+    if (git_worker_take(&g_app.git, &g_app.git_version, &g_app.git_state, &g_app.git_report)) {
+        const GitReport* r = &g_app.git_report;
+        b32 chosen = r->op != GIT_OP_NONE && r->op != GIT_OP_REFRESH && r->op != GIT_OP_STATUS;
+        if (chosen && r->code == GIT_RESULT_FAILED) app_show_output(0);
+        if (chosen && (r->code == GIT_RESULT_REFUSED || r->code == GIT_RESULT_NO_GIT || r->code == GIT_RESULT_FAILED)) {
+            app_show_error("", str_cstr(r->message));
+        }
+        if (r->tree_changes != g_app.git_tree_changes) {
+            g_app.git_tree_changes = r->tree_changes;
+            app_git_tree_changed();
+        }
+        app_git_branch_menu();
+        app_dirty();
+    }
+    if (g_app.git_read_request &&
+        git_worker_take_read(&g_app.git, g_app.git_read_request, app_git_take_document, 0)) {
+        app_git_reload_next();
+    }
+    // The status bar shows what runs.
+    app_dirty();
 }
 
 // ---------------------------------------------------------------------------
@@ -3264,6 +3489,21 @@ static void app_execute(u32 command) {
         app_close_window(command - APP_CMD_CLOSE_WINDOW_BASE);
         return;
     }
+    if (command >= APP_CMD_GIT_BRANCH_BASE && command < APP_CMD_GIT_BRANCH_BASE + GIT_MAX_BRANCHES) {
+        u32 index = command - APP_CMD_GIT_BRANCH_BASE;
+        const GitState* git = &g_app.git_state;
+        if (index < git->branch_count && !(git->branch_flags[index] & GIT_BRANCH_CURRENT)) {
+            app_git_command(GIT_OP_SWITCH, git_branch_name(git, index));
+        }
+        return;
+    }
+    if (command >= APP_CMD_GIT_SIGN_OUT_BASE && command < APP_CMD_GIT_SIGN_OUT_BASE + GIT_MAX_ACCOUNTS) {
+        u32 index = command - APP_CMD_GIT_SIGN_OUT_BASE;
+        if (index < g_app.git_report.account_count) {
+            app_git_command(GIT_OP_SIGN_OUT, str_cstr(g_app.git_report.accounts[index]));
+        }
+        return;
+    }
     if (command >= APP_CMD_RECENT_BASE && command < APP_CMD_RECENT_BASE + WORKSPACE_RECENT_CAPACITY) {
         u32 index = command - APP_CMD_RECENT_BASE;
         if (index < g_app.recent.count && app_check_unsaved(command, -1)) {
@@ -3301,6 +3541,15 @@ static void app_execute(u32 command) {
         break;
     case APP_CMD_REMOVE_REFERENCE: app_remove_reference(); break;
     case APP_CMD_RELOAD_CHANGED: app_reload_changed(); break;
+    case APP_CMD_GIT_FETCH: app_git_command(GIT_OP_FETCH, STR("")); break;
+    case APP_CMD_GIT_PULL: app_git_command(GIT_OP_PULL, STR("")); break;
+    case APP_CMD_GIT_PUSH: app_git_command(GIT_OP_PUSH, STR("")); break;
+    case APP_CMD_GIT_SYNC: app_git_command(GIT_OP_SYNC, STR("")); break;
+    case APP_CMD_GIT_REFRESH: app_git_command(GIT_OP_STATUS, STR("")); break;
+    case APP_CMD_GIT_SIGN_IN: app_git_command(GIT_OP_SIGN_IN, STR("")); break;
+    case APP_CMD_GIT_CANCEL:
+        if (g_app.git_ready) git_worker_cancel(&g_app.git);
+        break;
     case APP_CMD_OPEN_FILE:
         if (app_file_dialog(L"Open File", L"All Files (*.*)\0*.*\0", g_app.wide)) app_open_path(g_app.wide);
         break;
@@ -3323,6 +3572,7 @@ static void app_execute(u32 command) {
         app_reset_views();
         g_app.details_node = INVALID_INDEX;
         app_show_welcome();
+        app_git_follow_solution();
         break;
     case APP_CMD_CLOSE_TAB:
         app_request_close_panel(g_app.dock.active_document);
@@ -4450,7 +4700,42 @@ static u32 app_toolbar(Ui* ui, UiRect r) {
     return command;
 }
 
-static void app_status(Ui* ui, UiRect r) {
+// The status bar; returns the command chosen in the Git branch's menu.
+static u32 app_status(Ui* ui, UiRect r) {
+    // The Git branch sits at the right end, as in Visual Studio; a click
+    // lists the branches to switch to.
+    u32 command = 0;
+    const GitState* git = &g_app.git_state;
+    UiId branch_id = ui_id(ui, STR("git branch"));
+    if (git->found) {
+        const UiMetrics* m = &ui->m;
+        const UiColors* c = &ui->colors;
+        u32 op = g_app.git_ready ? atomic_load_u32(&g_app.git.running_op) : (u32)GIT_OP_NONE;
+        const char* head = git->head_len ? git->head : "(no branch)";
+        char text[GIT_NAME_CAPACITY + 128];
+        int n;
+        if (op != GIT_OP_NONE && op != GIT_OP_REFRESH) {
+            n = snprintf(text, sizeof(text), "%s...   %s", git_op_progress(op), head);
+        } else if (git->detached) {
+            n = snprintf(text, sizeof(text), "HEAD detached at %s", head);
+        } else if (git->status_known && (git->ahead || git->behind)) {
+            n = snprintf(text, sizeof(text), "%s   (%u to push, %u to pull)", head, git->ahead, git->behind);
+        } else {
+            n = snprintf(text, sizeof(text), "%s", head);
+        }
+        String label = str_make(text, (u32)MIN(MAX(n, 0), (int)sizeof(text) - 1));
+        f32 width = MIN(ui_text_width(ui, UI_FONT_UI, label) + 4.0f * m->padding, ui_width(r) * 0.5f);
+        UiRect segment = ui_cut_right(&r, width);
+        UiResponse resp = ui_interact(ui, branch_id, segment, 0);
+        ui_fill(ui, segment, resp.hovered ? c->hover : c->status_bar);
+        ui_set_clip(ui, segment);
+        ui_text(ui, UI_FONT_UI, segment, label, resp.hovered ? c->text : c->status_text, UI_ALIGN_CENTER);
+        ui_reset_clip(ui);
+        if (resp.clicked) ui_open_context_menu(ui, branch_id, segment.x0, segment.y0, 0);
+    }
+    u32 chosen = ui_context_menu(ui, branch_id, g_app.git_branch_items, g_app.git_branch_item_count);
+    if (chosen) command = chosen;
+
     char left[APP_STATUS_BYTES];
     u32 left_length = workspace_status(&g_app.workspace, left, sizeof(left));
     char right[160];
@@ -4478,6 +4763,7 @@ static void app_status(Ui* ui, UiRect r) {
         if (n > 0) used = MIN(used + (u32)n, (u32)sizeof(right) - 1);
     }
     ui_status_bar(ui, r, str_make(left, left_length), str_make(right, used));
+    return command;
 }
 
 static void app_menu_item(UiMenuItem* item, String label, u32 command, u32 flags) {
@@ -4617,6 +4903,41 @@ static u32 app_build_ui(Ui* ui, UiRect screen) {
         { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
         { STR("&Output"), STR("Ctrl+Alt+O"), APP_CMD_SHOW_OUTPUT, 0, 0, 0 },
     };
+    // Git: what the repository holding the solution allows now.
+    const GitState* git = &g_app.git_state;
+    const GitReport* git_report = &g_app.git_report;
+    b32 git_busy = g_app.git_ready && git_worker_busy(&g_app.git);
+    u32 unless_git = g_app.git_ready ? 0u : (u32)UI_MENU_DISABLED;
+    u32 unless_fetch = g_app.git_ready && !git_op_check(GIT_OP_FETCH, git, STR("")) ? 0u : (u32)UI_MENU_DISABLED;
+    u32 unless_pull = g_app.git_ready && !git_op_check(GIT_OP_PULL, git, STR("")) ? 0u : (u32)UI_MENU_DISABLED;
+    u32 unless_push = g_app.git_ready && !git_op_check(GIT_OP_PUSH, git, STR("")) ? 0u : (u32)UI_MENU_DISABLED;
+    u32 unless_repo = g_app.git_ready && git->found ? 0u : (u32)UI_MENU_DISABLED;
+    char account_label[GIT_NAME_CAPACITY + 32];
+    int account_n = git_report->account_count
+                        ? snprintf(account_label, sizeof(account_label), "Signed In to GitHub as %s", git_report->accounts[0])
+                        : 0;
+    UiMenuItem git_items[16];
+    u32 git_count = 0;
+    app_menu_item(&git_items[git_count++], STR("&Fetch"), APP_CMD_GIT_FETCH, unless_fetch);
+    app_menu_item(&git_items[git_count++], STR("&Pull"), APP_CMD_GIT_PULL, unless_pull);
+    app_menu_item(&git_items[git_count++], STR("P&ush"), APP_CMD_GIT_PUSH, unless_push);
+    app_menu_item(&git_items[git_count++], STR("&Sync (Pull then Push)"), APP_CMD_GIT_SYNC, unless_push);
+    app_menu_item(&git_items[git_count++], STR(""), 0, UI_MENU_SEPARATOR);
+    app_menu_item(&git_items[git_count], STR("Switch &Branch"), 0, unless_repo);
+    git_items[git_count].children = g_app.git_branch_items;
+    git_items[git_count++].child_count = g_app.git_branch_item_count;
+    app_menu_item(&git_items[git_count++], STR("&Refresh"), APP_CMD_GIT_REFRESH, unless_repo);
+    app_menu_item(&git_items[git_count++], STR("&Cancel"), APP_CMD_GIT_CANCEL, git_busy ? 0u : (u32)UI_MENU_DISABLED);
+    app_menu_item(&git_items[git_count++], STR(""), 0, UI_MENU_SEPARATOR);
+    if (account_n > 0) {
+        app_menu_item(&git_items[git_count++], str_make(account_label, MIN((u32)account_n, (u32)sizeof(account_label) - 1)),
+                      0, UI_MENU_DISABLED | UI_MENU_CHECKED);
+        app_menu_item(&git_items[git_count++], STR("Sign &Out of GitHub"), APP_CMD_GIT_SIGN_OUT_BASE, unless_git);
+    } else {
+        app_menu_item(&git_items[git_count++], STR("Sign &In to GitHub..."), APP_CMD_GIT_SIGN_IN, unless_git);
+    }
+    app_menu_item(&git_items[git_count++], STR(""), 0, UI_MENU_SEPARATOR);
+    app_menu_item(&git_items[git_count++], STR("Git &Output"), APP_CMD_SHOW_OUTPUT, 0);
     static const UiMenuItem help_items[] = {
         { STR("&About Jooballin IDE"), STR(""), APP_CMD_ABOUT, 0, 0, 0 },
     };
@@ -4624,6 +4945,7 @@ static u32 app_build_ui(Ui* ui, UiRect screen) {
         { STR("&File"), file_items, ARRAY_COUNT(file_items) },
         { STR("&Edit"), edit_items, ARRAY_COUNT(edit_items) },
         { STR("&View"), view_items, ARRAY_COUNT(view_items) },
+        { STR("&Git"), git_items, git_count },
         { STR("&Build"), build_items, ARRAY_COUNT(build_items) },
         { STR("&Help"), help_items, ARRAY_COUNT(help_items) },
     };
@@ -4652,7 +4974,8 @@ static u32 app_build_ui(Ui* ui, UiRect screen) {
 
     u32 tool_command = app_toolbar(ui, ui_cut_top(&rest, app_toolbar_height(m)));
     if (tool_command) command = tool_command;
-    app_status(ui, ui_cut_bottom(&rest, m->status_height));
+    u32 status_command = app_status(ui, ui_cut_bottom(&rest, m->status_height));
+    if (status_command) command = status_command;
     u32 dock_command = app_dock_area(ui, rest, 0);
     if (dock_command) command = dock_command;
 
@@ -4871,10 +5194,18 @@ static b32 app_hook(Win32Window* window, UINT message, WPARAM wparam, LPARAM lpa
         app_watch_poll();
         *result = 0;
         return 1;
+    case APP_WM_GIT:
+        app_git_poll();
+        *result = 0;
+        return 1;
     case WM_ACTIVATEAPP:
         // Files are checked while the IDE is the active application; coming
-        // back checks at once. The window handles the message too.
+        // back checks at once. The window handles the message too. Git run
+        // meanwhile (another branch checked out in a terminal) shows too.
         if (g_app.watch_ready) watch_set_active(&g_app.watch, wparam != 0);
+        if (wparam && g_app.git_ready && g_app.git_folder[0]) {
+            git_worker_post(&g_app.git, GIT_OP_REFRESH, str_cstr(g_app.git_folder), STR(""));
+        }
         return 0;
     case WM_TIMER:
         if (wparam == APP_TIMER_BUILD) {
@@ -5120,6 +5451,13 @@ static b32 app_init(HINSTANCE instance, b32 force_software, const wchar_t* path,
     g_app.item_names_ready = item_name_finder_init(&g_app.item_names, app_item_names_notify, 0);
     g_app.revealer_ready = revealer_init(&g_app.revealer, app_reveal_notify, 0);
     g_app.watch_ready = watch_init(&g_app.watch, &g_app.memory.permanent, WATCH_INTERVAL_MS, app_watch_notify, 0);
+    // Git: `git` on PATH, or the command in JOOBALLIN_GIT.
+    temp_mark = arena_mark(&g_app.ui_memory.temp);
+    String git = str_make("", 0);
+    platform_environment(&g_app.ui_memory.temp, &g_app.ui_memory.scratch, "JOOBALLIN_GIT", &git);
+    g_app.git_ready = git_worker_init(&g_app.git, &g_app.memory.permanent, git, app_git_notify, 0);
+    arena_restore(temp_mark);
+    app_git_branch_menu();
     app_debugger_find();
     app_layout_load();
     app_show_welcome();
@@ -5157,6 +5495,9 @@ static b32 app_init(HINSTANCE instance, b32 force_software, const wchar_t* path,
         return 0;
     }
     DragAcceptFiles(g_app.window.hwnd, TRUE);
+    // Who is signed in to GitHub is asked once, now (a process start belongs
+    // at start-up), on the Git worker's thread.
+    if (g_app.git_ready) git_worker_post(&g_app.git, GIT_OP_REFRESH, STR(""), STR(""));
     // No solution has loaded yet, so the icon thread has not looked at these.
     g_app.icons.window = g_app.window.hwnd;
     g_app.icons.message = APP_WM_ICONS;

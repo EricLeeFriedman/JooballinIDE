@@ -28,7 +28,7 @@ Follow it for every task.
     - `code/` - indexing, search, syntax, completion, .NET metadata, finder
       and the editor's document model.
     - `ide/` - what the IDE does without UI: workspace, file watching,
-      build, debugger, new items, terminal, Open Containing Folder.
+      build, debugger, new items, terminal, Open Containing Folder, Git.
     - `render/` - fonts, glyph atlas, draw lists, CPU and Direct3D
       renderers; `render/shaders/` holds the HLSL shaders, compiled at build
       time. Keep them in sync with `src/render/render_cpu.cpp`.
@@ -114,7 +114,8 @@ away for speed. Never crash, never read out of bounds, never corrupt state.
      - Window creation and the native Open dialogs.
      - Shell file icons (`SHGetImageList`, `SHGetFileInfoW`).
      - Starting processes (MSBuild, the program, raddbg, the Defender
-       exclusion prompt) and Winsock sockets for raddbg.
+       exclusion prompt, Git and Git Credential Manager) and Winsock sockets
+       for raddbg.
    - Shrinking this list is tracked in issue #36. Don't add to it; prefer
      replacing an OS component with our own code (as the renderer, fonts and
      UI already do).

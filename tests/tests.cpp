@@ -46,6 +46,7 @@
 #include "ide/reveal.h"
 #include "ide/terminal.h"
 #include "ide/watch.h"
+#include "ide/git.h"
 
 static int g_checks = 0;
 static int g_failures = 0;
@@ -10820,6 +10821,576 @@ static void test_reveal_commands(void) {
     revealer_shutdown(&revealer);
 }
 
+// ---------------------------------------------------------------------------
+// Git
+
+static void test_git_parsers(void) {
+    static GitState s;
+    memset(&s, 0, sizeof(s));
+    git_parse_head(STR("ref: refs/heads/feature/login\n"), &s);
+    CHECK_STR(str_make(s.head, s.head_len), "feature/login");
+    CHECK(!s.detached && s.head_commit_len == 0);
+    git_parse_head(STR("0123456789abcdef0123456789abcdef01234567\n"), &s);
+    CHECK(s.detached);
+    CHECK_STR(str_make(s.head, s.head_len), "0123456");
+    CHECK_STR(str_make(s.head_commit, s.head_commit_len), "0123456789abcdef0123456789abcdef01234567");
+    // Garbage and hostile names give no branch, never a crash.
+    const char* bad_heads[] = { "", "ref:", "ref: refs/heads/-x", "ref: refs/heads/a..b", "xyz", "\x01\x02",
+                                "ref: refs/heads/a b", "0123" };
+    for (u32 i = 0; i < ARRAY_COUNT(bad_heads); ++i) {
+        git_parse_head(str_cstr(bad_heads[i]), &s);
+        CHECK(s.head_len == 0);
+    }
+
+    git_parse_head(STR("ref: refs/heads/main"), &s);
+    git_parse_config(STR("[core]\n\tbare = false\n"
+                         "[remote \"upstream\"]\n\turl = https://example.com/x.git\n"
+                         "[remote \"origin\"]\n\turl = \"git@github.com:octo/game.git\" ; comment\n"
+                         "\tfetch = +refs/heads/*:refs/remotes/origin/*\n"
+                         "[branch \"other\"]\n\tremote = upstream\n\tmerge = refs/heads/other\n"
+                         "[branch \"main\"]\n\tRemote = origin\n\tmerge = refs/heads/main\n"),
+                     &s);
+    CHECK_STR(str_make(s.upstream_remote, s.upstream_remote_len), "origin");
+    CHECK_STR(str_make(s.upstream_branch, s.upstream_branch_len), "main");
+    CHECK_STR(str_make(s.push_remote, s.push_remote_len), "origin");
+    CHECK_STR(str_make(s.remote_url, s.remote_url_len), "git@github.com:octo/game.git");
+    CHECK(s.github);
+    // Without origin the first remote is the push remote; no upstream.
+    git_parse_head(STR("ref: refs/heads/topic"), &s);
+    git_parse_config(STR("[remote \"fork\"]\nurl = https://gitlab.com/a/b\n[branch \"main\"]\nremote = origin\n"), &s);
+    CHECK(s.upstream_remote_len == 0 && s.upstream_branch_len == 0);
+    CHECK_STR(str_make(s.push_remote, s.push_remote_len), "fork");
+    CHECK(!s.github);
+    git_parse_config(STR("[[[\n=\n[remote \"\x01\"]\nurl=\n[branch \"topic\"\nmerge = refs/heads/-bad\n"), &s);
+    CHECK(s.upstream_remote_len == 0 && s.push_remote_len == 0 && s.remote_url_len == 0);
+
+    CHECK(git_url_is_github(STR("https://github.com/octo/game.git")));
+    CHECK(git_url_is_github(STR("https://user:token@GitHub.com/octo/game")));
+    CHECK(git_url_is_github(STR("ssh://git@ssh.github.com:443/octo/game.git")));
+    CHECK(git_url_is_github(STR("git@github.com:octo/game.git")));
+    CHECK(!git_url_is_github(STR("https://github.com.evil.example/octo/game")));
+    CHECK(!git_url_is_github(STR("https://gitlab.com/github.com/x")));
+    CHECK(!git_url_is_github(STR("C:\\repos\\game")));
+    CHECK(!git_url_is_github(STR("")));
+
+    const char* good[] = { "main", "feature/login", "release-1.2", "user@x", "a.b" };
+    for (u32 i = 0; i < ARRAY_COUNT(good); ++i) CHECK(git_branch_name_usable(str_cstr(good[i])));
+    const char* bad[] = { "", "-f", "--force", "a b", "a..b", "a~1", "a^", "a:b", "a?", "a*", "a[b", "a\\b",
+                          "/a", "a/", "a//b", "a.lock", "a/b.lock/c", ".a", "a/.b", "a.", "@", "a@{1}", "HEAD",
+                          "a\"b", "a\nb" };
+    for (u32 i = 0; i < ARRAY_COUNT(bad); ++i) CHECK(!git_branch_name_usable(str_cstr(bad[i])));
+
+    git_status_begin(&s);
+    git_status_line(STR("# branch.oid 0123456789abcdef0123456789abcdef01234567"), &s);
+    git_status_line(STR("# branch.head main"), &s);
+    git_status_line(STR("# branch.upstream origin/main"), &s);
+    git_status_line(STR("# branch.ab +3 -12"), &s);
+    git_status_line(STR("1 .M N... 100644 100644 100644 abc abc src/main.cpp"), &s);
+    git_status_line(STR("2 R. N... 100644 100644 100644 abc abc R100 b.cpp\ta.cpp"), &s);
+    git_status_line(STR(""), &s);
+    CHECK(s.status_known && s.ahead == 3 && s.behind == 12 && s.changes == 2);
+    git_status_line(STR("# branch.ab +99999999999999 -x"), &s);   // garbage counts stay bounded
+    CHECK(s.changes == 2);
+
+    char accounts[GIT_MAX_ACCOUNTS][GIT_NAME_CAPACITY];
+    u32 n = git_parse_accounts(STR("octocat\r\nmona-lisa\nwarning: something odd\noctocat\n-bad\n\n"), accounts,
+                               GIT_MAX_ACCOUNTS);
+    CHECK(n == 2);
+    CHECK_STR(str_cstr(accounts[0]), "octocat");
+    CHECK_STR(str_cstr(accounts[1]), "mona-lisa");
+    CHECK(git_parse_accounts(STR("a\nb\nc\n"), accounts, 2) == 2);
+}
+
+static b32 test_git_write(Arena* scratch, String root, const char* rel, const char* text) {
+    ArenaMark mark = arena_mark(scratch);
+    String path = path_join_normalize(scratch, root, str_cstr(rel), PATH_SEP);
+    // Make the folders on the way.
+    for (u32 i = root.len + 1; i < path.len; ++i) {
+        if (path.data[i] != PATH_SEP) continue;
+        char dir[1024];
+        snprintf(dir, sizeof(dir), "%.*s", (int)i, path.data);
+        test_make_directory(dir);
+    }
+    b32 ok = test_write_file(path.data, text);
+    arena_restore(mark);
+    return ok;
+}
+
+#define TEST_OID_A "1111111111111111111111111111111111111111"
+#define TEST_OID_B "2222222222222222222222222222222222222222"
+#define TEST_OID_C "3333333333333333333333333333333333333333"
+
+static void test_git_reads_repository_files(void) {
+    // The worker's sizes.
+    static u8 arena_block[GIT_ARENA_SIZE];
+    static u8 scratch_block[GIT_SCRATCH_SIZE];
+    Arena arena, scratch;
+    arena_init(&arena, arena_block, sizeof(arena_block), "git");
+    arena_init(&scratch, scratch_block, sizeof(scratch_block), "scratch");
+    char name[128];
+    snprintf(name, sizeof(name), "jooballin_git_test_%llu", (unsigned long long)platform_ticks());
+    CHECK(test_make_directory(name));
+    static u8 root_block[KB(16)];
+    Arena root_arena;
+    arena_init(&root_arena, root_block, sizeof(root_block), "root");
+    String root = platform_absolute_path(&root_arena, &scratch, str_cstr(name));
+    String repo_dir = path_join_normalize(&root_arena, root, STR("Game"), PATH_SEP);
+
+    CHECK(test_git_write(&scratch, root, "Game/.git/HEAD", "ref: refs/heads/main\n"));
+    CHECK(test_git_write(&scratch, root, "Game/.git/config",
+                         "[core]\n\trepositoryformatversion = 0\n"
+                         "[remote \"origin\"]\n\turl = https://github.com/octo/game.git\n"
+                         "[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/main\n"));
+    // packed-refs: an older main (the loose ref wins), a packed-only remote
+    // branch, tags (ignored), damaged lines and an overlong one.
+    {
+        ArenaMark mark = arena_mark(&scratch);
+        String path = path_join_normalize(&scratch, root, STR("Game/.git/packed-refs"), PATH_SEP);
+        FILE* f = fopen(path.data, "wb");
+        CHECK(f != 0);
+        if (f) {
+            fputs("# pack-refs with: peeled fully-peeled sorted \n", f);
+            fputs(TEST_OID_C " refs/heads/main\n", f);
+            fputs(TEST_OID_C " refs/remotes/origin/old-release\n", f);
+            for (u32 i = 0; i < 20000; ++i) fprintf(f, TEST_OID_C " refs/tags/v%u\n^" TEST_OID_A "\n", i);
+            fputs("garbage line\nzz refs/heads/bad\n" TEST_OID_C " refs/heads/a..b\n", f);
+            for (u32 i = 0; i < 70000; ++i) fputc('x', f);
+            fputs("\n" TEST_OID_C " refs/heads/zz-last", f);   // no final line break
+            fclose(f);
+        }
+        arena_restore(mark);
+    }
+    CHECK(test_git_write(&scratch, root, "Game/.git/refs/heads/main", TEST_OID_A "\n"));
+    CHECK(test_git_write(&scratch, root, "Game/.git/refs/heads/feature/Login", TEST_OID_B "\n"));
+    CHECK(test_git_write(&scratch, root, "Game/.git/refs/heads/broken", "not an object name\n"));
+    CHECK(test_git_write(&scratch, root, "Game/.git/refs/remotes/origin/HEAD", "ref: refs/remotes/origin/main\n"));
+    CHECK(test_git_write(&scratch, root, "Game/.git/refs/remotes/origin/main", TEST_OID_A "\n"));
+    CHECK(test_git_write(&scratch, root, "Game/.git/refs/remotes/origin/dev", TEST_OID_B "\n"));
+    CHECK(test_git_write(&scratch, root, "Game/Source/Engine/main.cpp", "int main() {}\n"));
+
+    // Found from a folder deep inside the work tree.
+    static GitRepository repo;
+    String deep = path_join_normalize(&root_arena, root, STR("Game/Source/Engine"), PATH_SEP);
+    CHECK(git_find_repository(&scratch, deep, &repo));
+    CHECK(str_make(repo.work_tree, repo.work_tree_len) == repo_dir);
+    String git_dir = path_join_normalize(&root_arena, repo_dir, STR(".git"), PATH_SEP);
+    CHECK(str_make(repo.git_dir, repo.git_dir_len) == git_dir);
+    CHECK(str_make(repo.common_dir, repo.common_dir_len) == git_dir);
+    CHECK(scratch.used == 0);
+    CHECK(!git_find_repository(&scratch, STR("relative/path"), &repo));
+    CHECK(!git_find_repository(&scratch, STR(""), &repo));
+
+    CHECK(git_find_repository(&scratch, repo_dir, &repo));
+    static GitState s;
+    memset(&s, 0, sizeof(s));
+    CHECK(git_read_state(&arena, &scratch, &repo, &s));
+    CHECK(arena.used == 0 && scratch.used == 0);
+    CHECK(s.found && !s.detached);
+    CHECK_STR(str_make(s.head, s.head_len), "main");
+    CHECK_STR(str_make(s.head_commit, s.head_commit_len), TEST_OID_A);   // the loose ref, not the packed one
+    CHECK_STR(str_make(s.upstream_remote, s.upstream_remote_len), "origin");
+    CHECK_STR(str_make(s.upstream_branch, s.upstream_branch_len), "main");
+    CHECK(s.github && !s.status_known);
+    CHECK_STR(str_make(s.upstream_commit, s.upstream_commit_len), TEST_OID_A);   // origin/main
+    // Local branches first, then remote ones, each in name order; remote
+    // HEAD, tags, damaged refs and hostile names are not branches.
+    const char* expected[] = { "feature/Login", "main", "zz-last", "origin/dev", "origin/main", "origin/old-release" };
+    CHECK(s.branch_count == ARRAY_COUNT(expected));
+    for (u32 i = 0; i < ARRAY_COUNT(expected) && i < s.branch_count; ++i) {
+        CHECK(git_branch_name(&s, i) == str_cstr(expected[i]));
+        CHECK(((s.branch_flags[i] & GIT_BRANCH_REMOTE) != 0) == (i >= 3));
+        CHECK(((s.branch_flags[i] & GIT_BRANCH_CURRENT) != 0) == (i == 1));
+    }
+    CHECK(git_find_branch(&s, STR("origin/dev")) == 3);
+    CHECK(git_find_branch(&s, STR("nope")) == INVALID_INDEX);
+    CHECK(git_branch_name(&s, 99).len == 0);
+
+    // A linked worktree: a .git file names its git dir, whose commondir
+    // holds the refs and config.
+    CHECK(test_git_write(&scratch, root, "Game/.git/worktrees/wt/HEAD", "ref: refs/heads/feature/Login\n"));
+    CHECK(test_git_write(&scratch, root, "Game/.git/worktrees/wt/commondir", "../..\n"));
+    CHECK(test_git_write(&scratch, root, "Linked/.git", "gitdir: ../Game/.git/worktrees/wt\n"));
+    String linked = path_join_normalize(&root_arena, root, STR("Linked"), PATH_SEP);
+    CHECK(git_find_repository(&scratch, linked, &repo));
+    CHECK(str_make(repo.work_tree, repo.work_tree_len) == linked);
+    CHECK(str_make(repo.common_dir, repo.common_dir_len) == git_dir);
+    CHECK(git_read_state(&arena, &scratch, &repo, &s));
+    CHECK_STR(str_make(s.head, s.head_len), "feature/Login");
+    CHECK_STR(str_make(s.head_commit, s.head_commit_len), TEST_OID_B);
+    CHECK(s.upstream_remote_len == 0);   // feature/Login has no upstream
+    CHECK_STR(str_make(s.push_remote, s.push_remote_len), "origin");
+    CHECK((s.branch_flags[0] & GIT_BRANCH_CURRENT) != 0);
+
+    // A .git file that names nothing is not a repository; HEAD gone is not
+    // one either.
+    CHECK(test_git_write(&scratch, root, "Broken/.git", "gitdir:\n"));
+    String broken = path_join_normalize(&root_arena, root, STR("Broken"), PATH_SEP);
+    CHECK(!git_find_repository(&scratch, broken, &repo) || !path_eq(str_make(repo.work_tree, repo.work_tree_len), broken));
+    CHECK(test_git_write(&scratch, root, "Headless/.git/config", "[core]\n"));
+    String headless = path_join_normalize(&root_arena, root, STR("Headless"), PATH_SEP);
+    CHECK(!git_find_repository(&scratch, headless, &repo) ||
+          !path_eq(str_make(repo.work_tree, repo.work_tree_len), headless));
+    CHECK(scratch.used == 0);
+
+    // More branches than fit: what fits shows and the rest is counted.
+    for (u32 i = 0; i < GIT_MAX_BRANCHES + 10; ++i) {
+        char rel[128];
+        snprintf(rel, sizeof(rel), "Game/.git/refs/heads/many/b%04u", i);
+        test_git_write(&scratch, root, rel, TEST_OID_A "\n");
+    }
+    CHECK(git_find_repository(&scratch, repo_dir, &repo));
+    CHECK(git_read_state(&arena, &scratch, &repo, &s));
+    CHECK(s.branch_count == GIT_MAX_BRANCHES && s.dropped >= 10);
+    CHECK(arena.used == 0 && scratch.used == 0);
+    // test_remove_tree lists 64 entries a folder.
+    for (u32 i = 0; i < GIT_MAX_BRANCHES + 10; ++i) {
+        char rel[128];
+        snprintf(rel, sizeof(rel), "Game/.git/refs/heads/many/b%04u", i);
+        ArenaMark mark = arena_mark(&scratch);
+        platform_delete_file(&scratch, path_join_normalize(&scratch, root, str_cstr(rel), PATH_SEP));
+        arena_restore(mark);
+    }
+    test_remove_tree(&scratch, root);
+}
+
+static void test_git_command_lines(void) {
+    static GitState s;
+    memset(&s, 0, sizeof(s));
+    String args[GIT_MAX_ARGUMENTS];
+    CHECK(git_op_check(GIT_OP_FETCH, &s, STR("")) != 0);   // no repository
+    CHECK(git_op_check(GIT_OP_REFRESH, &s, STR("")) == 0);
+    CHECK(git_op_check(GIT_OP_SIGN_IN, &s, STR("")) == 0);  // GitHub sign-in needs no repository
+    CHECK(git_op_arguments(GIT_OP_SIGN_IN, 0, &s, STR(""), args, ARRAY_COUNT(args)) == 3);
+    CHECK_STR(args[0], "credential-manager");
+    CHECK_STR(args[1], "github");
+    CHECK_STR(args[2], "login");
+    CHECK(git_op_arguments(GIT_OP_SIGN_IN, 1, &s, STR(""), args, ARRAY_COUNT(args)) == 0);
+    CHECK(git_op_arguments(GIT_OP_SIGN_OUT, 0, &s, STR("octocat"), args, ARRAY_COUNT(args)) == 4);
+    CHECK_STR(args[3], "octocat");
+    CHECK(git_op_check(GIT_OP_SIGN_OUT, &s, STR("--all")) != 0);
+    CHECK(git_op_arguments(GIT_OP_SIGN_OUT, 0, &s, STR("--all"), args, ARRAY_COUNT(args)) == 0);
+    CHECK(git_op_check(GIT_OP_NONE, &s, STR("")) != 0 && git_op_check(GIT_OP_COUNT, &s, STR("")) != 0);
+
+    s.found = 1;
+    git_parse_head(STR("ref: refs/heads/topic"), &s);
+    // No remotes at all.
+    git_parse_config(STR(""), &s);
+    CHECK(git_op_check(GIT_OP_FETCH, &s, STR("")) != 0);
+    CHECK(git_op_check(GIT_OP_PUSH, &s, STR("")) != 0);
+    CHECK(git_op_check(GIT_OP_SYNC, &s, STR("")) != 0);
+    CHECK(git_op_check(GIT_OP_PULL, &s, STR("")) != 0);
+    // A remote but no upstream: Push and Sync publish the branch, Pull cannot.
+    git_parse_config(STR("[remote \"origin\"]\nurl = https://github.com/o/r\n"), &s);
+    CHECK(git_op_arguments(GIT_OP_FETCH, 0, &s, STR(""), args, ARRAY_COUNT(args)) == 3);
+    CHECK_STR(args[0], "fetch");
+    CHECK_STR(args[1], "--all");
+    CHECK_STR(args[2], "--prune");
+    CHECK(git_op_check(GIT_OP_PULL, &s, STR("")) != 0);
+    CHECK(git_op_arguments(GIT_OP_PUSH, 0, &s, STR(""), args, ARRAY_COUNT(args)) == 4);
+    CHECK_STR(args[0], "push");
+    CHECK_STR(args[1], "--set-upstream");
+    CHECK_STR(args[2], "origin");
+    CHECK_STR(args[3], "topic");
+    CHECK(git_op_arguments(GIT_OP_SYNC, 0, &s, STR(""), args, ARRAY_COUNT(args)) == 4);
+    CHECK_STR(args[1], "--set-upstream");
+    CHECK(git_op_arguments(GIT_OP_SYNC, 1, &s, STR(""), args, ARRAY_COUNT(args)) == 0);
+    // With an upstream: Sync pulls, then pushes.
+    git_parse_config(STR("[remote \"origin\"]\nurl = https://github.com/o/r\n"
+                         "[branch \"topic\"]\nremote = origin\nmerge = refs/heads/topic\n"),
+                     &s);
+    CHECK(git_op_arguments(GIT_OP_PULL, 0, &s, STR(""), args, ARRAY_COUNT(args)) == 2);
+    CHECK_STR(args[0], "pull");
+    CHECK_STR(args[1], "--no-edit");   // a merge never waits for an editor
+    CHECK(git_op_arguments(GIT_OP_SYNC, 0, &s, STR(""), args, ARRAY_COUNT(args)) == 2);
+    CHECK_STR(args[0], "pull");
+    CHECK(git_op_arguments(GIT_OP_SYNC, 1, &s, STR(""), args, ARRAY_COUNT(args)) == 1);
+    CHECK_STR(args[0], "push");
+    CHECK(git_op_arguments(GIT_OP_SYNC, 2, &s, STR(""), args, ARRAY_COUNT(args)) == 0);
+    CHECK(git_op_arguments(GIT_OP_PULL, 0, &s, STR(""), args, 2) == 0);   // too little room
+
+    // Switching: local branches by name, remote ones track (or use the
+    // local branch of that name).
+    const char* names[] = { "main", "topic", "origin/main", "origin/new-ui" };
+    u8 flags[] = { 0, GIT_BRANCH_CURRENT, GIT_BRANCH_REMOTE, GIT_BRANCH_REMOTE };
+    s.branch_count = 0;
+    s.names_used = 0;
+    for (u32 i = 0; i < ARRAY_COUNT(names); ++i) {
+        u32 len = (u32)strlen(names[i]);
+        s.branch_start[i] = s.names_used;
+        s.branch_len[i] = (u16)len;
+        s.branch_flags[i] = flags[i];
+        memcpy(s.names + s.names_used, names[i], len);
+        s.names_used += len;
+        ++s.branch_count;
+    }
+    CHECK(git_op_arguments(GIT_OP_SWITCH, 0, &s, STR("main"), args, ARRAY_COUNT(args)) == 2);
+    CHECK_STR(args[0], "switch");
+    CHECK_STR(args[1], "main");
+    CHECK(git_op_arguments(GIT_OP_SWITCH, 0, &s, STR("origin/main"), args, ARRAY_COUNT(args)) == 2);
+    CHECK_STR(args[1], "main");
+    CHECK(git_op_arguments(GIT_OP_SWITCH, 0, &s, STR("origin/new-ui"), args, ARRAY_COUNT(args)) == 3);
+    CHECK_STR(args[1], "--track");
+    CHECK_STR(args[2], "origin/new-ui");
+    CHECK(git_op_check(GIT_OP_SWITCH, &s, STR("topic")) != 0);   // already checked out
+    CHECK(git_op_check(GIT_OP_SWITCH, &s, STR("gone")) != 0);    // not a branch (any more)
+    CHECK(git_op_check(GIT_OP_SWITCH, &s, STR("-f")) != 0);
+    CHECK(git_op_arguments(GIT_OP_SWITCH, 0, &s, STR("gone"), args, ARRAY_COUNT(args)) == 0);
+    // A detached HEAD has nothing to pull or push.
+    git_parse_head(STR(TEST_OID_A), &s);
+    CHECK(git_op_check(GIT_OP_PULL, &s, STR("")) != 0);
+    CHECK(git_op_check(GIT_OP_PUSH, &s, STR("")) != 0);
+    CHECK(git_op_check(GIT_OP_SWITCH, &s, STR("topic")) == 0);
+
+    CHECK(git_status_arguments(args, ARRAY_COUNT(args)) == 5);
+    CHECK_STR(args[0], "--no-optional-locks");
+    CHECK_STR(args[1], "status");
+    CHECK(git_accounts_arguments(args, ARRAY_COUNT(args)) == 3);
+    CHECK_STR(args[2], "list");
+    for (u32 op = GIT_OP_REFRESH; op < GIT_OP_COUNT; ++op) CHECK(git_op_progress(op)[0] != 0);
+    CHECK(git_op_check(GIT_OP_STATUS, &s, STR("")) == 0);
+}
+
+static volatile u32 g_git_notified = 0;
+
+static void test_git_notify(void* user) {
+    (void)user;
+    atomic_add_u32(&g_git_notified, 1);
+}
+
+static b32 test_git_wait(GitWorker* w) {
+    for (u32 i = 0; i < 6000; ++i) {
+        if (!git_worker_busy(w)) return 1;
+        platform_sleep_ms(10);
+    }
+    return 0;
+}
+
+// Runs a git command line in `dir` for the test's setup. Returns 0 when Git
+// cannot be started or fails.
+static b32 test_git_run(Arena* scratch, String dir, const char* const* args, u32 count) {
+    char line[1024];
+    u32 length = 0;
+    memcpy(line, "git", 4);
+    length = 3;
+    for (u32 i = 0; i < count; ++i) {
+        if (!platform_append_argument(line, &length, sizeof(line), str_cstr(args[i]))) return 0;
+    }
+    PlatformProcess p;
+    memset(&p, 0, sizeof(p));
+    if (!platform_process_start(&p, scratch, str_make(line, length), dir, PLATFORM_PROCESS_CAPTURE)) return 0;
+    char buffer[4096];
+    for (;;) {
+        b32 finished = 0;
+        platform_process_read(&p, buffer, sizeof(buffer), 100, &finished);
+        if (finished) break;
+    }
+    s32 code = 1;
+    platform_process_wait(&p, 0xFFFFFFFFu, &code);
+    platform_process_close(&p);
+    return code == 0;
+}
+
+struct TestGitRead {
+    char text[64];
+    u32  length;
+    b32  ok;
+    b32  called;
+};
+
+static void test_git_take_read(void* user, String text, b32 ok) {
+    TestGitRead* r = (TestGitRead*)user;
+    r->called = 1;
+    r->ok = ok;
+    r->length = MIN(text.len, (u32)sizeof(r->text));
+    memcpy(r->text, text.data, r->length);
+}
+
+static void test_git_worker(void) {
+    static u8 block[GIT_ARENA_SIZE + GIT_READ_MAX_BYTES + KB(64)];
+    Arena arena;
+    arena_init(&arena, block, sizeof(block), "git worker");
+    static u8 scratch_block[KB(256)];
+    Arena scratch;
+    arena_init(&scratch, scratch_block, sizeof(scratch_block), "scratch");
+    static GitWorker w;
+    CHECK(git_worker_init(&w, &arena, STR(""), test_git_notify, 0));
+    static GitState state;
+    static GitReport report;
+    u32 version = 0;
+
+    // Without a folder there is no repository, and the UI hears so.
+    CHECK(git_worker_post(&w, GIT_OP_REFRESH, STR(""), STR("")));
+    CHECK(test_git_wait(&w));
+    CHECK(git_worker_take(&w, &version, &state, &report) && !state.found);
+    CHECK(!git_worker_take(&w, &version, &state, &report));   // nothing new
+    CHECK(!git_worker_post(&w, GIT_OP_NONE, STR(""), STR("")));
+
+    char name[128];
+    snprintf(name, sizeof(name), "jooballin_git_worker_%llu", (unsigned long long)platform_ticks());
+    CHECK(test_make_directory(name));
+    static u8 root_block[KB(16)];
+    Arena root_arena;
+    arena_init(&root_arena, root_block, sizeof(root_block), "root");
+    String root = platform_absolute_path(&root_arena, &scratch, str_cstr(name));
+
+    const char* init[] = { "-c", "init.defaultBranch=main", "init", "-q" };
+    if (!test_git_run(&scratch, root, init, ARRAY_COUNT(init))) {
+        printf("git is not installed: the Git worker test only checks what needs no Git\n");
+        git_worker_shutdown(&w);
+        test_remove_tree(&scratch, root);
+        return;
+    }
+    const char* commit[] = { "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false",
+                             "commit", "-q", "--allow-empty", "-m", "first" };
+    const char* branch[] = { "branch", "feature/login" };
+    CHECK(test_git_write(&scratch, root, "Game.sln", "\n"));
+    CHECK(test_git_run(&scratch, root, commit, ARRAY_COUNT(commit)));
+    CHECK(test_git_run(&scratch, root, branch, ARRAY_COUNT(branch)));
+    CHECK(test_git_write(&scratch, root, "Source/a.cpp", "int a;\n"));
+
+    String folder = path_join_normalize(&root_arena, root, STR("Source"), PATH_SEP);
+    u32 before = atomic_load_u32(&g_git_notified);
+    CHECK(git_worker_post(&w, GIT_OP_REFRESH, folder, STR("")));
+    CHECK(test_git_wait(&w));
+    CHECK(atomic_load_u32(&g_git_notified) > before);
+    CHECK(git_worker_take(&w, &version, &state, &report));
+    CHECK(state.found && !state.status_known);   // a refresh runs no Git
+    CHECK(str_make(state.repo.work_tree, state.repo.work_tree_len) == root);
+    CHECK_STR(str_make(state.head, state.head_len), "main");
+    CHECK(state.branch_count == 2 && state.head_commit_len == 40);
+    CHECK(git_find_branch(&state, STR("feature/login")) != INVALID_INDEX);
+    CHECK(report.code == GIT_RESULT_OK);
+    u32 tree_changes = report.tree_changes;
+    // Refresh (the menu's) runs git status; refreshes that follow keep what
+    // it said while nothing moved.
+    CHECK(git_worker_post(&w, GIT_OP_STATUS, folder, STR("")));
+    CHECK(test_git_wait(&w));
+    CHECK(git_worker_take(&w, &version, &state, &report) && state.status_known);
+    CHECK(state.ahead == 0 && state.behind == 0);
+    CHECK(git_worker_post(&w, GIT_OP_REFRESH, folder, STR("")));
+    CHECK(test_git_wait(&w));
+    CHECK(git_worker_take(&w, &version, &state, &report) && state.status_known);
+
+    // Switching branches runs git switch, shows it in the output, and says
+    // the working tree changed.
+    CHECK(git_worker_post(&w, GIT_OP_SWITCH, folder, STR("feature/login")));
+    CHECK(test_git_wait(&w));
+    CHECK(git_worker_take(&w, &version, &state, &report));
+    CHECK(report.op == GIT_OP_SWITCH && report.code == GIT_RESULT_OK);
+    CHECK_STR(str_make(state.head, state.head_len), "feature/login");
+    CHECK(state.status_known);   // commands run git status after them
+    CHECK(report.tree_changes == tree_changes + 1);
+    char output[GIT_OUTPUT_CAPACITY];
+    u32 dropped = 0;
+    u32 got = git_worker_take_output(&w, output, sizeof(output), &dropped);
+    CHECK(dropped == 0 && str_find(str_make(output, got), STR("> git switch feature/login"), 0) != INVALID_INDEX);
+    CHECK(git_worker_take_output(&w, output, sizeof(output), &dropped) == 0);
+
+    // What cannot run is refused with a reason, without running Git.
+    CHECK(git_worker_post(&w, GIT_OP_PULL, folder, STR("")));
+    CHECK(test_git_wait(&w));
+    CHECK(git_worker_take(&w, &version, &state, &report) && report.code == GIT_RESULT_REFUSED && report.message[0]);
+    CHECK(git_worker_post(&w, GIT_OP_SYNC, folder, STR("")));
+    CHECK(test_git_wait(&w));
+    CHECK(git_worker_take(&w, &version, &state, &report) && report.code == GIT_RESULT_REFUSED);
+    CHECK(git_worker_post(&w, GIT_OP_SWITCH, folder, STR("does-not-exist")));
+    CHECK(test_git_wait(&w));
+    CHECK(git_worker_take(&w, &version, &state, &report) && report.code == GIT_RESULT_REFUSED);
+    CHECK(report.tree_changes == tree_changes + 1);
+    CHECK_STR(str_make(state.head, state.head_len), "feature/login");
+
+    // Another program moving HEAD is noticed by the next refresh.
+    const char* back[] = { "switch", "-q", "main" };
+    CHECK(test_git_run(&scratch, root, back, ARRAY_COUNT(back)));
+    CHECK(git_worker_post(&w, GIT_OP_REFRESH, folder, STR("")));
+    CHECK(test_git_wait(&w));
+    CHECK(git_worker_take(&w, &version, &state, &report));
+    CHECK_STR(str_make(state.head, state.head_len), "main");
+    CHECK(report.tree_changes == tree_changes + 2);
+
+    // Files are read for the UI on the worker's thread.
+    String file = path_join_normalize(&root_arena, root, STR("Source/a.cpp"), PATH_SEP);
+    u32 request = git_worker_post_read(&w, file);
+    CHECK(request != 0);
+    TestGitRead read;
+    memset(&read, 0, sizeof(read));
+    for (u32 i = 0; i < 3000 && !git_worker_take_read(&w, request, test_git_take_read, &read); ++i) platform_sleep_ms(10);
+    CHECK(read.called && read.ok);
+    CHECK_STR(str_make(read.text, read.length), "int a;\n");
+    CHECK(!git_worker_take_read(&w, request, test_git_take_read, &read));   // once
+    request = git_worker_post_read(&w, path_join_normalize(&root_arena, root, STR("missing.cpp"), PATH_SEP));
+    memset(&read, 0, sizeof(read));
+    for (u32 i = 0; i < 3000 && !git_worker_take_read(&w, request, test_git_take_read, &read); ++i) platform_sleep_ms(10);
+    CHECK(read.called && !read.ok);
+
+    git_worker_shutdown(&w);
+
+    // A missing Git fails with a reason instead of waiting; the branches
+    // still come from the repository's files.
+    static GitWorker missing;
+    arena_init(&arena, block, sizeof(block), "git worker 2");
+    CHECK(git_worker_init(&missing, &arena, STR("jooballin-no-such-git-program"), 0, 0));
+    CHECK(git_worker_post(&missing, GIT_OP_SWITCH, folder, STR("feature/login")));
+    CHECK(test_git_wait(&missing));
+    u32 missing_version = 0;
+    CHECK(git_worker_take(&missing, &missing_version, &state, &report));
+    CHECK(state.found && !state.status_known && state.branch_count == 2);
+    CHECK(report.code == GIT_RESULT_NO_GIT || report.code == GIT_RESULT_FAILED);   // the shell starts on POSIX
+    CHECK(report.message[0] != 0);
+    CHECK_STR(str_make(state.head, state.head_len), "main");
+    git_worker_shutdown(&missing);
+
+    test_remove_tree(&scratch, root);
+}
+
+// Stands in for a slow Git: `--fake-git ...` waits two seconds.
+static int fake_git(void) {
+    platform_sleep_ms(2000);
+    return 0;
+}
+
+// Cancel ends the op that runs at once and drops the one waiting (which
+// never starts); ops posted afterwards run.
+static void test_git_worker_cancel(void) {
+    if (g_self.len == 0) return;
+    static u8 block[GIT_ARENA_SIZE + GIT_READ_MAX_BYTES + KB(64)];
+    Arena arena;
+    arena_init(&arena, block, sizeof(block), "git cancel");
+    char git[1024];
+    u32 length = 0;
+    git[0] = 0;
+    CHECK(platform_append_argument(git, &length, sizeof(git), g_self));
+    CHECK(platform_append_argument(git, &length, sizeof(git), STR("--fake-git")));
+    static GitWorker w;
+    CHECK(git_worker_init(&w, &arena, str_make(git, length), 0, 0));
+    CHECK(!git_worker_busy(&w));
+    CHECK(git_worker_post(&w, GIT_OP_SIGN_IN, STR(""), STR("")));
+    for (u32 i = 0; i < 1000 && !atomic_load_u32(&w.process_live); ++i) platform_sleep_ms(5);
+    CHECK(atomic_load_u32(&w.process_live) && atomic_load_u32(&w.running_op) == GIT_OP_SIGN_IN);
+    CHECK(git_worker_post(&w, GIT_OP_SIGN_OUT, STR(""), STR("octocat")));   // waits
+    CHECK(git_worker_busy(&w));
+    u64 start = platform_ticks();
+    git_worker_cancel(&w);
+    CHECK(test_git_wait(&w));
+    CHECK(platform_ticks_to_ms(platform_ticks() - start) < 1500.0);   // the slow Git was ended, not waited for
+    static GitState state;
+    static GitReport report;
+    u32 version = 0;
+    CHECK(git_worker_take(&w, &version, &state, &report));
+    CHECK(report.op == GIT_OP_SIGN_OUT && report.code == GIT_RESULT_CANCELLED);
+    char output[GIT_OUTPUT_CAPACITY];
+    u32 dropped = 0;
+    String shown = str_make(output, git_worker_take_output(&w, output, sizeof(output), &dropped));
+    CHECK(str_find(shown, STR("login"), 0) != INVALID_INDEX);
+    CHECK(str_find(shown, STR("logout"), 0) == INVALID_INDEX);   // never started
+    // A later op runs to its end.
+    CHECK(git_worker_post(&w, GIT_OP_SIGN_IN, STR(""), STR("")));
+    CHECK(test_git_wait(&w));
+    CHECK(git_worker_take(&w, &version, &state, &report));
+    CHECK(report.op == GIT_OP_SIGN_IN && report.code == GIT_RESULT_OK);
+    git_worker_shutdown(&w);
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && strcmp(argv[1], "--fake-msbuild") == 0) return fake_msbuild(argc, argv);
     if (argc > 1 && strcmp(argv[1], "--fake-program") == 0) return fake_program(argc, argv);
@@ -10827,6 +11398,7 @@ int main(int argc, char** argv) {
     if (argc > 1 && strcmp(argv[1], "--fake-raddbg-sender") == 0) return fake_raddbg_sender(argc, argv);
     if (argc > 1 && strcmp(argv[1], "--fake-nmake") == 0) return fake_nmake(argc, argv);
     if (argc > 1 && strcmp(argv[1], "--fake-shell") == 0) return fake_shell();
+    if (argc > 1 && strcmp(argv[1], "--fake-git") == 0) return fake_git();
     test_syntax_large_identifier_buffer();
     test_syntax_editable_file_languages();
     test_syntax_json();
@@ -10939,6 +11511,10 @@ int main(int argc, char** argv) {
     test_build_restores_nuget_projects();
     test_build_choose_launch();
     test_reveal_commands();
+    test_git_parsers();
+    test_git_reads_repository_files();
+    test_git_command_lines();
+    test_git_worker();
     {
         static u8 self[4096];
         Arena arena;
@@ -10950,6 +11526,7 @@ int main(int argc, char** argv) {
     }
     test_build_runner();
     test_build_runner_without_msbuild();
+    test_git_worker_cancel();
     test_platform_environment_one_arena();
     test_find_msbuild_folders();
     test_build_runner_finds_msbuild();

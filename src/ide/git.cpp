@@ -1,0 +1,1209 @@
+// git.cpp - the Git repository that holds the open solution, and GitHub sign-in.
+#include "ide/git.h"
+#include "ide/workspace.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+
+static void git_set(char* dest, u32* dest_len, u32 capacity, String text) {
+    u32 n = MIN(text.len, capacity - 1);
+    memcpy(dest, text.data, n);
+    dest[n] = 0;
+    *dest_len = n;
+}
+
+static b32 git_is_hex(String s) {
+    if (s.len != 40 && s.len != 64) return 0;
+    for (u32 i = 0; i < s.len; ++i) {
+        char c = s.data[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return 0;
+    }
+    return 1;
+}
+
+// `base` + separator + `rel` ('/' in `rel` becomes the platform's).
+static String git_path(Arena* arena, String base, String rel) {
+    u64 len = (u64)base.len + 1 + rel.len;
+    if (len >= GIT_PATH_CAPACITY) return str_make("", 0);
+    char* out = (char*)arena_push(arena, len + 1, 1);
+    if (!out) return str_make("", 0);
+    memcpy(out, base.data, base.len);
+    u32 at = base.len;
+    if (at && !char_is_sep(out[at - 1])) out[at++] = PATH_SEP;
+    for (u32 i = 0; i < rel.len; ++i) out[at++] = char_is_sep(rel.data[i]) ? PATH_SEP : rel.data[i];
+    out[at] = 0;
+    return str_make(out, at);
+}
+
+// ---------------------------------------------------------------------------
+// Finding the repository.
+
+// The git directory a .git entry in `dir` stands for, built in `arena`.
+static String git_dir_of(Arena* arena, Arena* scratch, String dir) {
+    String dot_git = git_path(arena, dir, STR(".git"));
+    if (!dot_git.len) return dot_git;
+    if (platform_directory_exists(scratch, dot_git)) return dot_git;
+    if (!platform_file_exists(scratch, dot_git)) return str_make("", 0);
+    // A linked worktree or a submodule: "gitdir: <path>", relative to `dir`.
+    PlatformFileInfo info;
+    memset(&info, 0, sizeof(info));
+    if (!platform_file_info(scratch, dot_git, &info) || info.size > GIT_PATH_CAPACITY) return str_make("", 0);
+    String text = str_make("", 0);
+    if (!platform_read_file(arena, scratch, dot_git, &text)) return str_make("", 0);
+    String line = str_make("", 0);
+    str_next_token(&text, '\n', &line);
+    line = str_trim(line);
+    if (!str_starts_with(line, STR("gitdir:"))) return str_make("", 0);
+    String target = str_trim(str_skip(line, 7));
+    if (!target.len) return str_make("", 0);
+    String joined = path_join_normalize(arena, dir, target, PATH_SEP);
+    return joined.len < GIT_PATH_CAPACITY ? joined : str_make("", 0);
+}
+
+b32 git_find_repository(Arena* scratch, String start, GitRepository* out) {
+    memset(out, 0, sizeof(*out));
+    if (!start.len || start.len >= GIT_PATH_CAPACITY || !path_is_absolute(start)) return 0;
+    String dir = start;
+    while (dir.len > 1 && char_is_sep(dir.data[dir.len - 1]) && !(dir.len == 3 && dir.data[1] == ':')) --dir.len;
+    for (u32 depth = 0; depth < 256 && dir.len; ++depth) {
+        ArenaMark mark = arena_mark(scratch);
+        String git_dir = git_dir_of(scratch, scratch, dir);
+        String head = git_dir.len ? git_path(scratch, git_dir, STR("HEAD")) : git_dir;
+        if (head.len && platform_file_exists(scratch, head)) {
+            git_set(out->work_tree, &out->work_tree_len, sizeof(out->work_tree), dir);
+            git_set(out->git_dir, &out->git_dir_len, sizeof(out->git_dir), git_dir);
+            // A linked worktree keeps its refs and config in the main repository.
+            String common = git_dir;
+            String common_file = git_path(scratch, git_dir, STR("commondir"));
+            String text = str_make("", 0);
+            PlatformFileInfo info;
+            memset(&info, 0, sizeof(info));
+            if (common_file.len && platform_file_info(scratch, common_file, &info) && info.size < GIT_PATH_CAPACITY &&
+                platform_read_file(scratch, scratch, common_file, &text)) {
+                String line = str_make("", 0);
+                str_next_token(&text, '\n', &line);
+                line = str_trim(line);
+                String joined = line.len ? path_join_normalize(scratch, git_dir, line, PATH_SEP) : line;
+                if (joined.len && joined.len < GIT_PATH_CAPACITY) common = joined;
+            }
+            git_set(out->common_dir, &out->common_dir_len, sizeof(out->common_dir), common);
+            arena_restore(mark);
+            return 1;
+        }
+        arena_restore(mark);
+        // The root ("C:\\", "/") is its own parent.
+        String parent = path_directory(dir);
+        if (parent.len >= dir.len) break;
+        dir = parent;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// HEAD and config.
+
+void git_parse_head(String text, GitState* out) {
+    out->head_len = 0;
+    out->head[0] = 0;
+    out->head_commit_len = 0;
+    out->head_commit[0] = 0;
+    out->detached = 0;
+    String line = str_make("", 0);
+    str_next_token(&text, '\n', &line);
+    line = str_trim(line);
+    if (str_starts_with(line, STR("ref:"))) {
+        String ref = str_trim(str_skip(line, 4));
+        if (str_starts_with(ref, STR("refs/heads/"))) ref = str_skip(ref, 11);
+        if (git_branch_name_usable(ref)) git_set(out->head, &out->head_len, sizeof(out->head), ref);
+    } else if (git_is_hex(line)) {
+        out->detached = 1;
+        git_set(out->head_commit, &out->head_commit_len, sizeof(out->head_commit), line);
+        git_set(out->head, &out->head_len, sizeof(out->head), str_prefix(line, 7));
+    }
+}
+
+#define GIT_CONFIG_REMOTES 64
+
+// A config value: the rest of the line, quotes removed, a comment dropped.
+// Escapes are kept as written (names and urls rarely have them).
+static String git_config_value(String text) {
+    text = str_trim(text);
+    b32 quoted = 0;
+    u32 end = 0;
+    for (u32 i = 0; i < text.len; ++i) {
+        char c = text.data[i];
+        if (c == '"') quoted = !quoted;
+        else if (!quoted && (c == ';' || c == '#')) break;
+        end = i + 1;
+    }
+    String value = str_trim(str_prefix(text, end));
+    if (value.len >= 2 && value.data[0] == '"' && value.data[value.len - 1] == '"') {
+        value = str_make(value.data + 1, value.len - 2);
+    }
+    return value;
+}
+
+void git_parse_config(String text, GitState* out) {
+    String remotes[GIT_CONFIG_REMOTES];
+    String urls[GIT_CONFIG_REMOTES];
+    u32 remote_count = 0;
+    String upstream_remote = str_make("", 0), upstream_merge = str_make("", 0);
+    String head = str_make(out->head, out->detached ? 0 : out->head_len);
+    String section = str_make("", 0), subsection = str_make("", 0);
+    u32 remote = INVALID_INDEX;
+    String line;
+    while (str_next_token(&text, '\n', &line)) {
+        line = str_trim(line);
+        if (!line.len || line.data[0] == '#' || line.data[0] == ';') continue;
+        if (line.data[0] == '[') {
+            u32 close = str_find_last_char(line, ']');
+            String inner = close != INVALID_INDEX ? str_make(line.data + 1, close - 1) : str_skip(line, 1);
+            u32 quote = str_find_char(inner, '"', 0);
+            subsection = str_make("", 0);
+            if (quote != INVALID_INDEX) {
+                section = str_trim(str_prefix(inner, quote));
+                String rest = str_skip(inner, quote + 1);
+                u32 end = str_find_last_char(rest, '"');
+                subsection = end != INVALID_INDEX ? str_prefix(rest, end) : rest;
+            } else {
+                // The old [section.subsection] form.
+                u32 dot = str_find_char(inner, '.', 0);
+                section = str_trim(dot != INVALID_INDEX ? str_prefix(inner, dot) : inner);
+                if (dot != INVALID_INDEX) subsection = str_trim(str_skip(inner, dot + 1));
+            }
+            remote = INVALID_INDEX;
+            if (str_eq_nocase(section, STR("remote")) && subsection.len) {
+                for (u32 i = 0; i < remote_count && remote == INVALID_INDEX; ++i) {
+                    if (remotes[i] == subsection) remote = i;
+                }
+                if (remote == INVALID_INDEX && remote_count < GIT_CONFIG_REMOTES) {
+                    remote = remote_count++;
+                    remotes[remote] = subsection;
+                    urls[remote] = str_make("", 0);
+                }
+            }
+            continue;
+        }
+        u32 eq = str_find_char(line, '=', 0);
+        String key = str_trim(eq != INVALID_INDEX ? str_prefix(line, eq) : line);
+        String value = eq != INVALID_INDEX ? git_config_value(str_skip(line, eq + 1)) : str_make("", 0);
+        if (remote != INVALID_INDEX && str_eq_nocase(key, STR("url")) && !urls[remote].len) {
+            urls[remote] = value;
+        } else if (str_eq_nocase(section, STR("branch")) && head.len && subsection == head) {
+            if (str_eq_nocase(key, STR("remote"))) upstream_remote = value;
+            else if (str_eq_nocase(key, STR("merge"))) upstream_merge = value;
+        }
+    }
+    if (str_starts_with(upstream_merge, STR("refs/heads/"))) upstream_merge = str_skip(upstream_merge, 11);
+    out->upstream_remote_len = out->upstream_branch_len = out->push_remote_len = out->remote_url_len = 0;
+    out->upstream_remote[0] = out->upstream_branch[0] = out->push_remote[0] = out->remote_url[0] = 0;
+    if (upstream_remote.len && upstream_merge.len && git_branch_name_usable(upstream_merge) &&
+        (upstream_remote == STR(".") || git_branch_name_usable(upstream_remote))) {
+        git_set(out->upstream_remote, &out->upstream_remote_len, sizeof(out->upstream_remote), upstream_remote);
+        git_set(out->upstream_branch, &out->upstream_branch_len, sizeof(out->upstream_branch), upstream_merge);
+    }
+    u32 push = INVALID_INDEX;
+    for (u32 i = 0; i < remote_count; ++i) {
+        if (!git_branch_name_usable(remotes[i])) continue;
+        if (push == INVALID_INDEX || remotes[i] == STR("origin")) push = i;
+        if (remotes[i] == STR("origin")) break;
+    }
+    if (push != INVALID_INDEX) git_set(out->push_remote, &out->push_remote_len, sizeof(out->push_remote), remotes[push]);
+    String url = push != INVALID_INDEX ? urls[push] : str_make("", 0);
+    for (u32 i = 0; i < remote_count && out->upstream_remote_len; ++i) {
+        if (remotes[i] == str_make(out->upstream_remote, out->upstream_remote_len)) url = urls[i];
+    }
+    git_set(out->remote_url, &out->remote_url_len, sizeof(out->remote_url), url);
+    out->github = git_url_is_github(url);
+}
+
+b32 git_url_is_github(String url) {
+    url = str_trim(url);
+    String host;
+    u32 scheme = str_find(url, STR("://"), 0);
+    if (scheme != INVALID_INDEX) {
+        String rest = str_skip(url, scheme + 3);
+        u32 slash = str_find_char(rest, '/', 0);
+        String authority = slash != INVALID_INDEX ? str_prefix(rest, slash) : rest;
+        u32 at = str_find_last_char(authority, '@');
+        if (at != INVALID_INDEX) authority = str_skip(authority, at + 1);
+        u32 colon = str_find_char(authority, ':', 0);
+        host = colon != INVALID_INDEX ? str_prefix(authority, colon) : authority;
+    } else {
+        // scp-like: [user@]host:path
+        u32 colon = str_find_char(url, ':', 0);
+        if (colon == INVALID_INDEX || colon < 2) return 0;
+        String authority = str_prefix(url, colon);
+        if (str_contains_char(authority, '/') || str_contains_char(authority, '\\')) return 0;
+        u32 at = str_find_last_char(authority, '@');
+        host = at != INVALID_INDEX ? str_skip(authority, at + 1) : authority;
+    }
+    return str_eq_nocase(host, STR("github.com")) || str_eq_nocase(host, STR("www.github.com")) ||
+           str_eq_nocase(host, STR("ssh.github.com"));
+}
+
+// ---------------------------------------------------------------------------
+// Refs.
+
+struct GitRef {
+    String name;     // "refs/heads/main", "refs/remotes/origin/main"
+    String oid;
+    u32    order;    // 0: loose (wins), 1: packed
+};
+
+struct GitRefList {
+    GitRef* refs;
+    u32     count;
+    u32     dropped;
+};
+
+static void git_add_ref(Arena* arena, GitRefList* list, String name, String oid, u32 order) {
+    if (!git_is_hex(oid)) return;
+    if (!str_starts_with(name, STR("refs/heads/")) && !str_starts_with(name, STR("refs/remotes/"))) return;
+    if (list->count >= GIT_MAX_REFS) {
+        ++list->dropped;
+        return;
+    }
+    String name_copy = str_copy(arena, name);
+    String oid_copy = str_copy(arena, oid);
+    if (name_copy.len != name.len || oid_copy.len != oid.len) {
+        ++list->dropped;
+        return;
+    }
+    GitRef* ref = &list->refs[list->count++];
+    ref->name = name_copy;
+    ref->oid = oid_copy;
+    ref->order = order;
+}
+
+static void git_packed_line(Arena* arena, GitRefList* list, String line) {
+    line = str_trim(line);
+    if (!line.len || line.data[0] == '#' || line.data[0] == '^') return;
+    u32 space = str_find_char(line, ' ', 0);
+    if (space == INVALID_INDEX) return;
+    git_add_ref(arena, list, str_trim(str_skip(line, space + 1)), str_prefix(line, space), 1);
+}
+
+#define GIT_PACKED_CHUNK KB(64)
+
+// packed-refs, a chunk at a time: a repository with a million tags reads in
+// constant memory (only branches are kept).
+static void git_read_packed(Arena* arena, Arena* scratch, String common, GitRefList* list) {
+    // The buffer stays in `arena` (the refs follow it) until the caller
+    // restores it.
+    char* buffer = (char*)arena_push(arena, GIT_PACKED_CHUNK, 16);
+    ArenaMark mark = arena_mark(scratch);
+    String path = git_path(scratch, common, STR("packed-refs"));
+    PlatformFile file;
+    memset(&file, 0, sizeof(file));
+    PlatformFileInfo info;
+    memset(&info, 0, sizeof(info));
+    if (!path.len || !buffer || !platform_file_open_read(scratch, path, &file, &info)) {
+        arena_restore(mark);
+        return;
+    }
+    u64 remaining = info.size;
+    u32 held = 0;      // bytes of an unfinished line at the start of the buffer
+    b32 skipping = 0;  // inside a line longer than the buffer
+    while (remaining) {
+        u32 want = (u32)MIN(remaining, (u64)(GIT_PACKED_CHUNK - held));
+        if (!platform_file_read(&file, buffer + held, want)) break;
+        remaining -= want;
+        u32 end = held + want;
+        u32 start = 0;
+        for (u32 i = 0; i < end; ++i) {
+            if (buffer[i] != '\n') continue;
+            if (!skipping) git_packed_line(arena, list, str_make(buffer + start, i - start));
+            skipping = 0;
+            start = i + 1;
+        }
+        held = end - start;
+        if (held == GIT_PACKED_CHUNK) {
+            skipping = 1;
+            held = 0;
+        } else if (held) {
+            memmove(buffer, buffer + start, held);
+        }
+    }
+    if (held && !skipping && !remaining) git_packed_line(arena, list, str_make(buffer, held));
+    platform_file_close(&file);
+    arena_restore(mark);
+}
+
+#define GIT_LOOSE_DIRS 4096
+#define GIT_LOOSE_ENTRIES 16384
+
+struct GitListing {
+    Arena*  arena;
+    String  dir;          // relative, "refs/heads/feature"
+    String* names;        // relative entries found
+    u8*     is_dir;
+    u32     count;
+    u32     dropped;
+};
+
+static void git_list_visit(void* user, String name, b32 is_directory) {
+    GitListing* l = (GitListing*)user;
+    if (!name.len || name.data[0] == '.') return;
+    if (l->count >= GIT_LOOSE_ENTRIES) {
+        ++l->dropped;
+        return;
+    }
+    String rel = str_concat3(l->arena, l->dir, STR("/"), name);
+    if (!rel.len) {
+        ++l->dropped;
+        return;
+    }
+    l->names[l->count] = rel;
+    l->is_dir[l->count] = (u8)(is_directory != 0);
+    ++l->count;
+}
+
+// The loose refs under refs/heads and refs/remotes, one file each.
+static void git_read_loose(Arena* arena, Arena* scratch, String common, GitRefList* list) {
+    String* dirs = ARENA_PUSH_ARRAY(arena, String, GIT_LOOSE_DIRS);
+    GitListing listing;
+    memset(&listing, 0, sizeof(listing));
+    listing.arena = arena;
+    listing.names = ARENA_PUSH_ARRAY(arena, String, GIT_LOOSE_ENTRIES);
+    listing.is_dir = ARENA_PUSH_ARRAY(arena, u8, GIT_LOOSE_ENTRIES);
+    if (!dirs || !listing.names || !listing.is_dir) {
+        ++list->dropped;
+        return;
+    }
+    u32 dir_count = 0, next = 0;
+    dirs[dir_count++] = STR("refs/heads");
+    dirs[dir_count++] = STR("refs/remotes");
+    while (next < dir_count) {
+        listing.dir = dirs[next++];
+        listing.count = 0;
+        ArenaMark mark = arena_mark(scratch);
+        String path = git_path(scratch, common, listing.dir);
+        if (path.len) platform_list_directory(scratch, path, git_list_visit, &listing);
+        arena_restore(mark);
+        for (u32 i = 0; i < listing.count; ++i) {
+            String rel = listing.names[i];
+            if (listing.is_dir[i]) {
+                if (dir_count < GIT_LOOSE_DIRS) dirs[dir_count++] = rel;
+                else ++list->dropped;
+                continue;
+            }
+            ArenaMark file_mark = arena_mark(scratch);
+            String file = git_path(scratch, common, rel);
+            PlatformFileInfo info;
+            memset(&info, 0, sizeof(info));
+            String text = str_make("", 0);
+            // A ref file holds one object name; anything larger is not one.
+            if (file.len && platform_file_info(scratch, file, &info) && info.size <= 256 &&
+                platform_read_file(scratch, scratch, file, &text)) {
+                String line = str_make("", 0);
+                str_next_token(&text, '\n', &line);
+                git_add_ref(arena, list, rel, str_trim(line), 0);
+            }
+            arena_restore(file_mark);
+        }
+    }
+    list->dropped += listing.dropped;
+}
+
+static b32 git_ref_remote(const GitRef* r) {
+    return str_starts_with(r->name, STR("refs/remotes/"));
+}
+
+static int git_ref_compare(const void* a, const void* b) {
+    const GitRef* x = (const GitRef*)a;
+    const GitRef* y = (const GitRef*)b;
+    b32 xr = git_ref_remote(x), yr = git_ref_remote(y);
+    if (xr != yr) return xr ? 1 : -1;
+    s32 c = str_cmp_nocase(x->name, y->name);
+    if (c) return c;
+    u32 n = MIN(x->name.len, y->name.len);
+    int raw = n ? memcmp(x->name.data, y->name.data, n) : 0;
+    if (raw) return raw;
+    if (x->name.len != y->name.len) return x->name.len < y->name.len ? -1 : 1;
+    if (x->order != y->order) return x->order < y->order ? -1 : 1;
+    return 0;
+}
+
+b32 git_read_state(Arena* arena, Arena* scratch, const GitRepository* repo, GitState* out) {
+    if (out != 0 && &out->repo != repo) out->repo = *repo;
+    out->found = 0;
+    out->upstream_commit_len = 0;
+    out->upstream_commit[0] = 0;
+    out->branch_count = 0;
+    out->names_used = 0;
+    out->dropped = 0;
+    out->status_known = 0;
+    out->ahead = out->behind = out->changes = 0;
+    String git_dir = str_make(out->repo.git_dir, out->repo.git_dir_len);
+    String common = str_make(out->repo.common_dir, out->repo.common_dir_len);
+    if (!git_dir.len || !common.len) return 0;
+
+    ArenaMark arena_start = arena_mark(arena);
+    ArenaMark scratch_start = arena_mark(scratch);
+    String head_path = git_path(scratch, git_dir, STR("HEAD"));
+    String text = str_make("", 0);
+    PlatformFileInfo info;
+    memset(&info, 0, sizeof(info));
+    b32 ok = head_path.len && platform_file_info(scratch, head_path, &info) && info.size <= GIT_PATH_CAPACITY &&
+             platform_read_file(scratch, scratch, head_path, &text);
+    if (!ok) {
+        arena_restore(scratch_start);
+        return 0;
+    }
+    out->found = 1;
+    git_parse_head(text, out);
+    arena_restore(scratch_start);
+
+    String config_path = git_path(scratch, common, STR("config"));
+    // A config larger than this is not one Git wrote; the branches still show.
+    if (config_path.len && platform_file_info(scratch, config_path, &info) && info.size <= MB(1) &&
+        platform_read_file(scratch, scratch, config_path, &text)) {
+        git_parse_config(text, out);
+    } else {
+        git_parse_config(str_make("", 0), out);
+    }
+    arena_restore(scratch_start);
+
+    GitRefList list;
+    memset(&list, 0, sizeof(list));
+    list.refs = ARENA_PUSH_ARRAY_NOZERO(arena, GitRef, GIT_MAX_REFS);
+    if (!list.refs) {
+        ++out->dropped;
+        arena_restore(arena_start);
+        return 1;
+    }
+    git_read_packed(arena, scratch, common, &list);
+    git_read_loose(arena, scratch, common, &list);
+    qsort(list.refs, list.count, sizeof(GitRef), git_ref_compare);
+
+    String head = str_make(out->head, out->head_len);
+    // "<remote>/<branch>" of the upstream, as remote branches are named.
+    char upstream_name[2 * GIT_NAME_CAPACITY + 2];
+    int upstream_len = out->upstream_remote_len ? snprintf(upstream_name, sizeof(upstream_name), "%s/%s",
+                                                           out->upstream_remote, out->upstream_branch)
+                                                : 0;
+    String upstream = str_make(upstream_name, (u32)MAX(upstream_len, 0));
+    String last = str_make("", 0);
+    out->dropped += list.dropped;
+    for (u32 i = 0; i < list.count; ++i) {
+        GitRef* r = &list.refs[i];
+        if (r->name == last) continue;   // a packed ref a loose one replaced
+        last = r->name;
+        b32 remote = git_ref_remote(r);
+        String name = str_skip(r->name, remote ? 13 : 11);
+        if (remote && (str_find_char(name, '/', 0) == INVALID_INDEX || str_ends_with_nocase(name, STR("/HEAD")))) {
+            continue;
+        }
+        if (!git_branch_name_usable(name)) continue;
+        b32 current = !remote && !out->detached && name == head;
+        if (current) git_set(out->head_commit, &out->head_commit_len, sizeof(out->head_commit), r->oid);
+        if (remote && upstream.len > 1 && name == upstream) {
+            git_set(out->upstream_commit, &out->upstream_commit_len, sizeof(out->upstream_commit), r->oid);
+        }
+        if (out->branch_count >= GIT_MAX_BRANCHES || out->names_used + name.len > sizeof(out->names)) {
+            ++out->dropped;
+            continue;
+        }
+        u32 b = out->branch_count++;
+        out->branch_start[b] = out->names_used;
+        out->branch_len[b] = (u16)name.len;
+        out->branch_flags[b] = (u8)((remote ? GIT_BRANCH_REMOTE : 0) | (current ? GIT_BRANCH_CURRENT : 0));
+        memcpy(out->names + out->names_used, name.data, name.len);
+        out->names_used += name.len;
+    }
+    arena_restore(arena_start);
+    arena_restore(scratch_start);
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// Git's output.
+
+void git_status_begin(GitState* out) {
+    out->status_known = 1;
+    out->ahead = out->behind = out->changes = 0;
+}
+
+static u32 git_parse_count(String s) {
+    u32 value = 0;
+    for (u32 i = 0; i < s.len && s.data[i] >= '0' && s.data[i] <= '9'; ++i) {
+        value = value > 100000000u ? value : value * 10 + (u32)(s.data[i] - '0');
+    }
+    return value;
+}
+
+void git_status_line(String line, GitState* out) {
+    line = str_trim(line);
+    if (!line.len) return;
+    if (line.data[0] == '#') {
+        if (!str_starts_with(line, STR("# branch.ab "))) return;
+        String rest = str_skip(line, 12);
+        String token;
+        while (str_next_token(&rest, ' ', &token)) {
+            if (token.len > 1 && token.data[0] == '+') out->ahead = git_parse_count(str_skip(token, 1));
+            if (token.len > 1 && token.data[0] == '-') out->behind = git_parse_count(str_skip(token, 1));
+        }
+        return;
+    }
+    if (out->changes < 0xFFFFFFFFu) ++out->changes;
+}
+
+static b32 git_account_usable(String name) {
+    if (name.len == 0 || name.len > 39) return 0;
+    for (u32 i = 0; i < name.len; ++i) {
+        char c = name.data[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-')) return 0;
+    }
+    return name.data[0] != '-';
+}
+
+static void git_account_line(String line, char (*accounts)[GIT_NAME_CAPACITY], u32* count, u32 capacity) {
+    line = str_trim(line);
+    if (!git_account_usable(line) || *count >= capacity) return;
+    for (u32 i = 0; i < *count; ++i) {
+        if (str_cstr(accounts[i]) == line) return;
+    }
+    memcpy(accounts[*count], line.data, line.len);
+    accounts[*count][line.len] = 0;
+    ++*count;
+}
+
+u32 git_parse_accounts(String output, char (*accounts)[GIT_NAME_CAPACITY], u32 capacity) {
+    u32 count = 0;
+    String line;
+    while (str_next_token(&output, '\n', &line)) git_account_line(line, accounts, &count, capacity);
+    return count;
+}
+
+b32 git_branch_name_usable(String name) {
+    if (name.len == 0 || name.len >= GIT_NAME_CAPACITY) return 0;
+    if (name.data[0] == '-' || name.data[0] == '/' || name.data[name.len - 1] == '/' || name.data[name.len - 1] == '.') {
+        return 0;
+    }
+    if (name == STR("@") || name == STR("HEAD")) return 0;
+    for (u32 i = 0; i < name.len; ++i) {
+        u8 c = (u8)name.data[i];
+        if (c < 0x20 || c == 0x7F || c == ' ' || c == '~' || c == '^' || c == ':' || c == '?' || c == '*' ||
+            c == '[' || c == '\\' || c == '"') {
+            return 0;
+        }
+        if (c == '.' && i + 1 < name.len && name.data[i + 1] == '.') return 0;
+        if (c == '@' && i + 1 < name.len && name.data[i + 1] == '{') return 0;
+        if (c == '/' && i + 1 < name.len && name.data[i + 1] == '/') return 0;
+        // No component starts with '.' or ends with ".lock".
+        if ((i == 0 || name.data[i - 1] == '/') && c == '.') return 0;
+        if (c == '/' || i + 1 == name.len) {
+            u32 end = c == '/' ? i : i + 1;
+            if (end >= 5 && memcmp(name.data + end - 5, ".lock", 5) == 0) return 0;
+        }
+    }
+    return 1;
+}
+
+static u32 git_find_branch_flags(const GitState* s, String name, u32 mask, u32 flags) {
+    for (u32 i = 0; i < s->branch_count; ++i) {
+        if ((s->branch_flags[i] & mask) == flags && git_branch_name(s, i) == name) return i;
+    }
+    return INVALID_INDEX;
+}
+
+u32 git_find_branch(const GitState* s, String name) {
+    return git_find_branch_flags(s, name, 0, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Commands.
+
+const char* git_op_progress(u32 op) {
+    switch (op) {
+    case GIT_OP_REFRESH:
+    case GIT_OP_STATUS: return "Reading the repository";
+    case GIT_OP_FETCH: return "Fetching";
+    case GIT_OP_PULL: return "Pulling";
+    case GIT_OP_PUSH: return "Pushing";
+    case GIT_OP_SYNC: return "Syncing";
+    case GIT_OP_SWITCH: return "Switching branches";
+    case GIT_OP_SIGN_IN: return "Signing in to GitHub";
+    case GIT_OP_SIGN_OUT: return "Signing out of GitHub";
+    default: return "";
+    }
+}
+
+// For a remote branch "<remote>/<name>": <name>.
+static String git_local_name(String remote_branch) {
+    u32 slash = str_find_char(remote_branch, '/', 0);
+    return slash != INVALID_INDEX ? str_skip(remote_branch, slash + 1) : remote_branch;
+}
+
+const char* git_op_check(u32 op, const GitState* s, String arg) {
+    if (op == GIT_OP_NONE || op >= GIT_OP_COUNT) return "Unknown Git command.";
+    if (op == GIT_OP_SIGN_IN) return 0;
+    if (op == GIT_OP_SIGN_OUT) return git_account_usable(arg) ? 0 : "There is no GitHub account to sign out of.";
+    if (op == GIT_OP_REFRESH || op == GIT_OP_STATUS) return 0;
+    if (!s->found) return "The solution is not in a Git repository.";
+    b32 upstream = s->upstream_remote_len && s->upstream_branch_len;
+    switch (op) {
+    case GIT_OP_FETCH:
+        return s->push_remote_len || upstream ? 0 : "The repository has no remote to fetch from.";
+    case GIT_OP_PULL:
+        if (s->detached || !s->head_len) return "No branch is checked out (HEAD is detached).";
+        return upstream ? 0 : "The current branch has no upstream branch to pull from yet; push it first.";
+    case GIT_OP_PUSH:
+    case GIT_OP_SYNC:
+        if (s->detached || !s->head_len) return "No branch is checked out (HEAD is detached).";
+        return upstream || s->push_remote_len ? 0 : "The repository has no remote to push to.";
+    case GIT_OP_SWITCH: {
+        u32 b = git_branch_name_usable(arg) ? git_find_branch(s, arg) : INVALID_INDEX;
+        if (b == INVALID_INDEX) return "That branch is not in the repository any more.";
+        b32 remote = (s->branch_flags[b] & GIT_BRANCH_REMOTE) != 0;
+        String local = remote ? git_local_name(arg) : arg;
+        if (!git_branch_name_usable(local)) return "That branch cannot be checked out.";
+        if (!s->detached && local == str_make(s->head, s->head_len)) return "That branch is already checked out.";
+        return 0;
+    }
+    default: return 0;
+    }
+}
+
+u32 git_op_arguments(u32 op, u32 step, const GitState* s, String arg, String* args, u32 capacity) {
+    if (capacity < GIT_MAX_ARGUMENTS || git_op_check(op, s, arg)) return 0;
+    b32 upstream = s->upstream_remote_len && s->upstream_branch_len;
+    u32 n = 0;
+    // Sync is a pull (when there is an upstream) and a push.
+    if (op == GIT_OP_SYNC) {
+        if (upstream && step == 0) op = GIT_OP_PULL;
+        else if (step == (upstream ? 1u : 0u)) op = GIT_OP_PUSH;
+        else return 0;
+        step = 0;
+    }
+    if (step != 0) return 0;
+    switch (op) {
+    case GIT_OP_FETCH:
+        args[n++] = STR("fetch");
+        args[n++] = STR("--all");
+        args[n++] = STR("--prune");
+        break;
+    case GIT_OP_PULL:
+        args[n++] = STR("pull");
+        args[n++] = STR("--no-edit");
+        break;
+    case GIT_OP_PUSH:
+        args[n++] = STR("push");
+        if (!upstream) {
+            args[n++] = STR("--set-upstream");
+            args[n++] = str_make(s->push_remote, s->push_remote_len);
+            args[n++] = str_make(s->head, s->head_len);
+        }
+        break;
+    case GIT_OP_SWITCH: {
+        u32 b = git_find_branch(s, arg);
+        args[n++] = STR("switch");
+        if (s->branch_flags[b] & GIT_BRANCH_REMOTE) {
+            String local = git_local_name(arg);
+            if (git_find_branch_flags(s, local, GIT_BRANCH_REMOTE, 0) != INVALID_INDEX) {
+                args[n++] = local;
+            } else {
+                args[n++] = STR("--track");
+                args[n++] = arg;
+            }
+        } else {
+            args[n++] = arg;
+        }
+        break;
+    }
+    case GIT_OP_SIGN_IN:
+        args[n++] = STR("credential-manager");
+        args[n++] = STR("github");
+        args[n++] = STR("login");
+        break;
+    case GIT_OP_SIGN_OUT:
+        args[n++] = STR("credential-manager");
+        args[n++] = STR("github");
+        args[n++] = STR("logout");
+        args[n++] = arg;
+        break;
+    default: break;
+    }
+    return n;
+}
+
+u32 git_status_arguments(String* args, u32 capacity) {
+    if (capacity < GIT_MAX_ARGUMENTS) return 0;
+    u32 n = 0;
+    args[n++] = STR("--no-optional-locks");
+    args[n++] = STR("status");
+    args[n++] = STR("--porcelain=v2");
+    args[n++] = STR("--branch");
+    args[n++] = STR("--untracked-files=no");
+    return n;
+}
+
+u32 git_accounts_arguments(String* args, u32 capacity) {
+    if (capacity < GIT_MAX_ARGUMENTS) return 0;
+    u32 n = 0;
+    args[n++] = STR("credential-manager");
+    args[n++] = STR("github");
+    args[n++] = STR("list");
+    return n;
+}
+
+// ---------------------------------------------------------------------------
+// The worker.
+
+enum GitCapture {
+    GIT_CAPTURE_SHOW = 0,   // shown in the Output panel
+    GIT_CAPTURE_STATUS,     // git status
+    GIT_CAPTURE_ACCOUNTS,   // the GitHub accounts
+};
+
+static void git_lock(GitWorker* w) {
+    while (atomic_cas_u32(&w->lock, 0, 1) != 0) cpu_relax();
+}
+
+static void git_unlock(GitWorker* w) {
+    atomic_store_u32(&w->lock, 0);
+}
+
+static void git_process_lock(GitWorker* w) {
+    while (atomic_cas_u32(&w->process_lock, 0, 1) != 0) cpu_relax();
+}
+
+static void git_process_unlock(GitWorker* w) {
+    atomic_store_u32(&w->process_lock, 0);
+}
+
+// Whether the request that runs was cancelled (request numbers wrap).
+static b32 git_cancelled(GitWorker* w) {
+    return (s32)(atomic_load_u32(&w->cancelled) - w->request) >= 0;
+}
+
+static void git_notify(GitWorker* w) {
+    if (w->notify) w->notify(w->user);
+}
+
+// Appends to the output the UI drains (what does not fit is counted).
+static void git_show(GitWorker* w, String text) {
+    if (!text.len) return;
+    git_lock(w);
+    u32 room = (u32)sizeof(w->output) - w->output_len;
+    u32 n = MIN(room, text.len);
+    memcpy(w->output + w->output_len, text.data, n);
+    w->output_len += n;
+    w->output_dropped += text.len - n;
+    git_unlock(w);
+}
+
+static void git_output_line(GitWorker* w, String line) {
+    String trimmed = str_trim(line);
+    if (trimmed.len) git_set(w->out_last, &w->out_last_len, sizeof(w->out_last), trimmed);
+    if (w->capture == GIT_CAPTURE_STATUS) git_status_line(line, &w->state);
+    else if (w->capture == GIT_CAPTURE_ACCOUNTS) {
+        git_account_line(line, w->accounts, &w->account_count, GIT_MAX_ACCOUNTS);
+    }
+}
+
+static void git_output(GitWorker* w, const char* data, u32 size) {
+    if (w->capture == GIT_CAPTURE_SHOW) git_show(w, str_make(data, size));
+    for (u32 i = 0; i < size; ++i) {
+        char c = data[i];
+        if (c == '\n' || c == '\r') {
+            git_output_line(w, str_make(w->out_line, w->out_line_len));
+            w->out_line_len = 0;
+        } else if (w->out_line_len < sizeof(w->out_line)) {
+            w->out_line[w->out_line_len++] = c;
+        }
+    }
+}
+
+// Runs git with `args` in `dir`. Returns 0 when Git could not be started;
+// otherwise *exit_code is its exit code (nonzero when it was cancelled).
+static b32 git_run(GitWorker* w, const String* args, u32 count, String dir, u32 capture, s32* exit_code) {
+    *exit_code = 1;
+    u32 length = 0;
+    w->line[0] = 0;
+    b32 fits = w->git_len < sizeof(w->line);
+    if (fits) {
+        memcpy(w->line, w->git, w->git_len);
+        length = w->git_len;
+        w->line[length] = 0;
+    }
+    for (u32 i = 0; fits && i < count; ++i) fits = platform_append_argument(w->line, &length, sizeof(w->line), args[i]);
+    if (!fits) return 0;
+    w->capture = capture;
+    w->out_line_len = 0;
+    w->out_last_len = 0;
+    if (capture == GIT_CAPTURE_SHOW) {
+        char shown[GIT_COMMAND_CAPACITY];
+        u32 n = 0;
+        const char* prefix = "> git";
+        memcpy(shown, prefix, 5);
+        n = 5;
+        for (u32 i = 0; i < count && n + 2 + args[i].len < sizeof(shown); ++i) {
+            shown[n++] = ' ';
+            memcpy(shown + n, args[i].data, args[i].len);
+            n += args[i].len;
+        }
+        shown[n++] = '\n';
+        git_show(w, str_make(shown, n));
+        git_notify(w);
+    }
+    if (git_cancelled(w)) return 1;
+    // No lock while the process starts (that can take a while): Cancel
+    // sees it once it is published, and a Cancel that came meanwhile ends
+    // it right after.
+    ArenaMark mark = arena_mark(&w->scratch);
+    b32 started = platform_process_start(&w->process, &w->scratch, str_make(w->line, length), dir,
+                                         PLATFORM_PROCESS_CAPTURE);
+    arena_restore(mark);
+    if (!started) return 0;
+    git_process_lock(w);
+    atomic_store_u32(&w->process_live, 1);
+    if (git_cancelled(w)) platform_process_kill(&w->process);
+    git_process_unlock(w);
+    char buffer[4096];
+    for (;;) {
+        b32 finished = 0;
+        u32 got = platform_process_read(&w->process, buffer, sizeof(buffer), 50, &finished);
+        if (got) {
+            git_output(w, buffer, got);
+            if (capture == GIT_CAPTURE_SHOW) git_notify(w);
+        }
+        if (finished) break;
+        if (atomic_load_u32(&w->quit)) platform_process_kill(&w->process);
+    }
+    if (w->out_line_len) {
+        git_output_line(w, str_make(w->out_line, w->out_line_len));
+        w->out_line_len = 0;
+    }
+    s32 code = 1;
+    platform_process_wait(&w->process, 0xFFFFFFFFu, &code);
+    git_process_lock(w);
+    atomic_store_u32(&w->process_live, 0);
+    platform_process_close(&w->process);
+    git_process_unlock(w);
+    *exit_code = git_cancelled(w) ? (code ? code : 1) : code;
+    return 1;
+}
+
+// Reads the repository holding w->folder into w->state (and git status
+// when `status`).
+static void git_refresh(GitWorker* w, String folder, b32 status) {
+    GitState* s = &w->state;
+    // What git status said last, kept while HEAD and the upstream stay put.
+    char key[GIT_PATH_CAPACITY + 2 * GIT_OID_CAPACITY + 4];
+    int key_len = s->found && s->status_known ? snprintf(key, sizeof(key), "%s|%s|%s", s->repo.git_dir,
+                                                         s->head_commit, s->upstream_commit)
+                                              : -1;
+    u32 ahead = s->ahead, behind = s->behind, changes = s->changes;
+    b32 found = folder.len && git_find_repository(&w->scratch, folder, &s->repo);
+    if (found) found = git_read_state(&w->arena, &w->scratch, &s->repo, s);
+    if (!found) {
+        memset(s, 0, sizeof(*s));
+        return;
+    }
+    if (!status) {
+        char now[sizeof(key)];
+        int now_len = snprintf(now, sizeof(now), "%s|%s|%s", s->repo.git_dir, s->head_commit, s->upstream_commit);
+        if (key_len > 0 && now_len == key_len && memcmp(now, key, (size_t)key_len) == 0) {
+            s->status_known = 1;
+            s->ahead = ahead;
+            s->behind = behind;
+            s->changes = changes;
+        }
+        return;
+    }
+    String args[GIT_MAX_ARGUMENTS];
+    u32 count = git_status_arguments(args, ARRAY_COUNT(args));
+    git_status_begin(s);
+    s32 code = 1;
+    b32 ran = git_run(w, args, count, str_make(s->repo.work_tree, s->repo.work_tree_len), GIT_CAPTURE_STATUS, &code);
+    if (!ran || code != 0) {
+        s->status_known = 0;
+        s->ahead = s->behind = s->changes = 0;
+    }
+}
+
+static void git_read_accounts(GitWorker* w, String dir, GitReport* report) {
+    // A cancelled op asks again next time rather than forget who is signed in.
+    if (git_cancelled(w)) return;
+    String args[GIT_MAX_ARGUMENTS];
+    u32 count = git_accounts_arguments(args, ARRAY_COUNT(args));
+    w->account_count = 0;
+    s32 code = 1;
+    b32 ran = git_run(w, args, count, dir, GIT_CAPTURE_ACCOUNTS, &code);
+    report->accounts_known = ran && code == 0;
+    report->account_count = report->accounts_known ? w->account_count : 0;
+    memcpy(report->accounts, w->accounts, sizeof(report->accounts));
+    w->accounts_tried = 1;
+}
+
+static void git_report_message(GitReport* report, const char* first, String detail) {
+    snprintf(report->message, sizeof(report->message), "%s%.*s", first, (int)MIN(detail.len, 800u), detail.data);
+}
+
+static void git_run_op(GitWorker* w, u32 op, String folder, String arg) {
+    GitReport report;
+    git_lock(w);
+    report = w->report;
+    git_unlock(w);
+    // What HEAD was before, to notice when it moves.
+    char before_dir[GIT_PATH_CAPACITY];
+    char before_head[GIT_NAME_CAPACITY + GIT_OID_CAPACITY + 2];
+    int before_dir_len = 0, before_head_len = 0;
+    if (w->state_valid && w->state.found) {
+        before_dir_len = snprintf(before_dir, sizeof(before_dir), "%s", w->state.repo.git_dir);
+        before_head_len = snprintf(before_head, sizeof(before_head), "%s %s", w->state.head, w->state.head_commit);
+    }
+
+    git_refresh(w, folder, 0);
+    GitState* s = &w->state;
+    String work_tree = s->found ? str_make(s->repo.work_tree, s->repo.work_tree_len) : str_make("", 0);
+    u32 code = GIT_RESULT_OK;
+    report.message[0] = 0;
+    if (op != GIT_OP_REFRESH && op != GIT_OP_STATUS) {
+        const char* refused = git_op_check(op, s, arg);
+        if (git_cancelled(w)) {
+            code = GIT_RESULT_CANCELLED;   // cancelled while it waited
+        } else if (refused) {
+            code = GIT_RESULT_REFUSED;
+            git_report_message(&report, refused, STR(""));
+        }
+        for (u32 step = 0; code == GIT_RESULT_OK; ++step) {
+            String args[GIT_MAX_ARGUMENTS];
+            u32 count = git_op_arguments(op, step, s, arg, args, ARRAY_COUNT(args));
+            if (!count) break;
+            s32 exit_code = 1;
+            if (!git_run(w, args, count, work_tree, GIT_CAPTURE_SHOW, &exit_code)) {
+                code = GIT_RESULT_NO_GIT;
+            } else if (git_cancelled(w)) {
+                code = GIT_RESULT_CANCELLED;
+            } else if (exit_code != 0) {
+                code = GIT_RESULT_FAILED;
+            }
+        }
+        String last = str_make(w->out_last, w->out_last_len);
+        b32 account_op = op == GIT_OP_SIGN_IN || op == GIT_OP_SIGN_OUT;
+        if (code == GIT_RESULT_NO_GIT) {
+            git_report_message(&report, "Git was not found. Install Git for Windows, or set JOOBALLIN_GIT to the "
+                                        "command that runs Git.", STR(""));
+        } else if (code == GIT_RESULT_CANCELLED) {
+            git_report_message(&report, "Cancelled.", STR(""));
+        } else if (code == GIT_RESULT_FAILED) {
+            const char* first = account_op ? "Signing in to GitHub needs Git Credential Manager, which comes with "
+                                             "Git for Windows: "
+                                           : "Git failed: ";
+            git_report_message(&report, first, last.len ? last : STR("see the Output panel."));
+        } else if (code == GIT_RESULT_OK) {
+            switch (op) {
+            case GIT_OP_FETCH: git_report_message(&report, "Fetched.", STR("")); break;
+            case GIT_OP_PULL: git_report_message(&report, "Pulled.", STR("")); break;
+            case GIT_OP_PUSH: git_report_message(&report, "Pushed.", STR("")); break;
+            case GIT_OP_SYNC: git_report_message(&report, "Synced.", STR("")); break;
+            case GIT_OP_SWITCH: git_report_message(&report, "Switched to ", arg); break;
+            case GIT_OP_SIGN_IN: git_report_message(&report, "Signed in to GitHub.", STR("")); break;
+            case GIT_OP_SIGN_OUT: git_report_message(&report, "Signed out of GitHub as ", arg); break;
+            default: break;
+            }
+        }
+        if (account_op) w->accounts_tried = 0;
+    }
+    if (!atomic_load_u32(&w->quit)) {
+        // A refresh read the files above already.
+        if (op != GIT_OP_REFRESH) git_refresh(w, folder, 1);
+        if (!w->accounts_tried) git_read_accounts(w, work_tree, &report);
+    }
+    w->state_valid = 1;
+    if (before_dir_len > 0 && s->found && strcmp(before_dir, s->repo.git_dir) == 0) {
+        char after[GIT_NAME_CAPACITY + GIT_OID_CAPACITY + 2];
+        int after_len = snprintf(after, sizeof(after), "%s %s", s->head, s->head_commit);
+        if (after_len != before_head_len || memcmp(after, before_head, (size_t)MAX(after_len, 0)) != 0) {
+            ++report.tree_changes;
+        }
+    }
+    report.op = op;
+    report.code = code;
+    git_lock(w);
+    memcpy(&w->result, s, sizeof(w->result));
+    w->report = report;
+    ++w->version;
+    git_unlock(w);
+}
+
+static void git_serve_read(GitWorker* w) {
+    git_lock(w);
+    u32 request = w->read_posted;
+    b32 fresh = request != w->read_taken;
+    w->read_taken = request;
+    u32 length = w->read_request_len;
+    memcpy(w->folder, w->read_request, length);
+    git_unlock(w);
+    if (!fresh) return;
+    ArenaMark mark = arena_mark(&w->arena);
+    String text = str_make("", 0);
+    const char* error = 0;
+    b32 ok = workspace_read_text(&w->arena, &w->scratch, str_make(w->folder, length), GIT_READ_MAX_BYTES, &text, &error);
+    if (!ok || text.len > GIT_READ_MAX_BYTES) {
+        ok = 0;
+        text.len = 0;
+    }
+    git_lock(w);
+    // A newer request waits: this answer is not wanted.
+    if (w->read_posted == request) {
+        memcpy(w->read_text, text.data, text.len);
+        w->read_len = text.len;
+        w->read_ok = ok;
+        w->read_answered = request;
+    }
+    git_unlock(w);
+    arena_restore(mark);
+    git_notify(w);
+}
+
+static void git_thread(void* data) {
+    GitWorker* w = (GitWorker*)data;
+    for (;;) {
+        platform_semaphore_wait(&w->wake);
+        if (atomic_load_u32(&w->quit)) break;
+        git_serve_read(w);
+        git_lock(w);
+        u32 request = w->posted;
+        b32 fresh = request != w->taken;
+        u32 op = w->request_op;
+        u32 folder_len = w->request_folder_len;
+        u32 arg_len = w->request_arg_len;
+        memcpy(w->folder, w->request_folder, folder_len);
+        memcpy(w->arg, w->request_arg, arg_len);
+        // running_op first: git_worker_busy reads taken, then running_op.
+        if (fresh) atomic_store_u32(&w->running_op, op);
+        atomic_store_u32(&w->taken, request);
+        w->request = request;
+        git_unlock(w);
+        if (!fresh) continue;
+        git_notify(w);
+        git_run_op(w, op, str_make(w->folder, folder_len), str_make(w->arg, arg_len));
+        atomic_store_u32(&w->running_op, GIT_OP_NONE);
+        git_notify(w);
+    }
+}
+
+b32 git_worker_init(GitWorker* w, Arena* arena, String git, void (*notify)(void* user), void* user) {
+    memset(w, 0, sizeof(*w));
+    w->notify = notify;
+    w->user = user;
+    if (!git.len) git = STR("git");
+    if (git.len >= sizeof(w->git)) return 0;
+    memcpy(w->git, git.data, git.len);
+    w->git_len = git.len;
+    void* block = arena_push(arena, GIT_ARENA_SIZE, 64);
+    w->read_text = (char*)arena_push(arena, GIT_READ_MAX_BYTES, 64);
+    if (!block || !w->read_text) return 0;
+    arena_init(&w->arena, block, GIT_ARENA_SIZE, "git");
+    arena_init(&w->scratch, w->scratch_block, sizeof(w->scratch_block), "git scratch");
+    if (!platform_semaphore_init(&w->wake)) return 0;
+    if (!platform_thread_start(&w->thread, git_thread, w)) {
+        platform_semaphore_destroy(&w->wake);
+        return 0;
+    }
+    w->started = 1;
+    return 1;
+}
+
+void git_worker_shutdown(GitWorker* w) {
+    if (!w->started) return;
+    atomic_store_u32(&w->quit, 1);
+    git_worker_cancel(w);
+    platform_semaphore_signal(&w->wake, 1);
+    platform_thread_join(&w->thread);
+    platform_semaphore_destroy(&w->wake);
+    w->started = 0;
+}
+
+b32 git_worker_post(GitWorker* w, u32 op, String folder, String arg) {
+    if (!w->started || op == GIT_OP_NONE || op >= GIT_OP_COUNT) return 0;
+    if (folder.len >= sizeof(w->request_folder) || arg.len >= sizeof(w->request_arg)) return 0;
+    git_lock(w);
+    // A refresh does not replace a command the user chose for the same folder
+    // (which reads the repository when it is done anyway).
+    b32 waiting = atomic_load_u32(&w->posted) != atomic_load_u32(&w->taken);
+    b32 keep = op == GIT_OP_REFRESH && waiting && w->request_op != GIT_OP_REFRESH &&
+               str_make(w->request_folder, w->request_folder_len) == folder;
+    if (!keep) {
+        w->request_op = op;
+        memcpy(w->request_folder, folder.data, folder.len);
+        w->request_folder_len = folder.len;
+        memcpy(w->request_arg, arg.data, arg.len);
+        w->request_arg_len = arg.len;
+        u32 posted = atomic_load_u32(&w->posted) + 1;
+        atomic_store_u32(&w->posted, posted ? posted : 1);   // 0 means "none taken yet"
+    }
+    git_unlock(w);
+    if (!keep) platform_semaphore_signal(&w->wake, 1);
+    return 1;
+}
+
+void git_worker_cancel(GitWorker* w) {
+    if (!w->started) return;
+    atomic_store_u32(&w->cancelled, atomic_load_u32(&w->posted));
+    git_process_lock(w);
+    if (atomic_load_u32(&w->process_live)) platform_process_kill(&w->process);
+    git_process_unlock(w);
+}
+
+b32 git_worker_busy(GitWorker* w) {
+    if (!w->started) return 0;
+    u32 posted = atomic_load_u32(&w->posted);
+    u32 taken = atomic_load_u32(&w->taken);
+    return posted != taken || atomic_load_u32(&w->running_op) != GIT_OP_NONE;
+}
+
+b32 git_worker_take(GitWorker* w, u32* version, GitState* state, GitReport* report) {
+    if (!w->started) return 0;
+    git_lock(w);
+    b32 changed = w->version != *version;
+    if (changed) {
+        memcpy(state, &w->result, sizeof(*state));
+        *report = w->report;
+        *version = w->version;
+    }
+    git_unlock(w);
+    return changed;
+}
+
+u32 git_worker_take_output(GitWorker* w, char* out, u32 capacity, u32* dropped) {
+    *dropped = 0;
+    if (!w->started) return 0;
+    git_lock(w);
+    u32 n = MIN(capacity, w->output_len);
+    memcpy(out, w->output, n);
+    memmove(w->output, w->output + n, w->output_len - n);
+    w->output_len -= n;
+    *dropped = w->output_dropped;
+    w->output_dropped = 0;
+    git_unlock(w);
+    return n;
+}
+
+u32 git_worker_post_read(GitWorker* w, String path) {
+    if (!w->started || !path.len || path.len >= sizeof(w->read_request)) return 0;
+    git_lock(w);
+    memcpy(w->read_request, path.data, path.len);
+    w->read_request_len = path.len;
+    if (!++w->read_posted) ++w->read_posted;
+    u32 request = w->read_posted;
+    git_unlock(w);
+    platform_semaphore_signal(&w->wake, 1);
+    return request;
+}
+
+b32 git_worker_take_read(GitWorker* w, u32 request, void (*take)(void* user, String text, b32 ok), void* user) {
+    if (!w->started || !request) return 0;
+    git_lock(w);
+    b32 answered = w->read_answered == request;
+    if (answered) {
+        take(user, str_make(w->read_text, w->read_len), w->read_ok);
+        w->read_answered = 0;
+    }
+    git_unlock(w);
+    return answered;
+}

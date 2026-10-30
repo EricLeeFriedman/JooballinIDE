@@ -88,7 +88,7 @@ set(JOOBALLIN_CORE_SOURCES
     src/code/finder.cpp
     src/code/editor.h
     src/code/editor.cpp
-    # ide/ - what the IDE does, without UI: workspace, build, debug, create, terminal.
+    # ide/ - what the IDE does, without UI: workspace, build, debug, create, terminal, Git.
     src/ide/workspace.h
     src/ide/workspace.cpp
     src/ide/explorer.h
@@ -108,6 +108,8 @@ set(JOOBALLIN_CORE_SOURCES
     src/ide/reveal.cpp
     src/ide/terminal.h
     src/ide/terminal.cpp
+    src/ide/git.h
+    src/ide/git.cpp
     # render/ - fonts, glyph atlas, draw lists and the reference renderer.
     src/render/font.h
     src/render/font.cpp

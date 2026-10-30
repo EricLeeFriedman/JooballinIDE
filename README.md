@@ -397,6 +397,46 @@ software rasterizer.
   copies the selection or pastes. When the shell exits, `Enter` starts a new
   session. `JOOBALLIN_TERMINAL` replaces the shell (a command line). Layouts
   saved before the terminal existed get it once.
+* **Git and GitHub.** When the solution is inside a Git repository (its
+  folder or a folder above it has a `.git` folder, or a `.git` file as
+  linked worktrees and submodules have), the status bar shows the current
+  branch at its right end, like Visual Studio, with the commits to push and
+  to pull once Git has counted them. The branch and the branch lists are
+  read straight from the repository's files (`HEAD`, the refs, `packed-refs`
+  and `config`) on a background thread, so this needs no Git and runs no
+  program; the repository is read again when a solution loads and whenever
+  the IDE becomes the active application, so a branch checked out in a
+  terminal shows when you come back.
+  * Clicking the branch, or **Git > Switch Branch**, lists the local
+    branches (the current one checked) and then the remote ones. Choosing a
+    local branch runs `git switch`; choosing a remote branch switches to
+    the local branch of that name, or makes one that tracks it
+    (`git switch --track origin/name`), as Visual Studio does. The menu
+    lists 30 branches and says how many more there are.
+  * **Git > Fetch** (`git fetch --all --prune`), **Pull** (`git pull`),
+    **Push** (`git push`; a branch without an upstream is published with
+    `--set-upstream` to `origin`, or the first remote) and **Sync** (pull,
+    then push) run Git on a background thread; the status bar says what
+    runs, **Git > Cancel** ends it (or drops one still waiting), and Git's output goes to the **Output**
+    panel (**Git > Git Output**). Pull, Sync and switching branches ask
+    you to save the open documents first (they change files on disk). Git
+    runs without a
+    terminal: a merge never waits for an editor (`--no-edit`) and
+    credentials come from Git's credential helper. **Git > Refresh** reads
+    the repository again and counts the commits to push and pull
+    (`git status`).
+  * When a command (or another program) moves `HEAD`, the solution loads
+    again, keeping the open documents and your place as Reload Solution
+    does, and the open documents without unsaved changes are read again (on
+    the background thread) so they show the files of the new branch.
+  * **Git > Sign In to GitHub...** runs Git Credential Manager
+    (`git credential-manager github login`, which comes with Git for
+    Windows): it offers the browser, a device code or a token, and keeps
+    the credentials that Pull, Push and Sync then use. The Git menu shows
+    the account signed in (asked once when the IDE starts, and after
+    signing in or out) and **Sign Out of GitHub**.
+  * Git is `git` on `PATH`; set `JOOBALLIN_GIT` to use another command.
+    Without Git the branch still shows; the commands say Git was not found.
 * **Docking.** Every panel (documents, the Solution Explorers, Details,
   Renderer Statistics, the Output, Find Results and Terminal panels, the
   welcome page) lives in a docking layout like
