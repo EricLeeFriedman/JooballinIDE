@@ -303,7 +303,7 @@ void completion_signature_select(SearchIndex* index, const CompletionSource* sou
                                  s32 delta);
 
 // ---------------------------------------------------------------------------
-// Go To Definition (Alt+G): where the identifier at the caret is declared.
+// Go To Definition (F12): where the identifier at the caret is declared.
 //
 // The code around the caret is read as completion reads it, so the name is
 // looked up where it means something: a local or parameter in scope, a

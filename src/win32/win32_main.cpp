@@ -147,7 +147,7 @@ enum AppCommand {
     APP_CMD_FIND_IN_FILES,
     APP_CMD_FIND_REFERENCES,
     APP_CMD_FIND_REFERENCES_AT,   // the identifier at the active document's caret
-    APP_CMD_GO_TO_DEFINITION,     // where the identifier at the active document's caret is declared (Alt+G)
+    APP_CMD_GO_TO_DEFINITION,     // where the identifier at the active document's caret is declared (F12)
     APP_CMD_DEFENDER_EXCLUDE,
     APP_CMD_DEFENDER_RUN,
     APP_CMD_SAVE,
@@ -2816,7 +2816,7 @@ static void app_definition_notify(void* user) {
     if (hwnd) PostMessageW(hwnd, APP_WM_DEFINITION, 0, 0);
 }
 
-// Alt+G: asks the completion worker where the identifier at the caret is
+// F12: asks the completion worker where the identifier at the caret is
 // declared; the worker posts APP_WM_DEFINITION when the answer is there
 // (the UI never waits or polls for it).
 static void app_go_to_definition(void) {
@@ -3777,7 +3777,7 @@ static void app_stats_panel(Ui* ui, UiRect r) {
 }
 
 static const UiMenuItem g_document_context[] = {
-    { STR("&Go To Definition"), STR("Alt+G"), APP_CMD_GO_TO_DEFINITION, 0, 0, 0 },
+    { STR("&Go To Definition"), STR("F12"), APP_CMD_GO_TO_DEFINITION, 0, 0, 0 },
     { STR("Find All &References"), STR("Alt+Shift+F"), APP_CMD_FIND_REFERENCES_AT, 0, 0, 0 },
     { STR("Toggle &Header/Source File"), STR("Alt+O"), APP_CMD_TOGGLE_HEADER_SOURCE, 0, 0, 0 },
     { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
@@ -4848,7 +4848,7 @@ static u32 app_build_ui(Ui* ui, UiRect screen) {
         { STR("Find Pre&vious"), STR("Shift+F3"), APP_CMD_FIND_PREVIOUS, unless_tab, 0, 0 },
         { STR("Find in F&iles..."), STR("Ctrl+Shift+F"), APP_CMD_FIND_IN_FILES, unless_search, 0, 0 },
         { STR("Find All Re&ferences"), STR("Alt+Shift+F"), APP_CMD_FIND_REFERENCES_AT, unless_search, 0, 0 },
-        { STR("&Go To Definition"), STR("Alt+G"), APP_CMD_GO_TO_DEFINITION, unless_definition, 0, 0 },
+        { STR("&Go To Definition"), STR("F12"), APP_CMD_GO_TO_DEFINITION, unless_definition, 0, 0 },
         { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
         { STR("I&ntelliSense"), STR(""), 0, 0, intellisense_items, ARRAY_COUNT(intellisense_items) },
     };
@@ -5033,7 +5033,8 @@ static u32 app_shortcuts(Ui* ui) {
     if (ui_key(ui, 'S', UI_MOD_ALT | UI_MOD_SHIFT)) command = APP_CMD_GOTO_SYMBOL;
     if (ui_key(ui, 'F', UI_MOD_CTRL | UI_MOD_SHIFT)) command = APP_CMD_FIND_IN_FILES;
     if (ui_key(ui, 'F', UI_MOD_ALT | UI_MOD_SHIFT)) command = APP_CMD_FIND_REFERENCES_AT;
-    if (ui_key(ui, 'G', UI_MOD_ALT)) command = APP_CMD_GO_TO_DEFINITION;
+    // F12 as in Visual Studio (Alt+G opens the Git menu, as there).
+    if (ui_key(ui, UI_KEY_F1 + 11, 0)) command = APP_CMD_GO_TO_DEFINITION;
     if (ui_key(ui, 'S', UI_MOD_CTRL)) command = APP_CMD_SAVE;
     if (ui_key(ui, 'S', UI_MOD_CTRL | UI_MOD_SHIFT)) command = APP_CMD_SAVE_ALL;
     if (ui_key(ui, 'N', UI_MOD_CTRL | UI_MOD_SHIFT)) command = APP_CMD_NEW_SOLUTION;
