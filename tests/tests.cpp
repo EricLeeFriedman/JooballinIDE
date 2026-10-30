@@ -8619,6 +8619,106 @@ static void test_dotnet_type_source(void) {
     memory_shutdown(&memory);
 }
 
+// The metadata source of `type` read from its assembly at `path` (a file of `assemblies`).
+static b32 sdk_type_source(Memory* memory, String path, const DotnetNamespaces* ns, const DotnetTypes* types, u32 type,
+                           const char* member, DotnetSource* out) {
+    String image;
+    ArenaMark mark = arena_mark(&memory->files);
+    b32 ok = platform_read_file(&memory->files, &memory->scratch, path, &image);
+    u32 cli = 0, at = 0, size = 0;
+    ok = ok && dotnet_assembly_cli(image, image.len, &cli) &&
+         dotnet_assembly_metadata(image, str_make(image.data + cli, DOTNET_CLI_BYTES), image.len, &at, &size) &&
+         dotnet_type_source(str_make(image.data + at, size), path, types->type_row[type],
+                            dotnet_namespace(ns, types->type_namespace[type]), dotnet_name(types, types->type_name[type]),
+                            str_cstr(member), &memory->scratch, out);
+    arena_restore(mark);
+    return ok;
+}
+
+// Whether line `line` (1-based) of `text` has `needle` at byte `column`.
+static b32 source_line_at(String text, u32 line, u32 column, const char* needle) {
+    u32 at = 0;
+    for (u32 l = 1; l < line && at < text.len; ++l) {
+        u32 nl = str_find_char(text, '\n', at);
+        if (nl == INVALID_INDEX) return 0;
+        at = nl + 1;
+    }
+    return at + column <= text.len && str_starts_with(str_skip(text, at + column), str_cstr(needle));
+}
+
+// On a machine with the .NET SDK, the real reference assemblies read as
+// Visual Studio shows them: List<T> of System.Collections and String of
+// System.Runtime. Skipped without the SDK.
+static void test_dotnet_type_source_sdk(void) {
+    Memory memory;
+    MemoryBudget budget = test_budget();
+    budget.permanent = MB(48);   // the types and their names
+    budget.files = MB(64);       // an assembly at a time
+    CHECK(memory_init(&memory, budget));
+    DotnetRoots roots;
+    memset(&roots, 0, sizeof(roots));
+    dotnet_default_roots(&memory.permanent, &memory.scratch, &roots);
+    DotnetAssemblies found;
+    memset(&found, 0, sizeof(found));
+    static const char* const frameworks[] = { "F net10.0\n", "F net9.0\n", "F net8.0\n" };
+    for (u32 i = 0; i < ARRAY_COUNT(frameworks) && !found.count && roots.sdk.len; ++i) {
+        dotnet_resolve(&memory.permanent, &memory.scratch, str_cstr(frameworks[i]), &roots, &found);
+    }
+    String collections = str_make("", 0), runtime = str_make("", 0);
+    for (u32 i = 0; i < found.count; ++i) {
+        if (str_eq_nocase(path_file_name(found.paths[i]), STR("System.Collections.dll"))) collections = found.paths[i];
+        if (str_eq_nocase(path_file_name(found.paths[i]), STR("System.Runtime.dll"))) runtime = found.paths[i];
+    }
+    if (!collections.len || !runtime.len) {
+        printf("dotnet: no .NET reference pack here; real assemblies not checked\n");
+        memory_shutdown(&memory);
+        return;
+    }
+    DotnetNamespaces ns = {};
+    DotnetTypes types = {};
+    CHECK(dotnet_namespaces_init(&ns, &memory.permanent) && dotnet_types_init(&types, &memory.permanent));
+    String paths[2] = { collections, runtime };
+    for (u32 i = 0; i < 2; ++i) {
+        String image;
+        ArenaMark mark = arena_mark(&memory.files);
+        CHECK(platform_read_file(&memory.files, &memory.scratch, paths[i], &image));
+        types.assembly = i;
+        CHECK(dotnet_read_assembly(image, &ns, &types));
+        arena_restore(mark);
+    }
+    static char text[DOTNET_SOURCE_BYTES];
+    DotnetSource out;
+    memset(&out, 0, sizeof(out));
+    out.text = text;
+    out.capacity = sizeof(text);
+    u32 list = dotnet_types_find(&types, dotnet_namespaces_find(&ns, STR("System.Collections.Generic")), STR("List"));
+    CHECK(list != INVALID_INDEX && types.type_assembly[list] == 0);
+    if (list != INVALID_INDEX) {
+        CHECK(sdk_type_source(&memory, collections, &ns, &types, list, "Add", &out));
+        String src = str_make(out.text, out.length);
+        u32 head = str_find(src, STR("    public class List<T> : "), 0);
+        CHECK(head != INVALID_INDEX && str_find(src, STR("IList<T>"), head) != INVALID_INDEX);
+        CHECK(source_has_line(src, "namespace System.Collections.Generic") && source_has_line(src, "public List();") &&
+              source_has_line(src, "public int Count { get; }") &&
+              source_has_line(src, "public T this[int index] { get; set; }") &&
+              source_has_line(src, "public void Add(T item);"));
+        CHECK(!out.truncated && source_line_at(src, out.line, out.column, "Add(T item)"));
+    }
+    u32 string_type = dotnet_types_find(&types, dotnet_namespaces_find(&ns, STR("System")), STR("String"));
+    CHECK(string_type != INVALID_INDEX && types.type_assembly[string_type] == 1);
+    if (string_type != INVALID_INDEX) {
+        CHECK(sdk_type_source(&memory, runtime, &ns, &types, string_type, "Length", &out));
+        String src = str_make(out.text, out.length);
+        CHECK(str_find(src, STR("    public sealed class String : "), 0) != INVALID_INDEX);
+        CHECK(source_has_line(src, "public static readonly string Empty;") &&
+              source_has_line(src, "public int Length { get; }") &&
+              source_has_line(src, "public char this[int index] { get; }") &&
+              source_has_line(src, "public int IndexOf(char value);"));
+        CHECK(source_line_at(src, out.line, out.column, "Length { get; }"));
+    }
+    memory_shutdown(&memory);
+}
+
 // Classifies C# `text` and colors it with the assemblies' types, as the
 // editor does.
 static void color_csharp(const DotnetColors* colors, const char* text, u8* kinds) {
@@ -10800,6 +10900,7 @@ int main(int argc, char** argv) {
     test_dotnet_reads_assemblies();
     test_dotnet_reads_types();
     test_dotnet_type_source();
+    test_dotnet_type_source_sdk();
     test_dotnet_colors();
     test_dotnet_versions();
     test_dotnet_references();
