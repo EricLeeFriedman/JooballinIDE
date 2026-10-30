@@ -753,9 +753,10 @@ static void test_shell_solution(void) {
     settle_shell();
     char word[64];
     CHECK(app_caret_word(word, sizeof(word)) && strcmp(word, "Widget") == 0 && w->viewport.popup_count == 1);
-    const u32 first_item[] = { (u32)m->popup_item_height };
+    // Go To Definition, then Find All References.
+    const u32 first_items[] = { (u32)m->popup_item_height, (u32)m->popup_item_height };
     s32 fx, fy;
-    shell_popup_item(0, first_item, 0, &fx, &fy);
+    shell_popup_item(0, first_items, 1, &fx, &fy);
     shell_click(fx, fy);
     // The results come up in the Find Results panel, docked with the
     // terminal under the documents, and the keyboard goes to them.
