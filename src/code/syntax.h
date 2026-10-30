@@ -25,6 +25,7 @@ enum SyntaxLanguage {
     SYNTAX_LANG_JSON,
     SYNTAX_LANG_MARKUP,
     SYNTAX_LANG_GO, // Shared script vocabulary with raw backtick strings.
+    SYNTAX_LANG_DIFF, // Unified diffs (git diff, .diff, .patch), colored by line.
     SYNTAX_LANG_COUNT,
 };
 
@@ -37,6 +38,9 @@ SyntaxLanguage syntax_language_from_path(String path);
 // Preprocessor markers and directive names are colored, not directive bodies.
 // This is lexical, not semantic: interpolated strings are colored as a whole.
 // Markup tag names use TYPE, attribute names KEYWORD and values STRING.
+// Diffs color whole lines, with the theme colors that read as a diff: added
+// lines COMMENT (green), removed lines STRING (red), hunk headers ("@@")
+// PREPROCESSOR and file headers (diff, index, ---, +++, ...) KEYWORD.
 void syntax_classify(const wchar_t* text, u32 length, SyntaxLanguage language, u8* kinds);
 
 // Classifies UTF-8 text, writing a kind per byte to `kinds`. `wide` and
