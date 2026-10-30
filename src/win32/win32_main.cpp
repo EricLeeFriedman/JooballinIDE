@@ -2296,15 +2296,20 @@ static void app_output_append(String text) {
     app_dirty();
 }
 
-// Posts a Git op on the repository holding the solution. Like building,
-// what changes the working tree saves the changed documents first, so Git
-// works with the edits and no document is left with older text.
+// Posts a Git op on the repository holding the solution. What changes the
+// working tree waits until no document has unsaved changes: Git works with
+// the files on disk, and a document with edits is not read again after it.
+// (Saving here would write on the UI thread.)
 static void app_git_command(u32 op, String arg) {
     if (!g_app.git_ready) {
         app_show_error("Git cannot be used: its thread did not start.", STR(""));
         return;
     }
-    if ((op == GIT_OP_PULL || op == GIT_OP_SYNC || op == GIT_OP_SWITCH) && !app_save_all()) return;
+    if ((op == GIT_OP_PULL || op == GIT_OP_SYNC || op == GIT_OP_SWITCH) && app_any_unsaved()) {
+        app_show_error("Save the open documents first (File > Save All): Pull, Sync and switching branches change "
+                       "the files on disk.", STR(""));
+        return;
+    }
     git_worker_post(&g_app.git, op, str_cstr(g_app.git_folder), arg);
     app_dirty();
 }

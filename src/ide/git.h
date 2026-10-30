@@ -58,7 +58,7 @@
 #define GIT_OUTPUT_CAPACITY KB(64)     // output waiting for the UI
 #define GIT_MAX_ARGUMENTS 8
 #define GIT_COMMAND_CAPACITY (GIT_PATH_CAPACITY + 2 * GIT_NAME_CAPACITY + 256)
-#define GIT_ARENA_SIZE MB(3)           // the worker's: refs, then a file read for the UI
+#define GIT_ARENA_SIZE MB(2)           // the worker's: refs (about 1.5 MB at GIT_MAX_REFS), then a file read for the UI
 #define GIT_READ_MAX_BYTES MB(1)       // the largest file read for the UI
 #define GIT_SCRATCH_SIZE KB(256)       // the worker's paths and directory listings (64 KB each on Windows)
 
@@ -238,8 +238,8 @@ struct GitWorker {
     u32   request_folder_len;
     char  request_arg[GIT_NAME_CAPACITY];
     u32   request_arg_len;
-    u32   posted;            // the newest request's number
-    u32   taken;             // the number of the last request the thread took
+    volatile u32 posted;     // the newest request's number (written under `lock`, read without it)
+    volatile u32 taken;      // the number of the last request the thread took
     // Under `lock`: the newest file read request and its answer.
     char  read_request[GIT_PATH_CAPACITY];
     u32   read_request_len;
@@ -259,12 +259,16 @@ struct GitWorker {
     u32   output_dropped;    // bytes that did not fit since the UI last took the output
 
     volatile u32 running_op; // GIT_OP_NONE while idle
-    volatile u32 cancel;
+    volatile u32 cancelled;  // requests up to this number are cancelled (waiting or running)
+    // `process_lock` is held only to publish, kill or close the process, never
+    // while it starts, so Cancel on the UI thread never waits for a start.
+    volatile u32 process_lock;
     volatile u32 process_live;
     PlatformProcess process;
 
     // The thread's.
     GitState state;
+    u32   request;           // the number of the request that runs
     b32   state_valid;
     b32   accounts_tried;    // the accounts were asked for once
     char  out_last[512];     // the last line of output that was not empty
@@ -292,8 +296,11 @@ void git_worker_shutdown(GitWorker* w);
 // for none: the state becomes "no repository"). GIT_OP_REFRESH does not
 // replace a waiting op of another kind for the same folder. Returns 0 when it cannot be posted.
 b32  git_worker_post(GitWorker* w, u32 op, String folder, String arg);
-// Ends the command that runs (and the rest of its op).
+// Cancels the op that runs (ending its command and the rest of its steps)
+// and the one waiting, which then does not run. Never waits for a process
+// to start.
 void git_worker_cancel(GitWorker* w);
+// Whether an op runs or waits. Takes no lock (the UI asks every frame).
 b32  git_worker_busy(GitWorker* w);
 // Copies the newest state and report when they changed since `*version`
 // (which is updated). Returns 1 when they did.

@@ -417,9 +417,10 @@ software rasterizer.
     **Push** (`git push`; a branch without an upstream is published with
     `--set-upstream` to `origin`, or the first remote) and **Sync** (pull,
     then push) run Git on a background thread; the status bar says what
-    runs, **Git > Cancel** ends it, and Git's output goes to the **Output**
-    panel (**Git > Git Output**). Pull, Sync and switching branches save
-    the changed documents first, like building. Git runs without a
+    runs, **Git > Cancel** ends it (or drops one still waiting), and Git's output goes to the **Output**
+    panel (**Git > Git Output**). Pull, Sync and switching branches ask
+    you to save the open documents first (they change files on disk). Git
+    runs without a
     terminal: a merge never waits for an editor (`--no-edit`) and
     credentials come from Git's credential helper. **Git > Refresh** reads
     the repository again and counts the commits to push and pull

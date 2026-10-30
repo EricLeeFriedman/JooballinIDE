@@ -765,6 +765,19 @@ static void git_unlock(GitWorker* w) {
     atomic_store_u32(&w->lock, 0);
 }
 
+static void git_process_lock(GitWorker* w) {
+    while (atomic_cas_u32(&w->process_lock, 0, 1) != 0) cpu_relax();
+}
+
+static void git_process_unlock(GitWorker* w) {
+    atomic_store_u32(&w->process_lock, 0);
+}
+
+// Whether the request that runs was cancelled (request numbers wrap).
+static b32 git_cancelled(GitWorker* w) {
+    return (s32)(atomic_load_u32(&w->cancelled) - w->request) >= 0;
+}
+
 static void git_notify(GitWorker* w) {
     if (w->notify) w->notify(w->user);
 }
@@ -835,14 +848,19 @@ static b32 git_run(GitWorker* w, const String* args, u32 count, String dir, u32 
         git_show(w, str_make(shown, n));
         git_notify(w);
     }
+    if (git_cancelled(w)) return 1;
+    // No lock while the process starts (that can take a while): Cancel
+    // sees it once it is published, and a Cancel that came meanwhile ends
+    // it right after.
     ArenaMark mark = arena_mark(&w->scratch);
-    git_lock(w);
-    b32 started = !atomic_load_u32(&w->cancel) &&
-                  platform_process_start(&w->process, &w->scratch, str_make(w->line, length), dir, PLATFORM_PROCESS_CAPTURE);
-    if (started) atomic_store_u32(&w->process_live, 1);
-    git_unlock(w);
+    b32 started = platform_process_start(&w->process, &w->scratch, str_make(w->line, length), dir,
+                                         PLATFORM_PROCESS_CAPTURE);
     arena_restore(mark);
-    if (!started) return atomic_load_u32(&w->cancel) != 0;
+    if (!started) return 0;
+    git_process_lock(w);
+    atomic_store_u32(&w->process_live, 1);
+    if (git_cancelled(w)) platform_process_kill(&w->process);
+    git_process_unlock(w);
     char buffer[4096];
     for (;;) {
         b32 finished = 0;
@@ -860,11 +878,11 @@ static b32 git_run(GitWorker* w, const String* args, u32 count, String dir, u32 
     }
     s32 code = 1;
     platform_process_wait(&w->process, 0xFFFFFFFFu, &code);
-    git_lock(w);
+    git_process_lock(w);
     atomic_store_u32(&w->process_live, 0);
     platform_process_close(&w->process);
-    git_unlock(w);
-    *exit_code = atomic_load_u32(&w->cancel) ? (code ? code : 1) : code;
+    git_process_unlock(w);
+    *exit_code = git_cancelled(w) ? (code ? code : 1) : code;
     return 1;
 }
 
@@ -907,6 +925,8 @@ static void git_refresh(GitWorker* w, String folder, b32 status) {
 }
 
 static void git_read_accounts(GitWorker* w, String dir, GitReport* report) {
+    // A cancelled op asks again next time rather than forget who is signed in.
+    if (git_cancelled(w)) return;
     String args[GIT_MAX_ARGUMENTS];
     u32 count = git_accounts_arguments(args, ARRAY_COUNT(args));
     w->account_count = 0;
@@ -943,7 +963,9 @@ static void git_run_op(GitWorker* w, u32 op, String folder, String arg) {
     report.message[0] = 0;
     if (op != GIT_OP_REFRESH && op != GIT_OP_STATUS) {
         const char* refused = git_op_check(op, s, arg);
-        if (refused) {
+        if (git_cancelled(w)) {
+            code = GIT_RESULT_CANCELLED;   // cancelled while it waited
+        } else if (refused) {
             code = GIT_RESULT_REFUSED;
             git_report_message(&report, refused, STR(""));
         }
@@ -954,7 +976,7 @@ static void git_run_op(GitWorker* w, u32 op, String folder, String arg) {
             s32 exit_code = 1;
             if (!git_run(w, args, count, work_tree, GIT_CAPTURE_SHOW, &exit_code)) {
                 code = GIT_RESULT_NO_GIT;
-            } else if (atomic_load_u32(&w->cancel)) {
+            } else if (git_cancelled(w)) {
                 code = GIT_RESULT_CANCELLED;
             } else if (exit_code != 0) {
                 code = GIT_RESULT_FAILED;
@@ -1047,16 +1069,15 @@ static void git_thread(void* data) {
         git_lock(w);
         u32 request = w->posted;
         b32 fresh = request != w->taken;
-        w->taken = request;
         u32 op = w->request_op;
         u32 folder_len = w->request_folder_len;
         u32 arg_len = w->request_arg_len;
         memcpy(w->folder, w->request_folder, folder_len);
         memcpy(w->arg, w->request_arg, arg_len);
-        if (fresh) {
-            atomic_store_u32(&w->cancel, 0);
-            atomic_store_u32(&w->running_op, op);
-        }
+        // running_op first: git_worker_busy reads taken, then running_op.
+        if (fresh) atomic_store_u32(&w->running_op, op);
+        atomic_store_u32(&w->taken, request);
+        w->request = request;
         git_unlock(w);
         if (!fresh) continue;
         git_notify(w);
@@ -1104,7 +1125,7 @@ b32 git_worker_post(GitWorker* w, u32 op, String folder, String arg) {
     git_lock(w);
     // A refresh does not replace a command the user chose for the same folder
     // (which reads the repository when it is done anyway).
-    b32 waiting = w->posted != w->taken;
+    b32 waiting = atomic_load_u32(&w->posted) != atomic_load_u32(&w->taken);
     b32 keep = op == GIT_OP_REFRESH && waiting && w->request_op != GIT_OP_REFRESH &&
                str_make(w->request_folder, w->request_folder_len) == folder;
     if (!keep) {
@@ -1113,7 +1134,8 @@ b32 git_worker_post(GitWorker* w, u32 op, String folder, String arg) {
         w->request_folder_len = folder.len;
         memcpy(w->request_arg, arg.data, arg.len);
         w->request_arg_len = arg.len;
-        if (!++w->posted) ++w->posted;   // 0 means "none taken yet"
+        u32 posted = atomic_load_u32(&w->posted) + 1;
+        atomic_store_u32(&w->posted, posted ? posted : 1);   // 0 means "none taken yet"
     }
     git_unlock(w);
     if (!keep) platform_semaphore_signal(&w->wake, 1);
@@ -1122,18 +1144,17 @@ b32 git_worker_post(GitWorker* w, u32 op, String folder, String arg) {
 
 void git_worker_cancel(GitWorker* w) {
     if (!w->started) return;
-    git_lock(w);
-    atomic_store_u32(&w->cancel, 1);
+    atomic_store_u32(&w->cancelled, atomic_load_u32(&w->posted));
+    git_process_lock(w);
     if (atomic_load_u32(&w->process_live)) platform_process_kill(&w->process);
-    git_unlock(w);
+    git_process_unlock(w);
 }
 
 b32 git_worker_busy(GitWorker* w) {
     if (!w->started) return 0;
-    git_lock(w);
-    b32 busy = w->posted != w->taken || atomic_load_u32(&w->running_op) != GIT_OP_NONE;
-    git_unlock(w);
-    return busy;
+    u32 posted = atomic_load_u32(&w->posted);
+    u32 taken = atomic_load_u32(&w->taken);
+    return posted != taken || atomic_load_u32(&w->running_op) != GIT_OP_NONE;
 }
 
 b32 git_worker_take(GitWorker* w, u32* version, GitState* state, GitReport* report) {

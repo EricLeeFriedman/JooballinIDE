@@ -10091,6 +10091,75 @@ static void test_terminal_runner(void) {
 // Open Containing Folder: File Explorer selects the file, a terminal opens in
 // its folder (Windows Terminal, else cmd.exe), and a path that could escape
 // its quotes is never run.
+static void test_reveal_commands(void) {
+    char line[REVEAL_COMMAND_CAPACITY];
+    u32 length = 0;
+    String dir;
+    memset(&dir, 0, sizeof(dir));
+    u32 flags = 0;
+    String file = STR("C:\\Code\\My Game\\Source\\main.cpp");
+    CHECK(reveal_command(REVEAL_EXPLORER, 0, file, line, &length, sizeof(line), &dir, &flags));
+    CHECK_STR(str_make(line, length), "explorer.exe /select,\"C:\\Code\\My Game\\Source\\main.cpp\"");
+    CHECK(line[length] == 0 && dir.len == 0);
+    CHECK(flags == PLATFORM_PROCESS_GUI);   // no console flashes up
+    CHECK(!reveal_command(REVEAL_EXPLORER, 1, file, line, &length, sizeof(line), &dir, &flags) && length == 0);
+
+    CHECK(reveal_command(REVEAL_TERMINAL, 0, file, line, &length, sizeof(line), &dir, &flags));
+    CHECK_STR(str_make(line, length), "wt.exe -d .");
+    CHECK(flags == PLATFORM_PROCESS_GUI);
+    CHECK_STR(dir, "C:\\Code\\My Game\\Source");
+    CHECK(reveal_command(REVEAL_TERMINAL, 1, file, line, &length, sizeof(line), &dir, &flags));
+    CHECK_STR(str_make(line, length), "cmd.exe");
+    CHECK(flags == 0);                      // a console of its own
+    CHECK_STR(dir, "C:\\Code\\My Game\\Source");
+    CHECK(!reveal_command(REVEAL_TERMINAL, 2, file, line, &length, sizeof(line), &dir, &flags));
+    // A file at the root of a drive opens the drive's root, not its current folder.
+    CHECK(reveal_command(REVEAL_TERMINAL, 0, STR("D:\\a.sln"), line, &length, sizeof(line), &dir, &flags));
+    CHECK_STR(dir, "D:\\");
+    // Network shares work too.
+    CHECK(reveal_command(REVEAL_EXPLORER, 0, STR("\\\\server\\share\\a.vcxproj"), line, &length, sizeof(line), &dir, &flags));
+    CHECK_STR(str_make(line, length), "explorer.exe /select,\"\\\\server\\share\\a.vcxproj\"");
+
+    CHECK(reveal_command(REVEAL_EXPLORER, 0, STR("C:/Code/a b.h"), line, &length, sizeof(line), &dir, &flags));
+    CHECK_STR(str_make(line, length), "explorer.exe /select,\"C:\\Code\\a b.h\"");
+
+    // Hostile or unusable paths give no command.
+    const char* bad[] = {
+        "", "a.cpp", "Source\\a.cpp", "C:", "C:a.cpp",
+        "C:\\x\" & calc & \".cpp", "C:\\x\\a\nb.cpp", "C:\\x\\a\tb.cpp",
+    };
+    for (u32 i = 0; i < ARRAY_COUNT(bad); ++i) {
+        for (u32 kind = 0; kind < REVEAL_KIND_COUNT; ++kind) {
+            CHECK(!reveal_command(kind, 0, str_cstr(bad[i]), line, &length, sizeof(line), &dir, &flags));
+            CHECK(length == 0 && line[0] == 0 && flags == 0);
+        }
+        CHECK(!reveal_path_usable(str_cstr(bad[i])));
+    }
+    CHECK(!reveal_command(REVEAL_KIND_COUNT, 0, file, line, &length, sizeof(line), &dir, &flags));
+    // Too long for the request buffer, or for the line: refused whole.
+    static char long_path[REVEAL_PATH_CAPACITY + 8];
+    memcpy(long_path, "C:\\", 3);
+    memset(long_path + 3, 'a', sizeof(long_path) - 4);
+    long_path[sizeof(long_path) - 1] = 0;
+    CHECK(!reveal_path_usable(str_cstr(long_path)));
+    CHECK(!reveal_command(REVEAL_EXPLORER, 0, str_cstr(long_path), line, &length, sizeof(line), &dir, &flags));
+    char small[16];
+    CHECK(!reveal_command(REVEAL_EXPLORER, 0, file, small, &length, sizeof(small), &dir, &flags));
+    CHECK(length == 0 && small[0] == 0);
+    CHECK(!reveal_command(REVEAL_EXPLORER, 0, file, small, &length, 0, &dir, &flags));
+
+    // The thread refuses what it cannot run before it ever starts a process.
+    Revealer revealer;
+    memset(&revealer, 0, sizeof(revealer));
+    CHECK(!revealer_post(&revealer, REVEAL_EXPLORER, file));   // not started
+    CHECK(revealer_init(&revealer, 0, 0));
+    CHECK(!revealer_post(&revealer, REVEAL_EXPLORER, STR("C:\\x\"y.cpp")));
+    CHECK(!revealer_post(&revealer, REVEAL_KIND_COUNT, file));
+    u32 kind = 0;
+    CHECK(!revealer_take_failure(&revealer, &kind));
+    revealer_shutdown(&revealer);
+}
+
 // ---------------------------------------------------------------------------
 // Git
 
@@ -10613,73 +10682,52 @@ static void test_git_worker(void) {
     test_remove_tree(&scratch, root);
 }
 
-static void test_reveal_commands(void) {
-    char line[REVEAL_COMMAND_CAPACITY];
+// Stands in for a slow Git: `--fake-git ...` waits two seconds.
+static int fake_git(void) {
+    platform_sleep_ms(2000);
+    return 0;
+}
+
+// Cancel ends the op that runs at once and drops the one waiting (which
+// never starts); ops posted afterwards run.
+static void test_git_worker_cancel(void) {
+    if (g_self.len == 0) return;
+    static u8 block[GIT_ARENA_SIZE + GIT_READ_MAX_BYTES + KB(64)];
+    Arena arena;
+    arena_init(&arena, block, sizeof(block), "git cancel");
+    char git[1024];
     u32 length = 0;
-    String dir;
-    memset(&dir, 0, sizeof(dir));
-    u32 flags = 0;
-    String file = STR("C:\\Code\\My Game\\Source\\main.cpp");
-    CHECK(reveal_command(REVEAL_EXPLORER, 0, file, line, &length, sizeof(line), &dir, &flags));
-    CHECK_STR(str_make(line, length), "explorer.exe /select,\"C:\\Code\\My Game\\Source\\main.cpp\"");
-    CHECK(line[length] == 0 && dir.len == 0);
-    CHECK(flags == PLATFORM_PROCESS_GUI);   // no console flashes up
-    CHECK(!reveal_command(REVEAL_EXPLORER, 1, file, line, &length, sizeof(line), &dir, &flags) && length == 0);
-
-    CHECK(reveal_command(REVEAL_TERMINAL, 0, file, line, &length, sizeof(line), &dir, &flags));
-    CHECK_STR(str_make(line, length), "wt.exe -d .");
-    CHECK(flags == PLATFORM_PROCESS_GUI);
-    CHECK_STR(dir, "C:\\Code\\My Game\\Source");
-    CHECK(reveal_command(REVEAL_TERMINAL, 1, file, line, &length, sizeof(line), &dir, &flags));
-    CHECK_STR(str_make(line, length), "cmd.exe");
-    CHECK(flags == 0);                      // a console of its own
-    CHECK_STR(dir, "C:\\Code\\My Game\\Source");
-    CHECK(!reveal_command(REVEAL_TERMINAL, 2, file, line, &length, sizeof(line), &dir, &flags));
-    // A file at the root of a drive opens the drive's root, not its current folder.
-    CHECK(reveal_command(REVEAL_TERMINAL, 0, STR("D:\\a.sln"), line, &length, sizeof(line), &dir, &flags));
-    CHECK_STR(dir, "D:\\");
-    // Network shares work too.
-    CHECK(reveal_command(REVEAL_EXPLORER, 0, STR("\\\\server\\share\\a.vcxproj"), line, &length, sizeof(line), &dir, &flags));
-    CHECK_STR(str_make(line, length), "explorer.exe /select,\"\\\\server\\share\\a.vcxproj\"");
-
-    CHECK(reveal_command(REVEAL_EXPLORER, 0, STR("C:/Code/a b.h"), line, &length, sizeof(line), &dir, &flags));
-    CHECK_STR(str_make(line, length), "explorer.exe /select,\"C:\\Code\\a b.h\"");
-
-    // Hostile or unusable paths give no command.
-    const char* bad[] = {
-        "", "a.cpp", "Source\\a.cpp", "C:", "C:a.cpp",
-        "C:\\x\" & calc & \".cpp", "C:\\x\\a\nb.cpp", "C:\\x\\a\tb.cpp",
-    };
-    for (u32 i = 0; i < ARRAY_COUNT(bad); ++i) {
-        for (u32 kind = 0; kind < REVEAL_KIND_COUNT; ++kind) {
-            CHECK(!reveal_command(kind, 0, str_cstr(bad[i]), line, &length, sizeof(line), &dir, &flags));
-            CHECK(length == 0 && line[0] == 0 && flags == 0);
-        }
-        CHECK(!reveal_path_usable(str_cstr(bad[i])));
-    }
-    CHECK(!reveal_command(REVEAL_KIND_COUNT, 0, file, line, &length, sizeof(line), &dir, &flags));
-    // Too long for the request buffer, or for the line: refused whole.
-    static char long_path[REVEAL_PATH_CAPACITY + 8];
-    memcpy(long_path, "C:\\", 3);
-    memset(long_path + 3, 'a', sizeof(long_path) - 4);
-    long_path[sizeof(long_path) - 1] = 0;
-    CHECK(!reveal_path_usable(str_cstr(long_path)));
-    CHECK(!reveal_command(REVEAL_EXPLORER, 0, str_cstr(long_path), line, &length, sizeof(line), &dir, &flags));
-    char small[16];
-    CHECK(!reveal_command(REVEAL_EXPLORER, 0, file, small, &length, sizeof(small), &dir, &flags));
-    CHECK(length == 0 && small[0] == 0);
-    CHECK(!reveal_command(REVEAL_EXPLORER, 0, file, small, &length, 0, &dir, &flags));
-
-    // The thread refuses what it cannot run before it ever starts a process.
-    Revealer revealer;
-    memset(&revealer, 0, sizeof(revealer));
-    CHECK(!revealer_post(&revealer, REVEAL_EXPLORER, file));   // not started
-    CHECK(revealer_init(&revealer, 0, 0));
-    CHECK(!revealer_post(&revealer, REVEAL_EXPLORER, STR("C:\\x\"y.cpp")));
-    CHECK(!revealer_post(&revealer, REVEAL_KIND_COUNT, file));
-    u32 kind = 0;
-    CHECK(!revealer_take_failure(&revealer, &kind));
-    revealer_shutdown(&revealer);
+    git[0] = 0;
+    CHECK(platform_append_argument(git, &length, sizeof(git), g_self));
+    CHECK(platform_append_argument(git, &length, sizeof(git), STR("--fake-git")));
+    static GitWorker w;
+    CHECK(git_worker_init(&w, &arena, str_make(git, length), 0, 0));
+    CHECK(!git_worker_busy(&w));
+    CHECK(git_worker_post(&w, GIT_OP_SIGN_IN, STR(""), STR("")));
+    for (u32 i = 0; i < 1000 && !atomic_load_u32(&w.process_live); ++i) platform_sleep_ms(5);
+    CHECK(atomic_load_u32(&w.process_live) && atomic_load_u32(&w.running_op) == GIT_OP_SIGN_IN);
+    CHECK(git_worker_post(&w, GIT_OP_SIGN_OUT, STR(""), STR("octocat")));   // waits
+    CHECK(git_worker_busy(&w));
+    u64 start = platform_ticks();
+    git_worker_cancel(&w);
+    CHECK(test_git_wait(&w));
+    CHECK(platform_ticks_to_ms(platform_ticks() - start) < 1500.0);   // the slow Git was ended, not waited for
+    static GitState state;
+    static GitReport report;
+    u32 version = 0;
+    CHECK(git_worker_take(&w, &version, &state, &report));
+    CHECK(report.op == GIT_OP_SIGN_OUT && report.code == GIT_RESULT_CANCELLED);
+    char output[GIT_OUTPUT_CAPACITY];
+    u32 dropped = 0;
+    String shown = str_make(output, git_worker_take_output(&w, output, sizeof(output), &dropped));
+    CHECK(str_find(shown, STR("login"), 0) != INVALID_INDEX);
+    CHECK(str_find(shown, STR("logout"), 0) == INVALID_INDEX);   // never started
+    // A later op runs to its end.
+    CHECK(git_worker_post(&w, GIT_OP_SIGN_IN, STR(""), STR("")));
+    CHECK(test_git_wait(&w));
+    CHECK(git_worker_take(&w, &version, &state, &report));
+    CHECK(report.op == GIT_OP_SIGN_IN && report.code == GIT_RESULT_OK);
+    git_worker_shutdown(&w);
 }
 
 int main(int argc, char** argv) {
@@ -10689,6 +10737,7 @@ int main(int argc, char** argv) {
     if (argc > 1 && strcmp(argv[1], "--fake-raddbg-sender") == 0) return fake_raddbg_sender(argc, argv);
     if (argc > 1 && strcmp(argv[1], "--fake-nmake") == 0) return fake_nmake(argc, argv);
     if (argc > 1 && strcmp(argv[1], "--fake-shell") == 0) return fake_shell();
+    if (argc > 1 && strcmp(argv[1], "--fake-git") == 0) return fake_git();
     test_syntax_large_identifier_buffer();
     test_syntax_editable_file_languages();
     test_syntax_json();
@@ -10812,6 +10861,7 @@ int main(int argc, char** argv) {
     }
     test_build_runner();
     test_build_runner_without_msbuild();
+    test_git_worker_cancel();
     test_platform_environment_one_arena();
     test_find_msbuild_folders();
     test_build_runner_finds_msbuild();
