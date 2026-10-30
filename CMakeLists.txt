@@ -210,7 +210,7 @@ if(WIN32)
     target_include_directories(jooballin_d3d11 PRIVATE "${JOOBALLIN_SHADER_DIR}")
     target_link_libraries(jooballin_d3d11 PUBLIC jooballin_core d3d11 dxgi)
 
-    # Windows drawn by the GPU UI (input, custom frame, DPI).
+    # Windows drawn by the IDE's UI (input, custom frame, DPI).
     add_library(jooballin_win32_ui STATIC
         src/win32/win32_window.h src/win32/win32_window.cpp
         src/win32/win32_icons.h src/win32/win32_icons.cpp)

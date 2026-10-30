@@ -1,9 +1,9 @@
-// win32_window.cpp - GPU-drawn top-level windows: input, custom frame, DPI.
+// win32_window.cpp - top-level windows drawn by the IDE's UI: input, custom frame, DPI.
 #include "win32/win32_window.h"
 
 #include <windowsx.h>
 
-#define WIN32_WINDOW_CLASS L"JooballinIDEGpuWindow"
+#define WIN32_WINDOW_CLASS L"JooballinIDEWindow"
 
 typedef UINT(WINAPI* Win32GetDpiForWindowFn)(HWND);
 typedef int(WINAPI* Win32GetSystemMetricsForDpiFn)(int, UINT);

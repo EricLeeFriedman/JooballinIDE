@@ -4941,9 +4941,9 @@ static void test_completion_match(void) {
     CHECK(completion_match("wid", "wid", 3, "wid", 3) > completion_match("wid", "wid", 3, "width", 5));
     CHECK(completion_match("wid", "wid", 3, "width", 5) > completion_match("wid", "wid", 3, "Widget", 6));
     CHECK(completion_match("wid", "wid", 3, "Widget", 6) > completion_match("wid", "wid", 3, "g_widget_count", 14));
-    CHECK(completion_match("gad", "gad", 3, "gpu_active_document", 19) > 0);
-    CHECK(completion_match("gad", "gad", 3, "gpu_active_document", 19) <
-          completion_match("gad", "gad", 3, "g_widget_count", 14) || completion_match("gad", "gad", 3, "g_widget_count", 14) < 0);
+    CHECK(completion_match("aad", "aad", 3, "app_active_document", 19) > 0);
+    CHECK(completion_match("aad", "aad", 3, "app_active_document", 19) <
+          completion_match("aad", "aad", 3, "g_widget_count", 14) || completion_match("aad", "aad", 3, "g_widget_count", 14) < 0);
     CHECK(completion_match("wt", "wt", 2, "widget", 6) < 0);           // not a substring or initials
     CHECK(completion_match("dge", "dge", 3, "widget", 6) > 0);         // a substring
     CHECK(completion_match("", "", 0, "anything", 8) > 0);             // nothing typed matches all

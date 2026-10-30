@@ -1,4 +1,4 @@
-// win32_window.h - top-level windows drawn entirely by the GPU UI (Windows).
+// win32_window.h - top-level windows drawn entirely by the IDE's UI (Windows).
 //
 // A Win32Window turns window messages into UiInput for its UiViewport, owns
 // its Direct3D swap chain surface and draws itself without a native caption:

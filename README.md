@@ -175,8 +175,8 @@ software rasterizer.
 * **IntelliSense** completes C/C++ and C# code from the solution's symbol
   index and the document itself. Typing the first letter of a word, `.`,
   `->` or `::` opens a list under the caret; more letters filter it (prefix
-  matches first, then word starts like `ad` in `gpu_active_document`,
-  initials like `gad` and substrings), `Up`/`Down`/`Page Up`/`Page Down`
+  matches first, then word starts like `ad` in `app_active_document`,
+  initials like `aad` and substrings), `Up`/`Down`/`Page Up`/`Page Down`
   choose, `Enter` or `Tab` insert the choice (a word already typed out in
   full leaves them their usual work), `Escape` closes it, and a double click
   inserts. Likely names come first: parameters and locals in scope, then
