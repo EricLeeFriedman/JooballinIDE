@@ -5556,6 +5556,8 @@ static void test_completion_worker(void) {
         CHECK(r->definition_seq == seq && r->list_seq == 0 && r->signature_seq == 0 &&
               r->definition.kind == COMPLETION_DEFINITION_FILE && r->definition.line == 4 &&
               search_file_name(&f.s.index, r->definition.file) == STR("Shapes.cpp"));
+        // It carries the file's text, so the UI opens it without reading the disk.
+        CHECK(r->definition.text && str_make(r->definition.text, r->definition.text_len) == str_cstr(g_shapes_cpp));
         // Without the index flag the index is not read: the document only.
         seq = worker_post(w, &f, 0, "void f() {\n    geo::Circle c(1);\n    float a = c.ar|ea();\n}",
                           COMPLETION_REQUEST_DEFINITION);
@@ -9658,6 +9660,9 @@ static b32 defined_here(const CompletionDefinition* d, const char* needle, u32 n
 // resolves to, the enclosing class, then the solution; definitions before
 // declarations, and again toggles between them.
 static void test_go_to_definition(void) {
+    // No reference assemblies here (an earlier test's are gone with its memory).
+    memset(&g_using_namespaces, 0, sizeof(g_using_namespaces));
+    memset(&g_using_types, 0, sizeof(g_using_types));
     CompletionFixture f;
     CHECK(completion_fixture_create(&f));
     if (f.s.ok) {

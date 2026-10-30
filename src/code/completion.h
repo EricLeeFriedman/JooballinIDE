@@ -340,6 +340,7 @@ enum CompletionDefinitionKind {
 #define COMPLETION_MAX_DEFINITIONS 64          // declarations of one name ranked
 #define COMPLETION_DEFINITION_SYMBOLS 16384    // the document's declarations scanned
 #define COMPLETION_TITLE_CAP 512               // an assembly type's full name
+#define COMPLETION_DEFINITION_TEXT MB(1)       // a definition's text handed to the UI at most
 
 struct CompletionDefinition {
     u32  kind;              // CompletionDefinitionKind
@@ -354,11 +355,15 @@ struct CompletionDefinition {
     u32  name_len;          // the identifier at the caret
     char name[COMPLETION_NAME_CAP];
     // METADATA, filled by the completion worker: the type's full name
-    // ("System.Collections.Generic.List"), its namespace's length in it, and
-    // its source (dotnet_type_source), valid until the next request.
+    // ("System.Collections.Generic.List") and its namespace's length in it.
     u32  full_len;
     u32  namespace_len;
     char full_name[COMPLETION_TITLE_CAP];
+    // Filled by the completion worker, valid until the next request: for
+    // METADATA the type's source (dotnet_type_source); for FILE the file's
+    // UTF-8 text as the worker read it (no BOM; null when it could not be
+    // read, is larger than COMPLETION_DEFINITION_TEXT, or is not UTF-8
+    // text), so it opens without reading the disk again.
     const char* text;
     u32  text_len;
     b32  truncated;         // members were left out of the text
@@ -515,7 +520,7 @@ struct CompletionWorker {
     // Go To Definition: the document's declarations, an assembly type's
     // source and the scratch it is written with.
     ScannedSymbol*    definition_symbols; // COMPLETION_DEFINITION_SYMBOLS
-    char*             definition_text;    // DOTNET_SOURCE_BYTES
+    char*             definition_text;    // COMPLETION_DEFINITION_TEXT
     Arena             definition_scratch;
     u32               definition_waiting; // the request whose answer waits (0: none)
     u64               definition_ticks;   // when it was last looked for

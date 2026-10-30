@@ -916,18 +916,24 @@ static b32 app_open_text(String path, u32 node, String text, const char** error)
     return 1;
 }
 
-// Opens a file in a tab (or activates the tab already showing it).
-static b32 app_open_file(String path, u32 node, const char** error) {
-    *error = 0;
+// Activates the tab already showing a file; 0 when none does.
+static b32 app_activate_open_file(String path, u32 node) {
     for (u32 i = 0; i < APP_DOCUMENT_SLOTS; ++i) {
         AppDocument* doc = &g_app.documents[i];
-        if (doc->used && ((node != INVALID_INDEX && doc->node == node) || str_cstr(doc->path) == path)) {
+        if (doc->used && ((node != INVALID_INDEX && doc->node == node) || (path.len && str_cstr(doc->path) == path))) {
             // A reload forgot the node: the path finds it again.
             if (node != INVALID_INDEX) doc->node = node;
             app_activate_panel(doc->panel);
             return 1;
         }
     }
+    return 0;
+}
+
+// Opens a file in a tab (or activates the tab already showing it).
+static b32 app_open_file(String path, u32 node, const char** error) {
+    *error = 0;
+    if (app_activate_open_file(path, node)) return 1;
     if (path.len >= APP_DOCUMENT_PATH) {
         *error = "The path of this file is too long.";
         return 0;
@@ -2535,11 +2541,18 @@ static void app_go_to(const CompletionDefinition* d, AppDocument* asked) {
         }
     } else if (d->kind == COMPLETION_DEFINITION_FILE && g_app.search_ready && workspace_ready(&g_app.workspace) &&
                d->file < g_app.search.file_count) {
+        // Its tab, else a new one with the text the worker read (the UI
+        // does not read the disk).
         String path = search_file_path(&g_app.search, d->file);
+        u32 node = g_app.search.file_node[d->file];
         const char* error = 0;
-        if (app_open_file(path, g_app.search.file_node[d->file], &error)) {
-            AppDocument* doc = app_active_document();
-            if (doc) app_show_definition(doc, d->line, d->column, name);
+        b32 shown = path.len < APP_DOCUMENT_PATH && app_activate_open_file(path, node);
+        if (!shown && d->text && path.len < APP_DOCUMENT_PATH) {
+            shown = app_open_text(path, node, str_make(d->text, d->text_len), &error);
+        }
+        AppDocument* doc = shown ? app_active_document() : 0;
+        if (doc) {
+            app_show_definition(doc, d->line, d->column, name);
         } else {
             char first[160];
             snprintf(first, sizeof(first), "%s\n", error ? error : "Unable to open this file.");

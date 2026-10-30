@@ -1,6 +1,7 @@
 // workspace.cpp - background solution loading, status text, details and
 // text previews.
 #include "ide/workspace.h"
+#include "base/text.h"
 
 #include <stdio.h>
 
@@ -740,45 +741,6 @@ b32 item_name_finder_answer(ItemNameFinder* f, u32 request, char (*names)[ITEM_N
     return ready;
 }
 
-// Whether `text` is well-formed UTF-8 (no overlong forms or surrogates).
-static b32 workspace_valid_utf8(const u8* s, u32 length) {
-    u32 i = 0;
-    while (i < length) {
-        u32 c = s[i];
-        if (c < 0x80) {
-            ++i;
-            continue;
-        }
-        u32 need = 0;
-        u32 cp = 0;
-        u32 minimum = 0;
-        if ((c & 0xE0) == 0xC0) {
-            need = 1;
-            cp = c & 0x1F;
-            minimum = 0x80;
-        } else if ((c & 0xF0) == 0xE0) {
-            need = 2;
-            cp = c & 0x0F;
-            minimum = 0x800;
-        } else if ((c & 0xF8) == 0xF0) {
-            need = 3;
-            cp = c & 0x07;
-            minimum = 0x10000;
-        } else {
-            return 0;
-        }
-        if (i + need >= length) return 0;
-        for (u32 k = 1; k <= need; ++k) {
-            u32 next = s[i + k];
-            if ((next & 0xC0) != 0x80) return 0;
-            cp = (cp << 6) | (next & 0x3F);
-        }
-        if (cp < minimum || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return 0;
-        i += need + 1;
-    }
-    return 1;
-}
-
 b32 workspace_read_text(Arena* dest, Arena* scratch, String path, u64 max_bytes, String* out, const char** error) {
     *out = str_make("", 0);
     *error = 0;
@@ -815,7 +777,7 @@ b32 workspace_read_text(Arena* dest, Arena* scratch, String path, u64 max_bytes,
         }
     }
     u32 start = contents.len >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF ? 3 : 0;
-    if (!workspace_valid_utf8(bytes + start, contents.len - start)) {
+    if (!text_valid_utf8(bytes + start, contents.len - start)) {
         arena_restore(mark);
         *error = "File is not valid UTF-8 text.";
         return 0;

@@ -1,6 +1,7 @@
 // completion.cpp - code completion and parameter info (see completion.h).
 #include "code/completion.h"
 #include "base/platform.h"
+#include "base/text.h"
 
 // ---------------------------------------------------------------------------
 // Lexer
@@ -4356,7 +4357,7 @@ static b32 cpw_definition_source(CompletionWorker* w, CompletionDefinition* d) {
     DotnetSource source;
     memset(&source, 0, sizeof(source));
     source.text = w->definition_text;
-    source.capacity = DOTNET_SOURCE_BYTES;
+    source.capacity = MIN((u32)DOTNET_SOURCE_BYTES, (u32)COMPLETION_DEFINITION_TEXT);
     String member = d->dotnet_member ? str_make(d->name, d->name_len) : str_make("", 0);
     ok = ok && dotnet_type_source(metadata, path, types->type_row[t], ns, name, member, &w->definition_scratch,
                                   &source);
@@ -4370,6 +4371,22 @@ static b32 cpw_definition_source(CompletionWorker* w, CompletionDefinition* d) {
     d->column = source.column;
     d->truncated = source.truncated;
     return 1;
+}
+
+// A file answer carries the file's text (the worker read it to find the
+// name's column), so the UI opens it without reading the disk. Text the
+// editor would refuse to open carries none.
+static void cpw_definition_file(CompletionWorker* w, SearchIndex* x, CompletionDefinition* d) {
+    d->text = 0;
+    d->text_len = 0;
+    String text = cpl_read_file(&w->files, x, d->file);
+    if (!text.len || text.len > COMPLETION_DEFINITION_TEXT || memchr(text.data, 0, text.len) ||
+        !text_valid_utf8((const u8*)text.data, text.len)) {
+        return;
+    }
+    memcpy(w->definition_text, text.data, text.len);
+    d->text = w->definition_text;
+    d->text_len = text.len;
 }
 
 // Go To Definition for text request `r`: answered now when found or when
@@ -4386,6 +4403,7 @@ static void cpw_definition(CompletionWorker* w, const CompletionRequest* r, Sear
         found = 0;
         d->kind = COMPLETION_DEFINITION_NONE;
     }
+    if (found && d->kind == COMPLETION_DEFINITION_FILE && x) cpw_definition_file(w, x, d);
     b32 indexing = x && atomic_load_u32(&x->state) == SEARCH_STATE_INDEXING;
     b32 assemblies = r->language == SOURCE_CSHARP && cpw_dotnet_pending(w);
     w->definition_ticks = platform_ticks();
@@ -4703,7 +4721,7 @@ static u64 cpw_dotnet_memory_required(void) {
 #define CPW_DEFINITION_SCRATCH (DOTNET_SOURCE_BYTES + KB(4))
 
 static u64 cpw_definition_memory_required(void) {
-    return (u64)COMPLETION_DEFINITION_SYMBOLS * sizeof(ScannedSymbol) + DOTNET_SOURCE_BYTES + CPW_DEFINITION_SCRATCH +
+    return (u64)COMPLETION_DEFINITION_SYMBOLS * sizeof(ScannedSymbol) + COMPLETION_DEFINITION_TEXT + CPW_DEFINITION_SCRATCH +
            3 * 64;
 }
 
@@ -4746,7 +4764,7 @@ b32 completion_worker_init(CompletionWorker* w, Arena* arena, SearchIndex* index
         return 0;
     }
     w->definition_symbols = (ScannedSymbol*)arena_push(arena, (u64)COMPLETION_DEFINITION_SYMBOLS * sizeof(ScannedSymbol), 64);
-    w->definition_text = (char*)arena_push(arena, DOTNET_SOURCE_BYTES, 64);
+    w->definition_text = (char*)arena_push(arena, COMPLETION_DEFINITION_TEXT, 64);
     void* definition_scratch = arena_push(arena, CPW_DEFINITION_SCRATCH, 64);
     if (!w->definition_symbols || !w->definition_text || !definition_scratch) return 0;
     arena_init(&w->definition_scratch, definition_scratch, CPW_DEFINITION_SCRATCH, "completion definition scratch");
