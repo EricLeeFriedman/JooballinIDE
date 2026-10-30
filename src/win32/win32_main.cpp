@@ -92,6 +92,7 @@
 #define APP_BUILD_CONFIGS 1024                            // configuration names and platforms listed
 #define APP_TIMER_COMPLETION 5
 #define APP_COMPLETION_TIMER_MS 16                        // polls the completion worker while it works
+#define APP_TIMER_DEFINITION 6                            // polls for Go To Definition's answer
 #define APP_TERMINAL_COLUMNS 256                          // the widest terminal
 #define APP_TERMINAL_ROWS 200                             // the highest
 #define APP_TERMINAL_SCROLLBACK 5000                      // lines kept above the screen
@@ -141,6 +142,7 @@ enum AppCommand {
     APP_CMD_FIND_IN_FILES,
     APP_CMD_FIND_REFERENCES,
     APP_CMD_FIND_REFERENCES_AT,   // the identifier at the active document's caret
+    APP_CMD_GO_TO_DEFINITION,     // where the identifier at the active document's caret is declared (Alt+G)
     APP_CMD_DEFENDER_EXCLUDE,
     APP_CMD_DEFENDER_RUN,
     APP_CMD_SAVE,
@@ -242,8 +244,13 @@ struct AppDocument {
     u32   node;          // tree node, or INVALID_INDEX for files outside the solution
     u32   icon;          // Win32Icons slot
     u64   last_used;
-    char* path;          // APP_DOCUMENT_PATH bytes
+    char* path;          // APP_DOCUMENT_PATH bytes; empty for a reference assembly's type
     u32   language;      // SyntaxLanguage
+    // Go To Definition on a reference assembly's type shows its metadata as
+    // C# source, read only: the type's full name ("" for files) and the tab's
+    // label ("List [from metadata]").
+    char  metadata[COMPLETION_TITLE_CAP];
+    char  label[COMPLETION_NAME_CAP + 32];
     EditorBuffer editor;
     UiEditorView view;
 };
@@ -303,6 +310,12 @@ struct App {
     UiCompletion completion;
     CompletionWorker completion_worker;
     b32         completion_timer;
+    // Go To Definition: the request waiting for its answer (0: none), the
+    // document and text version it was asked in.
+    u32         definition_seq;
+    AppDocument* definition_doc;
+    u32         definition_version;
+    b32         definition_timer;
     // Find in the active document (Ctrl+F).
     b32         find_open;
     UiTextField find_field;
@@ -743,9 +756,10 @@ static AppDocument* app_file_panel_document(u32 panel) {
     return &g_app.documents[d->panel_instance[panel]];
 }
 
-// Documents nothing edits: the welcome page and the build's output.
+// Documents nothing edits: the welcome page, the build's output and the
+// metadata of reference assemblies.
 static b32 app_read_only(const AppDocument* doc) {
-    return doc == &g_app.welcome || doc == &g_app.output;
+    return doc == &g_app.welcome || doc == &g_app.output || doc->metadata[0] != 0;
 }
 
 // The file activated last (not the welcome page), or null.
@@ -817,7 +831,9 @@ static void app_close_document(AppDocument* doc) {
     dock_panel_remove(&g_app.dock, doc->panel);
     doc->used = 0;
     doc->panel = INVALID_INDEX;
+    doc->metadata[0] = 0;
     if (g_app.find_document == doc) g_app.find_document = 0;
+    if (g_app.definition_doc == doc) g_app.definition_doc = 0;
     app_dirty();
 }
 
@@ -890,6 +906,8 @@ static b32 app_open_text(String path, u32 node, String text, const char** error)
     doc->path[path_len] = 0;
     doc->node = node;
     doc->language = (u32)syntax_language_from_path(path);
+    doc->metadata[0] = 0;
+    doc->label[0] = 0;
     ui_editor_view_init(&doc->view);
     doc->icon = app_file_icon(path);
     doc->used = 1;
@@ -1039,6 +1057,7 @@ static void app_open_file_path(String path) {
 // Writes a document to its file: to a temporary file next to it first, which
 // then replaces the original, so a failed save never leaves half a file.
 static b32 app_save_document(AppDocument* doc) {
+    if (!doc->path[0]) return 1;   // a reference assembly's metadata: nothing to save
     String text = editor_text(&doc->editor);
     Arena* temp = &g_app.ui_memory.temp;
     Arena* scratch = &g_app.ui_memory.scratch;
@@ -2419,6 +2438,167 @@ static b32 app_caret_word(char* out, u32 capacity) {
     return out[0] != 0;
 }
 
+// ---------------------------------------------------------------------------
+// Go To Definition: the completion worker finds where the identifier at the
+// caret is declared; the answer opens the file, or a reference assembly
+// type's metadata, with the caret on the name.
+
+static void app_completion_configure(AppDocument* doc);
+
+// Code (C, C++, C#) can go to definitions, metadata documents too.
+static b32 app_can_go_to_definition(const AppDocument* doc) {
+    return g_app.completion.worker && doc != &g_app.welcome && doc != &g_app.output &&
+           (doc->language == SYNTAX_LANG_C || doc->language == SYNTAX_LANG_CSHARP);
+}
+
+static void app_definition_stop(void) {
+    g_app.definition_seq = 0;
+    g_app.definition_doc = 0;
+    if (g_app.definition_timer && g_app.window.hwnd) KillTimer(g_app.window.hwnd, APP_TIMER_DEFINITION);
+    g_app.definition_timer = 0;
+}
+
+// Puts the caret on `name` at `line` (1-based) and byte `column` of a
+// document, or on the first `name` of that line when it moved, a few lines
+// below the top of the view, and gives it the keyboard.
+static void app_show_definition(AppDocument* doc, u32 line, u32 column, String name) {
+    EditorBuffer* e = &doc->editor;
+    u32 l = MIN(MAX(line, 1u), MAX(e->line_count, 1u)) - 1;
+    String text = editor_line(e, l);
+    u32 at = MIN(column, text.len);
+    if (name.len && !(at + name.len <= text.len && memcmp(text.data + at, name.data, name.len) == 0)) {
+        u32 found = str_find(text, name, 0);
+        at = found != INVALID_INDEX ? found : 0;
+    }
+    u32 base = editor_line_start(e, l);
+    editor_set_caret(e, base + at, base + at);
+    f32 line_h = MAX(ceilf(g_app.ui.font[UI_FONT_CODE].line_height), 1.0f);
+    doc->view.scroll_y = (f32)(l > 5 ? l - 5 : 0) * line_h;
+    doc->view.reveal = 1;
+    app_activate_panel(doc->panel);
+    ui_set_focus(&g_app.ui, app_document_id(doc));
+    app_dirty();
+}
+
+// Shows a reference assembly type's metadata: in its tab when one is open
+// (with the text made again), else in a new read-only tab.
+static void app_open_metadata(const CompletionDefinition* d) {
+    String full = str_make(d->full_name, d->full_len);
+    String text = str_make(d->text, d->text_len);
+    AppDocument* doc = 0;
+    for (u32 i = 0; i < APP_DOCUMENT_SLOTS && !doc; ++i) {
+        if (g_app.documents[i].used && str_cstr(g_app.documents[i].metadata) == full) doc = &g_app.documents[i];
+    }
+    if (doc) {
+        if (!editor_set_text(&doc->editor, text)) {
+            app_show_error("Unable to show the metadata of\n", full);
+            return;
+        }
+    } else {
+        const char* error = 0;
+        if (!app_open_text(str_make("", 0), INVALID_INDEX, text, &error)) {
+            char first[160];
+            snprintf(first, sizeof(first), "%s\n", error ? error : "Unable to show the metadata.");
+            app_show_error(first, full);
+            return;
+        }
+        doc = app_active_document();
+        if (!doc) return;
+        u32 n = MIN(full.len, (u32)sizeof(doc->metadata) - 1);
+        memcpy(doc->metadata, full.data, n);
+        doc->metadata[n] = 0;
+        String type = str_skip(full, d->namespace_len ? d->namespace_len + 1 : 0);
+        snprintf(doc->label, sizeof(doc->label), "%.*s [from metadata]", (int)MIN(type.len, (u32)COMPLETION_NAME_CAP),
+                 type.data);
+        doc->language = SYNTAX_LANG_CSHARP;
+        doc->icon = app_file_icon(STR("metadata.cs"));
+    }
+    app_show_definition(doc, d->line, d->column, d->dotnet_member ? str_make(d->name, d->name_len) : str_make("", 0));
+}
+
+// Goes where the answer says: the document asked in, a solution file, or
+// an assembly type. Beeps when there is nowhere to go.
+static void app_go_to(const CompletionDefinition* d, AppDocument* asked) {
+    String name = str_make(d->name, d->name_len);
+    if (d->kind == COMPLETION_DEFINITION_DOCUMENT && asked && asked->used) {
+        EditorBuffer* e = &asked->editor;
+        // The text changed since: the name must still be there.
+        b32 same = asked->editor.version == g_app.definition_version;
+        if (!same && d->offset + name.len <= editor_length(e)) {
+            same = 1;
+            for (u32 i = 0; i < name.len && same; ++i) same = editor_byte(e, d->offset + i) == name.data[i];
+        }
+        if (same && d->offset <= editor_length(e)) {
+            u32 line = editor_line_of(e, d->offset);
+            app_show_definition(asked, line + 1, d->offset - editor_line_start(e, line), name);
+            return;
+        }
+    } else if (d->kind == COMPLETION_DEFINITION_FILE && g_app.search_ready && workspace_ready(&g_app.workspace) &&
+               d->file < g_app.search.file_count) {
+        String path = search_file_path(&g_app.search, d->file);
+        const char* error = 0;
+        if (app_open_file(path, g_app.search.file_node[d->file], &error)) {
+            AppDocument* doc = app_active_document();
+            if (doc) app_show_definition(doc, d->line, d->column, name);
+        } else {
+            char first[160];
+            snprintf(first, sizeof(first), "%s\n", error ? error : "Unable to open this file.");
+            app_show_error(first, path);
+        }
+        return;
+    } else if (d->kind == COMPLETION_DEFINITION_METADATA && d->text && d->full_len) {
+        app_open_metadata(d);
+        return;
+    }
+    MessageBeep(MB_OK);
+}
+
+// Takes the answer when it came. A newer request (typing on) or another
+// document made active drops it.
+static void app_definition_poll(void) {
+    u32 seq = g_app.definition_seq;
+    if (!seq) return;
+    const CompletionResult* r = ui_completion_take(&g_app.completion);
+    AppDocument* asked = g_app.definition_doc;
+    if (!asked || !asked->used || app_active_document() != asked) {
+        app_definition_stop();
+        return;
+    }
+    if (!r || r->seq < seq) return;
+    if (r->definition_seq != seq) {
+        if (r->seq > seq) app_definition_stop();
+        return;   // it waits for the index or the assemblies
+    }
+    CompletionDefinition answer = r->definition;
+    app_definition_stop();
+    app_go_to(&answer, asked);
+}
+
+// Alt+G: asks the completion worker where the identifier at the caret is
+// declared; the answer arrives on a timer (the UI never waits for it).
+static void app_go_to_definition(void) {
+    AppDocument* doc = app_active_document();
+    char word[SEARCH_MAX_QUERY + 1];
+    if (!doc || !app_can_go_to_definition(doc) || !app_caret_word(word, sizeof(word))) {
+        MessageBeep(MB_OK);
+        return;
+    }
+    app_completion_configure(doc);
+    u32 seq = ui_completion_definition(&g_app.completion, &doc->editor);
+    if (!seq) {
+        MessageBeep(MB_OK);
+        return;
+    }
+    g_app.definition_seq = seq;
+    g_app.definition_doc = doc;
+    g_app.definition_version = doc->editor.version;
+    HWND hwnd = g_app.window.hwnd;
+    if (hwnd && !g_app.definition_timer) {
+        g_app.definition_timer = SetTimer(hwnd, APP_TIMER_DEFINITION, APP_COMPLETION_TIMER_MS, 0) != 0;
+    }
+    ui_set_focus(&g_app.ui, app_document_id(doc));
+}
+
 // Find in the active document.
 static UiId app_find_field_id(void) {
     return ui_id(&g_app.ui, STR("find field"));
@@ -3236,6 +3416,7 @@ static void app_execute(u32 command) {
         app_show_references(app_caret_word(word, sizeof(word)) ? word : 0);
         break;
     }
+    case APP_CMD_GO_TO_DEFINITION: app_go_to_definition(); break;
     case APP_CMD_TOGGLE_HEADER_SOURCE: app_toggle_header_source(); break;
     case APP_CMD_BUILD_START: app_build_run(BUILD_ACTION_RUN); break;
     case APP_CMD_BUILD_DEBUG: app_build_run(BUILD_ACTION_DEBUG); break;
@@ -3332,6 +3513,7 @@ static void app_stats_panel(Ui* ui, UiRect r) {
 }
 
 static const UiMenuItem g_document_context[] = {
+    { STR("&Go To Definition"), STR("Alt+G"), APP_CMD_GO_TO_DEFINITION, 0, 0, 0 },
     { STR("Find All &References"), STR("Alt+Shift+F"), APP_CMD_FIND_REFERENCES_AT, 0, 0, 0 },
     { STR("Toggle &Header/Source File"), STR("Alt+O"), APP_CMD_TOGGLE_HEADER_SOURCE, 0, 0, 0 },
     { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
@@ -3522,12 +3704,12 @@ static u32 app_document_view(Ui* ui, UiRect r, AppDocument* doc) {
     UiMenuItem items[ARRAY_COUNT(g_document_context)];
     memcpy(items, g_document_context, sizeof(items));
     char word[SEARCH_MAX_QUERY + 1];
-    if (read_only || !workspace_ready(&g_app.workspace) || !app_caret_word(word, sizeof(word))) {
-        items[0].flags = UI_MENU_DISABLED;
-    }
-    if (read_only || !tree_counterpart_kind(str_cstr(doc->path))) items[1].flags = UI_MENU_DISABLED;
+    b32 has_word = app_caret_word(word, sizeof(word));
+    if (!has_word || !app_can_go_to_definition(doc)) items[0].flags = UI_MENU_DISABLED;
+    if (read_only || !workspace_ready(&g_app.workspace) || !has_word) items[1].flags = UI_MENU_DISABLED;
+    if (read_only || !tree_counterpart_kind(str_cstr(doc->path))) items[2].flags = UI_MENU_DISABLED;
     if (read_only) {
-        for (u32 i = 3; i < ARRAY_COUNT(items); ++i) {
+        for (u32 i = 4; i < ARRAY_COUNT(items); ++i) {
             u32 command = items[i].command;
             if (command && command != APP_CMD_COPY && command != APP_CMD_SELECT_ALL) items[i].flags = UI_MENU_DISABLED;
         }
@@ -3732,7 +3914,7 @@ static void app_dock_panel_info(void* user, u32 panel, UiDockPanel* out) {
     switch (d->panel_kind[panel]) {
     case APP_PANEL_DOCUMENT: {
         AppDocument* doc = &g_app.documents[d->panel_instance[panel]];
-        out->label = path_file_name(str_cstr(doc->path));
+        out->label = doc->metadata[0] ? str_cstr(doc->label) : path_file_name(str_cstr(doc->path));
         out->icon = win32_icons_image(&g_app.icons, doc->icon, &g_app.atlas, (u32)ui->m.icon_size);
         out->flags = editor_dirty(&doc->editor) ? (u32)UI_TAB_DIRTY : 0u;
         break;
@@ -4306,6 +4488,7 @@ static u32 app_build_ui(Ui* ui, UiRect screen) {
     u32 unless_search = g_app.search_ready ? 0u : (u32)UI_MENU_DISABLED;
     AppDocument* edited = app_active_document();
     u32 unless_cpp = edited && tree_counterpart_kind(str_cstr(edited->path)) ? 0u : (u32)UI_MENU_DISABLED;
+    u32 unless_definition = edited && app_can_go_to_definition(edited) ? 0u : (u32)UI_MENU_DISABLED;
 
     UiMenuItem recent_items[WORKSPACE_RECENT_CAPACITY];
     u32 recent_count = 0;
@@ -4365,6 +4548,7 @@ static u32 app_build_ui(Ui* ui, UiRect screen) {
         { STR("Find Pre&vious"), STR("Shift+F3"), APP_CMD_FIND_PREVIOUS, unless_tab, 0, 0 },
         { STR("Find in F&iles..."), STR("Ctrl+Shift+F"), APP_CMD_FIND_IN_FILES, unless_search, 0, 0 },
         { STR("Find All Re&ferences"), STR("Alt+Shift+F"), APP_CMD_FIND_REFERENCES_AT, unless_search, 0, 0 },
+        { STR("&Go To Definition"), STR("Alt+G"), APP_CMD_GO_TO_DEFINITION, unless_definition, 0, 0 },
         { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
         { STR("I&ntelliSense"), STR(""), 0, 0, intellisense_items, ARRAY_COUNT(intellisense_items) },
     };
@@ -4512,6 +4696,7 @@ static u32 app_shortcuts(Ui* ui) {
     if (ui_key(ui, 'S', UI_MOD_ALT | UI_MOD_SHIFT)) command = APP_CMD_GOTO_SYMBOL;
     if (ui_key(ui, 'F', UI_MOD_CTRL | UI_MOD_SHIFT)) command = APP_CMD_FIND_IN_FILES;
     if (ui_key(ui, 'F', UI_MOD_ALT | UI_MOD_SHIFT)) command = APP_CMD_FIND_REFERENCES_AT;
+    if (ui_key(ui, 'G', UI_MOD_ALT)) command = APP_CMD_GO_TO_DEFINITION;
     if (ui_key(ui, 'S', UI_MOD_CTRL)) command = APP_CMD_SAVE;
     if (ui_key(ui, 'S', UI_MOD_CTRL | UI_MOD_SHIFT)) command = APP_CMD_SAVE_ALL;
     if (ui_key(ui, 'N', UI_MOD_CTRL | UI_MOD_SHIFT)) command = APP_CMD_NEW_SOLUTION;
@@ -4697,6 +4882,11 @@ static b32 app_hook(Win32Window* window, UINT message, WPARAM wparam, LPARAM lpa
         if (wparam == APP_TIMER_COMPLETION) {
             // The frame takes the newest result and stops the timer when none are expected.
             app_dirty();
+            *result = 0;
+            return 1;
+        }
+        if (wparam == APP_TIMER_DEFINITION) {
+            app_definition_poll();
             *result = 0;
             return 1;
         }

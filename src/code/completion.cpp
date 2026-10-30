@@ -3686,12 +3686,510 @@ const char* completion_kind_name(u32 kind) {
 }
 
 // ---------------------------------------------------------------------------
+// Go To Definition
+
+// A declaration of the name: an index symbol, or one of the document's.
+struct CplDef {
+    s32 score;
+    u32 symbol;     // index symbol, INVALID_INDEX for the document's
+    u32 file;       // index file (the document's own for its declarations)
+    u32 line;
+    u32 offset;     // the document's: where the name is
+    u8  kind;
+    u8  document;
+};
+
+struct CplDefs {
+    CplDef items[COMPLETION_MAX_DEFINITIONS];
+    u32    count;
+};
+
+// Better first; equal scores in solution order.
+static b32 cpl_def_before(const CplDef* a, const CplDef* b) {
+    if (a->score != b->score) return a->score > b->score;
+    if (a->document != b->document) return a->document;
+    if (a->file != b->file) return a->file < b->file;
+    if (a->line != b->line) return a->line < b->line;
+    return a->offset < b->offset;
+}
+
+// Keeps the COMPLETION_MAX_DEFINITIONS best, sorted.
+static void cpl_def_add(CplDefs* d, const CplDef* c) {
+    u32 at = d->count;
+    while (at > 0 && cpl_def_before(c, &d->items[at - 1])) --at;
+    if (at >= COMPLETION_MAX_DEFINITIONS) return;
+    u32 end = MIN(d->count, (u32)COMPLETION_MAX_DEFINITIONS - 1);
+    for (u32 i = end; i > at; --i) d->items[i] = d->items[i - 1];
+    d->items[at] = *c;
+    if (d->count < COMPLETION_MAX_DEFINITIONS) ++d->count;
+}
+
+static s32 cpl_def_kind_score(u32 kind) {
+    if (cpl_type_kind(kind)) return 600;
+    switch (kind) {
+    case SYMBOL_TYPEDEF: return 550;
+    case SYMBOL_FUNCTION: return 500;
+    case SYMBOL_MACRO: return 450;
+    case SYMBOL_ENUMERATOR: return 400;
+    case SYMBOL_VARIABLE:
+    case SYMBOL_PROPERTY: return 300;
+    default: return 100;   // namespaces: declared in many places
+    }
+}
+
+// What a declaration is worth where the name is used. `parent` is the name
+// of the scope that declares it ("" outside any), `in_class` whether that
+// is a class (not a namespace).
+struct CplDefUse {
+    const CompletionSession* s;
+    b32 call;        // the name is called: `name(`
+    u32 file;        // the document's index file
+};
+
+static s32 cpl_def_score(const CplDefUse* u, u32 kind, String parent, b32 in_class, b32 source_file, b32 own_file) {
+    const CompletionSession* s = u->s;
+    s32 score = 0;
+    s32 scope = parent.len ? cpl_scope_of(s, parent.data, parent.len) : -1;
+    if (scope >= 0) score += 10000 - 100 * scope;
+    else if (s->access != COMPLETION_ACCESS_NONE && s->resolved) score -= 10000;   // another type's
+    else if (s->access != COMPLETION_ACCESS_NONE) score += in_class ? 1000 : 0;    // some type's member
+    else if (!in_class) score += 1000;
+    score += cpl_def_kind_score(kind);
+    if (u->call && kind == SYMBOL_FUNCTION) score += 200;
+    else if (u->call && cpl_class_kind(kind)) score += 100;   // a constructor call
+    if (kind == SYMBOL_FUNCTION && source_file) score += 50;
+    if (own_file) score += 20;
+    return score;
+}
+
+static b32 cpl_source_file(String path) {
+    return tree_counterpart_kind(path) == COUNTERPART_SOURCE;
+}
+
+// Whether `name` at `pos` of `text` is qualified by `cls`: `cls::name` or
+// `cls<T>::name`.
+static b32 cpl_qualified_by(String text, u32 pos, const char* cls, u32 len) {
+    u32 p = pos;
+    while (p > 0 && char_is_space(text.data[p - 1])) --p;
+    if (p < 2 || text.data[p - 1] != ':' || text.data[p - 2] != ':') return 0;
+    p -= 2;
+    while (p > 0 && char_is_space(text.data[p - 1])) --p;
+    if (p > 0 && text.data[p - 1] == '>') {
+        u32 depth = 0;
+        u32 limit = p > 512 ? p - 512 : 0;
+        while (p > limit) {
+            char c = text.data[--p];
+            if (c == '>') ++depth;
+            else if (c == '<' && --depth == 0) break;
+        }
+        if (depth) return 0;
+        while (p > 0 && char_is_space(text.data[p - 1])) --p;
+    }
+    u32 end = p;
+    while (p > 0 && cpl_ident_char(text.data[p - 1])) --p;
+    return cpl_name_is(text.data + p, end - p, cls, len);
+}
+
+// The 1-based line of byte `pos`, and where that line starts.
+static u32 cpl_line_of(String text, u32 pos, u32* line_start) {
+    u32 line = 1, start = 0;
+    pos = MIN(pos, text.len);
+    for (u32 i = 0; i < pos; ++i) {
+        if (text.data[i] == '\n') {
+            ++line;
+            start = i + 1;
+        }
+    }
+    if (line_start) *line_start = start;
+    return line;
+}
+
+// The whole state of one lookup.
+struct CplDefSearch {
+    CompletionSession* s;
+    SearchIndex* x;               // may be null
+    const CompletionSource* src;
+    String text;                  // the document
+    const char* name;
+    u32 len;
+    ScannedSymbol* doc;           // the document's declarations (when scanned)
+    u32 doc_count;
+    CplDefUse use;
+    CplDefs defs;
+};
+
+static String cpl_doc_symbol_name(const CplDefSearch* d, u32 i) {
+    return str_make(d->text.data + d->doc[i].name_start, d->doc[i].name_len);
+}
+
+// The scope a document declaration is in: its name and whether it is a class.
+static String cpl_doc_parent(const CplDefSearch* d, u32 i, b32* in_class) {
+    u32 p = d->doc[i].parent;
+    *in_class = 0;
+    if (p >= d->doc_count) return str_make("", 0);
+    *in_class = cpl_class_kind(d->doc[p].kind) || d->doc[p].kind == SYMBOL_ENUM;
+    return cpl_doc_symbol_name(d, p);
+}
+
+static String cpl_index_parent(SearchIndex* x, u32 sym, u32 published, b32* in_class) {
+    u32 p = cpl_parent(x, sym, published);
+    *in_class = 0;
+    if (p == INVALID_INDEX) return str_make("", 0);
+    *in_class = cpl_class_kind(x->symbol_kind[p]) || x->symbol_kind[p] == SYMBOL_ENUM;
+    return cpl_symbol_name(x, p);
+}
+
+// Whether the C or C++ function named at `pos` has its body there: `{` (or a
+// constructor's `:` initializers) after its parameters and qualifiers.
+static b32 cpl_has_body(String text, u32 pos, SourceLanguage lang) {
+    u32 end = cpl_declaration_end(text, pos, lang, 1);
+    CplLex lx;
+    cpl_lex_init(&lx, text.data, end, MIN(text.len, end + 256), lang);
+    lx.line_start = 0;
+    CplTok t;
+    cpl_next(&lx, &t);
+    return cpl_punct(&t, '{') || (cpl_punct(&t, ':') && t.len == 1);
+}
+
+static void cpl_def_document(CplDefSearch* d, u32 i, s32 bonus) {
+    b32 in_class = 0;
+    String parent = cpl_doc_parent(d, i, &in_class);
+    u32 kind = d->doc[i].kind;
+    String path = d->x && d->src->file != INVALID_INDEX ? search_file_path(d->x, d->src->file) : str_make("", 0);
+    // In the document a definition is known by its body.
+    if (kind == SYMBOL_FUNCTION && d->src->language == SOURCE_C_FAMILY &&
+        cpl_has_body(d->text, d->doc[i].name_start, d->src->language)) {
+        bonus += 60;
+    }
+    CplDef c;
+    memset(&c, 0, sizeof(c));
+    c.score = cpl_def_score(&d->use, kind, parent, in_class, cpl_source_file(path), 1) + bonus;
+    c.symbol = INVALID_INDEX;
+    c.file = d->src->file;
+    c.line = d->doc[i].line;
+    c.offset = d->doc[i].name_start;
+    c.kind = (u8)kind;
+    c.document = 1;
+    cpl_def_add(&d->defs, &c);
+}
+
+static void cpl_def_index(CplDefSearch* d, u32 sym, u32 published, s32 bonus) {
+    SearchIndex* x = d->x;
+    b32 in_class = 0;
+    String parent = cpl_index_parent(x, sym, published, &in_class);
+    u32 kind = x->symbol_kind[sym];
+    u32 file = x->symbol_file[sym];
+    CplDef c;
+    memset(&c, 0, sizeof(c));
+    c.score = cpl_def_score(&d->use, kind, parent, in_class, cpl_source_file(search_file_path(x, file)),
+                            file == d->src->file) + bonus;
+    c.symbol = sym;
+    c.file = file;
+    c.line = x->symbol_line[sym];
+    c.offset = INVALID_INDEX;
+    c.kind = (u8)kind;
+    cpl_def_add(&d->defs, &c);
+}
+
+// Every declaration of the name: the document's as scanned now, the other
+// files' from the index (the document's file is the scan's when it ran).
+static void cpl_def_gather(CplDefSearch* d) {
+    for (u32 i = 0; i < d->doc_count; ++i) {
+        if (cpl_name_is(d->text.data + d->doc[i].name_start, d->doc[i].name_len, d->name, d->len)) {
+            cpl_def_document(d, i, 0);
+        }
+    }
+    SearchIndex* x = d->x;
+    if (!x) return;
+    u32 published = atomic_load_u32(&x->symbol_count);
+    u32 mask = search_char_mask(d->name, d->len);
+    b32 own_scanned = d->doc != 0;
+    for (u32 sym = 0; sym < published; ++sym) {
+        if (x->symbol_name_len[sym] != d->len || x->symbol_mask[sym] != mask) continue;
+        if (!cpl_symbol_is(x, sym, d->name, d->len) || !search_symbol_alive(x, sym)) continue;
+        if (own_scanned && x->symbol_file[sym] == d->src->file) continue;
+        cpl_def_index(d, sym, published, 0);
+    }
+}
+
+// A member function declared in a class (the best found) is defined out of
+// line as `Class::name`: in the document, in the declaring file or in its
+// counterpart (Widget.h, Widget.cpp). Those definitions go first.
+static void cpl_def_out_of_line(CplDefSearch* d) {
+    if (!d->defs.count || d->src->language != SOURCE_C_FAMILY) return;
+    CplDef best = d->defs.items[0];
+    if (best.kind != SYMBOL_FUNCTION) return;
+    SearchIndex* x = d->x;
+    b32 in_class = 0;
+    String cls;
+    if (best.document) {
+        u32 i = INVALID_INDEX;
+        for (u32 k = 0; k < d->doc_count && i == INVALID_INDEX; ++k) {
+            if (d->doc[k].name_start == best.offset) i = k;
+        }
+        if (i == INVALID_INDEX) return;
+        cls = cpl_doc_parent(d, i, &in_class);
+    } else {
+        cls = cpl_index_parent(x, best.symbol, atomic_load_u32(&x->symbol_count), &in_class);
+    }
+    if (!in_class || !cls.len || cls.len >= COMPLETION_NAME_CAP) return;
+    char cls_name[COMPLETION_NAME_CAP];
+    memcpy(cls_name, cls.data, cls.len);
+    u32 cls_len = cls.len;
+    s32 bonus = best.score + 1;
+    // The document.
+    for (u32 i = 0; i < d->doc_count; ++i) {
+        b32 member = 0;
+        cpl_doc_parent(d, i, &member);
+        if (d->doc[i].kind != SYMBOL_FUNCTION || member ||
+            !cpl_name_is(d->text.data + d->doc[i].name_start, d->doc[i].name_len, d->name, d->len) ||
+            !cpl_qualified_by(d->text, d->doc[i].name_start, cls_name, cls_len)) {
+            continue;
+        }
+        CplDef c;
+        memset(&c, 0, sizeof(c));
+        c.score = bonus;
+        c.symbol = INVALID_INDEX;
+        c.file = d->src->file;
+        c.line = d->doc[i].line;
+        c.offset = d->doc[i].name_start;
+        c.kind = SYMBOL_FUNCTION;
+        c.document = 1;
+        cpl_def_add(&d->defs, &c);
+    }
+    if (!x) return;
+    // The declaring file and its counterpart (the document's file was scanned).
+    u32 files[2];
+    u32 file_count = 0;
+    u32 declaring = best.file;
+    if (declaring < x->file_count) {
+        files[file_count++] = declaring;
+        u32 other = search_find_counterpart(x, search_file_path(x, declaring));
+        if (other != INVALID_INDEX && other != declaring) files[file_count++] = other;
+    }
+    u32 published = atomic_load_u32(&x->symbol_count);
+    for (u32 f = 0; f < file_count; ++f) {
+        if (d->doc && files[f] == d->src->file) continue;
+        u32 first, count;
+        if (!cpl_file_range(x, files[f], &first, &count)) continue;
+        for (u32 sym = first; sym < first + count; ++sym) {
+            if (x->symbol_kind[sym] != SYMBOL_FUNCTION || !cpl_symbol_is(x, sym, d->name, d->len)) continue;
+            b32 member = 0;
+            cpl_index_parent(x, sym, published, &member);
+            if (member) continue;
+            String text;
+            u32 pos;
+            if (!cpl_symbol_text(x, d->src, sym, &text, &pos) || !cpl_qualified_by(text, pos, cls_name, cls_len)) {
+                continue;
+            }
+            CplDef c;
+            memset(&c, 0, sizeof(c));
+            c.score = bonus;
+            c.symbol = sym;
+            c.file = files[f];
+            c.line = x->symbol_line[sym];
+            c.offset = INVALID_INDEX;
+            c.kind = SYMBOL_FUNCTION;
+            cpl_def_add(&d->defs, &c);
+        }
+    }
+}
+
+// A member named `name` of assembly type `type` or of its bases: the type
+// that declares it, or INVALID_INDEX.
+static u32 cpl_dotnet_declaring(const CompletionSession* s, u32 type, const char* name, u32 len) {
+    const DotnetTypes* types = s->source.types;
+    for (u32 depth = 0; type != INVALID_INDEX && depth < 16; ++depth) {
+        u32 first = types->type_first[type];
+        u32 end = first + types->type_member_count[type];
+        for (u32 m = first; m < end && m < types->member_count; ++m) {
+            if (dotnet_name(types, types->member_name[m]) == str_make(name, len)) return type;
+        }
+        type = cpl_dotnet_base(s, type);
+    }
+    return INVALID_INDEX;
+}
+
+// The reference assembly type (and with `member` set, the member) the name
+// stands for in C#, or INVALID_INDEX.
+static u32 cpl_def_dotnet(CompletionSession* s, const char* name, u32 len, b32* member) {
+    const DotnetTypes* types = s->source.types;
+    const DotnetNamespaces* ns = s->source.namespaces;
+    *member = 0;
+    if (s->source.language != SOURCE_CSHARP || !types || !ns || !types->type_count) return INVALID_INDEX;
+    if (s->using_namespace) {
+        // `System.IO.File`, `using static System.IO.File;`: a type of the namespace before the name.
+        u32 space = dotnet_namespaces_find(ns, str_make(s->qualifier, s->qualifier_len));
+        return dotnet_types_find(types, space, str_make(name, len));
+    }
+    // A member of the scopes that are assembly types (`value.`, `Type.`, the
+    // enclosing class's assembly bases).
+    for (u32 i = 0; s->dotnet_members && i < s->scope_count; ++i) {
+        if (s->scope_symbol[i] != INVALID_INDEX) continue;
+        u32 type = cpl_dotnet_type(s, s->scope[i], s->scope_len[i]);
+        u32 declaring = type != INVALID_INDEX ? cpl_dotnet_declaring(s, type, name, len) : INVALID_INDEX;
+        if (declaring != INVALID_INDEX) {
+            *member = 1;
+            return declaring;
+        }
+    }
+    if (s->access != COMPLETION_ACCESS_NONE) return INVALID_INDEX;
+    for (u32 i = 0; i < s->import_count; ++i) {
+        if (!s->import_static[i]) continue;
+        String imported = cpl_import(s, i);
+        u32 type = cpl_dotnet_type(s, imported.data, imported.len);
+        u32 declaring = type != INVALID_INDEX ? cpl_dotnet_declaring(s, type, name, len) : INVALID_INDEX;
+        if (declaring != INVALID_INDEX) {
+            *member = 1;
+            return declaring;
+        }
+    }
+    u32 type = cpl_dotnet_type(s, name, len);
+    if (type == INVALID_INDEX && len + 9 < COMPLETION_NAME_CAP) {
+        // [Serializable] is SerializableAttribute.
+        char attribute[COMPLETION_NAME_CAP];
+        memcpy(attribute, name, len);
+        memcpy(attribute + len, "Attribute", 9);
+        type = cpl_dotnet_type(s, attribute, len + 9);
+    }
+    return type;
+}
+
+static void cpl_def_set_name(CompletionDefinition* out, const char* name, u32 len) {
+    out->name_len = MIN(len, (u32)COMPLETION_NAME_CAP - 1);
+    memcpy(out->name, name, out->name_len);
+    out->name[out->name_len] = 0;
+}
+
+// Where an index symbol's name is in its file (read from disk).
+static void cpl_def_locate(CplDefSearch* d, u32 sym, CompletionDefinition* out) {
+    out->line = d->x->symbol_line[sym];
+    out->column = 0;
+    String text;
+    u32 pos;
+    if (!cpl_symbol_text(d->x, d->src, sym, &text, &pos)) return;
+    u32 start = 0;
+    out->line = cpl_line_of(text, pos, &start);
+    out->column = pos - start;
+}
+
+b32 completion_definition(CompletionSession* s, SearchIndex* index, const CompletionSource* source,
+                          ScannedSymbol* symbols, CompletionDefinition* out) {
+    memset(out, 0, sizeof(*out));
+    out->kind = COMPLETION_DEFINITION_NONE;
+    out->file = out->symbol = out->dotnet_type = INVALID_INDEX;
+    if (!source->text || source->language == SOURCE_NONE) return 0;
+    // The identifier at the caret, or ending at it.
+    String text = str_make(source->text, source->length);
+    u32 caret = MIN(source->caret, source->length);
+    u32 start = caret, end = caret;
+    while (start > 0 && cpl_ident_char(text.data[start - 1])) --start;
+    while (end < text.len && cpl_ident_char(text.data[end])) ++end;
+    if (start == end || end - start >= COMPLETION_NAME_CAP || cpl_digit(text.data[start])) return 0;
+    CompletionSource at = *source;
+    at.caret = end;
+    if (!completion_begin(s, index, &at) || s->context.directive_name || s->context.word_start != start) return 0;
+    const CompletionContext* ctx = &s->context;
+    const char* name = text.data + start;
+    u32 len = end - start;
+    cpl_def_set_name(out, name, len);
+    // A namespace qualifies the name: `Ns.Type`, `using static Ns.Type;`.
+    b32 member = 0;
+    if (s->using_namespace) {
+        u32 type = cpl_def_dotnet(s, name, len, &member);
+        if (type != INVALID_INDEX) {
+            out->kind = COMPLETION_DEFINITION_METADATA;
+            out->dotnet_type = type;
+            return 1;
+        }
+        if (!s->namespace_access) return 0;   // a using directive's namespace
+    }
+    // A local or parameter in scope, or a variable member of a class body
+    // before the caret (functions are ranked below: their definitions first).
+    const CompletionDecl* local = 0;
+    if (ctx->access == COMPLETION_ACCESS_NONE) {
+        local = cpl_find_decl(ctx, text.data, name, len);
+        if (local && local->kind != COMPLETION_KIND_LOCAL && local->kind != COMPLETION_KIND_PARAMETER) local = 0;
+        if (!local && ctx->class_len) {
+            local = cpl_doc_member(ctx, text.data, text.data + ctx->class_start, ctx->class_len, name, len, 0);
+        }
+    } else if (s->resolved && s->scope_count) {
+        local = cpl_doc_member(ctx, text.data, s->scope[0], s->scope_len[0], name, len, 0);
+    }
+    if (local && local->kind != SYMBOL_FUNCTION) {
+        out->kind = COMPLETION_DEFINITION_DOCUMENT;
+        out->offset = local->name_start;
+        return 1;
+    }
+
+    CplDefSearch search;
+    memset(&search, 0, sizeof(search));
+    CplDefSearch* d = &search;
+    d->s = s;
+    d->x = s->index;
+    d->src = &s->source;
+    d->text = text;
+    d->name = name;
+    d->len = len;
+    d->use.s = s;
+    d->use.file = source->file;
+    u32 after = end;
+    while (after < text.len && (text.data[after] == ' ' || text.data[after] == '\t')) ++after;
+    d->use.call = after < text.len && text.data[after] == '(';
+    if (symbols) {
+        b32 truncated = 0;
+        d->doc = symbols;
+        d->doc_count = symbols_scan(text, source->language, symbols, COMPLETION_DEFINITION_SYMBOLS, &truncated);
+        // A document with more declarations than fit keeps the index's for its file.
+        if (truncated) {
+            d->doc = 0;
+            d->doc_count = 0;
+        }
+    }
+    cpl_def_gather(d);
+    cpl_def_out_of_line(d);
+
+    // The assemblies win over a solution declaration that is only a member
+    // of some other type.
+    b32 strong = d->defs.count && d->defs.items[0].score >= 1000;
+    u32 type = strong ? INVALID_INDEX : cpl_def_dotnet(s, name, len, &member);
+    if (type != INVALID_INDEX) {
+        out->kind = COMPLETION_DEFINITION_METADATA;
+        out->dotnet_type = type;
+        out->dotnet_member = member;
+        return 1;
+    }
+    if (!d->defs.count) return 0;
+    // On the first already: the next of its kind (declaration <-> definition).
+    const CplDef* pick = &d->defs.items[0];
+    if (pick->document && pick->offset == start) {
+        for (u32 i = 1; i < d->defs.count; ++i) {
+            if (d->defs.items[i].kind == pick->kind) {
+                pick = &d->defs.items[i];
+                break;
+            }
+        }
+    }
+    if (pick->document) {
+        out->kind = COMPLETION_DEFINITION_DOCUMENT;
+        out->offset = pick->offset;
+        return 1;
+    }
+    out->kind = COMPLETION_DEFINITION_FILE;
+    out->file = pick->file;
+    out->symbol = pick->symbol;
+    cpl_def_locate(d, pick->symbol, out);
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
 // The completion worker
 
 #define CPW_FRESH 4u                    // the middle buffer was not taken yet
 #define CPW_BUDGET (256u * 1024u)       // index symbols per slice
 #define CPW_PUBLISH_MS 16.0
 #define CPW_IDLE_MS 20u                 // the scan caught up with an index still growing
+#define CPW_DEFINITION_MS 100.0         // a waiting definition is looked for again this often
 
 static void cpw_lock(volatile u32* lock) {
     while (atomic_cas_u32(lock, 0, 1) != 0) cpu_relax();
@@ -3833,13 +4331,103 @@ static void cpw_leave(CompletionWorker* w) {
     w->reading = 0;
 }
 
+static b32 cpw_read_metadata(CompletionWorker* w, String path, String* metadata, b32* too_large);
+
+// An assembly type's source for a metadata answer; 0 when it cannot be
+// read (its assembly changed or went away).
+static b32 cpw_definition_source(CompletionWorker* w, CompletionDefinition* d) {
+    const DotnetTypes* types = &w->types;
+    u32 t = d->dotnet_type;
+    if (t >= types->type_count || types->type_assembly[t] >= w->assemblies.count) return 0;
+    String path = w->assemblies.paths[types->type_assembly[t]];
+    String ns = dotnet_namespace(&w->namespaces, types->type_namespace[t]);
+    String name = dotnet_name(types, types->type_name[t]);
+    if (ns.len + 1 + name.len >= sizeof(d->full_name)) return 0;
+    memcpy(d->full_name, ns.data, ns.len);
+    u32 n = ns.len;
+    if (n) d->full_name[n++] = '.';
+    memcpy(d->full_name + n, name.data, name.len);
+    d->full_len = n + name.len;
+    d->full_name[d->full_len] = 0;
+    d->namespace_len = ns.len;
+    String metadata;
+    b32 too_large = 0;
+    b32 ok = cpw_read_metadata(w, path, &metadata, &too_large);
+    DotnetSource source;
+    memset(&source, 0, sizeof(source));
+    source.text = w->definition_text;
+    source.capacity = DOTNET_SOURCE_BYTES;
+    String member = d->dotnet_member ? str_make(d->name, d->name_len) : str_make("", 0);
+    ok = ok && dotnet_type_source(metadata, path, types->type_row[t], ns, name, member, &w->definition_scratch,
+                                  &source);
+    arena_reset(&w->dotnet_file);
+    arena_reset(&w->dotnet_scratch);
+    arena_reset(&w->definition_scratch);
+    if (!ok) return 0;
+    d->text = w->definition_text;
+    d->text_len = source.length;
+    d->line = source.line;
+    d->column = source.column;
+    d->truncated = source.truncated;
+    return 1;
+}
+
+// Go To Definition for text request `r`: answered now when found or when
+// nothing more can come (the index is complete, the assemblies are read),
+// else it waits and is looked for again (cpw_definition_retry).
+static void cpw_definition(CompletionWorker* w, const CompletionRequest* r, SearchIndex* x) {
+    CompletionResult* out = w->current;
+    CompletionSource src = cpw_source(w, r);
+    CompletionDefinition* d = &out->definition;
+    b32 found = completion_definition(&w->session, x, &src, w->definition_symbols, d);
+    // The session's analysis belongs to this request now, not to a list.
+    w->analyzed = 0;
+    if (found && d->kind == COMPLETION_DEFINITION_METADATA && !cpw_definition_source(w, d)) {
+        found = 0;
+        d->kind = COMPLETION_DEFINITION_NONE;
+    }
+    b32 indexing = x && atomic_load_u32(&x->state) == SEARCH_STATE_INDEXING;
+    b32 assemblies = r->language == SOURCE_CSHARP && cpw_dotnet_pending(w);
+    w->definition_ticks = platform_ticks();
+    if (!found && (indexing || assemblies)) {
+        w->definition_waiting = r->seq;
+        return;
+    }
+    w->definition_waiting = 0;
+    out->definition_seq = r->seq;
+}
+
+// Looks again for a definition that waits: once the assemblies are read,
+// and every CPW_DEFINITION_MS while the index grows. Returns 1 when it
+// published an answer.
+static b32 cpw_definition_retry(CompletionWorker* w) {
+    if (!w->definition_waiting) return 0;
+    const CompletionRequest* r = &w->requests[w->request_front];
+    if (r->seq != w->definition_waiting) {
+        w->definition_waiting = 0;
+        return 0;
+    }
+    b32 assemblies = r->language == SOURCE_CSHARP && cpw_dotnet_pending(w);
+    b32 due = platform_ticks_to_ms(platform_ticks() - w->definition_ticks) >= CPW_DEFINITION_MS;
+    if (assemblies && !due) return 0;
+    SearchIndex* x = cpw_enter(w, (r->flags & COMPLETION_REQUEST_INDEX) != 0);
+    cpw_definition(w, r, x);
+    cpw_leave(w);
+    if (w->definition_waiting) return 0;
+    w->current->seq = MAX(w->current->seq, w->seen);
+    cpw_publish(w);
+    return 1;
+}
+
 static void cpw_text(CompletionWorker* w, const CompletionRequest* r) {
     CompletionResult* out = w->current;
     CompletionSource src = cpw_source(w, r);
     // The .NET assemblies are read once C# is edited.
     if (r->language == SOURCE_CSHARP) atomic_store_u32(&w->dotnet_wanted, 1);
     SearchIndex* x = cpw_enter(w, (r->flags & COMPLETION_REQUEST_INDEX) != 0);
-    if (r->flags & COMPLETION_REQUEST_LIST) {
+    // Go To Definition works in the session: it asks for nothing else.
+    b32 definition = (r->flags & COMPLETION_REQUEST_DEFINITION) != 0;
+    if ((r->flags & COMPLETION_REQUEST_LIST) && !definition) {
         if (r->refine_base && r->refine_base == w->analyzed) completion_refine(&w->session, x, &src);
         else completion_begin(&w->session, x, &src);
         w->analyzed = r->seq;
@@ -3855,9 +4443,13 @@ static void cpw_text(CompletionWorker* w, const CompletionRequest* r) {
         out->searching = 0;
     }
     out->signature_seq = 0;
-    if ((r->flags & COMPLETION_REQUEST_SIGNATURE) && completion_signature(x, &src, &w->scratch, &out->signature)) {
+    if ((r->flags & COMPLETION_REQUEST_SIGNATURE) && !definition &&
+        completion_signature(x, &src, &w->scratch, &out->signature)) {
         out->signature_seq = r->seq;
     }
+    out->definition_seq = 0;
+    w->definition_waiting = 0;
+    if (definition) cpw_definition(w, r, x);
     cpw_leave(w);
     out->described = 0;
     out->description_len = 0;
@@ -3961,9 +4553,9 @@ static void cpw_publish_colors(CompletionWorker* w) {
     if (w->notify) w->notify(w->notify_user);
 }
 
-// Reads an assembly's namespaces: its headers, its CLI header, then only
-// its metadata (not the code and resources around it).
-static b32 cpw_read_assembly(CompletionWorker* w, String path, b32* too_large) {
+// Reads an assembly's metadata into dotnet_file: its headers, its CLI
+// header, then only its metadata (not the code and resources around it).
+static b32 cpw_read_metadata(CompletionWorker* w, String path, String* metadata_out, b32* too_large) {
     PlatformFile file;
     memset(&file, 0, sizeof(file));
     PlatformFileInfo info;
@@ -3980,10 +4572,19 @@ static b32 cpw_read_assembly(CompletionWorker* w, String path, b32* too_large) {
     *too_large = ok && metadata_size > DOTNET_METADATA_BYTES;
     ok = ok && !*too_large;
     char* metadata = ok ? (char*)arena_push(&w->dotnet_file, metadata_size, 8) : 0;
-    ok = metadata && platform_file_read_at(&file, metadata_at, metadata, metadata_size) &&
-         dotnet_read_metadata(str_make(metadata, metadata_size), &w->namespaces, &w->types);
+    ok = metadata && platform_file_read_at(&file, metadata_at, metadata, metadata_size);
     platform_file_close(&file);
+    *metadata_out = ok ? str_make(metadata, metadata_size) : str_make("", 0);
     return ok;
+}
+
+// Reads an assembly's namespaces, types and members; its types record
+// `assembly`, its index in w->assemblies.
+static b32 cpw_read_assembly(CompletionWorker* w, String path, u32 assembly, b32* too_large) {
+    String metadata;
+    if (!cpw_read_metadata(w, path, &metadata, too_large)) return 0;
+    w->types.assembly = assembly;
+    return dotnet_read_metadata(metadata, &w->namespaces, &w->types);
 }
 
 // One piece of the .NET work: take a new spec and find its assemblies, or
@@ -4023,9 +4624,9 @@ static b32 cpw_dotnet_step(CompletionWorker* w) {
             w->assemblies_too_large = 0;
         }
     } else if (w->assembly_next < w->assemblies.count) {
-        String path = w->assemblies.paths[w->assembly_next++];
+        u32 assembly = w->assembly_next++;
         b32 too_large = 0;
-        b32 ok = cpw_read_assembly(w, path, &too_large);
+        b32 ok = cpw_read_assembly(w, w->assemblies.paths[assembly], assembly, &too_large);
         if (ok) ++w->assemblies_read;
         else ++w->assemblies_skipped;
         if (too_large) ++w->assemblies_too_large;
@@ -4069,6 +4670,12 @@ static void cpw_thread(void* data) {
         }
         // .NET assemblies are read one at a time, between index slices.
         b32 worked = cpw_dotnet_step(w);
+        if (cpw_definition_retry(w)) continue;
+        if (w->definition_waiting) {
+            // The answer waits for the index or the assemblies.
+            if (!worked && !w->scanning) platform_sleep_ms(CPW_IDLE_MS);
+            if (!w->scanning) continue;
+        }
         if (w->scanning) {
             b32 moved = cpw_scan(w);
             if (!w->scanning || platform_ticks_to_ms(platform_ticks() - w->published_ticks) >= CPW_PUBLISH_MS) {
@@ -4093,9 +4700,16 @@ static u64 cpw_dotnet_memory_required(void) {
            COMPLETION_BUFFERS * dotnet_colors_memory_required() + DOTNET_COLOR_SCRATCH + 64;
 }
 
+#define CPW_DEFINITION_SCRATCH (DOTNET_SOURCE_BYTES + KB(4))
+
+static u64 cpw_definition_memory_required(void) {
+    return (u64)COMPLETION_DEFINITION_SYMBOLS * sizeof(ScannedSymbol) + DOTNET_SOURCE_BYTES + CPW_DEFINITION_SCRATCH +
+           3 * 64;
+}
+
 u64 completion_worker_memory_required(u32 text_capacity) {
     return COMPLETION_BUFFERS * ((u64)text_capacity + 64) + (COMPLETION_BUFFERS + 1) * (sizeof(CompletionResult) + 64) +
-           completion_files_memory_required() + cpw_dotnet_memory_required() + 64;
+           completion_files_memory_required() + cpw_dotnet_memory_required() + cpw_definition_memory_required() + 64;
 }
 
 static b32 cpw_dotnet_init(CompletionWorker* w, Arena* arena) {
@@ -4131,6 +4745,11 @@ b32 completion_worker_init(CompletionWorker* w, Arena* arena, SearchIndex* index
     if (!w->results || !w->current || !completion_files_init(&w->files, arena) || !cpw_dotnet_init(w, arena)) {
         return 0;
     }
+    w->definition_symbols = (ScannedSymbol*)arena_push(arena, (u64)COMPLETION_DEFINITION_SYMBOLS * sizeof(ScannedSymbol), 64);
+    w->definition_text = (char*)arena_push(arena, DOTNET_SOURCE_BYTES, 64);
+    void* definition_scratch = arena_push(arena, CPW_DEFINITION_SCRATCH, 64);
+    if (!w->definition_symbols || !w->definition_text || !definition_scratch) return 0;
+    arena_init(&w->definition_scratch, definition_scratch, CPW_DEFINITION_SCRATCH, "completion definition scratch");
     w->request_back = 0;
     w->request_middle = 1;
     w->request_front = 2;

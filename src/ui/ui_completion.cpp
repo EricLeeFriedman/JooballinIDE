@@ -96,6 +96,31 @@ static void ucp_post(UiCompletion* c, EditorBuffer* e) {
     c->caret = r->caret;
 }
 
+const CompletionResult* ui_completion_take(UiCompletion* c) {
+    const CompletionResult* newest = c->worker ? completion_worker_take(c->worker) : 0;
+    if (newest) c->result = newest;
+    return c->result;
+}
+
+u32 ui_completion_definition(UiCompletion* c, EditorBuffer* e) {
+    if (!c->worker) return 0;
+    ui_completion_close(c);
+    String text = editor_text(e);
+    CompletionWorker* w = c->worker;
+    if (text.len > w->text_capacity) return 0;
+    CompletionRequest* r = completion_worker_request(w);
+    memcpy(r->text, text.data, text.len);
+    r->length = text.len;
+    r->caret = ucp_head(e);
+    r->language = (u32)c->language;
+    r->file = c->use_index ? c->file : INVALID_INDEX;
+    r->flags = (u32)COMPLETION_REQUEST_DEFINITION | (c->use_index ? (u32)COMPLETION_REQUEST_INDEX : 0u);
+    r->refine_base = 0;
+    u32 seq = completion_worker_post(w);
+    c->posted = seq;
+    return seq;
+}
+
 static void ucp_select(UiCompletion* c, u32 row) {
     if (!c->count) {
         c->selected = 0;
@@ -647,8 +672,7 @@ void ui_completion_frame(UiCompletion* c, Ui* ui, EditorBuffer* e, const UiEdito
         ui_completion_close(c);
         return;
     }
-    const CompletionResult* newest = completion_worker_take(c->worker);
-    if (newest) c->result = newest;
+    ui_completion_take(c);
     if (result->pressed) {
         ucp_close_list(c);
         if (c->signature_wanted) {

@@ -102,8 +102,11 @@ struct DotnetTypes {
     u32*  type_base_namespace; // ... and its namespace's name
     u32*  type_first;          // its members
     u32*  type_member_count;
+    u16*  type_assembly;       // the `assembly` it was read with
+    u32*  type_row;            // its TypeDef row there (dotnet_type_source)
     u32*  type_slots;          // hash table by (namespace, name): type + 1
     u32   type_count;
+    u32   assembly;            // recorded with the types read next (the reader's numbering)
     // Members, each name once per type (overloads are one item).
     u32*  member_name;
     u8*   member_kind;         // SymbolKind: function, variable, property or enumerator
@@ -199,6 +202,36 @@ b32  dotnet_read_assembly(String image, DotnetNamespaces* out, DotnetTypes* type
 b32  dotnet_assembly_cli(String head, u64 file_size, u32* offset);
 b32  dotnet_assembly_metadata(String head, String cli, u64 file_size, u32* offset, u32* size);
 b32  dotnet_read_metadata(String metadata, DotnetNamespaces* out, DotnetTypes* types);
+
+// Go To Definition on an assembly type: its public surface as C# source,
+// the way Visual Studio shows metadata ("List [from metadata]"): which
+// assembly it is, the usings its signatures need, then the type in its
+// namespace with its public and protected fields, constructors,
+// properties, events, methods, operators and nested types, as
+// declarations without bodies. Signatures are decoded from the #Blob heap
+// (generic parameters, constraints, ref/out/in/params/this, constants and
+// default values); custom attributes other than those are not shown.
+//
+// The type is TypeDef `row` while that is still the public type `ns`.`name`
+// ("List" for List`1), else the first public type of that name (the
+// assembly was rebuilt since it was read). Every input is hostile: a
+// damaged signature shows as far as it reads, every read is bounds checked.
+// Full is not fatal: members that do not fit in `capacity` bytes are left
+// out, the text says how many, and `truncated` is set.
+#define DOTNET_SOURCE_BYTES KB(512)
+
+struct DotnetSource {
+    char* text;        // the caller's, `capacity` bytes
+    u32   capacity;
+    u32   length;
+    u32   line;        // 1-based line of `member`'s declaration (the first of
+    u32   column;      // that name), else the type's; byte column of the name
+    b32   truncated;
+};
+
+// `scratch` lends `out->capacity` bytes (and a little more) while writing.
+b32  dotnet_type_source(String metadata, String assembly_path, u32 row, String ns, String name, String member,
+                        Arena* scratch, DotnetSource* out);
 
 // What the solution's C# projects compile against, one line each (no
 // duplicates), in solution order:
