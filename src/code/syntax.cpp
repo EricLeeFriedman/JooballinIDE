@@ -12,6 +12,7 @@ SyntaxLanguage syntax_language_from_path(String path) {
     if (str_eq_nocase(ext, STR(".py")) || str_eq_nocase(ext, STR(".pyw")) ||
         str_eq_nocase(ext, STR(".pyi"))) return SYNTAX_LANG_PYTHON;
     if (str_eq_nocase(ext, STR(".json"))) return SYNTAX_LANG_JSON;
+    if (str_eq_nocase(ext, STR(".diff")) || str_eq_nocase(ext, STR(".patch"))) return SYNTAX_LANG_DIFF;
     const char* markup[] = { ".xml", ".html", ".htm", ".xhtml", ".svg", ".xaml", ".config",
                              ".csproj", ".vbproj", ".fsproj", ".vcxproj", ".props", ".targets",
                              ".slnx", ".filters", ".resx", ".manifest", ".nuspec" };
@@ -423,10 +424,54 @@ static void syntax_markup(const wchar_t* text, u32 length, u8* kinds) {
     }
 }
 
+static b32 syntax_line_starts(const wchar_t* text, u32 length, const wchar_t* prefix) {
+    u32 i = 0;
+    for (; prefix[i]; ++i) {
+        if (i >= length || text[i] != prefix[i]) return 0;
+    }
+    return 1;
+}
+
+// A unified diff, a line at a time. File headers come before a file's first
+// hunk; inside hunks, "---" and "+++" are removed and added lines.
+static void syntax_diff(const wchar_t* text, u32 length, u8* kinds) {
+    static const wchar_t* const headers[] = { L"diff ", L"index ", L"--- ", L"+++ ", L"new file", L"deleted file",
+                                              L"old mode", L"new mode", L"similarity", L"dissimilarity", L"rename ",
+                                              L"copy ", L"Binary files" };
+    b32 in_hunk = 0;
+    u32 i = 0;
+    while (i < length) {
+        u32 end = i;
+        while (end < length && text[end] != L'\n') ++end;
+        const wchar_t* line = text + i;
+        u32 n = end - i;
+        SyntaxKind kind = SYNTAX_TEXT;
+        if (syntax_line_starts(line, n, L"diff ")) in_hunk = 0;
+        if (syntax_line_starts(line, n, L"@@")) {
+            in_hunk = 1;
+            kind = SYNTAX_PREPROCESSOR;
+        } else if (in_hunk && n && line[0] == L'+') {
+            kind = SYNTAX_COMMENT;
+        } else if (in_hunk && n && line[0] == L'-') {
+            kind = SYNTAX_STRING;
+        } else if (!in_hunk) {
+            for (u32 h = 0; h < ARRAY_COUNT(headers) && kind == SYNTAX_TEXT; ++h) {
+                if (syntax_line_starts(line, n, headers[h])) kind = SYNTAX_KEYWORD;
+            }
+        }
+        memset(kinds + i, (int)kind, n);
+        i = end < length ? end + 1 : end;
+    }
+}
+
 void syntax_classify(const wchar_t* text, u32 length, SyntaxLanguage language, u8* kinds) {
     if (!kinds) return;
     memset(kinds, SYNTAX_TEXT, length);
     if (!text || language <= SYNTAX_LANG_PLAIN || language >= SYNTAX_LANG_COUNT) return;
+    if (language == SYNTAX_LANG_DIFF) {
+        syntax_diff(text, length, kinds);
+        return;
+    }
     if (language == SYNTAX_LANG_JSON) {
         syntax_json(text, length, kinds);
         return;

@@ -38,6 +38,13 @@
 // has run. Git's output goes to a fixed buffer the UI drains; output that
 // does not fit is counted, not kept.
 //
+// Compare with Remote: the worker runs `git diff` between the working tree
+// and the branch's remote branch (its upstream, else the branch of the same
+// name on the push remote, as last fetched) into a fixed buffer, and splits
+// it into files: path, status and the lines added and removed. The UI takes
+// the list, and one file's text at a time. A diff larger than the buffer
+// keeps the files that fit and says so; a file cut short is marked.
+//
 // The worker also reads files for the UI (the open documents, again, after
 // a command changed the working tree), so the UI never touches the disk.
 //
@@ -56,7 +63,10 @@
 #define GIT_MAX_ACCOUNTS 8
 #define GIT_MESSAGE_CAPACITY 1024
 #define GIT_OUTPUT_CAPACITY KB(64)     // output waiting for the UI
-#define GIT_MAX_ARGUMENTS 8
+#define GIT_MAX_ARGUMENTS 12
+#define GIT_DIFF_CAPACITY MB(4)        // the text of a Compare with Remote diff
+#define GIT_DIFF_MAX_FILES 4096
+#define GIT_DIFF_PATHS_CAPACITY KB(256)
 #define GIT_COMMAND_CAPACITY (GIT_PATH_CAPACITY + 2 * GIT_NAME_CAPACITY + 256)
 #define GIT_ARENA_SIZE MB(2)           // the worker's: refs (about 1.5 MB at GIT_MAX_REFS), then a file read for the UI
 #define GIT_READ_MAX_BYTES MB(1)       // the largest file read for the UI
@@ -170,6 +180,7 @@ enum GitOp {
     GIT_OP_SWITCH,       // the branch named by the argument
     GIT_OP_SIGN_IN,      // GitHub, through Git Credential Manager
     GIT_OP_SIGN_OUT,     // the account named by the argument
+    GIT_OP_DIFF,         // Compare with Remote: the working tree against the remote branch
     GIT_OP_COUNT,
 };
 
@@ -191,6 +202,8 @@ const char* git_op_check(u32 op, const GitState* s, String arg);
 //             local branch has that name, else switch --track <remote>/<name>
 //   Sign in:  credential-manager github login
 //   Sign out: credential-manager github logout <account>
+//   Diff:     -c core.quotepath=false -c core.safecrlf=false diff
+//             --no-color --no-ext-diff --no-textconv -M <remote branch> --
 u32  git_op_arguments(u32 op, u32 step, const GitState* s, String arg, String* args, u32 capacity);
 
 // The git status command a refresh runs (no optional locks, so it never
@@ -198,6 +211,52 @@ u32  git_op_arguments(u32 op, u32 step, const GitState* s, String arg, String* a
 u32  git_status_arguments(String* args, u32 capacity);
 // The command that lists the signed in GitHub accounts.
 u32  git_accounts_arguments(String* args, u32 capacity);
+
+// ---------------------------------------------------------------------------
+// Compare with Remote.
+
+enum GitDiffFlags {
+    GIT_DIFF_ADDED = 1 << 0,     // a new file (only in the working tree)
+    GIT_DIFF_DELETED = 1 << 1,   // only on the remote branch
+    GIT_DIFF_RENAMED = 1 << 2,
+    GIT_DIFF_BINARY = 1 << 3,    // Git shows no lines
+    GIT_DIFF_CUT = 1 << 4,       // the buffer ended inside this file
+};
+
+// The files of a diff. Paths are packed in `paths`; each file's text is a
+// range of the diff text the list was made from.
+struct GitDiffList {
+    char base[GIT_NAME_CAPACITY];       // the remote branch compared with ("origin/main")
+    u32  base_len;
+    u32  file_count;
+    u32  dropped;                       // files that did not fit the list (or the text)
+    b32  truncated;                     // the text did not fit GIT_DIFF_CAPACITY
+    u32  total_adds;
+    u32  total_dels;
+    u32  path_start[GIT_DIFF_MAX_FILES];
+    u16  path_len[GIT_DIFF_MAX_FILES];
+    u32  text_start[GIT_DIFF_MAX_FILES];
+    u32  text_len[GIT_DIFF_MAX_FILES];
+    u32  adds[GIT_DIFF_MAX_FILES];
+    u32  dels[GIT_DIFF_MAX_FILES];
+    u8   flags[GIT_DIFF_MAX_FILES];     // GitDiffFlags
+    char paths[GIT_DIFF_PATHS_CAPACITY];
+    u32  paths_used;
+};
+
+inline String git_diff_path(const GitDiffList* d, u32 i) {
+    return i < d->file_count ? str_make(d->paths + d->path_start[i], d->path_len[i]) : str_make("", 0);
+}
+
+// Splits `git diff` output into files (keeps `base`). `truncated` says the
+// text was cut, so its last file is marked GIT_DIFF_CUT. Garbage gives fewer
+// files, never a read outside the text.
+void git_diff_parse(String text, b32 truncated, GitDiffList* out);
+
+// The remote branch Compare with Remote uses: the upstream when it was
+// fetched, else the current branch's name on the push remote. Returns its
+// index in the branches, or INVALID_INDEX.
+u32  git_diff_base(const GitState* s);
 
 // ---------------------------------------------------------------------------
 // The worker.
@@ -271,6 +330,14 @@ struct GitWorker {
     u32   request;           // the number of the request that runs
     b32   state_valid;
     b32   accounts_tried;    // the accounts were asked for once
+    // Compare with Remote: the text is the worker's while diff_version is 0
+    // (being made, or none); the UI reads it under `lock` otherwise.
+    char*        diff_text;  // GIT_DIFF_CAPACITY
+    u32          diff_text_len;
+    b32          diff_truncated;
+    GitDiffList  diff;
+    volatile u32 diff_version;
+    u32          diff_made;  // diffs made so far (the next version)
     char  out_last[512];     // the last line of output that was not empty
     u32   out_last_len;
     u32   capture;           // what the output lines feed (the worker's GitCapture)
@@ -287,6 +354,8 @@ struct GitWorker {
     b32   started;
 };
 
+// The memory git_worker_init carves from its arena.
+u64  git_worker_memory_required(void);
 // Carves the worker's memory from `arena` and starts the thread (at
 // start-up). `git` is the command that runs Git (empty: "git"). `notify`
 // may be null.
@@ -311,6 +380,13 @@ u32  git_worker_take_output(GitWorker* w, char* out, u32 capacity, u32* dropped)
 // Reads a file for the UI (a newer request replaces the one waiting).
 // Returns the request's number, or 0 when it cannot be posted.
 u32  git_worker_post_read(GitWorker* w, String path);
+// Compare with Remote: copies the newest diff's file list when it changed
+// since `*version` (updated). Returns 1 when it did.
+b32  git_worker_take_diff(GitWorker* w, u32* version, GitDiffList* out);
+// Calls `take` with the text of file `file` of diff `version` while the
+// worker cannot change it. Returns 0 when that diff is gone (a newer one is
+// being made) or there is no such file.
+b32  git_worker_diff_text(GitWorker* w, u32 version, u32 file, void (*take)(void* user, String text), void* user);
 // The answer to read request `request`: 1 once it is in, calling `take`
 // with the text (*ok 0 when the file could not be read as text) while the
 // worker cannot change it.

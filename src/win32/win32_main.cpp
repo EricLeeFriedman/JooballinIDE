@@ -205,6 +205,7 @@ enum AppCommand {
     APP_CMD_GIT_REFRESH,          // read the repository again, with git status
     APP_CMD_GIT_CANCEL,           // end the Git command that runs
     APP_CMD_GIT_SIGN_IN,          // GitHub, through Git Credential Manager
+    APP_CMD_GIT_COMPARE,          // Compare with Remote: show its panel and compare again
     APP_CMD_RECENT_BASE = 100,   // + index into the recent list
     APP_CMD_CLOSE_WINDOW_BASE = 200,   // + floating window: close it and its panels
     APP_CMD_GIT_SIGN_OUT_BASE = 300,   // + index into the GitHub accounts
@@ -221,12 +222,14 @@ enum AppPanelKind {
     APP_PANEL_OUTPUT,            // the build's output
     APP_PANEL_FIND_RESULTS,      // Find All References results
     APP_PANEL_TERMINAL,          // the shell
+    APP_PANEL_GIT_DIFF,          // Compare with Remote: the files that differ from the remote branch
     APP_PANEL_KINDS,
 };
 
 // Names in the saved layout.
 static const char* const g_panel_names[APP_PANEL_KINDS] = {
     "document", "welcome", "details", "solution-explorer", "statistics", "output", "find-results", "terminal",
+    "git-diff",
 };
 
 struct AppDocument;
@@ -483,6 +486,14 @@ struct App {
     u32         git_branch_item_count;
     char        git_labels[APP_GIT_MENU_BRANCHES][2 * GIT_NAME_CAPACITY];   // '&' doubled
     char        git_more[64];        // "N more branches not shown"
+    // Compare with Remote: the files of the newest diff the worker made, the
+    // selected one and its text (a read-only document colored as a diff).
+    GitDiffList git_diff;
+    u32         git_diff_version;    // 0 until a diff was taken
+    UiListView  git_diff_list;
+    u32         git_diff_file;       // the file the document shows, INVALID_INDEX for none
+    AppDocument git_diff_doc;
+    b32         git_diff_asked;      // a diff was asked for since the IDE started
 
     // Microsoft Defender exclusion offer.
     char*       defender_text;   // APP_DEFENDER_BYTES
@@ -710,7 +721,7 @@ static void app_check_layout(void) {
         u32 kind = d->panel_kind[p];
         b32 ok = (kind == APP_PANEL_EXPLORER && d->panel_instance[p] < APP_EXPLORER_VIEWS) ||
                  ((kind == APP_PANEL_STATISTICS || kind == APP_PANEL_OUTPUT || kind == APP_PANEL_FIND_RESULTS ||
-                   kind == APP_PANEL_TERMINAL) &&
+                   kind == APP_PANEL_TERMINAL || kind == APP_PANEL_GIT_DIFF) &&
                   d->panel_instance[p] == 0);
         if (!ok) dock_panel_remove(d, p);
     }
@@ -762,6 +773,7 @@ static void app_reset_layout(void) {
 static UiId app_document_id(const AppDocument* doc) {
     u64 slot = doc == &g_app.welcome  ? (u64)APP_DOCUMENT_SLOTS
              : doc == &g_app.output ? (u64)APP_DOCUMENT_SLOTS + 1
+             : doc == &g_app.git_diff_doc ? (u64)APP_DOCUMENT_SLOTS + 2
                                     : (u64)(doc - g_app.documents);
     return ui_part_id(0x646F63756D656E74ull, slot);
 }
@@ -792,10 +804,10 @@ static AppDocument* app_file_panel_document(u32 panel) {
     return &g_app.documents[d->panel_instance[panel]];
 }
 
-// Documents nothing edits: the welcome page, the build's output and the
-// metadata of reference assemblies.
+// Documents nothing edits: the welcome page, the build's output, the
+// metadata of reference assemblies and Compare with Remote's diff.
 static b32 app_read_only(const AppDocument* doc) {
-    return doc == &g_app.welcome || doc == &g_app.output || doc->metadata[0] != 0;
+    return doc == &g_app.welcome || doc == &g_app.output || doc == &g_app.git_diff_doc || doc->metadata[0] != 0;
 }
 
 // The file activated last (not the welcome page), or null.
@@ -2434,6 +2446,70 @@ static void app_git_tree_changed(void) {
     if (!g_app.git_read_request) app_git_reload_next();
 }
 
+// The chosen file's diff, copied out of the worker's diff (a file's diff
+// larger than the document keeps its first lines and says so).
+static void app_git_take_diff_text(void* user, String text) {
+    (void)user;
+    EditorBuffer* e = &g_app.git_diff_doc.editor;
+    static const String cut = STR("\n(The rest of this file's diff is too large to show here.)\n");
+    b32 fits = editor_set_text(e, text);
+    if (!fits) {
+        u32 keep = MIN(text.len, e->capacity / 2);
+        while (keep && text.data[keep - 1] != '\n') --keep;
+        while (!editor_set_text(e, str_make(text.data, keep)) && keep) keep /= 2;
+        editor_append(e, cut);
+    }
+    editor_set_caret(e, 0, 0);
+    ui_editor_view_init(&g_app.git_diff_doc.view);
+    g_app.git_diff_doc.view.read_only = 1;
+}
+
+static void app_git_diff_show(u32 file) {
+    g_app.git_diff_file = file;
+    // The document is named after the file (kept across new diffs).
+    String path = git_diff_path(&g_app.git_diff, file);
+    u32 n = MIN(path.len, (u32)APP_DOCUMENT_PATH - 1);
+    memcpy(g_app.git_diff_doc.path, path.data, n);
+    g_app.git_diff_doc.path[n] = 0;
+    if (!g_app.git_ready || !git_worker_diff_text(&g_app.git, g_app.git_diff_version, file, app_git_take_diff_text, 0)) {
+        // A newer diff is being made; it shows when it comes.
+        editor_set_text(&g_app.git_diff_doc.editor, STR(""));
+    }
+    app_dirty();
+}
+
+// Compare with Remote: shows its panel and compares again.
+static void app_git_compare(void) {
+    g_app.git_diff_asked = 1;
+    app_show_bottom_panel(APP_PANEL_GIT_DIFF);
+    if (g_app.git_ready && g_app.git_state.found) app_git_command(GIT_OP_DIFF, STR(""));
+}
+
+// A new diff: the file shown stays chosen when it is still in it.
+static void app_git_diff_taken(void) {
+    const GitDiffList* d = &g_app.git_diff;
+    char path[APP_DOCUMENT_PATH];
+    String shown = str_make("", 0);
+    if (g_app.git_diff_file != INVALID_INDEX) {
+        int n = snprintf(path, sizeof(path), "%s", g_app.git_diff_doc.path);
+        shown = str_make(path, (u32)MIN(MAX(n, 0), (int)sizeof(path) - 1));
+    }
+    u32 file = d->file_count ? 0u : INVALID_INDEX;
+    for (u32 i = 0; i < d->file_count && shown.len; ++i) {
+        if (git_diff_path(d, i) == shown) file = i;
+    }
+    ui_list_view_init(&g_app.git_diff_list);
+    g_app.git_diff_list.selected = file;
+    g_app.git_diff_list.reveal = file;
+    if (file == INVALID_INDEX) {
+        g_app.git_diff_file = INVALID_INDEX;
+        editor_set_text(&g_app.git_diff_doc.editor, STR(""));
+        app_dirty();
+        return;
+    }
+    app_git_diff_show(file);
+}
+
 // Takes what the Git worker has: output for the Output panel, the newest
 // state and how the last command went, and documents read again.
 static void app_git_poll(void) {
@@ -2461,18 +2537,28 @@ static void app_git_poll(void) {
     }
     if (git_worker_take(&g_app.git, &g_app.git_version, &g_app.git_state, &g_app.git_report)) {
         const GitReport* r = &g_app.git_report;
-        b32 chosen = r->op != GIT_OP_NONE && r->op != GIT_OP_REFRESH && r->op != GIT_OP_STATUS;
+        // Compare with Remote says how it went in its panel.
+        b32 chosen = r->op != GIT_OP_NONE && r->op != GIT_OP_REFRESH && r->op != GIT_OP_STATUS && r->op != GIT_OP_DIFF;
         if (chosen && r->code == GIT_RESULT_FAILED) app_show_output(0);
         if (chosen && (r->code == GIT_RESULT_REFUSED || r->code == GIT_RESULT_NO_GIT || r->code == GIT_RESULT_FAILED)) {
             app_show_error("", str_cstr(r->message));
         }
-        if (r->tree_changes != g_app.git_tree_changes) {
+        b32 moved = r->tree_changes != g_app.git_tree_changes;
+        if (moved) {
             g_app.git_tree_changes = r->tree_changes;
             app_git_tree_changed();
         }
         app_git_branch_menu();
+        // What Compare with Remote shows changes with HEAD and the remote
+        // branches: it compares again while its panel is open.
+        b32 remote_moved = chosen && r->code == GIT_RESULT_OK && r->op != GIT_OP_SIGN_IN && r->op != GIT_OP_SIGN_OUT;
+        if ((moved || remote_moved) && g_app.git_state.found &&
+            dock_find(&g_app.dock, APP_PANEL_GIT_DIFF, 0) != INVALID_INDEX) {
+            git_worker_post(&g_app.git, GIT_OP_DIFF, str_cstr(g_app.git_folder), STR(""));
+        }
         app_dirty();
     }
+    if (git_worker_take_diff(&g_app.git, &g_app.git_diff_version, &g_app.git_diff)) app_git_diff_taken();
     if (g_app.git_read_request &&
         git_worker_take_read(&g_app.git, g_app.git_read_request, app_git_take_document, 0)) {
         app_git_reload_next();
@@ -3547,6 +3633,7 @@ static void app_execute(u32 command) {
     case APP_CMD_GIT_SYNC: app_git_command(GIT_OP_SYNC, STR("")); break;
     case APP_CMD_GIT_REFRESH: app_git_command(GIT_OP_STATUS, STR("")); break;
     case APP_CMD_GIT_SIGN_IN: app_git_command(GIT_OP_SIGN_IN, STR("")); break;
+    case APP_CMD_GIT_COMPARE: app_git_compare(); break;
     case APP_CMD_GIT_CANCEL:
         if (g_app.git_ready) git_worker_cancel(&g_app.git);
         break;
@@ -4108,6 +4195,82 @@ static u32 app_explorer(Ui* ui, UiRect r, u32 view) {
     return ui_context_menu(ui, id, items, ARRAY_COUNT(items));
 }
 
+// ---------------------------------------------------------------------------
+// Compare with Remote: the files that differ between the working tree and
+// the remote branch on the left, the chosen file's diff on the right.
+
+static UiId app_git_diff_list_id(void) {
+    return ui_id(&g_app.ui, STR("git diff list"));
+}
+
+static String app_git_diff_cell(void* user, u32 row, u32 column, char* buffer, u32 capacity) {
+    (void)user;
+    const GitDiffList* d = &g_app.git_diff;
+    if (row >= d->file_count) return str_make("", 0);
+    u8 flags = d->flags[row];
+    int n;
+    if (column == 0) {
+        const char* status = (flags & GIT_DIFF_ADDED) ? "A" : (flags & GIT_DIFF_DELETED) ? "D"
+                           : (flags & GIT_DIFF_RENAMED) ? "R" : "M";
+        String path = git_diff_path(d, row);
+        n = snprintf(buffer, capacity, "%s   %.*s", status, (int)MIN(path.len, 1000u), path.data);
+    } else if (flags & GIT_DIFF_BINARY) {
+        n = snprintf(buffer, capacity, "binary");
+    } else {
+        n = snprintf(buffer, capacity, "+%u -%u%s", d->adds[row], d->dels[row], (flags & GIT_DIFF_CUT) ? " (cut)" : "");
+    }
+    return str_make(buffer, (u32)MIN(MAX(n, 0), (int)capacity - 1));
+}
+
+static u32 app_git_diff_view(Ui* ui, UiRect r) {
+    const UiColors* c = &ui->colors;
+    const UiMetrics* m = &ui->m;
+    const GitDiffList* d = &g_app.git_diff;
+    u32 command = 0;
+    ui_fill(ui, r, c->background);
+    // A panel restored with the layout compares once it shows.
+    if (!g_app.git_diff_asked && g_app.git_state.found) command = APP_CMD_GIT_COMPARE;
+
+    UiRect body = ui_shrink(r, m->padding * 0.5f);
+    UiRect top = ui_cut_top(&body, m->button_height);
+    ui_cut_top(&body, m->padding * 0.5f);
+    b32 refresh = 0;
+    app_button(ui, &top, "Refresh", ui_id(ui, STR("git diff refresh")), &refresh);
+    if (refresh) command = APP_CMD_GIT_COMPARE;
+    ui_cut_left(&top, m->padding);
+    char text[GIT_MESSAGE_CAPACITY + 160];
+    int n;
+    const GitReport* report = &g_app.git_report;
+    u32 op = g_app.git_ready ? atomic_load_u32(&g_app.git.running_op) : (u32)GIT_OP_NONE;
+    if (op == GIT_OP_DIFF) {
+        n = snprintf(text, sizeof(text), "Comparing with the remote branch...");
+    } else if (!g_app.git_state.found) {
+        n = snprintf(text, sizeof(text), "The solution is not in a Git repository.");
+    } else if (report->op == GIT_OP_DIFF && report->code != GIT_RESULT_OK && report->code != GIT_RESULT_NONE) {
+        n = snprintf(text, sizeof(text), "%s", report->message);
+    } else if (g_app.git_diff_version) {
+        n = snprintf(text, sizeof(text), "Local files compared with %.*s: %u file%s, +%u -%u%s", (int)d->base_len, d->base,
+                     d->file_count, d->file_count == 1 ? "" : "s", d->total_adds, d->total_dels,
+                     d->truncated || d->dropped ? " (the diff is too large: the last files are not shown)" : "");
+    } else {
+        n = snprintf(text, sizeof(text), "Refresh compares the local files with the remote branch.");
+    }
+    ui_set_clip(ui, top);
+    ui_text(ui, UI_FONT_UI, top, str_make(text, (u32)MIN(MAX(n, 0), (int)sizeof(text) - 1)), c->text_dim, UI_ALIGN_LEFT);
+    ui_reset_clip(ui);
+
+    UiRect list = ui_cut_left(&body, floorf(ui_width(body) * 0.35f));
+    ui_cut_left(&body, m->padding * 0.5f);
+    static const UiListColumn columns[] = { { STR("File"), 75.0f }, { STR("Changes"), 25.0f } };
+    UiListResult result;
+    ui_list_view(ui, app_git_diff_list_id(), list, &g_app.git_diff_list, d->file_count, columns, ARRAY_COUNT(columns),
+                 app_git_diff_cell, 0, 1, &result);
+    if (result.selected != INVALID_INDEX) app_git_diff_show(result.selected);
+    u32 doc_command = app_document_view(ui, body, &g_app.git_diff_doc);
+    if (doc_command) command = doc_command;
+    return command;
+}
+
 // Draws a panel's content; returns the command chosen in it.
 static u32 app_panel_view(Ui* ui, u32 panel, UiRect r) {
     Dock* d = &g_app.dock;
@@ -4130,6 +4293,9 @@ static u32 app_panel_view(Ui* ui, u32 panel, UiRect r) {
     } else if (kind == APP_PANEL_TERMINAL) {
         app_terminal_view(ui, r);
         focus_id = app_terminal_id();
+    } else if (kind == APP_PANEL_GIT_DIFF) {
+        command = app_git_diff_view(ui, r);
+        focus_id = ui_has_focus(ui, app_git_diff_list_id()) ? app_git_diff_list_id() : app_document_id(&g_app.git_diff_doc);
     } else {
         app_stats_panel(ui, r);
     }
@@ -4187,6 +4353,7 @@ static void app_dock_panel_info(void* user, u32 panel, UiDockPanel* out) {
     case APP_PANEL_OUTPUT: out->label = STR("Output"); break;
     case APP_PANEL_FIND_RESULTS: out->label = STR("Find Results"); break;
     case APP_PANEL_TERMINAL: out->label = STR("Terminal"); break;
+    case APP_PANEL_GIT_DIFF: out->label = STR("Compare with Remote"); break;
     case APP_PANEL_EXPLORER: {
         static const String names[APP_EXPLORER_VIEWS] = {
             STR("Solution Explorer"), STR("Solution Explorer (2)"), STR("Solution Explorer (3)"),
@@ -4926,6 +5093,7 @@ static u32 app_build_ui(Ui* ui, UiRect screen) {
     app_menu_item(&git_items[git_count], STR("Switch &Branch"), 0, unless_repo);
     git_items[git_count].children = g_app.git_branch_items;
     git_items[git_count++].child_count = g_app.git_branch_item_count;
+    app_menu_item(&git_items[git_count++], STR("Compare with Re&mote"), APP_CMD_GIT_COMPARE, unless_repo);
     app_menu_item(&git_items[git_count++], STR("&Refresh"), APP_CMD_GIT_REFRESH, unless_repo);
     app_menu_item(&git_items[git_count++], STR("&Cancel"), APP_CMD_GIT_CANCEL, git_busy ? 0u : (u32)UI_MENU_DISABLED);
     app_menu_item(&git_items[git_count++], STR(""), 0, UI_MENU_SEPARATOR);
@@ -5302,10 +5470,11 @@ static u64 app_document_memory(void) {
     u64 build = editor_memory_required(APP_OUTPUT_TEXT, APP_OUTPUT_LINES, 0, 0) + APP_OUTPUT_CHUNK +
                 sizeof(BuildRequest) + build_runner_memory_required() +
                 ((u64)solution_default_capacity().projects + 2 * APP_BUILD_CONFIGS) * sizeof(u32) + 8 * 64;
+    u64 diff = editor_memory_required(APP_EDITOR_TEXT, APP_EDITOR_LINES, 0, 0) + APP_DOCUMENT_PATH + 2 * 64;
     u64 terminal = terminal_runner_memory_required() +
                    terminal_screen_memory_required(APP_TERMINAL_COLUMNS, APP_TERMINAL_ROWS, APP_TERMINAL_SCROLLBACK) +
                    APP_TERMINAL_CHUNK + APP_TERMINAL_INPUT + APP_DOCUMENT_PATH + 4 * 64;
-    return editors + welcome + kinds + build + terminal + 64;
+    return editors + welcome + kinds + build + diff + terminal + git_worker_memory_required() + 64;
 }
 
 static b32 app_init_documents(void) {
@@ -5335,6 +5504,16 @@ static b32 app_init_documents(void) {
     ui_editor_view_init(&output->view);
     output->view.read_only = 1;
     g_app.output_chunk = (char*)arena_push(arena, APP_OUTPUT_CHUNK, 64);
+    // Compare with Remote's diff of one file: read only, colored as a diff.
+    AppDocument* diff = &g_app.git_diff_doc;
+    diff->path = (char*)arena_push_zero(arena, APP_DOCUMENT_PATH, 64);
+    diff->node = INVALID_INDEX;
+    diff->language = SYNTAX_LANG_DIFF;
+    if (!diff->path || !editor_init(&diff->editor, arena, APP_EDITOR_TEXT, APP_EDITOR_LINES, 0, 0)) return 0;
+    ui_editor_view_init(&diff->view);
+    diff->view.read_only = 1;
+    g_app.git_diff_file = INVALID_INDEX;
+    ui_list_view_init(&g_app.git_diff_list);
     // The terminal's screen and buffers (its runner is made in app_init).
     g_app.terminal_chunk = (char*)arena_push(arena, APP_TERMINAL_CHUNK, 64);
     g_app.terminal_input = (char*)arena_push(arena, APP_TERMINAL_INPUT, 64);

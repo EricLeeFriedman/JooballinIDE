@@ -613,6 +613,107 @@ u32 git_find_branch(const GitState* s, String name) {
 }
 
 // ---------------------------------------------------------------------------
+// Compare with Remote.
+
+// Packs a file's path; 0 when it does not fit.
+static b32 git_diff_set_path(GitDiffList* d, u32 file, String path) {
+    if (path.len >= 2 && path.data[0] == '"' && path.data[path.len - 1] == '"') path = str_make(path.data + 1, path.len - 2);
+    if (str_starts_with(path, STR("a/")) || str_starts_with(path, STR("b/"))) path = str_skip(path, 2);
+    if (!path.len || path.len > 0xFFFF || d->paths_used + path.len > sizeof(d->paths)) return 0;
+    memcpy(d->paths + d->paths_used, path.data, path.len);
+    d->path_start[file] = d->paths_used;
+    d->path_len[file] = (u16)path.len;
+    d->paths_used += path.len;
+    return 1;
+}
+
+static void git_diff_close(GitDiffList* d, u32 file, u32 end) {
+    if (file == INVALID_INDEX) return;
+    d->text_len[file] = end - d->text_start[file];
+    d->total_adds += d->adds[file];
+    d->total_dels += d->dels[file];
+}
+
+void git_diff_parse(String text, b32 truncated, GitDiffList* out) {
+    out->file_count = 0;
+    out->dropped = 0;
+    out->truncated = truncated;
+    out->total_adds = out->total_dels = 0;
+    out->paths_used = 0;
+    u32 file = INVALID_INDEX;
+    b32 in_hunk = 0;
+    u32 i = 0;
+    while (i < text.len) {
+        u32 end = i;
+        while (end < text.len && text.data[end] != '\n') ++end;
+        String line = str_make(text.data + i, end - i);
+        if (line.len && line.data[line.len - 1] == '\r') --line.len;
+        if (str_starts_with(line, STR("diff --git "))) {
+            git_diff_close(out, file, i);
+            file = INVALID_INDEX;
+            in_hunk = 0;
+            // "diff --git a/<path> b/<path>": the new path follows the last " b/".
+            String rest = str_skip(line, 11);
+            u32 b = str_find(rest, STR(" b/"), 0);
+            u32 quoted = str_find(rest, STR(" \"b/"), 0);
+            for (u32 next = b; next != INVALID_INDEX; next = str_find(rest, STR(" b/"), next + 1)) b = next;
+            String path = quoted != INVALID_INDEX ? str_skip(rest, quoted + 1) : b != INVALID_INDEX ? str_skip(rest, b + 1) : rest;
+            if (out->file_count < GIT_DIFF_MAX_FILES) {
+                u32 f = out->file_count;
+                out->text_start[f] = i;
+                out->text_len[f] = 0;
+                out->adds[f] = out->dels[f] = 0;
+                out->flags[f] = 0;
+                if (git_diff_set_path(out, f, path)) {
+                    file = f;
+                    ++out->file_count;
+                }
+            }
+            if (file == INVALID_INDEX) ++out->dropped;
+        } else if (file != INVALID_INDEX) {
+            if (str_starts_with(line, STR("@@"))) {
+                in_hunk = 1;
+            } else if (in_hunk) {
+                if (line.len && line.data[0] == '+' && out->adds[file] < 0xFFFFFFFFu) ++out->adds[file];
+                if (line.len && line.data[0] == '-' && out->dels[file] < 0xFFFFFFFFu) ++out->dels[file];
+            } else if (str_starts_with(line, STR("new file mode"))) {
+                out->flags[file] |= GIT_DIFF_ADDED;
+            } else if (str_starts_with(line, STR("deleted file mode"))) {
+                out->flags[file] |= GIT_DIFF_DELETED;
+            } else if (str_starts_with(line, STR("rename to "))) {
+                out->flags[file] |= GIT_DIFF_RENAMED;
+                git_diff_set_path(out, file, str_skip(line, 10));
+            } else if (str_starts_with(line, STR("Binary files "))) {
+                out->flags[file] |= GIT_DIFF_BINARY;
+            } else if (str_starts_with(line, STR("+++ ")) && str_skip(line, 4) != STR("/dev/null")) {
+                // Exact, where the header can be ambiguous (a path with " b/" in it).
+                git_diff_set_path(out, file, str_skip(line, 4));
+            }
+        }
+        i = end < text.len ? end + 1 : end;
+    }
+    git_diff_close(out, file, text.len);
+    if (truncated && file != INVALID_INDEX) out->flags[file] |= GIT_DIFF_CUT;
+}
+
+u32 git_diff_base(const GitState* s) {
+    if (!s->found) return INVALID_INDEX;
+    char name[2 * GIT_NAME_CAPACITY + 2];
+    int n;
+    if (s->upstream_remote_len && s->upstream_branch_len && str_make(s->upstream_remote, s->upstream_remote_len) != STR(".")) {
+        n = snprintf(name, sizeof(name), "%s/%s", s->upstream_remote, s->upstream_branch);
+        u32 b = n > 0 ? git_find_branch_flags(s, str_make(name, (u32)n), GIT_BRANCH_REMOTE, GIT_BRANCH_REMOTE) : INVALID_INDEX;
+        if (b != INVALID_INDEX) return b;
+    }
+    if (!s->detached && s->head_len && s->push_remote_len) {
+        n = snprintf(name, sizeof(name), "%s/%s", s->push_remote, s->head);
+        u32 b = n > 0 ? git_find_branch_flags(s, str_make(name, (u32)n), GIT_BRANCH_REMOTE, GIT_BRANCH_REMOTE) : INVALID_INDEX;
+        if (b != INVALID_INDEX) return b;
+    }
+    return INVALID_INDEX;
+}
+
+// ---------------------------------------------------------------------------
 // Commands.
 
 const char* git_op_progress(u32 op) {
@@ -626,6 +727,7 @@ const char* git_op_progress(u32 op) {
     case GIT_OP_SWITCH: return "Switching branches";
     case GIT_OP_SIGN_IN: return "Signing in to GitHub";
     case GIT_OP_SIGN_OUT: return "Signing out of GitHub";
+    case GIT_OP_DIFF: return "Comparing with the remote branch";
     default: return "";
     }
 }
@@ -653,6 +755,10 @@ const char* git_op_check(u32 op, const GitState* s, String arg) {
     case GIT_OP_SYNC:
         if (s->detached || !s->head_len) return "No branch is checked out (HEAD is detached).";
         return upstream || s->push_remote_len ? 0 : "The repository has no remote to push to.";
+    case GIT_OP_DIFF:
+        return git_diff_base(s) != INVALID_INDEX ? 0
+                                                 : "The current branch has no remote branch to compare with yet: push "
+                                                   "it, or fetch.";
     case GIT_OP_SWITCH: {
         u32 b = git_branch_name_usable(arg) ? git_find_branch(s, arg) : INVALID_INDEX;
         if (b == INVALID_INDEX) return "That branch is not in the repository any more.";
@@ -717,6 +823,21 @@ u32 git_op_arguments(u32 op, u32 step, const GitState* s, String arg, String* ar
         args[n++] = STR("github");
         args[n++] = STR("login");
         break;
+    case GIT_OP_DIFF:
+        // No external diff programs or text conversions a repository could
+        // name; paths as they are (not octal escapes).
+        args[n++] = STR("-c");
+        args[n++] = STR("core.quotepath=false");
+        args[n++] = STR("-c");
+        args[n++] = STR("core.safecrlf=false");   // no line ending warnings mixed into the text
+        args[n++] = STR("diff");
+        args[n++] = STR("--no-color");
+        args[n++] = STR("--no-ext-diff");
+        args[n++] = STR("--no-textconv");
+        args[n++] = STR("-M");
+        args[n++] = git_branch_name(s, git_diff_base(s));
+        args[n++] = STR("--");
+        break;
     case GIT_OP_SIGN_OUT:
         args[n++] = STR("credential-manager");
         args[n++] = STR("github");
@@ -755,6 +876,7 @@ enum GitCapture {
     GIT_CAPTURE_SHOW = 0,   // shown in the Output panel
     GIT_CAPTURE_STATUS,     // git status
     GIT_CAPTURE_ACCOUNTS,   // the GitHub accounts
+    GIT_CAPTURE_DIFF,       // Compare with Remote's diff text
 };
 
 static void git_lock(GitWorker* w) {
@@ -805,6 +927,12 @@ static void git_output_line(GitWorker* w, String line) {
 
 static void git_output(GitWorker* w, const char* data, u32 size) {
     if (w->capture == GIT_CAPTURE_SHOW) git_show(w, str_make(data, size));
+    if (w->capture == GIT_CAPTURE_DIFF) {
+        u32 n = MIN(size, (u32)GIT_DIFF_CAPACITY - w->diff_text_len);
+        memcpy(w->diff_text + w->diff_text_len, data, n);
+        w->diff_text_len += n;
+        if (n < size) w->diff_truncated = 1;
+    }
     for (u32 i = 0; i < size; ++i) {
         char c = data[i];
         if (c == '\n' || c == '\r') {
@@ -969,12 +1097,21 @@ static void git_run_op(GitWorker* w, u32 op, String folder, String arg) {
             code = GIT_RESULT_REFUSED;
             git_report_message(&report, refused, STR(""));
         }
+        // The UI stops reading the last diff while this one is made.
+        if (op == GIT_OP_DIFF && code == GIT_RESULT_OK) {
+            git_lock(w);
+            atomic_store_u32(&w->diff_version, 0);
+            git_unlock(w);
+            w->diff_text_len = 0;
+            w->diff_truncated = 0;
+        }
+        u32 capture = op == GIT_OP_DIFF ? (u32)GIT_CAPTURE_DIFF : (u32)GIT_CAPTURE_SHOW;
         for (u32 step = 0; code == GIT_RESULT_OK; ++step) {
             String args[GIT_MAX_ARGUMENTS];
             u32 count = git_op_arguments(op, step, s, arg, args, ARRAY_COUNT(args));
             if (!count) break;
             s32 exit_code = 1;
-            if (!git_run(w, args, count, work_tree, GIT_CAPTURE_SHOW, &exit_code)) {
+            if (!git_run(w, args, count, work_tree, capture, &exit_code)) {
                 code = GIT_RESULT_NO_GIT;
             } else if (git_cancelled(w)) {
                 code = GIT_RESULT_CANCELLED;
@@ -1003,6 +1140,19 @@ static void git_run_op(GitWorker* w, u32 op, String folder, String arg) {
             case GIT_OP_SWITCH: git_report_message(&report, "Switched to ", arg); break;
             case GIT_OP_SIGN_IN: git_report_message(&report, "Signed in to GitHub.", STR("")); break;
             case GIT_OP_SIGN_OUT: git_report_message(&report, "Signed out of GitHub as ", arg); break;
+            case GIT_OP_DIFF: {
+                GitDiffList* d = &w->diff;
+                String base = git_branch_name(s, git_diff_base(s));
+                git_set(d->base, &d->base_len, sizeof(d->base), base);
+                git_diff_parse(str_make(w->diff_text, w->diff_text_len), w->diff_truncated, d);
+                snprintf(report.message, sizeof(report.message), "%u file%s differ%s from %.*s.", d->file_count,
+                         d->file_count == 1 ? "" : "s", d->file_count == 1 ? "s" : "", (int)base.len, base.data);
+                git_lock(w);
+                if (!++w->diff_made) ++w->diff_made;
+                atomic_store_u32(&w->diff_version, w->diff_made);
+                git_unlock(w);
+                break;
+            }
             default: break;
             }
         }
@@ -1087,6 +1237,10 @@ static void git_thread(void* data) {
     }
 }
 
+u64 git_worker_memory_required(void) {
+    return (u64)GIT_ARENA_SIZE + GIT_READ_MAX_BYTES + GIT_DIFF_CAPACITY + 3 * 64;
+}
+
 b32 git_worker_init(GitWorker* w, Arena* arena, String git, void (*notify)(void* user), void* user) {
     memset(w, 0, sizeof(*w));
     w->notify = notify;
@@ -1097,7 +1251,8 @@ b32 git_worker_init(GitWorker* w, Arena* arena, String git, void (*notify)(void*
     w->git_len = git.len;
     void* block = arena_push(arena, GIT_ARENA_SIZE, 64);
     w->read_text = (char*)arena_push(arena, GIT_READ_MAX_BYTES, 64);
-    if (!block || !w->read_text) return 0;
+    w->diff_text = (char*)arena_push(arena, GIT_DIFF_CAPACITY, 64);
+    if (!block || !w->read_text || !w->diff_text) return 0;
     arena_init(&w->arena, block, GIT_ARENA_SIZE, "git");
     arena_init(&w->scratch, w->scratch_block, sizeof(w->scratch_block), "git scratch");
     if (!platform_semaphore_init(&w->wake)) return 0;
@@ -1206,4 +1361,46 @@ b32 git_worker_take_read(GitWorker* w, u32 request, void (*take)(void* user, Str
     }
     git_unlock(w);
     return answered;
+}
+
+b32 git_worker_take_diff(GitWorker* w, u32* version, GitDiffList* out) {
+    if (!w->started) return 0;
+    git_lock(w);
+    u32 now = atomic_load_u32(&w->diff_version);
+    b32 changed = now != 0 && now != *version;
+    if (changed) {
+        // Only what is in use: the header, the used rows and the used paths.
+        GitDiffList* d = &w->diff;
+        memcpy(out->base, d->base, sizeof(out->base));
+        out->base_len = d->base_len;
+        out->file_count = d->file_count;
+        out->dropped = d->dropped;
+        out->truncated = d->truncated;
+        out->total_adds = d->total_adds;
+        out->total_dels = d->total_dels;
+        u32 n = d->file_count;
+        memcpy(out->path_start, d->path_start, n * sizeof(d->path_start[0]));
+        memcpy(out->path_len, d->path_len, n * sizeof(d->path_len[0]));
+        memcpy(out->text_start, d->text_start, n * sizeof(d->text_start[0]));
+        memcpy(out->text_len, d->text_len, n * sizeof(d->text_len[0]));
+        memcpy(out->adds, d->adds, n * sizeof(d->adds[0]));
+        memcpy(out->dels, d->dels, n * sizeof(d->dels[0]));
+        memcpy(out->flags, d->flags, n * sizeof(d->flags[0]));
+        memcpy(out->paths, d->paths, d->paths_used);
+        out->paths_used = d->paths_used;
+        *version = now;
+    }
+    git_unlock(w);
+    return changed;
+}
+
+b32 git_worker_diff_text(GitWorker* w, u32 version, u32 file, void (*take)(void* user, String text), void* user) {
+    if (!w->started || !version) return 0;
+    git_lock(w);
+    const GitDiffList* d = &w->diff;
+    b32 ok = atomic_load_u32(&w->diff_version) == version && file < d->file_count &&
+             (u64)d->text_start[file] + d->text_len[file] <= w->diff_text_len;
+    if (ok) take(user, str_make(w->diff_text + d->text_start[file], d->text_len[file]));
+    git_unlock(w);
+    return ok;
 }

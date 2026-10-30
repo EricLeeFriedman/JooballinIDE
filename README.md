@@ -425,6 +425,21 @@ software rasterizer.
     credentials come from Git's credential helper. **Git > Refresh** reads
     the repository again and counts the commits to push and pull
     (`git status`).
+  * **Git > Compare with Remote** opens a panel (docked with the Output
+    panel) that compares the files on disk with the current branch's
+    remote branch, as last fetched: its upstream, else the branch of the
+    same name on `origin` (or the first remote). On the left it lists every
+    file that differs, with its status (`M`odified, `A`dded, `D`eleted,
+    `R`enamed) and the lines added and removed; choosing one shows its
+    diff on the right, read only, with added lines green, removed lines red
+    and hunk headers highlighted (Copy, Select All and Find work in it).
+    It is `git diff <remote branch>` (changes not committed yet included,
+    files Git does not track not), run on the Git thread with no external
+    diff or text conversion programs. **Refresh** compares again, and so
+    do Fetch, Pull, Push, Sync, switching branches and `HEAD` moving while
+    the panel is open; the list keeps the chosen file. A diff larger than
+    4 MB (or with more than 4096 files) lists what fits and says the rest
+    is not shown. `.diff` and `.patch` files open with the same colors.
   * When a command (or another program) moves `HEAD`, the solution loads
     again, keeping the open documents and your place as Reload Solution
     does, and the open documents without unsaved changes are read again (on

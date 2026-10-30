@@ -1071,6 +1071,10 @@ static b32 shell_git_found(void) {
     return g_app.git_state.found && !git_worker_busy(&g_app.git);
 }
 
+static b32 shell_git_idle(void) {
+    return !git_worker_busy(&g_app.git) && g_app.git_report.op == GIT_OP_DIFF;
+}
+
 static b32 shell_git_on_dev(void) {
     return str_make(g_app.git_state.head, g_app.git_state.head_len) == STR("dev") && !git_worker_busy(&g_app.git) &&
            !g_app.git_read_request;
@@ -1135,6 +1139,18 @@ static void test_shell_git(void) {
     CHECK(shell_wait_workspace() && workspace_ready(&g_app.workspace) && doc->used);
     app_close_document(doc);
     settle_shell();
+
+    // Compare with Remote opens its panel; dev has no remote branch, which
+    // the panel says (no dialog) without running Git.
+    app_execute(APP_CMD_GIT_COMPARE);
+    u32 panel = dock_find(&g_app.dock, APP_PANEL_GIT_DIFF, 0);
+    CHECK(panel != INVALID_INDEX && g_app.git_diff_asked);
+    CHECK(shell_wait_until(shell_git_idle));
+    CHECK(g_app.git_report.op == GIT_OP_DIFF && g_app.git_report.code == GIT_RESULT_REFUSED);
+    CHECK(!g_app.error_open && g_app.git_diff_version == 0 && g_app.git_diff.file_count == 0);
+    app_request_close_panel(panel);
+    settle_shell();
+    CHECK(dock_find(&g_app.dock, APP_PANEL_GIT_DIFF, 0) == INVALID_INDEX);
 }
 
 static void test_shell_create(void) {
