@@ -91,6 +91,16 @@ b32  ui_completion_waiting(const UiCompletion* c);
 b32  ui_completion_key(UiCompletion* c, Ui* ui, EditorBuffer* e, const UiKeyEvent* key);
 void ui_completion_edited(UiCompletion* c, EditorBuffer* e, u16 key, u32 codepoint);
 
+// The newest result (taken from the worker when there is a newer one).
+// Everything that reads results takes them here: the view, and Go To
+// Definition's answer.
+const CompletionResult* ui_completion_take(UiCompletion* c);
+// Go To Definition at the caret of `e` (the document configured as for
+// completion: language, index file): posts the request, closing the list
+// and parameter info. Returns its number, 0 when it could not be posted.
+// The answer is the result whose definition_seq is that number.
+u32  ui_completion_definition(UiCompletion* c, EditorBuffer* e);
+
 // Edit > IntelliSense commands, also Ctrl+J, Ctrl+Space and Ctrl+Shift+Space.
 void ui_completion_list_members(UiCompletion* c, EditorBuffer* e);
 void ui_completion_complete_word(UiCompletion* c, EditorBuffer* e);

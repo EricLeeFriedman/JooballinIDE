@@ -7,6 +7,7 @@
 #include "solution/solution.h"
 #include "code/symbols.h"
 
+#include <stdarg.h>
 #include <stdio.h>
 
 // ---------------------------------------------------------------------------
@@ -119,8 +120,8 @@ b32 dotnet_namespaces_add(DotnetNamespaces* ns, String name) {
 u64 dotnet_types_memory_required(void) {
     return DOTNET_NAME_BYTES + (u64)DOTNET_MAX_NAMES * (2 * sizeof(u32) + sizeof(u8)) +
            (u64)DOTNET_NAME_SLOTS * sizeof(u32) +
-           (u64)DOTNET_MAX_TYPES * (5 * sizeof(u32) + sizeof(u16) + sizeof(u8)) +
-           (u64)DOTNET_TYPE_SLOTS * sizeof(u32) + (u64)DOTNET_MAX_MEMBERS * (sizeof(u32) + 2 * sizeof(u8)) + 16 * 64;
+           (u64)DOTNET_MAX_TYPES * (6 * sizeof(u32) + 2 * sizeof(u16) + sizeof(u8)) +
+           (u64)DOTNET_TYPE_SLOTS * sizeof(u32) + (u64)DOTNET_MAX_MEMBERS * (sizeof(u32) + 2 * sizeof(u8)) + 18 * 64;
 }
 
 b32 dotnet_types_init(DotnetTypes* t, Arena* arena) {
@@ -137,13 +138,16 @@ b32 dotnet_types_init(DotnetTypes* t, Arena* arena) {
     t->type_base_namespace = (u32*)arena_push(arena, (u64)DOTNET_MAX_TYPES * sizeof(u32), 64);
     t->type_first = (u32*)arena_push(arena, (u64)DOTNET_MAX_TYPES * sizeof(u32), 64);
     t->type_member_count = (u32*)arena_push(arena, (u64)DOTNET_MAX_TYPES * sizeof(u32), 64);
+    t->type_assembly = (u16*)arena_push(arena, (u64)DOTNET_MAX_TYPES * sizeof(u16), 64);
+    t->type_row = (u32*)arena_push(arena, (u64)DOTNET_MAX_TYPES * sizeof(u32), 64);
     t->type_slots = (u32*)arena_push_zero(arena, (u64)DOTNET_TYPE_SLOTS * sizeof(u32), 64);
     t->member_name = (u32*)arena_push(arena, (u64)DOTNET_MAX_MEMBERS * sizeof(u32), 64);
     t->member_kind = (u8*)arena_push(arena, (u64)DOTNET_MAX_MEMBERS * sizeof(u8), 64);
     t->member_flags = (u8*)arena_push(arena, (u64)DOTNET_MAX_MEMBERS * sizeof(u8), 64);
     return t->chars && t->name_start && t->name_len && t->name_mask && t->name_slots && t->type_name &&
            t->type_namespace && t->type_kind && t->type_base_name && t->type_base_namespace && t->type_first &&
-           t->type_member_count && t->type_slots && t->member_name && t->member_kind && t->member_flags;
+           t->type_member_count && t->type_assembly && t->type_row && t->type_slots && t->member_name &&
+           t->member_kind && t->member_flags;
 }
 
 void dotnet_types_clear(DotnetTypes* t) {
@@ -456,8 +460,8 @@ static const DnCoded k_coded[CI_COUNT - CI_TYPEDEFORREF] = {
     { 1, 2, { T_TYPEDEF, T_METHOD } },
 };
 
-// The columns of every table up to ExportedType, the last one read.
-static const u8 k_columns[T_EXPORTEDTYPE + 1][10] = {
+// The columns of every table up to GenericParamConstraint, the last one read.
+static const u8 k_columns[T_KNOWN][10] = {
     /* Module */                 { C_2, C_STRING, C_GUID, C_GUID, C_GUID, C_END },
     /* TypeRef */                { CI_RESOLUTIONSCOPE, C_STRING, C_STRING, C_END },
     /* TypeDef */                { C_4, C_STRING, C_STRING, CI_TYPEDEFORREF, T_FIELD, T_METHOD, C_END },
@@ -498,6 +502,11 @@ static const u8 k_columns[T_EXPORTEDTYPE + 1][10] = {
     /* AssemblyRefOS */          { C_4, C_4, C_4, T_ASSEMBLYREF, C_END },
     /* File */                   { C_4, C_STRING, C_BLOB, C_END },
     /* ExportedType */           { C_4, C_4, C_STRING, C_STRING, CI_IMPLEMENTATION, C_END },
+    /* ManifestResource */       { C_4, C_4, C_STRING, CI_IMPLEMENTATION, C_END },
+    /* NestedClass */            { T_TYPEDEF, T_TYPEDEF, C_END },
+    /* GenericParam */           { C_2, C_2, CI_TYPEORMETHODDEF, C_STRING, C_END },
+    /* MethodSpec */             { CI_METHODDEFORREF, C_BLOB, C_END },
+    /* GenericParamConstraint */ { T_GENERICPARAM, CI_TYPEDEFORREF, C_END },
 };
 
 struct DnTables {
@@ -617,9 +626,11 @@ struct DnMeta {
     const u8* t;
     u64       len;
     String    strings;
+    String    blob;                        // the #Blob heap (signatures, constants)
     DnTables  info;
     u64       sorted;                      // which tables are sorted
-    u64       at[T_EXPORTEDTYPE + 1];      // where each table's rows start
+    u64       ok;                          // which tables have all their rows in the stream
+    u64       at[T_KNOWN];                 // where each table's rows start
 };
 
 // Whether all rows of `table` are in the stream.
@@ -786,6 +797,8 @@ static void dn_read_types(const DnMeta* m, const DotnetNamespaces* ns, DotnetTyp
         out->type_kind[t] = kind;
         out->type_base_name[t] = base_name.len ? dn_name(out, base_name) : INVALID_INDEX;
         out->type_base_namespace[t] = base_space.len ? dn_name(out, base_space) : INVALID_INDEX;
+        out->type_assembly[t] = (u16)MIN(out->assembly, 0xFFFFu);
+        out->type_row[t] = r;
         out->type_first[t] = out->member_count;
         if (members) dn_read_members(m, r, kind == SYMBOL_ENUM, out);
         out->type_member_count[t] = out->member_count - out->type_first[t];
@@ -795,8 +808,11 @@ static void dn_read_types(const DnMeta* m, const DotnetNamespaces* ns, DotnetTyp
     }
 }
 
-b32 dotnet_read_metadata(String metadata_bytes, DotnetNamespaces* out, DotnetTypes* types) {
-    // The metadata root and its streams.
+// Lays out the tables stream of `metadata_bytes` (the metadata root and its
+// streams, then which tables are present, their row counts and where the
+// rows of each start, in table order). Returns 0 when it is not metadata.
+static b32 dn_open(String metadata_bytes, DnMeta* meta) {
+    memset(meta, 0, sizeof(*meta));
     const u8* m = (const u8*)metadata_bytes.data;
     u32 metadata_size = metadata_bytes.len;
     if (metadata_size < 20 || dn_u32(m) != 0x424A5342u) return 0;
@@ -805,7 +821,7 @@ b32 dotnet_read_metadata(String metadata_bytes, DotnetNamespaces* out, DotnetTyp
     u32 at = 16 + version_length;
     u32 stream_count = dn_u16(m + at + 2);
     at += 4;
-    String tables = str_make("", 0), strings = str_make("", 0);
+    String tables = str_make("", 0), strings = str_make("", 0), blob = str_make("", 0);
     for (u32 s = 0; s < stream_count && s < 16; ++s) {
         if (!dn_in(at, 9, metadata_size)) return 0;
         u32 offset = dn_u32(m + at), size = dn_u32(m + at + 4);
@@ -819,11 +835,10 @@ b32 dotnet_read_metadata(String metadata_bytes, DotnetNamespaces* out, DotnetTyp
         String bytes = str_make((const char*)m + offset, size);
         if (stream_name == STR("#~") || stream_name == STR("#-")) tables = bytes;
         else if (stream_name == STR("#Strings")) strings = bytes;
+        else if (stream_name == STR("#Blob")) blob = bytes;
     }
     if (tables.len < 24 || !strings.len) return 0;
 
-    // The tables stream: which tables are present, their row counts, then
-    // the rows of each, in table order.
     const u8* t = (const u8*)tables.data;
     DnTables info;
     memset(&info, 0, sizeof(info));
@@ -840,18 +855,28 @@ b32 dotnet_read_metadata(String metadata_bytes, DotnetNamespaces* out, DotnetTyp
         at += 4;
     }
     if (heaps & 0x40) at += 4;   // extra data some compilers write
-    DnMeta meta;
-    memset(&meta, 0, sizeof(meta));
-    meta.t = t;
-    meta.len = tables.len;
-    meta.strings = strings;
-    meta.info = info;
-    meta.sorted = (u64)dn_u32(t + 16) | ((u64)dn_u32(t + 20) << 32);
+    meta->t = t;
+    meta->len = tables.len;
+    meta->strings = strings;
+    meta->blob = blob;
+    meta->info = info;
+    meta->sorted = (u64)dn_u32(t + 16) | ((u64)dn_u32(t + 20) << 32);
     u64 offset = at;
-    for (u32 i = 0; i <= T_EXPORTEDTYPE; ++i) {
-        meta.at[i] = offset;
+    for (u32 i = 0; i < T_KNOWN; ++i) {
+        meta->at[i] = offset;
         offset += (u64)info.rows[i] * dn_row_size(&info, i);
+        if (dn_table_ok(meta, i)) meta->ok |= 1ull << i;
     }
+    return 1;
+}
+
+b32 dotnet_read_metadata(String metadata_bytes, DotnetNamespaces* out, DotnetTypes* types) {
+    DnMeta meta;
+    if (!dn_open(metadata_bytes, &meta)) return 0;
+    const u8* t = meta.t;
+    String tables = str_make((const char*)meta.t, (u32)meta.len);
+    String strings = meta.strings;
+    DnTables info = meta.info;
     u64 typedef_at = meta.at[T_TYPEDEF], exported_at = meta.at[T_EXPORTEDTYPE];
 
     // TypeDef: Flags, TypeName, TypeNamespace, ... Public types only (the
@@ -878,6 +903,1164 @@ b32 dotnet_read_metadata(String metadata_bytes, DotnetNamespaces* out, DotnetTyp
         String ns = dn_heap_string(strings, dn_index(at_row + 8 + info.string_size, info.string_size));
         if (ns.len) dotnet_namespaces_add(out, ns);
     }
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// Metadata as source (Go To Definition).
+
+// A row of `table`'s `column`, 0 when the row or table is not there.
+static u32 dn_get(const DnMeta* m, u32 table, u32 row, u32 column) {
+    if (table >= T_KNOWN || !(m->ok & (1ull << table)) || row == 0 || row > m->info.rows[table]) return 0;
+    return dn_cell(m, table, row, column);
+}
+
+// Rows of `table` whose `column` is `key`, in order: a binary search when the
+// table is sorted, else a scan.
+struct DnRows {
+    u32 table, column, key;
+    u32 next;
+    b32 sorted;
+};
+
+static void dn_rows_begin(const DnMeta* m, DnRows* it, u32 table, u32 column, u32 key) {
+    it->table = table;
+    it->column = column;
+    it->key = key;
+    it->sorted = (m->sorted & (1ull << table)) != 0;
+    it->next = (m->ok & (1ull << table)) ? (it->sorted ? dn_lower_bound(m, table, column, key) : 1u)
+                                         : m->info.rows[table] + 1;
+}
+
+static u32 dn_rows_next(const DnMeta* m, DnRows* it) {
+    u32 rows = m->info.rows[it->table];
+    while (it->next <= rows) {
+        u32 r = it->next++;
+        u32 v = dn_cell(m, it->table, r, it->column);
+        if (v == it->key) return r;
+        if (it->sorted) break;
+    }
+    it->next = rows + 1;
+    return 0;
+}
+
+// A signature or value in the #Blob heap, read with bounds checks.
+struct DnBlob {
+    const u8* p;
+    u32 len;
+    u32 at;
+    b32 bad;
+};
+
+static b32 dn_blob(const DnMeta* m, u32 index, DnBlob* out) {
+    memset(out, 0, sizeof(*out));
+    out->bad = 1;
+    if (index >= m->blob.len) return 0;
+    const u8* p = (const u8*)m->blob.data + index;
+    u32 avail = m->blob.len - index;
+    u32 len, head;
+    if (!(p[0] & 0x80)) {
+        len = p[0];
+        head = 1;
+    } else if ((p[0] & 0xC0) == 0x80 && avail >= 2) {
+        len = ((u32)(p[0] & 0x3F) << 8) | p[1];
+        head = 2;
+    } else if ((p[0] & 0xE0) == 0xC0 && avail >= 4) {
+        len = ((u32)(p[0] & 0x1F) << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3];
+        head = 4;
+    } else {
+        return 0;
+    }
+    if (len > avail - head) return 0;
+    out->p = p + head;
+    out->len = len;
+    out->bad = 0;
+    return 1;
+}
+
+static u32 dn_blob_byte(DnBlob* b) {
+    if (b->bad || b->at >= b->len) {
+        b->bad = 1;
+        return 0;
+    }
+    return b->p[b->at++];
+}
+
+static u32 dn_blob_peek(const DnBlob* b) {
+    return !b->bad && b->at < b->len ? b->p[b->at] : 0;
+}
+
+// A compressed unsigned integer (ECMA-335 II.23.2).
+static u32 dn_blob_uint(DnBlob* b) {
+    u32 first = dn_blob_byte(b);
+    if (!(first & 0x80)) return first;
+    if ((first & 0xC0) == 0x80) return ((first & 0x3F) << 8) | dn_blob_byte(b);
+    if ((first & 0xE0) == 0xC0) {
+        u32 v = (first & 0x1F) << 24;
+        v |= dn_blob_byte(b) << 16;
+        v |= dn_blob_byte(b) << 8;
+        return v | dn_blob_byte(b);
+    }
+    b->bad = 1;
+    return 0;
+}
+
+// Text written up to a capacity; what does not fit sets `full`.
+struct DnText {
+    char* p;
+    u32   len;
+    u32   cap;
+    b32   full;
+};
+
+static void dn_put(DnText* o, const char* s, u32 n) {
+    if (o->full || o->len > o->cap || n > o->cap - o->len) {
+        o->full = 1;
+        return;
+    }
+    memcpy(o->p + o->len, s, n);
+    o->len += n;
+}
+
+static void dn_puts(DnText* o, String s) { dn_put(o, s.data, s.len); }
+static void dn_putz(DnText* o, const char* s) { dn_put(o, s, (u32)strlen(s)); }
+
+static void dn_putf(DnText* o, const char* format, ...) {
+    char buffer[64];
+    va_list args;
+    va_start(args, format);
+    int n = vsnprintf(buffer, sizeof(buffer), format, args);
+    va_end(args);
+    if (n > 0) dn_put(o, buffer, (u32)MIN((u32)n, (u32)sizeof(buffer) - 1));
+}
+
+static void dn_indent(DnText* o, u32 depth) {
+    for (u32 i = 0; i < depth; ++i) dn_putz(o, "    ");
+}
+
+#define DN_SOURCE_IMPORTS 64
+#define DN_SOURCE_DEPTH 4      // nested types shown inside each other
+#define DN_SOURCE_RESERVE 256  // kept for the closing lines when members do not fit
+#define DN_SOURCE_USINGS KB(8) // the usings' lines at most (an eighth of a smaller text)
+
+struct DnSource {
+    const DnMeta* m;
+    DnText* out;
+    String  own_ns;             // the shown type's namespace (needs no using)
+    u32     generic_type;       // the TypeDef whose generic parameters VAR names
+    u32     generic_method;     // the MethodDef whose generic parameters MVAR names
+    String  member;             // the member asked for
+    u32     member_at;          // where its name was written, INVALID_INDEX until then
+    u32     type_at;            // where the type's name was written
+    u32     shown;              // the TypeDef shown
+    u32     dropped;            // members left out (full)
+    b32     external_init;      // the type just read had modreq(IsExternalInit)
+    u32     import_count;
+    u32     import_bytes;       // of their using lines
+    u32     import_cap;
+    String  imports[DN_SOURCE_IMPORTS];
+};
+
+// A namespace the text names a type of; more than fit get no using.
+static void dn_import(DnSource* s, String ns) {
+    if (!ns.len || ns == s->own_ns) return;
+    for (u32 i = 0; i < s->import_count; ++i) {
+        if (s->imports[i] == ns) return;
+    }
+    u32 bytes = ns.len + 8;   // "using " ns ";\n"
+    if (s->import_count >= DN_SOURCE_IMPORTS || bytes > s->import_cap - s->import_bytes) return;
+    s->imports[s->import_count++] = ns;
+    s->import_bytes += bytes;
+}
+
+// C#'s name for a System type ("int" for System.Int32), or "".
+static String dn_alias(String ns, String name) {
+    static const char* const k_aliases[][2] = {
+        { "Object", "object" }, { "String", "string" }, { "Boolean", "bool" },   { "Char", "char" },
+        { "SByte", "sbyte" },   { "Byte", "byte" },     { "Int16", "short" },    { "UInt16", "ushort" },
+        { "Int32", "int" },     { "UInt32", "uint" },   { "Int64", "long" },     { "UInt64", "ulong" },
+        { "Single", "float" },  { "Double", "double" }, { "Decimal", "decimal" }, { "Void", "void" },
+        { "IntPtr", "nint" },   { "UIntPtr", "nuint" },
+    };
+    if (ns != STR("System")) return str_make("", 0);
+    for (u32 i = 0; i < ARRAY_COUNT(k_aliases); ++i) {
+        if (name == str_cstr(k_aliases[i][0])) return str_cstr(k_aliases[i][1]);
+    }
+    return str_make("", 0);
+}
+
+// The TypeDef that encloses nested TypeDef `row`, or 0.
+static u32 dn_enclosing(const DnMeta* m, u32 row) {
+    DnRows it;
+    dn_rows_begin(m, &it, T_NESTEDCLASS, 0, row);
+    u32 r = dn_rows_next(m, &it);
+    u32 outer = r ? dn_cell(m, T_NESTEDCLASS, r, 1) : 0;
+    return outer != row ? outer : 0;
+}
+
+// The namespace and name of a TypeDefOrRef coded index (tag 0 TypeDef, 1
+// TypeRef); 0 for a TypeSpec or a row that is not there.
+static b32 dn_coded_name(const DnMeta* m, u32 coded, String* ns, String* name) {
+    u32 tag = coded & 3, row = coded >> 2;
+    u32 table = tag == 0 ? (u32)T_TYPEDEF : tag == 1 ? (u32)T_TYPEREF : (u32)T_NONE;
+    if (table == T_NONE || !row || row > m->info.rows[table] || !(m->ok & (1ull << table))) return 0;
+    *name = dn_type_name(dn_cell_string(m, table, row, 1));
+    *ns = dn_cell_string(m, table, row, 2);
+    return 1;
+}
+
+static b32 dn_coded_is(const DnMeta* m, u32 coded, const char* ns, const char* name) {
+    String n, space;
+    return dn_coded_name(m, coded, &space, &n) && space == str_cstr(ns) && n == str_cstr(name);
+}
+
+static void dn_put_type(DnSource* s, DnBlob* b, u32 depth);
+
+// A type's name: "Outer.Inner" for nested types, C#'s alias for System types.
+static void dn_put_type_row(DnSource* s, u32 table, u32 row, u32 depth) {
+    const DnMeta* m = s->m;
+    if (!row || row > m->info.rows[table] || !(m->ok & (1ull << table)) || depth > 8) {
+        dn_putz(s->out, "?");
+        return;
+    }
+    String name = dn_type_name(dn_cell_string(m, table, row, 1));
+    String ns = dn_cell_string(m, table, row, 2);
+    u32 outer = 0;
+    if (table == T_TYPEDEF) {
+        outer = dn_enclosing(m, row);
+    } else {
+        u32 scope = dn_cell(m, T_TYPEREF, row, 0);
+        if ((scope & 3) == 3 && (scope >> 2) != row) outer = scope >> 2;   // ResolutionScope: a TypeRef
+    }
+    if (outer) {
+        dn_put_type_row(s, table, outer, depth + 1);
+        dn_putz(s->out, ".");
+    } else {
+        String alias = dn_alias(ns, name);
+        if (alias.len) {
+            dn_puts(s->out, alias);
+            return;
+        }
+        dn_import(s, ns);
+    }
+    dn_puts(s->out, name.len ? name : STR("?"));
+}
+
+// A TypeDefOrRef(OrSpec) coded index.
+static void dn_put_coded(DnSource* s, u32 coded, u32 depth) {
+    u32 tag = coded & 3, row = coded >> 2;
+    if (tag == 0) {
+        dn_put_type_row(s, T_TYPEDEF, row, depth);
+    } else if (tag == 1) {
+        dn_put_type_row(s, T_TYPEREF, row, depth);
+    } else if (tag == 2 && depth < 16) {
+        DnBlob b;
+        if (dn_blob(s->m, dn_get(s->m, T_TYPESPEC, row, 0), &b)) dn_put_type(s, &b, depth + 1);
+        else dn_putz(s->out, "?");
+    } else {
+        dn_putz(s->out, "?");
+    }
+}
+
+// The name of generic parameter `number` of `owner` (TypeOrMethodDef coded).
+static String dn_generic_name(const DnMeta* m, u32 owner, u32 number) {
+    DnRows it;
+    dn_rows_begin(m, &it, T_GENERICPARAM, 2, owner);
+    for (u32 r = dn_rows_next(m, &it); r; r = dn_rows_next(m, &it)) {
+        if (dn_cell(m, T_GENERICPARAM, r, 0) == number) return dn_cell_string(m, T_GENERICPARAM, r, 3);
+    }
+    return str_make("", 0);
+}
+
+static void dn_put_generic_param(DnSource* s, u32 owner, u32 number, const char* fallback) {
+    String name = dn_generic_name(s->m, owner, number);
+    if (name.len) {
+        dn_puts(s->out, name);
+    } else {
+        dn_putz(s->out, fallback);
+        dn_putf(s->out, "%u", number);
+    }
+}
+
+// Custom modifiers before a type; notes modreq(IsExternalInit) (an init accessor).
+static void dn_skip_modifiers(DnSource* s, DnBlob* b) {
+    while (!b->bad && (dn_blob_peek(b) == 0x1F || dn_blob_peek(b) == 0x20)) {
+        dn_blob_byte(b);
+        u32 coded = dn_blob_uint(b);
+        if (dn_coded_is(s->m, coded, "System.Runtime.CompilerServices", "IsExternalInit")) s->external_init = 1;
+    }
+}
+
+static void dn_put_method_sig_tail(DnSource* s, DnBlob* b, u32 count, u32 depth);
+
+// A Type of a signature (II.23.2.12).
+static void dn_put_type(DnSource* s, DnBlob* b, u32 depth) {
+    static const char* const k_elements[] = {
+        0, "void", "bool", "char", "sbyte", "byte", "short", "ushort", "int", "uint", "long", "ulong", "float",
+        "double", "string",
+    };
+    DnText* o = s->out;
+    if (depth > 32) b->bad = 1;
+    dn_skip_modifiers(s, b);
+    u32 e = dn_blob_byte(b);
+    if (b->bad) {
+        dn_putz(o, "?");
+        return;
+    }
+    if (e >= 0x01 && e <= 0x0E) {
+        dn_putz(o, k_elements[e]);
+        return;
+    }
+    switch (e) {
+    case 0x0F:   // PTR
+        dn_put_type(s, b, depth + 1);
+        dn_putz(o, "*");
+        break;
+    case 0x10:   // BYREF
+        dn_putz(o, "ref ");
+        dn_put_type(s, b, depth + 1);
+        break;
+    case 0x11:   // VALUETYPE
+    case 0x12:   // CLASS
+        dn_put_coded(s, dn_blob_uint(b), depth + 1);
+        break;
+    case 0x13: dn_put_generic_param(s, s->generic_type << 1, dn_blob_uint(b), "T"); break;
+    case 0x1E: dn_put_generic_param(s, (s->generic_method << 1) | 1, dn_blob_uint(b), "M"); break;
+    case 0x14: {   // ARRAY: type rank sizes lower bounds
+        dn_put_type(s, b, depth + 1);
+        u32 rank = dn_blob_uint(b);
+        u32 sizes = dn_blob_uint(b);
+        for (u32 i = 0; i < sizes && !b->bad; ++i) dn_blob_uint(b);
+        u32 bounds = dn_blob_uint(b);
+        for (u32 i = 0; i < bounds && !b->bad; ++i) dn_blob_uint(b);
+        dn_putz(o, "[");
+        for (u32 i = 1; i < rank && i < 32; ++i) dn_putz(o, ",");
+        dn_putz(o, "]");
+        break;
+    }
+    case 0x15: {   // GENERICINST: (CLASS | VALUETYPE) type count args
+        dn_blob_byte(b);
+        u32 coded = dn_blob_uint(b);
+        u32 count = dn_blob_uint(b);
+        if (count == 1 && dn_coded_is(s->m, coded, "System", "Nullable")) {
+            dn_put_type(s, b, depth + 1);
+            dn_putz(o, "?");
+            break;
+        }
+        dn_put_coded(s, coded, depth + 1);
+        dn_putz(o, "<");
+        for (u32 i = 0; i < count && !b->bad; ++i) {
+            if (i) dn_putz(o, ", ");
+            dn_put_type(s, b, depth + 1);
+        }
+        dn_putz(o, ">");
+        break;
+    }
+    case 0x16: dn_putz(o, "TypedReference"); break;
+    case 0x18: dn_putz(o, "nint"); break;
+    case 0x19: dn_putz(o, "nuint"); break;
+    case 0x1B: {   // FNPTR: a method signature
+        u32 conv = dn_blob_byte(b);
+        if (conv & 0x10) dn_blob_uint(b);
+        u32 count = dn_blob_uint(b);
+        dn_putz(o, "delegate*<");
+        DnText* saved = s->out;
+        // The return type comes last in C#: written after the parameters.
+        char ret_text[256];
+        DnText ret = { ret_text, 0, sizeof(ret_text), 0 };
+        s->out = &ret;
+        dn_put_type(s, b, depth + 1);
+        s->out = saved;
+        dn_put_method_sig_tail(s, b, count, depth + 1);
+        if (count) dn_putz(o, ", ");
+        dn_put(o, ret.p, ret.len);
+        dn_putz(o, ">");
+        break;
+    }
+    case 0x1C: dn_putz(o, "object"); break;
+    case 0x1D:   // SZARRAY
+        dn_put_type(s, b, depth + 1);
+        dn_putz(o, "[]");
+        break;
+    case 0x41:   // SENTINEL, PINNED: what follows
+    case 0x45: dn_put_type(s, b, depth + 1); break;
+    default:
+        b->bad = 1;
+        dn_putz(o, "?");
+        break;
+    }
+}
+
+// The parameter types of a function pointer, comma separated.
+static void dn_put_method_sig_tail(DnSource* s, DnBlob* b, u32 count, u32 depth) {
+    for (u32 i = 0; i < count && i < 256 && !b->bad; ++i) {
+        if (i) dn_putz(s->out, ", ");
+        dn_put_type(s, b, depth);
+    }
+}
+
+// Whether `parent` (a HasCustomAttribute coded index) has the attribute
+// `name` of System or System.Runtime.CompilerServices.
+static u32 dn_method_owner(const DnMeta* m, u32 method);
+
+static b32 dn_has_attribute(const DnMeta* m, u32 parent, const char* name) {
+    DnRows it;
+    dn_rows_begin(m, &it, T_CUSTOMATTRIBUTE, 0, parent);
+    for (u32 r = dn_rows_next(m, &it); r; r = dn_rows_next(m, &it)) {
+        u32 type = dn_cell(m, T_CUSTOMATTRIBUTE, r, 1);
+        u32 tag = type & 7, row = type >> 3;
+        String ns, n;
+        if (tag == 3) {   // a MemberRef: its class
+            u32 klass = dn_get(m, T_MEMBERREF, row, 0);
+            u32 ktag = klass & 7, krow = klass >> 3;
+            if (ktag > 1 || !dn_coded_name(m, (krow << 2) | (ktag == 0 ? 0u : 1u), &ns, &n)) continue;
+        } else if (tag == 2) {   // a MethodDef: the type that declares it
+            u32 owner = dn_method_owner(m, row);
+            if (!owner || !dn_coded_name(m, owner << 2, &ns, &n)) continue;
+        } else {
+            continue;
+        }
+        if (n == str_cstr(name) && (ns == STR("System") || ns == STR("System.Runtime.CompilerServices"))) return 1;
+    }
+    return 0;
+}
+
+// The TypeDef whose method list holds MethodDef `method`, or 0.
+static u32 dn_method_owner(const DnMeta* m, u32 method) {
+    u32 rows = m->info.rows[T_TYPEDEF];
+    if (!(m->ok & (1ull << T_TYPEDEF)) || !rows) return 0;
+    u32 lo = 1, hi = rows + 1;   // the last row whose MethodList is at most `method`
+    while (lo < hi) {
+        u32 mid = lo + (hi - lo) / 2;
+        if (dn_cell(m, T_TYPEDEF, mid, 5) <= method) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo > 1 ? lo - 1 : 0;
+}
+
+// A constant's value (Constant table) for a HasConstant coded index.
+static b32 dn_put_constant(DnSource* s, u32 parent) {
+    const DnMeta* m = s->m;
+    DnRows it;
+    dn_rows_begin(m, &it, T_CONSTANT, 1, parent);
+    u32 r = dn_rows_next(m, &it);
+    if (!r) return 0;
+    u32 type = dn_cell(m, T_CONSTANT, r, 0) & 0xFF;
+    DnBlob b;
+    if (!dn_blob(m, dn_cell(m, T_CONSTANT, r, 2), &b)) return 0;
+    DnText* o = s->out;
+    u64 v = 0;
+    u32 size = type == 0x02 || type == 0x04 || type == 0x05 ? 1u
+             : type == 0x03 || type == 0x06 || type == 0x07 ? 2u
+             : type == 0x08 || type == 0x09 || type == 0x0C ? 4u
+             : type == 0x0A || type == 0x0B || type == 0x0D ? 8u : 0u;
+    if (size) {
+        if (b.len < size) return 0;
+        for (u32 i = 0; i < size; ++i) v |= (u64)b.p[i] << (8 * i);
+    }
+    switch (type) {
+    case 0x02: dn_putz(o, v ? "true" : "false"); break;
+    case 0x03:
+        if (v >= 0x20 && v < 0x7F && v != '\'' && v != '\\') dn_putf(o, "'%c'", (int)v);
+        else dn_putf(o, "'\\u%04X'", (u32)v);
+        break;
+    case 0x04: dn_putf(o, "%d", (int)(s8)v); break;
+    case 0x05: dn_putf(o, "%u", (u32)v); break;
+    case 0x06: dn_putf(o, "%d", (int)(s16)v); break;
+    case 0x07: dn_putf(o, "%u", (u32)v); break;
+    case 0x08: dn_putf(o, "%d", (int)(s32)v); break;
+    case 0x09: dn_putf(o, "%u", (u32)v); break;
+    case 0x0A: dn_putf(o, "%lld", (long long)(s64)v); break;
+    case 0x0B: dn_putf(o, "%llu", (unsigned long long)v); break;
+    case 0x0C:
+    case 0x0D: {
+        f64 d;
+        if (type == 0x0C) {
+            u32 bits = (u32)v;
+            f32 f;
+            memcpy(&f, &bits, 4);
+            d = f;
+        } else {
+            memcpy(&d, &v, 8);
+        }
+        const char* kind = type == 0x0C ? "float" : "double";
+        if (d != d) dn_putf(o, "%s.NaN", kind);
+        else if (d > 1.7976931348623157e308) dn_putf(o, "%s.PositiveInfinity", kind);
+        else if (d < -1.7976931348623157e308) dn_putf(o, "%s.NegativeInfinity", kind);
+        else dn_putf(o, type == 0x0C ? "%.9gF" : "%.17g", d);
+        break;
+    }
+    case 0x0E: {   // UTF-16 text
+        dn_putz(o, "\"");
+        for (u32 i = 0; i + 1 < b.len; i += 2) {
+            u32 c = (u32)b.p[i] | ((u32)b.p[i + 1] << 8);
+            if (c >= 0xD800 && c < 0xDC00 && i + 3 < b.len) {
+                u32 low = (u32)b.p[i + 2] | ((u32)b.p[i + 3] << 8);
+                if (low >= 0xDC00 && low < 0xE000) {
+                    c = 0x10000 + ((c - 0xD800) << 10) + (low - 0xDC00);
+                    i += 2;
+                }
+            }
+            char u[4];
+            u32 n = 0;
+            if (c == '"' || c == '\\') {
+                u[0] = '\\';
+                u[1] = (char)c;
+                n = 2;
+            } else if (c < 0x20 || (c >= 0xD800 && c < 0xE000)) {
+                dn_putf(o, "\\u%04X", c);
+            } else if (c < 0x80) {
+                u[n++] = (char)c;
+            } else if (c < 0x800) {
+                u[n++] = (char)(0xC0 | (c >> 6));
+                u[n++] = (char)(0x80 | (c & 0x3F));
+            } else if (c < 0x10000) {
+                u[n++] = (char)(0xE0 | (c >> 12));
+                u[n++] = (char)(0x80 | ((c >> 6) & 0x3F));
+                u[n++] = (char)(0x80 | (c & 0x3F));
+            } else {
+                u[n++] = (char)(0xF0 | (c >> 18));
+                u[n++] = (char)(0x80 | ((c >> 12) & 0x3F));
+                u[n++] = (char)(0x80 | ((c >> 6) & 0x3F));
+                u[n++] = (char)(0x80 | (c & 0x3F));
+            }
+            dn_put(o, u, n);
+        }
+        dn_putz(o, "\"");
+        break;
+    }
+    case 0x12: dn_putz(o, "null"); break;
+    default: return 0;
+    }
+    return 1;
+}
+
+// Writes the name of a member; the first one named `s->member` is where
+// Go To Definition puts the caret.
+static void dn_put_member_name(DnSource* s, String name) {
+    if (s->member_at == INVALID_INDEX && s->member.len && name == s->member && !s->out->full) {
+        s->member_at = s->out->len;
+    }
+    dn_puts(s->out, name);
+}
+
+// `<T, U>` of a type (with variance) or method.
+static void dn_put_generic_params(DnSource* s, u32 owner, b32 variance) {
+    const DnMeta* m = s->m;
+    DnRows it;
+    dn_rows_begin(m, &it, T_GENERICPARAM, 2, owner);
+    u32 n = 0;
+    for (u32 r = dn_rows_next(m, &it); r && n < 256; r = dn_rows_next(m, &it), ++n) {
+        dn_putz(s->out, n ? ", " : "<");
+        u32 flags = dn_cell(m, T_GENERICPARAM, r, 1);
+        if (variance && (flags & 3) == 1) dn_putz(s->out, "out ");
+        if (variance && (flags & 3) == 2) dn_putz(s->out, "in ");
+        String name = dn_cell_string(m, T_GENERICPARAM, r, 3);
+        dn_puts(s->out, name.len ? name : STR("T"));
+    }
+    if (n) dn_putz(s->out, ">");
+}
+
+// ` where T : class, IComparable<T>, new()` for each constrained parameter.
+static void dn_put_constraints(DnSource* s, u32 owner) {
+    const DnMeta* m = s->m;
+    DnRows it;
+    dn_rows_begin(m, &it, T_GENERICPARAM, 2, owner);
+    u32 n = 0;
+    for (u32 r = dn_rows_next(m, &it); r && n < 256; r = dn_rows_next(m, &it), ++n) {
+        u32 flags = dn_cell(m, T_GENERICPARAM, r, 1);
+        b32 is_struct = (flags & 0x08) != 0;
+        u32 parts = 0;
+        DnRows c;
+        dn_rows_begin(m, &c, T_GENERICPARAMCONSTRAINT, 0, r);
+        u32 first = dn_rows_next(m, &c);
+        if (!(flags & 0x1C) && !first) continue;
+        dn_putz(s->out, " where ");
+        String name = dn_cell_string(m, T_GENERICPARAM, r, 3);
+        dn_puts(s->out, name.len ? name : STR("T"));
+        dn_putz(s->out, " : ");
+        if (flags & 0x04) {
+            dn_putz(s->out, "class");
+            ++parts;
+        } else if (is_struct) {
+            dn_putz(s->out, "struct");
+            ++parts;
+        }
+        for (u32 k = first; k && parts < 64; k = dn_rows_next(m, &c)) {
+            u32 coded = dn_cell(m, T_GENERICPARAMCONSTRAINT, k, 1);
+            if (is_struct && dn_coded_is(m, coded, "System", "ValueType")) continue;
+            if (parts++) dn_putz(s->out, ", ");
+            dn_put_coded(s, coded, 0);
+        }
+        if ((flags & 0x10) && !is_struct) {
+            if (parts++) dn_putz(s->out, ", ");
+            dn_putz(s->out, "new()");
+        }
+    }
+}
+
+static b32 dn_visible(u32 access) {
+    return access == 6 || access == 4 || access == 5;   // public, family, family or assembly
+}
+
+static void dn_put_access(DnText* o, u32 access) {
+    dn_putz(o, access == 6 ? "public " : "protected ");
+}
+
+// `static`, `abstract`, `virtual`, `override` ... of a method's flags.
+static void dn_put_method_modifiers(DnText* o, u32 flags, b32 in_interface) {
+    b32 is_static = (flags & 0x10) != 0, is_abstract = (flags & 0x400) != 0, is_virtual = (flags & 0x40) != 0;
+    b32 is_final = (flags & 0x20) != 0, new_slot = (flags & 0x100) != 0;
+    if (in_interface) {
+        if (is_static) dn_putz(o, is_abstract ? "static abstract " : is_virtual ? "static virtual " : "static ");
+        return;
+    }
+    if (is_static) dn_putz(o, "static ");
+    else if (is_abstract) dn_putz(o, new_slot ? "abstract " : "abstract override ");
+    else if (is_virtual && !new_slot) dn_putz(o, is_final ? "sealed override " : "override ");
+    else if (is_virtual && !is_final) dn_putz(o, "virtual ");
+}
+
+// The Param row of sequence `sequence` of a method (0 is its return), or 0.
+static u32 dn_param(const DnMeta* m, u32 method, u32 sequence) {
+    u32 first = 0, end = 0;
+    if (!(m->ok & (1ull << T_METHOD)) || !method || method > m->info.rows[T_METHOD]) return 0;
+    dn_list_range(m, T_METHOD, method, 5, T_PARAM, &first, &end);
+    for (u32 p = first; p < end && p - first < 1024; ++p) {
+        if (dn_cell(m, T_PARAM, p, 1) == sequence) return p;
+    }
+    return 0;
+}
+
+// `(int index, out T value, params object[] args)`: the parameters of
+// `method` read from a signature at its parameters. With `brackets` an
+// indexer's `[...]`; `skip_last` leaves out a setter's value.
+static void dn_put_params(DnSource* s, DnBlob* b, u32 count, u32 method, b32 extension, b32 brackets) {
+    const DnMeta* m = s->m;
+    DnText* o = s->out;
+    dn_putz(o, brackets ? "[" : "(");
+    for (u32 i = 1; i <= count && i <= 1024 && !b->bad; ++i) {
+        if (i > 1) dn_putz(o, ", ");
+        u32 p = dn_param(m, method, i);
+        u32 flags = p ? dn_cell(m, T_PARAM, p, 0) : 0;
+        if (i == 1 && extension) dn_putz(o, "this ");
+        if (p && dn_has_attribute(m, (p << 5) | 4, "ParamArrayAttribute")) dn_putz(o, "params ");
+        dn_skip_modifiers(s, b);
+        if (dn_blob_peek(b) == 0x10) {   // BYREF: ref, out or in
+            dn_blob_byte(b);
+            dn_putz(o, (flags & 2) ? "out " : (flags & 1) ? "in " : "ref ");
+        }
+        dn_put_type(s, b, 0);
+        dn_putz(o, " ");
+        String name = p ? dn_cell_string(m, T_PARAM, p, 2) : str_make("", 0);
+        if (name.len) dn_puts(o, name);
+        else dn_putf(o, "arg%u", i);
+        if (p && (flags & 0x1000)) {
+            u32 mark = o->len;
+            dn_putz(o, " = ");
+            if (!dn_put_constant(s, (p << 2) | 1)) o->len = mark;
+        }
+    }
+    dn_putz(o, brackets ? "]" : ")");
+}
+
+// C#'s operator for an op_ method, "" for none ("implicit"/"explicit" for conversions).
+static String dn_operator(String name) {
+    static const char* const k_operators[][2] = {
+        { "op_Addition", "+" },        { "op_Subtraction", "-" },     { "op_Multiply", "*" },
+        { "op_Division", "/" },        { "op_Modulus", "%" },         { "op_BitwiseAnd", "&" },
+        { "op_BitwiseOr", "|" },       { "op_ExclusiveOr", "^" },     { "op_LeftShift", "<<" },
+        { "op_RightShift", ">>" },     { "op_UnsignedRightShift", ">>>" }, { "op_Equality", "==" },
+        { "op_Inequality", "!=" },     { "op_LessThan", "<" },        { "op_GreaterThan", ">" },
+        { "op_LessThanOrEqual", "<=" }, { "op_GreaterThanOrEqual", ">=" }, { "op_UnaryNegation", "-" },
+        { "op_UnaryPlus", "+" },       { "op_LogicalNot", "!" },      { "op_OnesComplement", "~" },
+        { "op_Increment", "++" },      { "op_Decrement", "--" },      { "op_True", "true" },
+        { "op_False", "false" },       { "op_Implicit", "implicit" }, { "op_Explicit", "explicit" },
+        { "op_CheckedAddition", "checked +" }, { "op_CheckedSubtraction", "checked -" },
+        { "op_CheckedMultiply", "checked *" }, { "op_CheckedDivision", "checked /" },
+        { "op_CheckedUnaryNegation", "checked -" }, { "op_CheckedIncrement", "checked ++" },
+        { "op_CheckedDecrement", "checked --" }, { "op_CheckedExplicit", "explicit" },
+    };
+    for (u32 i = 0; i < ARRAY_COUNT(k_operators); ++i) {
+        if (name == str_cstr(k_operators[i][0])) return str_cstr(k_operators[i][1]);
+    }
+    return str_make("", 0);
+}
+
+enum DnMethodShape {
+    DN_METHOD = 0,
+    DN_CONSTRUCTOR,
+    DN_OPERATOR,
+    DN_FINALIZER,
+    DN_DELEGATE,     // a delegate type, from its Invoke method
+};
+
+// One method declaration (without indentation or the line's end).
+static void dn_put_method(DnSource* s, u32 method, u32 shape, String type_name, u32 type_row, b32 in_interface) {
+    const DnMeta* m = s->m;
+    DnText* o = s->out;
+    u32 flags = dn_cell(m, T_METHOD, method, 2);
+    String name = dn_cell_string(m, T_METHOD, method, 3);
+    s->generic_method = method;
+    DnBlob b;
+    dn_blob(m, dn_cell(m, T_METHOD, method, 4), &b);
+    u32 conv = dn_blob_byte(&b);
+    if (conv & 0x10) dn_blob_uint(&b);
+    u32 count = dn_blob_uint(&b);
+    if (shape == DN_DELEGATE) {
+        dn_putz(o, (dn_cell(m, T_TYPEDEF, type_row, 0) & 7) == 4 ? "protected delegate " : "public delegate ");
+    } else {
+        if (!in_interface) dn_put_access(o, flags & 7);
+        if (shape != DN_CONSTRUCTOR && shape != DN_FINALIZER) dn_put_method_modifiers(o, flags, in_interface);
+        else if (shape == DN_CONSTRUCTOR && (flags & 0x10)) dn_putz(o, "static ");
+    }
+    String op = shape == DN_OPERATOR ? dn_operator(name) : str_make("", 0);
+    b32 conversion = op == STR("implicit") || op == STR("explicit");
+    if (shape == DN_CONSTRUCTOR || shape == DN_FINALIZER) {
+        dn_skip_modifiers(s, &b);
+        dn_blob_byte(&b);   // void
+        if (shape == DN_FINALIZER) dn_putz(o, "~");
+        dn_put_member_name(s, type_name);
+    } else if (conversion) {
+        // `implicit operator Target(Source value)`: found by its metadata name.
+        dn_puts(o, op);
+        dn_putz(o, " operator ");
+        if (s->member_at == INVALID_INDEX && s->member.len && name == s->member && !o->full) s->member_at = o->len;
+        dn_put_type(s, &b, 0);
+    } else {
+        dn_put_type(s, &b, 0);
+        dn_putz(o, " ");
+        if (op.len) {
+            if (s->member_at == INVALID_INDEX && s->member.len && name == s->member && !o->full) s->member_at = o->len;
+            dn_putz(o, "operator ");
+            dn_puts(o, op);
+        } else if (shape == DN_DELEGATE) {
+            dn_put_member_name(s, type_name);
+            dn_put_generic_params(s, type_row << 1, 1);
+        } else {
+            dn_put_member_name(s, name);
+            dn_put_generic_params(s, (method << 1) | 1, 0);
+        }
+    }
+    b32 extension = (flags & 0x10) && dn_has_attribute(m, method << 5, "ExtensionAttribute");
+    if (shape == DN_FINALIZER) dn_putz(o, "()");
+    else dn_put_params(s, &b, count, method, extension, 0);
+    if (shape == DN_DELEGATE) dn_put_constraints(s, type_row << 1);
+    else if (shape == DN_METHOD) dn_put_constraints(s, (method << 1) | 1);
+    dn_putz(o, ";");
+    s->generic_method = 0;
+}
+
+static void dn_source_type(DnSource* s, u32 row, u32 depth);
+
+// Ends a member's line; when it did not fit, takes it back and counts it.
+static void dn_end_member(DnSource* s, u32 mark) {
+    dn_putz(s->out, "\n");
+    if (s->out->full) {
+        s->out->len = mark;
+        if (s->member_at != INVALID_INDEX && s->member_at >= mark) s->member_at = INVALID_INDEX;
+        ++s->dropped;
+    }
+}
+
+// The accessor of a property or event (MethodSemantics `semantics`: 1
+// setter, 2 getter, 8 adder) and its flags; 0 when it has none.
+static u32 dn_accessor(const DnMeta* m, u32 association, u32 semantics) {
+    DnRows it;
+    dn_rows_begin(m, &it, T_METHODSEMANTICS, 2, association);
+    for (u32 r = dn_rows_next(m, &it); r; r = dn_rows_next(m, &it)) {
+        if (!(dn_cell(m, T_METHODSEMANTICS, r, 0) & semantics)) continue;
+        u32 method = dn_cell(m, T_METHODSEMANTICS, r, 1);
+        if (method && method <= m->info.rows[T_METHOD]) return method;
+    }
+    return 0;
+}
+
+// Whether a setter is `init` (its return type has modreq(IsExternalInit)).
+static b32 dn_init_setter(DnSource* s, u32 setter) {
+    DnBlob b;
+    if (!dn_blob(s->m, dn_cell(s->m, T_METHOD, setter, 4), &b)) return 0;
+    u32 conv = dn_blob_byte(&b);
+    if (conv & 0x10) dn_blob_uint(&b);
+    dn_blob_uint(&b);
+    s->external_init = 0;
+    dn_skip_modifiers(s, &b);
+    return s->external_init;
+}
+
+static void dn_source_members(DnSource* s, u32 row, u32 depth, b32 is_interface, b32 is_enum, String type_name) {
+    const DnMeta* m = s->m;
+    DnText* o = s->out;
+    u32 first = 0, end = 0;
+    // Fields: an enum's values, constants, then the others.
+    dn_list_range(m, T_TYPEDEF, row, 4, T_FIELD, &first, &end);
+    u32 values = 0;
+    for (u32 f = first; f < end; ++f) values += is_enum && (dn_cell(m, T_FIELD, f, 0) & 0x50) == 0x50 ? 1u : 0u;
+    u32 written = 0;
+    for (u32 f = first; f < end; ++f) {
+        u32 flags = dn_cell(m, T_FIELD, f, 0);
+        if (!dn_visible(flags & 7) || (flags & 0x600)) continue;   // value__ is special
+        u32 mark = o->len;
+        dn_indent(o, depth + 1);
+        if (is_enum && (flags & 0x50) == 0x50) {
+            dn_put_member_name(s, dn_cell_string(m, T_FIELD, f, 1));
+            u32 at = o->len;
+            dn_putz(o, " = ");
+            if (!dn_put_constant(s, (f << 2) | 0)) o->len = at;
+            if (++written < values) dn_putz(o, ",");
+            dn_end_member(s, mark);
+            continue;
+        }
+        dn_put_access(o, flags & 7);
+        if (flags & 0x40) dn_putz(o, "const ");
+        else if (flags & 0x10) dn_putz(o, (flags & 0x20) ? "static readonly " : "static ");
+        else if (flags & 0x20) dn_putz(o, "readonly ");
+        DnBlob b;
+        dn_blob(m, dn_cell(m, T_FIELD, f, 2), &b);
+        dn_blob_byte(&b);   // FIELD
+        dn_put_type(s, &b, 0);
+        dn_putz(o, " ");
+        dn_put_member_name(s, dn_cell_string(m, T_FIELD, f, 1));
+        if (flags & 0x40) {
+            u32 at = o->len;
+            dn_putz(o, " = ");
+            if (!dn_put_constant(s, (f << 2) | 0)) o->len = at;
+        }
+        dn_putz(o, ";");
+        dn_end_member(s, mark);
+    }
+    // Constructors, properties, events, methods, operators.
+    dn_list_range(m, T_TYPEDEF, row, 5, T_METHOD, &first, &end);
+    u32 method_first = first, method_end = end;
+    for (u32 f = method_first; f < method_end; ++f) {
+        u32 flags = dn_cell(m, T_METHOD, f, 2);
+        if (!dn_visible(flags & 7) || (flags & 0x10) || dn_cell_string(m, T_METHOD, f, 3) != STR(".ctor")) continue;
+        u32 mark = o->len;
+        dn_indent(o, depth + 1);
+        dn_put_method(s, f, DN_CONSTRUCTOR, type_name, row, is_interface);
+        dn_end_member(s, mark);
+    }
+    static const u32 maps[2][2] = { { T_PROPERTYMAP, T_PROPERTY }, { T_EVENTMAP, T_EVENT } };
+    for (u32 k = 0; k < 2; ++k) {
+        DnRows it;
+        dn_rows_begin(m, &it, maps[k][0], 0, row);
+        u32 map = dn_rows_next(m, &it);
+        if (!map) continue;
+        dn_list_range(m, maps[k][0], map, 1, maps[k][1], &first, &end);
+        b32 property = maps[k][1] == T_PROPERTY;
+        for (u32 p = first; p < end; ++p) {
+            u32 association = (p << 1) | (property ? 1u : 0u);
+            u32 getter = dn_accessor(m, association, property ? 2u : 8u);
+            u32 setter = property ? dn_accessor(m, association, 1) : 0;
+            u32 get_access = getter ? dn_cell(m, T_METHOD, getter, 2) & 7 : 0;
+            u32 set_access = setter ? dn_cell(m, T_METHOD, setter, 2) & 7 : 0;
+            b32 get_shown = getter && dn_visible(get_access), set_shown = setter && dn_visible(set_access);
+            if (!get_shown && !set_shown) continue;
+            u32 lead = get_shown && (!set_shown || get_access >= set_access) ? getter : setter;
+            u32 access = dn_cell(m, T_METHOD, lead, 2) & 7;
+            u32 mark = o->len;
+            dn_indent(o, depth + 1);
+            if (!is_interface) dn_put_access(o, access);
+            dn_put_method_modifiers(o, dn_cell(m, T_METHOD, lead, 2), is_interface);
+            String name = dn_cell_string(m, maps[k][1], p, 1);
+            if (!property) {
+                dn_putz(o, "event ");
+                dn_put_coded(s, dn_cell(m, T_EVENT, p, 2), 0);
+                dn_putz(o, " ");
+                dn_put_member_name(s, name);
+                dn_putz(o, ";");
+                dn_end_member(s, mark);
+                continue;
+            }
+            DnBlob b;
+            dn_blob(m, dn_cell(m, T_PROPERTY, p, 2), &b);
+            dn_blob_byte(&b);   // PROPERTY | HASTHIS
+            u32 count = dn_blob_uint(&b);
+            dn_put_type(s, &b, 0);
+            dn_putz(o, " ");
+            if (count) {
+                // An indexer: named `this`, its parameters named by an accessor.
+                if (s->member_at == INVALID_INDEX && s->member.len && name == s->member) s->member_at = o->len;
+                dn_putz(o, "this");
+                dn_put_params(s, &b, count, getter ? getter : setter, 0, 1);
+            } else {
+                dn_put_member_name(s, name);
+            }
+            dn_putz(o, " { ");
+            if (get_shown) {
+                if (get_access != access) dn_putz(o, "protected ");
+                dn_putz(o, "get; ");
+            }
+            if (set_shown) {
+                if (set_access != access) dn_putz(o, "protected ");
+                dn_putz(o, dn_init_setter(s, setter) ? "init; " : "set; ");
+            }
+            dn_putz(o, "}");
+            dn_end_member(s, mark);
+        }
+    }
+    for (u32 pass = 0; pass < 2; ++pass) {
+        for (u32 f = method_first; f < method_end; ++f) {
+            u32 flags = dn_cell(m, T_METHOD, f, 2);
+            if (!dn_visible(flags & 7)) continue;
+            String name = dn_cell_string(m, T_METHOD, f, 3);
+            b32 special = (flags & 0x800) != 0;
+            b32 op = special && str_starts_with(name, STR("op_")) && dn_operator(name).len;
+            if (pass == 0 ? special : !op) continue;   // accessors and constructors are shown above
+            b32 finalizer = !special && !op && name == STR("Finalize") && (flags & 0x40) && !(flags & 0x10) &&
+                            !is_interface && dn_param(m, f, 1) == 0;
+            if (finalizer) {
+                DnBlob b;
+                dn_blob(m, dn_cell(m, T_METHOD, f, 4), &b);
+                dn_blob_byte(&b);
+                finalizer = dn_blob_uint(&b) == 0;
+            }
+            u32 mark = o->len;
+            dn_indent(o, depth + 1);
+            dn_put_method(s, f, op ? DN_OPERATOR : finalizer ? DN_FINALIZER : DN_METHOD, type_name, row, is_interface);
+            dn_end_member(s, mark);
+        }
+    }
+    // Nested types.
+    if (depth + 1 >= DN_SOURCE_DEPTH) return;
+    u32 nested_rows = m->info.rows[T_NESTEDCLASS];
+    if (!(m->ok & (1ull << T_NESTEDCLASS))) return;
+    for (u32 r = 1; r <= nested_rows; ++r) {
+        if (dn_cell(m, T_NESTEDCLASS, r, 1) != row) continue;
+        u32 nested = dn_cell(m, T_NESTEDCLASS, r, 0);
+        if (!nested || nested == row || nested > m->info.rows[T_TYPEDEF]) continue;
+        u32 access = dn_cell(m, T_TYPEDEF, nested, 0) & 7;
+        if (access != 2 && access != 4 && access != 7) continue;   // nested public, family, famorassem
+        dn_putz(o, "\n");
+        dn_source_type(s, nested, depth + 1);
+    }
+}
+
+// A type declaration and its members, at `depth` levels of indentation.
+static void dn_source_type(DnSource* s, u32 row, u32 depth) {
+    const DnMeta* m = s->m;
+    DnText* o = s->out;
+    u32 flags = dn_cell(m, T_TYPEDEF, row, 0);
+    u32 extends = dn_cell(m, T_TYPEDEF, row, 3);
+    String type_name = dn_type_name(dn_cell_string(m, T_TYPEDEF, row, 1));
+    if (!type_name.len) type_name = STR("?");
+    b32 is_interface = (flags & 0x20) != 0;
+    b32 is_enum = !is_interface && dn_coded_is(m, extends, "System", "Enum");
+    b32 is_struct = !is_interface && dn_coded_is(m, extends, "System", "ValueType");
+    b32 is_delegate = !is_interface && dn_coded_is(m, extends, "System", "MulticastDelegate");
+    u32 saved_type = s->generic_type;
+    s->generic_type = row;
+    u32 mark = o->len;
+    dn_indent(o, depth);
+    if (is_delegate) {
+        u32 first = 0, end = 0;
+        dn_list_range(m, T_TYPEDEF, row, 5, T_METHOD, &first, &end);
+        u32 invoke = 0;
+        for (u32 f = first; f < end && !invoke; ++f) {
+            if (dn_cell_string(m, T_METHOD, f, 3) == STR("Invoke")) invoke = f;
+        }
+        if (invoke) {
+            // `public delegate R Name<T>(...)`: the caret goes to its name.
+            u32 before = s->member_at;
+            String saved_member = s->member;
+            s->member = type_name;
+            s->member_at = INVALID_INDEX;
+            dn_put_method(s, invoke, DN_DELEGATE, type_name, row, 0);
+            if (row == s->shown && s->member_at != INVALID_INDEX) s->type_at = s->member_at;
+            s->member = saved_member;
+            s->member_at = before;
+            dn_putz(o, "\n");
+            s->generic_type = saved_type;
+            if (o->full) {
+                o->len = mark;
+                ++s->dropped;
+            }
+            return;
+        }
+    }
+    u32 access = flags & 7;
+    dn_putz(o, access == 4 || access == 5 ? "protected " : "public ");
+    if (!is_interface && !is_enum && !is_struct) {
+        b32 is_abstract = (flags & 0x80) != 0, is_sealed = (flags & 0x100) != 0;
+        if (is_abstract && is_sealed) dn_putz(o, "static ");
+        else if (is_abstract) dn_putz(o, "abstract ");
+        else if (is_sealed) dn_putz(o, "sealed ");
+    }
+    dn_putz(o, is_interface ? "interface " : is_enum ? "enum " : is_struct ? "struct " : "class ");
+    if (row == s->shown) s->type_at = o->len;
+    dn_puts(o, type_name);
+    dn_put_generic_params(s, row << 1, is_interface || is_delegate);
+    // The base type and interfaces.
+    u32 bases = 0;
+    String base_ns, base_name;
+    if (!is_interface && !is_enum && !is_struct && extends && dn_coded_name(m, extends, &base_ns, &base_name) &&
+        !(base_ns == STR("System") && base_name == STR("Object"))) {
+        dn_putz(o, " : ");
+        dn_put_coded(s, extends, 0);
+        ++bases;
+    } else if (!is_interface && !is_enum && !is_struct && extends && (extends & 3) == 2) {
+        dn_putz(o, " : ");   // a generic base: a TypeSpec
+        dn_put_coded(s, extends, 0);
+        ++bases;
+    }
+    if (is_enum) {
+        // The underlying type: the type of value__, when not int.
+        u32 first = 0, end = 0;
+        dn_list_range(m, T_TYPEDEF, row, 4, T_FIELD, &first, &end);
+        for (u32 f = first; f < end; ++f) {
+            if (!(dn_cell(m, T_FIELD, f, 0) & 0x400)) continue;
+            DnBlob b;
+            if (!dn_blob(m, dn_cell(m, T_FIELD, f, 2), &b) || b.len < 2 || b.p[1] == 0x08) break;
+            dn_putz(o, " : ");
+            dn_blob_byte(&b);
+            dn_put_type(s, &b, 0);
+            break;
+        }
+    }
+    DnRows it;
+    dn_rows_begin(m, &it, T_INTERFACEIMPL, 0, row);
+    for (u32 r = dn_rows_next(m, &it); r && bases < 256; r = dn_rows_next(m, &it)) {
+        dn_putz(o, bases++ ? ", " : " : ");
+        dn_put_coded(s, dn_cell(m, T_INTERFACEIMPL, r, 1), 0);
+    }
+    dn_put_constraints(s, row << 1);
+    dn_putz(o, "\n");
+    dn_indent(o, depth);
+    dn_putz(o, "{\n");
+    if (o->full) {
+        // Not even the declaration fits.
+        o->len = mark;
+        s->generic_type = saved_type;
+        return;
+    }
+    dn_source_members(s, row, depth, is_interface, is_enum, type_name);
+    s->generic_type = saved_type;
+    // The closing lines always fit: the reserve is theirs.
+    u32 cap = o->cap;
+    o->cap += DN_SOURCE_RESERVE;
+    b32 was_full = o->full;
+    o->full = 0;
+    if (s->dropped && row == s->shown) {
+        dn_indent(o, depth + 1);
+        dn_putf(o, "// %u more member%s did not fit.\n", s->dropped, s->dropped == 1 ? "" : "s");
+    }
+    dn_indent(o, depth);
+    dn_putz(o, "}\n");
+    o->full = was_full || o->full;
+    o->cap = cap;
+}
+
+// Orders usings as Visual Studio does: System first, then by name.
+static b32 dn_import_before(String a, String b) {
+    b32 sa = a == STR("System") || str_starts_with(a, STR("System.")),
+        sb = b == STR("System") || str_starts_with(b, STR("System."));
+    if (sa != sb) return sa;
+    u32 n = MIN(a.len, b.len);
+    s32 c = memcmp(a.data, b.data, n);
+    return c < 0 || (c == 0 && a.len < b.len);
+}
+
+b32 dotnet_type_source(String metadata, String assembly_path, u32 row, String ns, String name, String member,
+                       Arena* scratch, DotnetSource* out) {
+    out->length = 0;
+    out->line = out->column = 0;
+    out->truncated = 0;
+    if (!out->text || out->capacity < 4 * DN_SOURCE_RESERVE) return 0;
+    DnMeta meta;
+    if (!dn_open(metadata, &meta) || !(meta.ok & (1ull << T_TYPEDEF))) return 0;
+    // The indirection tables of unoptimized metadata are not followed.
+    if (meta.info.rows[T_FIELDPTR] || meta.info.rows[T_METHODPTR] || meta.info.rows[T_PARAMPTR] ||
+        meta.info.rows[T_PROPERTYPTR] || meta.info.rows[T_EVENTPTR]) {
+        return 0;
+    }
+    static const u32 needed[] = { T_TYPEREF, T_FIELD, T_METHOD, T_PARAM, T_PROPERTYMAP, T_PROPERTY, T_EVENTMAP,
+                                  T_EVENT, T_METHODSEMANTICS };
+    for (u32 i = 0; i < ARRAY_COUNT(needed); ++i) {
+        if (!(meta.ok & (1ull << needed[i]))) return 0;
+    }
+    u32 rows = meta.info.rows[T_TYPEDEF];
+    b32 same = row && row <= rows && (dn_cell(&meta, T_TYPEDEF, row, 0) & 7) == 1 &&
+               dn_type_name(dn_cell_string(&meta, T_TYPEDEF, row, 1)) == name &&
+               dn_cell_string(&meta, T_TYPEDEF, row, 2) == ns;
+    for (u32 r = 1; !same && r <= rows; ++r) {
+        if ((dn_cell(&meta, T_TYPEDEF, r, 0) & 7) == 1 && dn_type_name(dn_cell_string(&meta, T_TYPEDEF, r, 1)) == name &&
+            dn_cell_string(&meta, T_TYPEDEF, r, 2) == ns) {
+            row = r;
+            same = 1;
+        }
+    }
+    if (!same) return 0;
+
+    // The assembly first, then the type (which decides the usings) after
+    // room for them, then the usings and the type in its namespace.
+    DnText o = { out->text, 0, out->capacity, 0 };
+    String assembly = path_stem(assembly_path);
+    if ((meta.ok & (1ull << T_ASSEMBLY)) && meta.info.rows[T_ASSEMBLY]) {
+        String n = dn_cell_string(&meta, T_ASSEMBLY, 1, 7);
+        if (n.len) assembly = n;
+    }
+    dn_putz(&o, "#region Assembly ");
+    dn_puts(&o, assembly);
+    if ((meta.ok & (1ull << T_ASSEMBLY)) && meta.info.rows[T_ASSEMBLY]) {
+        dn_putf(&o, ", Version=%u.%u.%u.%u", dn_cell(&meta, T_ASSEMBLY, 1, 1), dn_cell(&meta, T_ASSEMBLY, 1, 2),
+                dn_cell(&meta, T_ASSEMBLY, 1, 3), dn_cell(&meta, T_ASSEMBLY, 1, 4));
+    }
+    dn_putz(&o, "\n// ");
+    dn_puts(&o, str_prefix(assembly_path, MIN(assembly_path.len, 1024u)));
+    dn_putz(&o, "\n#endregion\n\n");
+    u32 usings = MIN((u32)DN_SOURCE_USINGS, out->capacity / 8);
+    u32 room = usings + 2 * DN_SOURCE_RESERVE + ns.len + 16;
+    if (o.full || room >= out->capacity - o.len) return 0;
+    ArenaMark mark = arena_mark(scratch);
+    char* body_chars = (char*)arena_push(scratch, out->capacity, 8);
+    if (!body_chars) return 0;
+    DnText body = { body_chars, 0, out->capacity - o.len - room, 0 };
+    DnSource s;
+    memset(&s, 0, sizeof(s));
+    s.m = &meta;
+    s.out = &body;
+    s.own_ns = ns;
+    s.member = member;
+    s.member_at = INVALID_INDEX;
+    s.shown = row;
+    s.import_cap = usings;
+    dn_source_type(&s, row, ns.len ? 1u : 0u);
+    out->truncated = s.dropped > 0;
+    // Usings, sorted.
+    for (u32 i = 1; i < s.import_count; ++i) {
+        String v = s.imports[i];
+        u32 j = i;
+        for (; j > 0 && dn_import_before(v, s.imports[j - 1]); --j) s.imports[j] = s.imports[j - 1];
+        s.imports[j] = v;
+    }
+    for (u32 i = 0; i < s.import_count; ++i) {
+        dn_putz(&o, "using ");
+        dn_puts(&o, s.imports[i]);
+        dn_putz(&o, ";\n");
+    }
+    if (s.import_count) dn_putz(&o, "\n");
+    if (ns.len) {
+        dn_putz(&o, "namespace ");
+        dn_puts(&o, ns);
+        dn_putz(&o, "\n{\n");
+    }
+    u32 body_at = o.len;
+    dn_put(&o, body.p, body.len);
+    if (ns.len) dn_putz(&o, "}\n");
+    arena_restore(mark);
+    if (o.full) return 0;
+    out->length = o.len;
+    // Where the caret goes: the member's name, else the type's.
+    u32 at = body_at + (s.member_at != INVALID_INDEX ? s.member_at : s.type_at);
+    u32 line = 1, line_start = 0;
+    for (u32 i = 0; i < at && i < o.len; ++i) {
+        if (o.p[i] == '\n') {
+            ++line;
+            line_start = i + 1;
+        }
+    }
+    out->line = line;
+    out->column = at - line_start;
     return 1;
 }
 

@@ -467,6 +467,18 @@ static b32 shell_wait_counterpart(u32 documents) {
     return 0;
 }
 
+// Waits until Go To Definition's answer was taken (the UI polls for it).
+static b32 shell_wait_definition(void) {
+    for (u32 i = 0; i < 5000; ++i) {
+        pump_messages();
+        app_definition_poll();
+        settle_shell();
+        if (!g_app.definition_seq) return 1;
+        Sleep(1);
+    }
+    return 0;
+}
+
 static u32 shell_panels_of_kind(u32 kind) {
     u32 count = 0;
     for (u32 p = 0; p < g_app.dock.panel_count; ++p) {
@@ -632,6 +644,38 @@ static void test_shell_solution(void) {
     if (source) app_close_document(source);
     settle_shell();
     CHECK(app_document_count() == 1);
+
+    printf("shell: go to definition\n");
+    // Alt+G on a member: the completion worker finds Widget::width in the
+    // header, whose tab is open already, and the caret goes to the name.
+    const char* use = "#include \"Widget.h\"\nint area(Widget w) { return w.width; }\n";
+    const char* error = 0;
+    CHECK(app_open_text(STR("C:\\use.cpp"), INVALID_INDEX, str_cstr(use), &error));
+    AppDocument* user = app_active_document();
+    CHECK(user && user != doc && app_document_count() == 2);
+    if (user) {
+        u32 at = (u32)(strstr(use, "w.width") - use) + 4;
+        editor_set_caret(&user->editor, at, at);
+        set_key_down(VK_MENU, 1);
+        SendMessageW(hwnd, WM_SYSKEYDOWN, 'G', 0);
+        set_key_down(VK_MENU, 0);
+        CHECK(g_app.last_command == APP_CMD_GO_TO_DEFINITION);
+        CHECK(shell_wait_definition());
+        CHECK(app_active_document() == doc && app_document_count() == 2);
+        EditorBuffer* e = &doc->editor;
+        u32 head = e->carets[e->primary].head;
+        CHECK(editor_line_of(e, head) == 2 && head - editor_line_start(e, 2) == 8);
+        CHECK(ui_has_focus(&g_app.ui, app_document_id(doc)));
+        // Where there is nothing to go to, nothing changes.
+        app_activate_panel(user->panel);
+        editor_set_caret(&user->editor, 2, 2);   // in "#include"
+        app_execute(APP_CMD_GO_TO_DEFINITION);
+        CHECK(shell_wait_definition() && app_active_document() == user && app_document_count() == 2);
+        app_close_document(user);
+        app_activate_panel(doc->panel);
+        settle_shell();
+    }
+    CHECK(app_document_count() == 1 && app_active_document() == doc);
     // A file that is not text shows its details instead.
     u32 logo = shell_find_node("logo.png");
     require(logo != INVALID_INDEX, "logo.png node");
@@ -709,9 +753,10 @@ static void test_shell_solution(void) {
     settle_shell();
     char word[64];
     CHECK(app_caret_word(word, sizeof(word)) && strcmp(word, "Widget") == 0 && w->viewport.popup_count == 1);
-    const u32 first_item[] = { (u32)m->popup_item_height };
+    // Go To Definition, then Find All References.
+    const u32 first_items[] = { (u32)m->popup_item_height, (u32)m->popup_item_height };
     s32 fx, fy;
-    shell_popup_item(0, first_item, 0, &fx, &fy);
+    shell_popup_item(0, first_items, 1, &fx, &fy);
     shell_click(fx, fy);
     // The results come up in the Find Results panel, docked with the
     // terminal under the documents, and the keyboard goes to them.
@@ -1789,20 +1834,24 @@ static void test_shell_window(void) {
     CHECK(!editor_dirty(&big->editor));
 
     printf("shell: context menu\n");
-    // Right click: the document's context menu. Find All References is
-    // disabled without a solution; Select All is the last item.
+    // Right click: the document's context menu. Go To Definition is disabled
+    // in plain text, Find All References without a solution; Select All is
+    // the last item.
     SendMessageW(hwnd, WM_RBUTTONDOWN, MK_RBUTTON, client_lparam(doc_x - 200, doc_y));
     SendMessageW(hwnd, WM_RBUTTONUP, 0, client_lparam(doc_x - 200, doc_y));
     settle_shell();
     CHECK(w->viewport.popup_count == 1 && w->viewport.menu_bar_open == -1);
-    // Find All References, Toggle Header/Source File | Undo, Redo | Cut,
-    // Copy, Paste, Delete | Select All.
-    const u32 context_heights[] = { (u32)item, (u32)item, (u32)sep, (u32)item, (u32)item, (u32)sep,
+    // Go To Definition, Find All References, Toggle Header/Source File |
+    // Undo, Redo | Cut, Copy, Paste, Delete | Select All.
+    const u32 context_heights[] = { (u32)item, (u32)item, (u32)item, (u32)sep, (u32)item, (u32)item, (u32)sep,
                                     (u32)item, (u32)item, (u32)item, (u32)item, (u32)sep, (u32)item };
     shell_popup_item(0, context_heights, 0, &ix, &iy);
     shell_click(ix, iy);
+    CHECK(w->viewport.popup_count == 1 && g_app.definition_seq == 0);
+    shell_popup_item(0, context_heights, 1, &ix, &iy);
+    shell_click(ix, iy);
     CHECK(w->viewport.popup_count == 1 && !g_app.finder_open);
-    shell_popup_item(0, context_heights, 11, &ix, &iy);
+    shell_popup_item(0, context_heights, 12, &ix, &iy);
     shell_click(ix, iy);
     CHECK(w->viewport.popup_count == 0 && g_app.last_command == APP_CMD_SELECT_ALL);
     CHECK(editor_caret_start(&big->editor.carets[0]) == 0 && editor_caret_end(&big->editor.carets[0]) == length);

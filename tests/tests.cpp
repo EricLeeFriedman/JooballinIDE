@@ -3,6 +3,7 @@
 // The tests describe what the product must do (open .sln/.slnx files and show
 // everything a Solution Explorer would show, using only up-front memory, and
 // never crash on bad input), not how the current code happens to work.
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #if defined(_WIN32)
@@ -5548,6 +5549,25 @@ static void test_completion_worker(void) {
         r = worker_result(w, r);
         CHECK(r->described == described && str_make(r->description, r->description_len) == STR("int shape_id"));
 
+        // Go To Definition: answered on the worker, a list's place taken.
+        seq = worker_post(w, &f, 0, "void f() {\n    geo::Circle c(1);\n    float a = c.ar|ea();\n}",
+                          COMPLETION_REQUEST_DEFINITION | COMPLETION_REQUEST_INDEX);
+        r = worker_result(w, r);
+        CHECK(r->definition_seq == seq && r->list_seq == 0 && r->signature_seq == 0 &&
+              r->definition.kind == COMPLETION_DEFINITION_FILE && r->definition.line == 4 &&
+              search_file_name(&f.s.index, r->definition.file) == STR("Shapes.cpp"));
+        // It carries the file's text, so the UI opens it without reading the disk.
+        CHECK(r->definition.text && str_make(r->definition.text, r->definition.text_len) == str_cstr(g_shapes_cpp));
+        // Without the index flag the index is not read: the document only.
+        seq = worker_post(w, &f, 0, "void f() {\n    geo::Circle c(1);\n    float a = c.ar|ea();\n}",
+                          COMPLETION_REQUEST_DEFINITION);
+        r = worker_result(w, r);
+        CHECK(r->definition_seq == seq && r->definition.kind == COMPLETION_DEFINITION_NONE);
+        // The next request clears it.
+        seq = worker_post(w, &f, "Shapes.cpp", "void geo::Circle::resize(float factor) {\n    c|", list);
+        r = worker_result(w, r);
+        CHECK(r->list_seq == seq && r->definition_seq == 0);
+
         // Parameter info, and another overload on request.
         seq = worker_post(w, &f, "Shapes.cpp", "void f() {\n    geo::Circle c(1);\n    c.resize(2.0f, |",
                           COMPLETION_REQUEST_SIGNATURE | COMPLETION_REQUEST_INDEX);
@@ -7879,7 +7899,8 @@ static void tw32(u8* p, u32 v) {
     tw16(p + 2, v >> 16);
 }
 
-static u32 test_image(u8* out, u32 capacity, const u8* tables, u32 t, const u8* strings, u32 slen);
+static u32 test_image(u8* out, u32 capacity, const u8* tables, u32 t, const u8* strings, u32 slen,
+                      const u8* blob = 0, u32 blen = 0);
 
 // A minimal .NET assembly: one PE32 section with a CLI header and metadata
 // whose TypeDef table has a public type in each namespace of `defined` and
@@ -7946,14 +7967,18 @@ static u32 test_assembly(u8* out, u32 capacity, const char* const* defined, u32 
     return test_image(out, capacity, tables, t, strings, slen);
 }
 
-// An assembly image around a #~ stream and a #Strings heap.
-static u32 test_image(u8* out, u32 capacity, const u8* tables, u32 t, const u8* strings, u32 slen) {
+// An assembly image around a #~ stream and a #Strings heap (and a #Blob
+// heap when `blob` is given).
+static u32 test_image(u8* out, u32 capacity, const u8* tables, u32 t, const u8* strings, u32 slen,
+                      const u8* blob, u32 blen) {
     memset(out, 0, capacity);
     t = (t + 3) & ~3u;
     slen = (slen + 3) & ~3u;
-    // The metadata root and its two streams.
-    const u32 header = 64;
-    u32 md_size = header + t + slen;
+    u32 blob_bytes = blob ? blen : 0;
+    blen = blob ? (blen + 3) & ~3u : 0;
+    // The metadata root and its streams.
+    const u32 header = blob ? 80 : 64;
+    u32 md_size = header + t + slen + blen;
     const u32 raw = 0x200, rva = 0x2000, md_at = 0x248;
     u32 total = md_at + md_size;
     if (total > capacity) return 0;
@@ -7963,13 +7988,19 @@ static u32 test_image(u8* out, u32 capacity, const u8* tables, u32 t, const u8* 
     tw16(md + 6, 1);
     tw32(md + 12, 12);
     memcpy(md + 16, "v4.0.30319", 10);
-    tw16(md + 30, 2);
+    tw16(md + 30, blob ? 3 : 2);
     tw32(md + 32, header);
     tw32(md + 36, t);
     memcpy(md + 40, "#~", 2);
     tw32(md + 44, header + t);
     tw32(md + 48, slen);
     memcpy(md + 52, "#Strings", 8);
+    if (blob) {
+        tw32(md + 64, header + t + slen);
+        tw32(md + 68, blen);
+        memcpy(md + 72, "#Blob", 5);
+        memcpy(md + header + t + slen, blob, blob_bytes);
+    }
     memcpy(md + header, tables, t);
     memcpy(md + header + t, strings, slen);
     // DOS header, PE signature, COFF header, PE32 optional header.
@@ -8281,6 +8312,409 @@ static void test_dotnet_reads_types(void) {
                   types.type_first[i] + types.type_member_count[i] <= types.member_count);
         }
         for (u32 m = 0; m < types.member_count; ++m) CHECK(types.member_name[m] < types.name_count);
+    }
+    memory_shutdown(&memory);
+}
+
+// Metadata tables written row by row (every index two bytes), then laid
+// out as a #~ stream in table order.
+struct TestTables {
+    u8  data[48][512];
+    u32 used[48];
+    u32 rows[48];
+};
+
+// A row of `table`: `widths` has a digit (2 or 4) per column.
+static void tt_row(TestTables* tt, u32 table, const char* widths, ...) {
+    va_list args;
+    va_start(args, widths);
+    for (const char* w = widths; *w; ++w) {
+        u32 v = va_arg(args, u32);
+        u8* p = tt->data[table] + tt->used[table];
+        if (*w == '4') tw32(p, v);
+        else tw16(p, v);
+        tt->used[table] += (u32)(*w - '0');
+    }
+    va_end(args);
+    ++tt->rows[table];
+}
+
+static u32 tt_build(const TestTables* tt, u64 sorted, u8* out, u32 capacity) {
+    memset(out, 0, capacity);
+    out[4] = 2;
+    out[7] = 1;
+    u64 valid = 0;
+    for (u32 i = 0; i < 48; ++i) valid |= tt->rows[i] ? 1ull << i : 0;
+    tw32(out + 8, (u32)valid);
+    tw32(out + 12, (u32)(valid >> 32));
+    tw32(out + 16, (u32)sorted);
+    tw32(out + 20, (u32)(sorted >> 32));
+    u32 t = 24;
+    for (u32 i = 0; i < 48; ++i) {
+        if (tt->rows[i]) {
+            tw32(out + t, tt->rows[i]);
+            t += 4;
+        }
+    }
+    for (u32 i = 0; i < 48; ++i) {
+        if (t + tt->used[i] > capacity) return 0;
+        memcpy(out + t, tt->data[i], tt->used[i]);
+        t += tt->used[i];
+    }
+    return t;
+}
+
+// Adds a blob (its length first); returns its index.
+static u32 test_blob(u8* heap, u32* used, const u8* bytes, u32 n) {
+    u32 at = *used;
+    heap[at] = (u8)n;
+    memcpy(heap + at + 1, bytes, n);
+    *used += n + 1;
+    return at;
+}
+
+// A blob from a string literal of its bytes.
+#define TEST_BLOB(heap, used, bytes) test_blob(heap, used, (const u8*)bytes, (u32)sizeof(bytes) - 1)
+
+// A class library with real signatures (assembly Acme.Shapes 1.2.3.4):
+//   namespace Acme.Shapes {
+//   public class Box<T> : IComparable<Box<T>> where T : class, new() {
+//       public const int Max = 16;  public static readonly string Name;
+//       public Box(int capacity);   public int Count { get; protected set; }
+//       public T this[int index] { get; }   public event EventHandler Changed;
+//       public virtual bool TryGet(int index, out T value);
+//       public static Box<T> Create(params T[] items);
+//       public static Box<T> operator +(Box<T> a, Box<T> b); }
+//   public enum Mode : byte { Off, On }
+//   public delegate void Notify(string message); }
+static u32 test_shapes_library(u8* out, u32 capacity) {
+    static TestTables tt;
+    memset(&tt, 0, sizeof(tt));
+    u8 strings[1024];
+    memset(strings, 0, sizeof(strings));
+    u32 used = 1;
+    u8 blob[512];
+    memset(blob, 0, sizeof(blob));
+    u32 bused = 1;
+    u32 s_module = test_heap_string(strings, &used, "<Module>");
+    u32 s_ns = test_heap_string(strings, &used, "Acme.Shapes");
+    u32 s_system = test_heap_string(strings, &used, "System");
+    static const char* const refs[] = { "Object", "Enum", "MulticastDelegate", "IComparable`1", "EventHandler",
+                                        "ParamArrayAttribute" };
+    for (u32 i = 0; i < ARRAY_COUNT(refs); ++i) {
+        // TypeRef: ResolutionScope, Name, Namespace.
+        tt_row(&tt, 0x01, "222", 0u, test_heap_string(strings, &used, refs[i]), s_system);
+    }
+    tt_row(&tt, 0x00, "22222", 0u, s_module, 0u, 0u, 0u);   // Module
+    // TypeDef: Flags, Name, Namespace, Extends, FieldList, MethodList.
+    tt_row(&tt, 0x02, "422222", 0u, s_module, 0u, 0u, 1u, 1u);
+    tt_row(&tt, 0x02, "422222", 0x100001u, test_heap_string(strings, &used, "Box`1"), s_ns, (1u << 2) | 1, 1u, 1u);
+    tt_row(&tt, 0x02, "422222", 0x101u, test_heap_string(strings, &used, "Mode"), s_ns, (2u << 2) | 1, 3u, 9u);
+    tt_row(&tt, 0x02, "422222", 0x101u, test_heap_string(strings, &used, "Notify"), s_ns, (3u << 2) | 1, 6u, 9u);
+    // Field: Flags, Name, Signature.
+    tt_row(&tt, 0x04, "222", 0x8056u, test_heap_string(strings, &used, "Max"), TEST_BLOB(blob, &bused, "\x06\x08"));
+    tt_row(&tt, 0x04, "222", 0x0036u, test_heap_string(strings, &used, "Name"), TEST_BLOB(blob, &bused, "\x06\x0E"));
+    tt_row(&tt, 0x04, "222", 0x0606u, test_heap_string(strings, &used, "value__"), TEST_BLOB(blob, &bused, "\x06\x05"));
+    u32 mode_sig = TEST_BLOB(blob, &bused, "\x06\x11\x0C");
+    tt_row(&tt, 0x04, "222", 0x8056u, test_heap_string(strings, &used, "Off"), mode_sig);
+    tt_row(&tt, 0x04, "222", 0x8056u, test_heap_string(strings, &used, "On"), mode_sig);
+    // MethodDef: RVA, ImplFlags, Flags, Name, Signature, ParamList.
+    u32 s_ctor = test_heap_string(strings, &used, ".ctor");
+    tt_row(&tt, 0x06, "422222", 0u, 0u, 0x1886u, s_ctor, TEST_BLOB(blob, &bused, "\x20\x01\x01\x08"), 1u);
+    tt_row(&tt, 0x06, "422222", 0u, 0u, 0x0886u, test_heap_string(strings, &used, "get_Count"),
+           TEST_BLOB(blob, &bused, "\x20\x00\x08"), 2u);
+    tt_row(&tt, 0x06, "422222", 0u, 0u, 0x0884u, test_heap_string(strings, &used, "set_Count"),
+           TEST_BLOB(blob, &bused, "\x20\x01\x01\x08"), 2u);
+    tt_row(&tt, 0x06, "422222", 0u, 0u, 0x0886u, test_heap_string(strings, &used, "get_Item"),
+           TEST_BLOB(blob, &bused, "\x20\x01\x13\x00\x08"), 3u);
+    tt_row(&tt, 0x06, "422222", 0u, 0u, 0x0886u, test_heap_string(strings, &used, "add_Changed"),
+           TEST_BLOB(blob, &bused, "\x20\x01\x01\x12\x15"), 4u);
+    tt_row(&tt, 0x06, "422222", 0u, 0u, 0x01C6u, test_heap_string(strings, &used, "TryGet"),
+           TEST_BLOB(blob, &bused, "\x20\x02\x02\x08\x10\x13\x00"), 5u);
+    tt_row(&tt, 0x06, "422222", 0u, 0u, 0x0096u, test_heap_string(strings, &used, "Create"),
+           TEST_BLOB(blob, &bused, "\x00\x01\x15\x12\x08\x01\x13\x00\x1D\x13\x00"), 7u);
+    tt_row(&tt, 0x06, "422222", 0u, 0u, 0x0896u, test_heap_string(strings, &used, "op_Addition"),
+           TEST_BLOB(blob, &bused, "\x00\x02\x15\x12\x08\x01\x13\x00\x15\x12\x08\x01\x13\x00\x15\x12\x08\x01\x13\x00"),
+           8u);
+    tt_row(&tt, 0x06, "422222", 0u, 0u, 0x1886u, s_ctor, TEST_BLOB(blob, &bused, "\x20\x00\x01"), 10u);
+    tt_row(&tt, 0x06, "422222", 0u, 0u, 0x01C6u, test_heap_string(strings, &used, "Invoke"),
+           TEST_BLOB(blob, &bused, "\x20\x01\x01\x0E"), 10u);
+    // Param: Flags, Sequence, Name.
+    static const char* const params[] = { "capacity", "value", "index", "value", "index", "value", "items", "a", "b",
+                                          "message" };
+    static const u32 sequences[] = { 1, 1, 1, 1, 1, 2, 1, 1, 2, 1 };
+    for (u32 i = 0; i < ARRAY_COUNT(params); ++i) {
+        tt_row(&tt, 0x08, "222", i == 5 ? 2u : 0u, sequences[i], test_heap_string(strings, &used, params[i]));
+    }
+    // InterfaceImpl: Box implements TypeSpec 1, IComparable<Box<T>>.
+    tt_row(&tt, 0x09, "22", 2u, (1u << 2) | 2);
+    tt_row(&tt, 0x1B, "2", TEST_BLOB(blob, &bused, "\x15\x12\x11\x01\x15\x12\x08\x01\x13\x00"));
+    // MemberRef: ParamArrayAttribute's constructor.
+    tt_row(&tt, 0x0A, "222", (6u << 3) | 1, s_ctor, TEST_BLOB(blob, &bused, "\x20\x00\x01"));
+    // Constant: Type, Parent (a field), Value.
+    tt_row(&tt, 0x0B, "222", 0x08u, 1u << 2, TEST_BLOB(blob, &bused, "\x10\x00\x00\x00"));
+    tt_row(&tt, 0x0B, "222", 0x05u, 4u << 2, TEST_BLOB(blob, &bused, "\x00"));
+    tt_row(&tt, 0x0B, "222", 0x05u, 5u << 2, TEST_BLOB(blob, &bused, "\x01"));
+    // CustomAttribute: Create's `items` is a ParamArray.
+    tt_row(&tt, 0x0C, "222", (7u << 5) | 4, (1u << 3) | 3, TEST_BLOB(blob, &bused, "\x01\x00\x00\x00"));
+    // Events, properties and their accessors.
+    tt_row(&tt, 0x12, "22", 2u, 1u);
+    tt_row(&tt, 0x14, "222", 0u, test_heap_string(strings, &used, "Changed"), (5u << 2) | 1);
+    tt_row(&tt, 0x15, "22", 2u, 1u);
+    tt_row(&tt, 0x17, "222", 0u, test_heap_string(strings, &used, "Count"), TEST_BLOB(blob, &bused, "\x28\x00\x08"));
+    tt_row(&tt, 0x17, "222", 0u, test_heap_string(strings, &used, "Item"),
+           TEST_BLOB(blob, &bused, "\x28\x01\x13\x00\x08"));
+    tt_row(&tt, 0x18, "222", 8u, 5u, (1u << 1) | 0);   // add_Changed of event 1
+    tt_row(&tt, 0x18, "222", 2u, 2u, (1u << 1) | 1);   // get_Count
+    tt_row(&tt, 0x18, "222", 1u, 3u, (1u << 1) | 1);   // set_Count
+    tt_row(&tt, 0x18, "222", 2u, 4u, (2u << 1) | 1);   // get_Item
+    // Assembly: HashAlgId, version, Flags, PublicKey, Name, Culture.
+    tt_row(&tt, 0x20, "422242222", 0x8004u, 1u, 2u, 3u, 4u, 0u, 0u, s_ns, 0u);
+    // GenericParam: Number, Flags (class, new()), Owner (Box), Name.
+    tt_row(&tt, 0x2A, "2222", 0u, 0x14u, 2u << 1, test_heap_string(strings, &used, "T"));
+    u64 sorted = (1ull << 0x09) | (1ull << 0x0B) | (1ull << 0x0C) | (1ull << 0x12) | (1ull << 0x15) |
+                 (1ull << 0x18) | (1ull << 0x2A);
+    static u8 tables[8192];
+    u32 t = tt_build(&tt, sorted, tables, sizeof(tables));
+    return t ? test_image(out, capacity, tables, t, strings, used, blob, bused) : 0;
+}
+
+// The line of `text` that holds `needle`, as dotnet_type_source counts.
+static b32 source_has_line(String text, const char* line) {
+    u32 len = (u32)strlen(line);
+    for (u32 at = 0; at < text.len;) {
+        u32 end = str_find_char(text, '\n', at);
+        if (end == INVALID_INDEX) end = text.len;
+        String l = str_trim(str_make(text.data + at, end - at));
+        if (l == str_make(line, len)) return 1;
+        at = end + 1;
+    }
+    return 0;
+}
+
+// Go To Definition on an assembly type shows its metadata as C#, the way
+// Visual Studio does, with the caret on the member asked for.
+static void test_dotnet_type_source(void) {
+    Memory memory;
+    CHECK(memory_init(&memory, test_budget()));
+    static u8 image[16384];
+    u32 size = test_shapes_library(image, sizeof(image));
+    CHECK(size > 0);
+    u32 cli = 0, at = 0, md = 0;
+    CHECK(dotnet_assembly_cli(str_make((const char*)image, size), size, &cli));
+    CHECK(dotnet_assembly_metadata(str_make((const char*)image, size), str_make((const char*)image + cli, DOTNET_CLI_BYTES),
+                                   size, &at, &md));
+    String metadata = str_make((const char*)image + at, md);
+    static char text[DOTNET_SOURCE_BYTES];
+    DotnetSource out;
+    memset(&out, 0, sizeof(out));
+    out.text = text;
+    out.capacity = sizeof(text);
+    String path = STR("C:\\libs\\Acme.Shapes.dll");
+    CHECK(dotnet_type_source(metadata, path, 2, STR("Acme.Shapes"), STR("Box"), STR("TryGet"), &memory.scratch, &out));
+    String src = str_make(out.text, out.length);
+    CHECK(!out.truncated);
+    static const char* const box[] = {
+        "#region Assembly Acme.Shapes, Version=1.2.3.4",
+        "// C:\\libs\\Acme.Shapes.dll",
+        "#endregion",
+        "using System;",
+        "namespace Acme.Shapes",
+        "public class Box<T> : IComparable<Box<T>> where T : class, new()",
+        "public const int Max = 16;",
+        "public static readonly string Name;",
+        "public Box(int capacity);",
+        "public int Count { get; protected set; }",
+        "public T this[int index] { get; }",
+        "public event EventHandler Changed;",
+        "public virtual bool TryGet(int index, out T value);",
+        "public static Box<T> Create(params T[] items);",
+        "public static Box<T> operator +(Box<T> a, Box<T> b);",
+    };
+    for (u32 i = 0; i < ARRAY_COUNT(box); ++i) {
+        CHECK(source_has_line(src, box[i]));
+        if (!source_has_line(src, box[i])) printf("missing: %s\n%.*s\n", box[i], (int)src.len, src.data);
+    }
+    // The members' order: fields, constructors, properties, events, methods, operators.
+    CHECK(str_find(src, STR("Max ="), 0) < str_find(src, STR("Box(int"), 0) &&
+          str_find(src, STR("Box(int"), 0) < str_find(src, STR("Count {"), 0) &&
+          str_find(src, STR("Changed;"), 0) < str_find(src, STR("TryGet("), 0) &&
+          str_find(src, STR("Create("), 0) < str_find(src, STR("operator +"), 0));
+    // The caret goes to the member's name.
+    u32 name_at = str_find(src, STR("TryGet("), 0);
+    u32 line_start = 0, line = 1;
+    for (u32 i = 0; i < name_at; ++i) {
+        if (src.data[i] == '\n') {
+            ++line;
+            line_start = i + 1;
+        }
+    }
+    CHECK(out.line == line && out.column == name_at - line_start);
+    // Without a member (or one it does not have), the type's name.
+    CHECK(dotnet_type_source(metadata, path, 2, STR("Acme.Shapes"), STR("Box"), STR(""), &memory.scratch, &out));
+    src = str_make(out.text, out.length);
+    String type_line = STR("    public class Box<T>");
+    u32 type_at = str_find(src, type_line, 0);
+    CHECK(type_at != INVALID_INDEX && out.column == 17);
+    CHECK(dotnet_type_source(metadata, path, 2, STR("Acme.Shapes"), STR("Box"), STR("Nope"), &memory.scratch, &out) &&
+          out.column == 17);
+    // The constructor is found by the type's name, an operator by its metadata name.
+    CHECK(dotnet_type_source(metadata, path, 2, STR("Acme.Shapes"), STR("Box"), STR("op_Addition"), &memory.scratch,
+                             &out));
+    src = str_make(out.text, out.length);
+    CHECK(out.column == 29 && str_starts_with(str_skip(src, str_find(src, STR("operator +"), 0)), STR("operator +")));
+    // An enum with its underlying type, and a delegate.
+    CHECK(dotnet_type_source(metadata, path, 3, STR("Acme.Shapes"), STR("Mode"), STR("On"), &memory.scratch, &out));
+    src = str_make(out.text, out.length);
+    CHECK(source_has_line(src, "public enum Mode : byte") && source_has_line(src, "Off = 0,") &&
+          source_has_line(src, "On = 1"));
+    CHECK(dotnet_type_source(metadata, path, 4, STR("Acme.Shapes"), STR("Notify"), STR(""), &memory.scratch, &out));
+    src = str_make(out.text, out.length);
+    CHECK(source_has_line(src, "public delegate void Notify(string message);") && out.column == 25);
+    // A stale row (the assembly was rebuilt) finds the type by name; a type
+    // it does not have is refused.
+    CHECK(dotnet_type_source(metadata, path, 3, STR("Acme.Shapes"), STR("Box"), STR(""), &memory.scratch, &out) &&
+          source_has_line(str_make(out.text, out.length), "public class Box<T> : IComparable<Box<T>> where T : class, new()"));
+    CHECK(!dotnet_type_source(metadata, path, 2, STR("Acme.Shapes"), STR("Missing"), STR(""), &memory.scratch, &out));
+    CHECK(!dotnet_type_source(STR("not metadata"), path, 2, STR("Acme.Shapes"), STR("Box"), STR(""), &memory.scratch,
+                              &out));
+    // Full is not fatal: what does not fit is left out and said, and the text still closes.
+    static char small[1100];
+    DotnetSource cut;
+    memset(&cut, 0, sizeof(cut));
+    cut.text = small;
+    cut.capacity = sizeof(small);
+    CHECK(dotnet_type_source(metadata, path, 2, STR("Acme.Shapes"), STR("Box"), STR("operator"), &memory.scratch, &cut));
+    String part = str_make(cut.text, cut.length);
+    CHECK(cut.truncated && cut.length <= cut.capacity && str_find(part, STR("more members did not fit."), 0) != INVALID_INDEX &&
+          source_has_line(part, "public class Box<T> : IComparable<Box<T>> where T : class, new()") &&
+          str_ends_with_nocase(part, STR("    }\n}\n")));
+    // Every input is hostile: every cut and thousands of damaged copies are
+    // shown as far as they read or refused, never read past.
+    static u8 copy[16384];
+    for (u32 c = 0; c < size; c += 3) {
+        memcpy(copy, image, c);
+        u32 cut_md = c > at ? MIN(md, c - at) : 0;
+        dotnet_type_source(str_make((const char*)copy + at, cut_md), path, 2, STR("Acme.Shapes"), STR("Box"),
+                           STR("TryGet"), &memory.scratch, &out);
+        CHECK(out.length <= out.capacity);
+    }
+    u32 seed = 777;
+    for (u32 round = 0; round < 4000; ++round) {
+        memcpy(copy, image, size);
+        for (u32 k = 0; k < 4; ++k) {
+            seed = seed * 1103515245u + 12345u;
+            u32 pos = at + (seed >> 8) % md;
+            seed = seed * 1103515245u + 12345u;
+            copy[pos] = (u8)(seed >> 16);
+        }
+        for (u32 row = 2; row <= 4; ++row) {
+            static const char* const names[] = { "Box", "Mode", "Notify" };
+            dotnet_type_source(str_make((const char*)copy + at, md), path, row, STR("Acme.Shapes"),
+                               str_cstr(names[row - 2]), STR("Count"), &memory.scratch, &out);
+            CHECK(out.length <= out.capacity && (!out.length || out.line >= 1));
+        }
+    }
+    CHECK(memory.scratch.used == 0);
+    memory_shutdown(&memory);
+}
+
+// The metadata source of `type` read from its assembly at `path` (a file of `assemblies`).
+static b32 sdk_type_source(Memory* memory, String path, const DotnetNamespaces* ns, const DotnetTypes* types, u32 type,
+                           const char* member, DotnetSource* out) {
+    String image;
+    ArenaMark mark = arena_mark(&memory->files);
+    b32 ok = platform_read_file(&memory->files, &memory->scratch, path, &image);
+    u32 cli = 0, at = 0, size = 0;
+    ok = ok && dotnet_assembly_cli(image, image.len, &cli) &&
+         dotnet_assembly_metadata(image, str_make(image.data + cli, DOTNET_CLI_BYTES), image.len, &at, &size) &&
+         dotnet_type_source(str_make(image.data + at, size), path, types->type_row[type],
+                            dotnet_namespace(ns, types->type_namespace[type]), dotnet_name(types, types->type_name[type]),
+                            str_cstr(member), &memory->scratch, out);
+    arena_restore(mark);
+    return ok;
+}
+
+// Whether line `line` (1-based) of `text` has `needle` at byte `column`.
+static b32 source_line_at(String text, u32 line, u32 column, const char* needle) {
+    u32 at = 0;
+    for (u32 l = 1; l < line && at < text.len; ++l) {
+        u32 nl = str_find_char(text, '\n', at);
+        if (nl == INVALID_INDEX) return 0;
+        at = nl + 1;
+    }
+    return at + column <= text.len && str_starts_with(str_skip(text, at + column), str_cstr(needle));
+}
+
+// On a machine with the .NET SDK, the real reference assemblies read as
+// Visual Studio shows them: List<T> of System.Collections and String of
+// System.Runtime. Skipped without the SDK.
+static void test_dotnet_type_source_sdk(void) {
+    Memory memory;
+    MemoryBudget budget = test_budget();
+    budget.permanent = MB(48);   // the types and their names
+    budget.files = MB(64);       // an assembly at a time
+    CHECK(memory_init(&memory, budget));
+    DotnetRoots roots;
+    memset(&roots, 0, sizeof(roots));
+    dotnet_default_roots(&memory.permanent, &memory.scratch, &roots);
+    DotnetAssemblies found;
+    memset(&found, 0, sizeof(found));
+    static const char* const frameworks[] = { "F net10.0\n", "F net9.0\n", "F net8.0\n" };
+    for (u32 i = 0; i < ARRAY_COUNT(frameworks) && !found.count && roots.sdk.len; ++i) {
+        dotnet_resolve(&memory.permanent, &memory.scratch, str_cstr(frameworks[i]), &roots, &found);
+    }
+    String collections = str_make("", 0), runtime = str_make("", 0);
+    for (u32 i = 0; i < found.count; ++i) {
+        if (str_eq_nocase(path_file_name(found.paths[i]), STR("System.Collections.dll"))) collections = found.paths[i];
+        if (str_eq_nocase(path_file_name(found.paths[i]), STR("System.Runtime.dll"))) runtime = found.paths[i];
+    }
+    if (!collections.len || !runtime.len) {
+        printf("dotnet: no .NET reference pack here; real assemblies not checked\n");
+        memory_shutdown(&memory);
+        return;
+    }
+    DotnetNamespaces ns = {};
+    DotnetTypes types = {};
+    CHECK(dotnet_namespaces_init(&ns, &memory.permanent) && dotnet_types_init(&types, &memory.permanent));
+    String paths[2] = { collections, runtime };
+    for (u32 i = 0; i < 2; ++i) {
+        String image;
+        ArenaMark mark = arena_mark(&memory.files);
+        CHECK(platform_read_file(&memory.files, &memory.scratch, paths[i], &image));
+        types.assembly = i;
+        CHECK(dotnet_read_assembly(image, &ns, &types));
+        arena_restore(mark);
+    }
+    static char text[DOTNET_SOURCE_BYTES];
+    DotnetSource out;
+    memset(&out, 0, sizeof(out));
+    out.text = text;
+    out.capacity = sizeof(text);
+    u32 list = dotnet_types_find(&types, dotnet_namespaces_find(&ns, STR("System.Collections.Generic")), STR("List"));
+    CHECK(list != INVALID_INDEX && types.type_assembly[list] == 0);
+    if (list != INVALID_INDEX) {
+        CHECK(sdk_type_source(&memory, collections, &ns, &types, list, "Add", &out));
+        String src = str_make(out.text, out.length);
+        u32 head = str_find(src, STR("    public class List<T> : "), 0);
+        CHECK(head != INVALID_INDEX && str_find(src, STR("IList<T>"), head) != INVALID_INDEX);
+        CHECK(source_has_line(src, "namespace System.Collections.Generic") && source_has_line(src, "public List();") &&
+              source_has_line(src, "public int Count { get; }") &&
+              source_has_line(src, "public T this[int index] { get; set; }") &&
+              source_has_line(src, "public void Add(T item);"));
+        CHECK(!out.truncated && source_line_at(src, out.line, out.column, "Add(T item)"));
+    }
+    u32 string_type = dotnet_types_find(&types, dotnet_namespaces_find(&ns, STR("System")), STR("String"));
+    CHECK(string_type != INVALID_INDEX && types.type_assembly[string_type] == 1);
+    if (string_type != INVALID_INDEX) {
+        CHECK(sdk_type_source(&memory, runtime, &ns, &types, string_type, "Length", &out));
+        String src = str_make(out.text, out.length);
+        CHECK(str_find(src, STR("    public sealed class String : "), 0) != INVALID_INDEX);
+        CHECK(source_has_line(src, "public static readonly string Empty;") &&
+              source_has_line(src, "public int Length { get; }") &&
+              source_has_line(src, "public char this[int index] { get; }") &&
+              source_has_line(src, "public int IndexOf(char value);"));
+        CHECK(source_line_at(src, out.line, out.column, "Length { get; }"));
     }
     memory_shutdown(&memory);
 }
@@ -9285,7 +9719,214 @@ static void test_completion_assembly_types(void) {
     memory_shutdown(&memory);
 }
 
-static u32 worker_post_text(CompletionWorker* w, const char* marked, u32 language) {
+static CompletionDefinition g_definition;
+static ScannedSymbol g_definition_symbols[COMPLETION_DEFINITION_SYMBOLS];
+
+// Go To Definition at `|` in `marked` (a document of the fixture's file
+// `file`, or of none); `f` null: without a solution.
+static const CompletionDefinition* define(CompletionFixture* f, const char* file, const char* marked,
+                                          SourceLanguage language = SOURCE_C_FAMILY) {
+    CompletionSource src;
+    memset(&src, 0, sizeof(src));
+    src.caret = caret_text(marked, g_completion_text, sizeof(g_completion_text));
+    src.text = g_completion_text;
+    src.length = (u32)strlen(g_completion_text);
+    src.language = language;
+    src.file = f && file ? completion_file(f, file) : INVALID_INDEX;
+    src.files = f ? &f->files : 0;
+    src.namespaces = &g_using_namespaces;
+    src.types = &g_using_types;
+    completion_definition(&g_completion, f ? &f->s.index : 0, &src, g_definition_symbols, &g_definition);
+    return &g_definition;
+}
+
+// The answer is line `line` of the fixture's file `name`, the caret's name at `column`.
+static b32 defined_in(CompletionFixture* f, const CompletionDefinition* d, const char* name, u32 line, u32 column) {
+    return d->kind == COMPLETION_DEFINITION_FILE && d->file < f->s.index.file_count &&
+           search_file_name(&f->s.index, d->file) == str_cstr(name) && d->line == line && d->column == column;
+}
+
+// The answer is the `nth` (0-based) occurrence of `needle` in the document.
+static b32 defined_here(const CompletionDefinition* d, const char* needle, u32 nth = 0) {
+    const char* at = g_completion_text;
+    for (u32 i = 0; at && i <= nth; ++i) {
+        at = strstr(i ? at + 1 : at, needle);
+    }
+    return at && d->kind == COMPLETION_DEFINITION_DOCUMENT && d->offset == (u32)(at - g_completion_text);
+}
+
+// Go To Definition goes where the name at the caret is declared, the way
+// completion reads the code there: locals, members of the type an access
+// resolves to, the enclosing class, then the solution; definitions before
+// declarations, and again toggles between them.
+static void test_go_to_definition(void) {
+    // No reference assemblies here (an earlier test's are gone with its memory).
+    memset(&g_using_namespaces, 0, sizeof(g_using_namespaces));
+    memset(&g_using_types, 0, sizeof(g_using_types));
+    CompletionFixture f;
+    CHECK(completion_fixture_create(&f));
+    if (f.s.ok) {
+        const CompletionDefinition* d;
+        // Locals and parameters: in the document.
+        d = define(&f, 0, "void f(int param_b) {\n    int count_local = 0;\n    count_lo|cal += param_b;\n}");
+        CHECK(defined_here(d, "count_local") && str_cstr(d->name) == STR("count_local"));
+        d = define(&f, 0, "void f(int param_b) {\n    int count_local = 0;\n    count_local += param_|b;\n}");
+        CHECK(defined_here(d, "param_b"));
+        // The caret at a name's end counts as on it.
+        d = define(&f, 0, "void f(int param_b) {\n    return param_b|;\n}");
+        CHECK(defined_here(d, "param_b"));
+        // A member of the type a member access resolves to, and of its bases.
+        d = define(&f, 0, "void f() {\n    geo::Circle c(1);\n    c.rad|ius = 2;\n}");
+        CHECK(defined_in(&f, d, "Shapes.h", 16, 10));
+        d = define(&f, 0, "void f() {\n    geo::Circle c(1);\n    c.col|or = geo::COLOR_RED;\n}");
+        CHECK(defined_in(&f, d, "Shapes.h", 10, 10));
+        // In a member function, its class's members first.
+        d = define(&f, "Shapes.cpp", "void geo::Circle::resize(float factor) {\n    radi|us = factor;\n}");
+        CHECK(defined_in(&f, d, "Shapes.h", 16, 10));
+        // A member function defined out of line: its definition, then
+        // (going again from there) its declaration.
+        d = define(&f, 0, "void f() {\n    geo::Circle c(1);\n    float a = c.ar|ea();\n}");
+        CHECK(defined_in(&f, d, "Shapes.cpp", 4, 19));
+        char marked[1024];
+        snprintf(marked, sizeof(marked), "%s", g_shapes_cpp);
+        char* area = strstr(marked, "area() const {");
+        CHECK(area != 0);
+        if (area) {
+            memmove(area + 3, area + 2, strlen(area + 2) + 1);
+            area[2] = '|';
+            d = define(&f, "Shapes.cpp", marked);
+            CHECK(defined_in(&f, d, "Shapes.h", 17, 10));
+        }
+        // A free function: its definition in the source file, then its declaration.
+        d = define(&f, 0, "void g() {\n    float t = compute_to|tal(1, 2.0f);\n}");
+        CHECK(defined_in(&f, d, "Shapes.cpp", 3, 6));
+        snprintf(marked, sizeof(marked), "%s", g_shapes_cpp);
+        char* total = strstr(marked, "compute_total(int");
+        if (total) {
+            memmove(total + 1, total, strlen(total) + 1);
+            *total = '|';
+            d = define(&f, "Shapes.cpp", marked);
+            CHECK(defined_in(&f, d, "Shapes.h", 25, 6));
+        }
+        // Types, typedefs, enumerators and macros.
+        d = define(&f, 0, "void g() {\n    geo::Cir|cle c(1);\n}");
+        CHECK(defined_in(&f, d, "Shapes.h", 13, 6));
+        d = define(&f, 0, "void g() {\n    geo::Rou|nd r(1);\n}");
+        CHECK(defined_in(&f, d, "Shapes.h", 22, 15));
+        d = define(&f, 0, "void g() {\n    geo::Color c = geo::COLOR_GRE|EN;\n}");
+        CHECK(defined_in(&f, d, "Shapes.h", 4, 24));
+        d = define(&f, 0, "int a[SHAPE_|MAX];");
+        CHECK(defined_in(&f, d, "Shapes.h", 2, 8));
+        // The document's own declarations are as it is now, unsaved or not.
+        d = define(&f, "Shapes.cpp", "struct Fresh { int zap; };\nvoid g() {\n    Fre|sh x;\n}");
+        CHECK(defined_here(d, "Fresh"));
+        // Nowhere to go: comments, strings, keywords, numbers, unknown names.
+        CHECK(define(&f, 0, "// compute_to|tal")->kind == COMPLETION_DEFINITION_NONE);
+        CHECK(define(&f, 0, "const char* s = \"compute_to|tal\";")->kind == COMPLETION_DEFINITION_NONE);
+        CHECK(define(&f, 0, "void g() { whi|le (1) {} }")->kind == COMPLETION_DEFINITION_NONE);
+        CHECK(define(&f, 0, "int x = 12|34;")->kind == COMPLETION_DEFINITION_NONE);
+        CHECK(define(&f, 0, "void g() { no_such_na|me(); }")->kind == COMPLETION_DEFINITION_NONE);
+        CHECK(define(&f, 0, "void g() { |  }")->kind == COMPLETION_DEFINITION_NONE);
+        // C# solution types.
+        d = define(&f, 0, "using Tools;\nclass C { void M() { var r = Runner.Ma|ke(); } }", SOURCE_CSHARP);
+        CHECK(defined_in(&f, d, "Tools.cs", 3, 63));
+        d = define(&f, 0, "using Tools;\nclass C { void M(Runner r) { r.Current.Sta|rt(1); } }", SOURCE_CSHARP);
+        CHECK(defined_in(&f, d, "Tools.cs", 2, 59));
+        // Every caret of hostile text gives an answer or none, in bounds.
+        static const char* const garbage[] = {
+            "}}}}{{{(((;;; a", "struct { { ( [ < > ] ) } } ::: -> . . b", "#define", "\"x", "a::b::c::d::",
+            "x->y->z.w::v", "template <class T> struct X<T>::Y : Z<int, (1 > 2)> { Y(); }; X<T>::Y::Y() {}",
+        };
+        for (u32 i = 0; i < ARRAY_COUNT(garbage); ++i) {
+            u32 len = (u32)strlen(garbage[i]);
+            for (u32 caret = 0; caret <= len; ++caret) {
+                char text[256];
+                memcpy(text, garbage[i], caret);
+                text[caret] = '|';
+                memcpy(text + caret + 1, garbage[i] + caret, len - caret + 1);
+                for (u32 lang = SOURCE_C_FAMILY; lang <= SOURCE_CSHARP; ++lang) {
+                    d = define(&f, "Shapes.cpp", text, (SourceLanguage)lang);
+                    CHECK(d->kind != COMPLETION_DEFINITION_DOCUMENT || d->offset < len);
+                    CHECK(d->kind != COMPLETION_DEFINITION_FILE || d->file < f.s.index.file_count);
+                }
+            }
+        }
+    }
+    completion_fixture_destroy(&f);
+    // Without a solution: the document's own declarations, a function's
+    // definition before its declaration, and back.
+    const CompletionDefinition* d = define(0, 0, "int helper();\nvoid f() { help|er(); }\nint helper() { return 1; }");
+    CHECK(defined_here(d, "helper", 2));
+    d = define(0, 0, "int helper();\nvoid f() { helper(); }\nint help|er() { return 1; }");
+    CHECK(defined_here(d, "helper", 0));
+    d = define(0, 0, "struct S { void run(); };\nvoid S::run() {}\nvoid f(S s) { s.ru|n(); }");
+    CHECK(defined_here(d, "run", 1));
+    d = define(0, 0, "struct S { void run(); };\nvoid S::ru|n() {}\nvoid f(S s) { s.run(); }");
+    CHECK(defined_here(d, "run", 0));
+    CHECK(define(0, 0, "int x = undefined_na|me;")->kind == COMPLETION_DEFINITION_NONE);
+}
+
+// In C# the reference assemblies' types and members are definitions too:
+// what the document imports, `Ns.Type`, `Type.Member`, `value.Member`
+// (and its bases'), `using static` members and the assembly bases of the
+// enclosing class. The solution's own declarations come first.
+static void test_go_to_definition_assemblies(void) {
+    Memory memory;
+    MemoryBudget budget = test_budget();
+    budget.permanent = MB(16);   // the types
+    CHECK(memory_init(&memory, budget));
+    CHECK(dotnet_namespaces_init(&g_using_namespaces, &memory.permanent) &&
+          dotnet_types_init(&g_using_types, &memory.permanent));
+    static u8 image[8192];
+    u32 size = test_library(image, sizeof(image), "Acme.Widgets", 0);
+    g_using_types.assembly = 7;
+    CHECK(dotnet_read_assembly(str_make((const char*)image, size), &g_using_namespaces, &g_using_types));
+    u32 space = dotnet_namespaces_find(&g_using_namespaces, STR("Acme.Widgets"));
+    u32 gadget = dotnet_types_find(&g_using_types, space, STR("Gadget"));
+    u32 fancy = dotnet_types_find(&g_using_types, space, STR("FancyGadget"));
+    u32 color = dotnet_types_find(&g_using_types, space, STR("Color"));
+    CHECK(gadget != INVALID_INDEX && fancy != INVALID_INDEX && color != INVALID_INDEX);
+    // Types remember where they were read from.
+    CHECK(gadget != INVALID_INDEX && g_using_types.type_assembly[gadget] == 7 && g_using_types.type_row[gadget] == 2);
+    const CompletionDefinition* d;
+    d = define(0, 0, "using Acme.Widgets;\nclass C { void M() { Gad|get g = null; } }", SOURCE_CSHARP);
+    CHECK(d->kind == COMPLETION_DEFINITION_METADATA && d->dotnet_type == gadget && !d->dotnet_member);
+    d = define(0, 0, "using Acme.Widgets;\nclass C { void M() { var g = Gadget.Cre|ate(); } }", SOURCE_CSHARP);
+    CHECK(d->kind == COMPLETION_DEFINITION_METADATA && d->dotnet_type == gadget && d->dotnet_member &&
+          str_cstr(d->name) == STR("Create"));
+    d = define(0, 0, "using Acme.Widgets;\nclass C { void M() { var g = new FancyGadget(); g.Sp|in(); } }",
+               SOURCE_CSHARP);
+    CHECK(d->kind == COMPLETION_DEFINITION_METADATA && d->dotnet_type == gadget && d->dotnet_member);
+    d = define(0, 0, "using Acme.Widgets;\nclass C { void M() { var g = new FancyGadget(); g.Pol|ish(); } }",
+               SOURCE_CSHARP);
+    CHECK(d->kind == COMPLETION_DEFINITION_METADATA && d->dotnet_type == fancy && d->dotnet_member);
+    d = define(0, 0, "class C { void M() { var c = Acme.Widgets.Co|lor.Red; } }", SOURCE_CSHARP);
+    CHECK(d->kind == COMPLETION_DEFINITION_METADATA && d->dotnet_type == color && !d->dotnet_member);
+    d = define(0, 0, "class C { void M() { var c = Acme.Widgets.Color.Re|d; } }", SOURCE_CSHARP);
+    CHECK(d->kind == COMPLETION_DEFINITION_METADATA && d->dotnet_type == color && d->dotnet_member);
+    d = define(0, 0, "using Acme.Widgets;\nclass C : FancyGadget { void M() { Sp|in(); } }", SOURCE_CSHARP);
+    CHECK(d->kind == COMPLETION_DEFINITION_METADATA && d->dotnet_type == gadget && d->dotnet_member);
+    d = define(0, 0, "using static Acme.Widgets.Gadget;\nclass C { void M() { Cre|ate(); } }", SOURCE_CSHARP);
+    CHECK(d->kind == COMPLETION_DEFINITION_METADATA && d->dotnet_type == gadget && d->dotnet_member);
+    // Not imported: not that type. A namespace has no definition.
+    CHECK(define(0, 0, "class C { void M() { Gad|get g = null; } }", SOURCE_CSHARP)->kind ==
+          COMPLETION_DEFINITION_NONE);
+    CHECK(define(0, 0, "class C { void M() { var c = Ac|me.Widgets.Color.Red; } }", SOURCE_CSHARP)->kind ==
+          COMPLETION_DEFINITION_NONE);
+    // The document's own declarations first: a local named like a type, a
+    // class of its own.
+    d = define(0, 0, "using Acme.Widgets;\nclass C { void M(int Gadget) { var x = Gad|get; } }", SOURCE_CSHARP);
+    CHECK(defined_here(d, "Gadget", 0));
+    d = define(0, 0, "using Acme.Widgets;\nclass Gadget { }\nclass C { void M() { Gad|get g = null; } }",
+               SOURCE_CSHARP);
+    CHECK(defined_here(d, "Gadget", 0));
+    memory_shutdown(&memory);
+    memset(&g_using_namespaces, 0, sizeof(g_using_namespaces));
+    memset(&g_using_types, 0, sizeof(g_using_types));
+}
+
+static u32 worker_post_text(CompletionWorker* w, const char* marked, u32 language,
+                            u32 flags = COMPLETION_REQUEST_LIST) {
     CompletionRequest* r = completion_worker_request(w);
     char text[256];
     r->caret = caret_text(marked, text, sizeof(text));
@@ -9293,7 +9934,7 @@ static u32 worker_post_text(CompletionWorker* w, const char* marked, u32 languag
     memcpy(r->text, text, r->length);
     r->language = language;
     r->file = INVALID_INDEX;
-    r->flags = COMPLETION_REQUEST_LIST;
+    r->flags = flags;
     r->refine_base = 0;
     return completion_worker_post(w);
 }
@@ -9332,9 +9973,29 @@ static void test_completion_worker_assembly_reference(void) {
     arena_init(&arena, block, bytes, "worker");
     CHECK(block && completion_worker_init(w, &arena, 0, 4096, 0, 0));
     completion_worker_references(w, str_cstr(spec), 0);
-    worker_post_text(w, "class C { }", SOURCE_CSHARP);   // C# asks for the assemblies
+    // Go To Definition before the assemblies are read: the answer waits for
+    // them, then shows the type's metadata with the caret on the member.
+    u32 seq = worker_post_text(w, "using Acme.Widgets;\nclass C { void M() { Gadget.Cre|ate(); } }", SOURCE_CSHARP,
+                               COMPLETION_REQUEST_DEFINITION);
     const CompletionResult* result = worker_result(w, 0);
-    u32 seq = worker_post_text(w, "using Acme.Widgets;\nclass C { void M() { Gad| } }", SOURCE_CSHARP);
+    const CompletionDefinition* d = result ? &result->definition : 0;
+    CHECK(result && result->definition_seq == seq && result->list_seq == 0 && d->kind == COMPLETION_DEFINITION_METADATA &&
+          str_make(d->full_name, d->full_len) == STR("Acme.Widgets.Gadget") && d->namespace_len == 12 && d->text &&
+          d->dotnet_member);
+    if (d && d->text) {
+        String source = str_make(d->text, d->text_len);
+        CHECK(str_find(source, STR("public class Gadget"), 0) != INVALID_INDEX &&
+              str_find(source, path, 0) != INVALID_INDEX);
+        u32 at = 0;
+        for (u32 line = 1; line < d->line && at < source.len; ++line) at = str_find_char(source, '\n', at) + 1;
+        CHECK(d->line > 1 && str_starts_with(str_skip(source, at + d->column), STR("Create(")));
+    }
+    // A name it does not know: answered (nothing), once the assemblies are read.
+    seq = worker_post_text(w, "using Acme.Widgets;\nclass C { void M() { Nothing|Here(); } }", SOURCE_CSHARP,
+                           COMPLETION_REQUEST_DEFINITION);
+    result = worker_result(w, result);
+    CHECK(result && result->definition_seq == seq && result->definition.kind == COMPLETION_DEFINITION_NONE);
+    seq = worker_post_text(w, "using Acme.Widgets;\nclass C { void M() { Gad| } }", SOURCE_CSHARP);
     result = worker_result(w, result);
     CHECK(result && result->list_seq == seq && result_has(result, "Gadget") && !result_has(result, "Sprocket"));
     seq = worker_post_text(w, "using Acme.Widgets;\nclass C { void M() { Gadget.|", SOURCE_CSHARP);
@@ -10238,6 +10899,8 @@ int main(int argc, char** argv) {
     test_dotnet_namespaces();
     test_dotnet_reads_assemblies();
     test_dotnet_reads_types();
+    test_dotnet_type_source();
+    test_dotnet_type_source_sdk();
     test_dotnet_colors();
     test_dotnet_versions();
     test_dotnet_references();
@@ -10261,6 +10924,8 @@ int main(int argc, char** argv) {
     test_completion_worker();
     test_completion_using_namespaces();
     test_completion_assembly_types();
+    test_go_to_definition();
+    test_go_to_definition_assemblies();
     test_completion_worker_namespaces();
     test_completion_worker_colors();
     test_completion_worker_assembly_reference();

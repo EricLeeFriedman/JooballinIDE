@@ -302,6 +302,80 @@ b32  completion_signature(SearchIndex* index, const CompletionSource* source, Co
 void completion_signature_select(SearchIndex* index, const CompletionSource* source, CompletionSignature* sig,
                                  s32 delta);
 
+// ---------------------------------------------------------------------------
+// Go To Definition (Alt+G): where the identifier at the caret is declared.
+//
+// The code around the caret is read as completion reads it, so the name is
+// looked up where it means something: a local or parameter in scope, a
+// member of the type a member access resolves to (`a.b->c`, `Type::name`,
+// `this.`), a member of the class whose member function holds the caret
+// (and of its bases), else any declaration of that name. The document's
+// own declarations come from scanning its text as it is now; other files'
+// from the index. Among several, the best is, in order: a member of the
+// resolved type or the enclosing class (the type first, then its bases), a
+// declaration outside any class, the strongest kind (a type, a function,
+// a macro, an enumerator, a variable), a function where the name is
+// called, a C or C++ function's definition before its declaration (a
+// member function defined out of line as `Class::name`, in the document,
+// the declaring file or that file's counterpart, or a function in a source
+// file rather than a header), the document's own file, then solution
+// order. Standing on the first already (its name under the caret), the
+// next of the same kind is chosen, so going again toggles between a
+// function's declaration and its definition, as in Visual Studio.
+//
+// In C# the reference assemblies' types and members count too (dotnet.h):
+// `Ns.Type`, a type the document imports, a `using static` type's
+// members, members of an assembly type a value or `Type.` resolves to, and
+// the assembly bases of the enclosing class. A solution declaration that
+// is a member of the resolved scope, or outside any class, is preferred to
+// them; the assemblies to a member of an unrelated class.
+
+enum CompletionDefinitionKind {
+    COMPLETION_DEFINITION_NONE = 0,
+    COMPLETION_DEFINITION_DOCUMENT,   // in the document itself, at `offset`
+    COMPLETION_DEFINITION_FILE,       // in index file `file`, on `line`
+    COMPLETION_DEFINITION_METADATA,   // in reference assembly type `dotnet_type`
+};
+
+#define COMPLETION_MAX_DEFINITIONS 64          // declarations of one name ranked
+#define COMPLETION_DEFINITION_SYMBOLS 16384    // the document's declarations scanned
+#define COMPLETION_TITLE_CAP 512               // an assembly type's full name
+#define COMPLETION_DEFINITION_TEXT MB(1)       // a definition's text handed to the UI at most
+
+struct CompletionDefinition {
+    u32  kind;              // CompletionDefinitionKind
+    u32  offset;            // DOCUMENT: the byte offset of the declared name
+    u32  file;              // FILE: the index file
+    u32  line;              // FILE, METADATA: 1-based line of the declaration
+    u32  column;            // FILE, METADATA: the name's byte column on it (FILE:
+                            // as the file read from disk, 0 when unknown)
+    u32  symbol;            // FILE: the index symbol
+    u32  dotnet_type;       // METADATA: the DotnetTypes type
+    b32  dotnet_member;     // METADATA: `name` is a member of it (else the type itself)
+    u32  name_len;          // the identifier at the caret
+    char name[COMPLETION_NAME_CAP];
+    // METADATA, filled by the completion worker: the type's full name
+    // ("System.Collections.Generic.List") and its namespace's length in it.
+    u32  full_len;
+    u32  namespace_len;
+    char full_name[COMPLETION_TITLE_CAP];
+    // Filled by the completion worker, valid until the next request: for
+    // METADATA the type's source (dotnet_type_source); for FILE the file's
+    // UTF-8 text as the worker read it (no BOM; null when it could not be
+    // read, is larger than COMPLETION_DEFINITION_TEXT, or is not UTF-8
+    // text), so it opens without reading the disk again.
+    const char* text;
+    u32  text_len;
+    b32  truncated;         // members were left out of the text
+};
+
+// Finds the definition of the identifier at source->caret (or just before
+// it). `symbols` lends COMPLETION_DEFINITION_SYMBOLS entries for the
+// document's declarations (may be null: the index's are used). `s` is
+// worked in like completion_begin. Returns 0 (kind NONE) when there is none.
+b32  completion_definition(CompletionSession* s, SearchIndex* index, const CompletionSource* source,
+                           ScannedSymbol* symbols, CompletionDefinition* out);
+
 // Ranks a candidate for a typed prefix: -1 when it does not match. Exact
 // and prefix matches (case-sensitive first) rank above matches at word
 // starts ("ad" in "app_active_document"), initials ("aad") and substrings.
@@ -328,6 +402,11 @@ const char* completion_kind_name(u32 kind);
 // improves as they come in. A new spec replaces the old one (the
 // assemblies are read again only when the files it names changed).
 //
+// Go To Definition is a text request too. Its answer waits while the
+// answer may still change: until the solution's index is complete and, in
+// C#, the assemblies are read, unless it is found before. A metadata
+// answer's text is the worker's: it stays until the next request is posted.
+//
 // C# highlighting needs the assemblies' types too: the worker publishes
 // what it read as DotnetColors (dotnet.h) through a triple buffer of its
 // own, built whole from its namespaces and types once a spec's assemblies
@@ -340,6 +419,7 @@ enum CompletionRequestFlags {
     COMPLETION_REQUEST_LIST = 1,       // complete at the caret
     COMPLETION_REQUEST_SIGNATURE = 2,  // parameter info at the caret
     COMPLETION_REQUEST_INDEX = 4,      // the solution's index may be read
+    COMPLETION_REQUEST_DEFINITION = 8, // Go To Definition at the caret
 };
 
 #define COMPLETION_BUFFERS 3
@@ -380,6 +460,8 @@ struct CompletionResult {
     // fit ("Some namespaces are missing: ..."); 0 when nothing.
     u32  note_len;
     char note[COMPLETION_NOTE_CAP];
+    u32  definition_seq;  // the text request Go To Definition answers (0: none yet)
+    CompletionDefinition definition;
 };
 
 struct CompletionWorker {
@@ -435,6 +517,13 @@ struct CompletionWorker {
     u32               assemblies_read;     // .NET assemblies among those read
     u32               assemblies_skipped;  // unreadable, not .NET, or too large
     u32               assemblies_too_large; // ... of those, metadata over DOTNET_METADATA_BYTES
+    // Go To Definition: the document's declarations, an assembly type's
+    // source and the scratch it is written with.
+    ScannedSymbol*    definition_symbols; // COMPLETION_DEFINITION_SYMBOLS
+    char*             definition_text;    // COMPLETION_DEFINITION_TEXT
+    Arena             definition_scratch;
+    u32               definition_waiting; // the request whose answer waits (0: none)
+    u64               definition_ticks;   // when it was last looked for
     Arena             dotnet_paths;   // the assemblies' paths
     Arena             dotnet_scratch; // directory listings, path conversion
     Arena             dotnet_file;    // the assembly being read
