@@ -5502,6 +5502,20 @@ static String result_item(const CompletionResult* r, u32 i) {
     return r && i < r->count ? str_make(r->items[i].name, r->items[i].name_len) : str_make("", 0);
 }
 
+// Go To Definition answers announced (the worker's definition_notify), and
+// whether each announced answer could already be taken then.
+static volatile u32 g_definitions_notified;
+static volatile u32 g_definitions_ready;
+static CompletionWorker* g_notifying_worker;
+
+static void count_definitions(void* user) {
+    (void)user;
+    // Called after publishing: the newest result is there to take.
+    CompletionWorker* w = g_notifying_worker;
+    if (w && (atomic_load_u32(&w->result_middle) & 4u)) atomic_add_u32(&g_definitions_ready, 1);
+    atomic_add_u32(&g_definitions_notified, 1);
+}
+
 // Completion off the UI thread: requests are answered on the worker, the
 // newest one wins, and replacing the index under it is safe.
 static void test_completion_worker(void) {
@@ -5513,7 +5527,8 @@ static void test_completion_worker(void) {
         u8* block = (u8*)malloc(size);
         Arena arena;
         arena_init(&arena, block, size, "worker");
-        CHECK(block && completion_worker_init(&worker, &arena, &f.s.index, 4096, 0, 0));
+        g_notifying_worker = &worker;
+        CHECK(block && completion_worker_init(&worker, &arena, &f.s.index, 4096, 0, count_definitions, 0));
         CompletionWorker* w = &worker;
         const u32 list = COMPLETION_REQUEST_LIST | COMPLETION_REQUEST_INDEX;
         CHECK(completion_worker_take(w) == 0);                 // nothing yet
@@ -5551,9 +5566,13 @@ static void test_completion_worker(void) {
         CHECK(r->described == described && str_make(r->description, r->description_len) == STR("int shape_id"));
 
         // Go To Definition: answered on the worker, a list's place taken.
+        // The answer is announced once, when it can be taken: the UI need
+        // not poll for it. Lists are not announced.
+        CHECK(g_definitions_notified == 0);
         seq = worker_post(w, &f, 0, "void f() {\n    geo::Circle c(1);\n    float a = c.ar|ea();\n}",
                           COMPLETION_REQUEST_DEFINITION | COMPLETION_REQUEST_INDEX);
         r = worker_result(w, r);
+        CHECK(g_definitions_notified == 1 && g_definitions_ready == 1);
         CHECK(r->definition_seq == seq && r->list_seq == 0 && r->signature_seq == 0 &&
               r->definition.kind == COMPLETION_DEFINITION_FILE && r->definition.line == 4 &&
               search_file_name(&f.s.index, r->definition.file) == STR("Shapes.cpp"));
@@ -5567,7 +5586,7 @@ static void test_completion_worker(void) {
         // The next request clears it.
         seq = worker_post(w, &f, "Shapes.cpp", "void geo::Circle::resize(float factor) {\n    c|", list);
         r = worker_result(w, r);
-        CHECK(r->list_seq == seq && r->definition_seq == 0);
+        CHECK(r->list_seq == seq && r->definition_seq == 0 && g_definitions_notified == 2 && g_definitions_ready == 2);
 
         // Parameter info, and another overload on request.
         seq = worker_post(w, &f, "Shapes.cpp", "void f() {\n    geo::Circle c(1);\n    c.resize(2.0f, |",
@@ -9972,7 +9991,7 @@ static void test_completion_worker_assembly_reference(void) {
     void* block = malloc(bytes);
     Arena arena;
     arena_init(&arena, block, bytes, "worker");
-    CHECK(block && completion_worker_init(w, &arena, 0, 4096, 0, 0));
+    CHECK(block && completion_worker_init(w, &arena, 0, 4096, 0, 0, 0));
     completion_worker_references(w, str_cstr(spec), 0);
     // Go To Definition before the assemblies are read: the answer waits for
     // them, then shows the type's metadata with the caret on the member.
@@ -10059,7 +10078,7 @@ static void test_completion_worker_namespaces(void) {
     void* block = malloc(bytes);
     Arena arena;
     arena_init(&arena, block, bytes, "worker");
-    CHECK(block && completion_worker_init(w, &arena, 0, 4096, 0, 0));
+    CHECK(block && completion_worker_init(w, &arena, 0, 4096, 0, 0, 0));
     completion_worker_references(w, str_cstr(spec), 0);
     // Nothing is read before C# is edited.
     worker_post_text(w, "using |", SOURCE_C_FAMILY);
@@ -10163,7 +10182,7 @@ static void test_completion_worker_colors(void) {
     Arena arena;
     arena_init(&arena, block, bytes, "worker");
     g_colors_notified = 0;
-    CHECK(block && completion_worker_init(w, &arena, 0, 4096, count_colors, 0));
+    CHECK(block && completion_worker_init(w, &arena, 0, 4096, count_colors, 0, 0));
     completion_worker_references(w, str_cstr(spec), 0);
     completion_worker_wait(w);
     // Nothing is read before C# is shown.

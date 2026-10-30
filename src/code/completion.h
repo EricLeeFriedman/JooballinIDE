@@ -404,8 +404,9 @@ const char* completion_kind_name(u32 kind);
 //
 // Go To Definition is a text request too. Its answer waits while the
 // answer may still change: until the solution's index is complete and, in
-// C#, the assemblies are read, unless it is found before. A metadata
-// answer's text is the worker's: it stays until the next request is posted.
+// C#, the assemblies are read, unless it is found before; `definition_notify`
+// says when it is published. A metadata answer's text is the worker's: it
+// stays until the next request is posted.
 //
 // C# highlighting needs the assemblies' types too: the worker publishes
 // what it read as DotnetColors (dotnet.h) through a triple buffer of its
@@ -540,7 +541,9 @@ struct CompletionWorker {
     b32               colors_truncated; // the newest colors left values out
     volatile u32      colors_published; // colors published (tests)
     void            (*notify)(void* user); // new colors; may be null
+    void            (*definition_notify)(void* user); // a definition answer; may be null
     void*             notify_user;
+    b32               definition_answered; // the next publish carries a definition answer
 
     // The worker's own state.
     CompletionSession   session;
@@ -556,10 +559,12 @@ struct CompletionWorker {
 
 u64  completion_worker_memory_required(u32 text_capacity);
 // Carves every buffer from `arena` and starts the thread. `index` may be
-// null. `notify` (may be null) is called on the worker's thread when it
-// published new colors.
+// null. On the worker's thread, `notify` (may be null) is called when it
+// published new colors, and `definition_notify` (may be null) when it
+// published the answer to a Go To Definition request (once the result
+// holding it can be taken), so the UI need not poll for it.
 b32  completion_worker_init(CompletionWorker* w, Arena* arena, SearchIndex* index, u32 text_capacity,
-                            void (*notify)(void* user), void* user);
+                            void (*notify)(void* user), void (*definition_notify)(void* user), void* user);
 // Stops and joins the thread (tests and tools; the IDE leaves it to the OS).
 void completion_worker_shutdown(CompletionWorker* w);
 // The request to fill; completion_worker_post sends it and returns its number.

@@ -467,11 +467,11 @@ static b32 shell_wait_counterpart(u32 documents) {
     return 0;
 }
 
-// Waits until Go To Definition's answer was taken (the UI polls for it).
+// Waits until Go To Definition's answer was taken: the completion worker
+// posts APP_WM_DEFINITION when it is there (nothing polls for it).
 static b32 shell_wait_definition(void) {
     for (u32 i = 0; i < 5000; ++i) {
         pump_messages();
-        app_definition_poll();
         settle_shell();
         if (!g_app.definition_seq) return 1;
         Sleep(1);
@@ -659,8 +659,9 @@ static void test_shell_solution(void) {
         set_key_down(VK_MENU, 1);
         SendMessageW(hwnd, WM_SYSKEYDOWN, 'G', 0);
         set_key_down(VK_MENU, 0);
-        CHECK(g_app.last_command == APP_CMD_GO_TO_DEFINITION);
+        // The key becomes the command in the next frame, which the wait builds.
         CHECK(shell_wait_definition());
+        CHECK(g_app.last_command == APP_CMD_GO_TO_DEFINITION);
         CHECK(app_active_document() == doc && app_document_count() == 2);
         EditorBuffer* e = &doc->editor;
         u32 head = e->carets[e->primary].head;
