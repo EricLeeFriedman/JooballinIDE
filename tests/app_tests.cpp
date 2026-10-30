@@ -1009,6 +1009,89 @@ static void shell_shift_tab(void) {
     settle_shell();
 }
 
+// Waits (pumping messages) until `done` holds, at most 10 seconds.
+static b32 shell_wait_until(b32 (*done)(void)) {
+    for (u32 i = 0; i < 1000; ++i) {
+        pump_messages();
+        if (done()) {
+            settle_shell();
+            return 1;
+        }
+        Sleep(10);
+    }
+    return 0;
+}
+
+static b32 shell_git_found(void) {
+    return g_app.git_state.found && !git_worker_busy(&g_app.git);
+}
+
+static b32 shell_git_on_dev(void) {
+    return str_make(g_app.git_state.head, g_app.git_state.head_len) == STR("dev") && !git_worker_busy(&g_app.git) &&
+           !g_app.git_read_request;
+}
+
+// A solution in a Git repository: the branch shows on the status bar and
+// in the Git menu, read from the repository's files alone (no Git runs for
+// that); a branch checked out by another program shows when the IDE becomes
+// active again, and the open documents are read again.
+static void test_shell_git(void) {
+    wchar_t dir[MAX_PATH], path[MAX_PATH];
+    GetTempPathW(MAX_PATH, dir);
+    wchar_t name[64];
+    swprintf(name, 64, L"jooballin_git_%llu", (unsigned long long)platform_ticks());
+    wcscat_s(dir, MAX_PATH, name);
+    require(CreateDirectoryW(dir, 0) != 0, "git solution directory");
+    const wchar_t* folders[] = { L".git", L".git\\refs", L".git\\refs\\heads", L".git\\refs\\remotes",
+                                 L".git\\refs\\remotes\\origin" };
+    for (u32 i = 0; i < ARRAY_COUNT(folders); ++i) {
+        swprintf(path, MAX_PATH, L"%ls\\%ls", dir, folders[i]);
+        CHECK(CreateDirectoryW(path, 0) != 0);
+    }
+    CHECK(shell_write_file(dir, L".git\\HEAD", "ref: refs/heads/main\n"));
+    CHECK(shell_write_file(dir, L".git\\config", "[remote \"origin\"]\n\turl = https://github.com/octo/game.git\n"));
+    CHECK(shell_write_file(dir, L".git\\refs\\heads\\main", "1111111111111111111111111111111111111111\n"));
+    CHECK(shell_write_file(dir, L".git\\refs\\heads\\dev", "2222222222222222222222222222222222222222\n"));
+    CHECK(shell_write_file(dir, L".git\\refs\\remotes\\origin\\main", "1111111111111111111111111111111111111111\n"));
+    CHECK(shell_write_file(dir, L"Game.vcxproj", "<Project><ItemGroup><ClCompile Include=\"Game.cpp\" /></ItemGroup></Project>"));
+    CHECK(shell_write_file(dir, L"Game.slnx", "<Solution><Project Path=\"Game.vcxproj\" /></Solution>"));
+    CHECK(shell_write_file(dir, L"Game.cpp", "int main() { return 1; }\n"));
+    wchar_t sln[MAX_PATH];
+    swprintf(sln, MAX_PATH, L"%ls\\Game.slnx", dir);
+
+    printf("shell: git repository\n");
+    app_open_path(sln);
+    require(shell_wait_workspace(), "git solution load");
+    CHECK(shell_wait_until(shell_git_found));
+    const GitState* git = &g_app.git_state;
+    CHECK(str_make(git->head, git->head_len) == STR("main") && git->github);
+    // dev, main | origin/main; main is checked.
+    CHECK(git->branch_count == 3 && g_app.git_branch_item_count == 4);
+    CHECK(g_app.git_branch_items[1].label == STR("main") && (g_app.git_branch_items[1].flags & UI_MENU_CHECKED));
+    CHECK(g_app.git_branch_items[2].flags & UI_MENU_SEPARATOR);
+    CHECK(g_app.git_branch_items[3].label == STR("origin/main"));
+
+    // Another program checks out dev (and changes the open file): coming
+    // back to the IDE shows it, and the document shows the file's new text.
+    char game[GIT_PATH_CAPACITY + 16];
+    snprintf(game, sizeof(game), "%s\\Game.cpp", g_app.git_folder);
+    const char* error = 0;
+    CHECK(app_open_file(str_cstr(game), INVALID_INDEX, &error));
+    AppDocument* doc = app_active_document();
+    CHECK(doc && editor_text(&doc->editor) == STR("int main() { return 1; }\n"));
+    CHECK(shell_write_file(dir, L"Game.cpp", "int main() { return 2; }\n"));
+    CHECK(shell_write_file(dir, L".git\\HEAD", "ref: refs/heads/dev\n"));
+    u32 changes = g_app.git_tree_changes;
+    SendMessageW(g_app.window.hwnd, WM_ACTIVATEAPP, 1, 0);
+    CHECK(shell_wait_until(shell_git_on_dev));
+    CHECK(g_app.git_tree_changes == changes + 1);
+    CHECK(doc->used && editor_text(&doc->editor) == STR("int main() { return 2; }\n") && !editor_dirty(&doc->editor));
+    // ... and the solution loaded again, keeping the document open.
+    CHECK(shell_wait_workspace() && workspace_ready(&g_app.workspace) && doc->used);
+    app_close_document(doc);
+    settle_shell();
+}
+
 static void test_shell_create(void) {
     Workspace* ws = &g_app.workspace;
     Win32Window* w = &g_app.window;
@@ -1718,7 +1801,7 @@ static void test_shell_window(void) {
     SendMessageW(hwnd, WM_SYSKEYDOWN, 'H', 0);
     set_key_down(VK_MENU, 0);
     settle_shell();
-    CHECK(w->viewport.menu_bar_open == 4);   // File, Edit, View, Build, Help
+    CHECK(w->viewport.menu_bar_open == 5);   // File, Edit, View, Git, Build, Help
     shell_key(VK_RETURN);
     CHECK(g_app.about_open && w->viewport.modal != 0);
     shell_key(VK_RETURN);
@@ -1992,6 +2075,7 @@ static void test_shell_window(void) {
     test_shell_solution();
     test_shell_build();
     test_shell_create();
+    test_shell_git();
 
     printf("shell: dpi change\n");
     // Moving to a 150% monitor rescales the layout and resizes the window.

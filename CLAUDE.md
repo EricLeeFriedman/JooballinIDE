@@ -28,7 +28,7 @@ Follow it for every task.
     - `code/` - indexing, search, syntax, completion, .NET metadata, finder
       and the editor's document model.
     - `ide/` - what the IDE does without UI: workspace, file watching,
-      build, debugger, new items, terminal, Open Containing Folder.
+      build, debugger, new items, terminal, Open Containing Folder, Git.
     - `render/` - fonts, glyph atlas, draw lists, CPU and Direct3D
       renderers; `render/shaders/` holds the HLSL shaders, compiled at build
       time. Keep them in sync with `src/render/render_cpu.cpp`.

@@ -4,7 +4,7 @@
 
 MemoryBudget memory_default_budget(void) {
     MemoryBudget budget;
-    budget.permanent = MB(6);
+    budget.permanent = MB(10);
     budget.files     = MB(160);
     budget.strings   = MB(48);
     budget.model     = MB(80);
