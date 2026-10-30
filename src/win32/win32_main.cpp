@@ -3,12 +3,11 @@
 // Everything in its windows, including the title bar, menus, dialogs, the
 // Solution Explorer, the editor and the status bar, is drawn by the IDE's
 // immediate-mode UI (ui.h) with the Direct3D 11 backend and the custom font
-// rasterizer; only the Open dialogs and file icons come from Windows. (The
-// application's functions keep the gpu_ prefix they had while it was a
-// preview next to the earlier native-control version.) Solutions load in
-// the background (workspace.h) and are shown in a virtualized tree with the
-// shell's file icons; selecting a text file opens it in an editor tab,
-// anything else shows its details. Every panel (documents, Solution Explorer
+// rasterizer; only the Open dialogs and file icons come from Windows. The
+// application's own functions, types and constants are prefixed app_, App
+// and APP_. Solutions load in the background (workspace.h) and are shown in
+// a virtualized tree with the shell's file icons; selecting a text file
+// opens it in an editor tab, anything else shows its details. Every panel (documents, Solution Explorer
 // views, statistics, details) lives in the docking layout (dock.h): it can
 // be dragged into any group, beside any group or to any window edge, and
 // tool panels can be auto-hidden or float in windows of their own. The
@@ -56,171 +55,171 @@
 #include "win32/win32_window.h"
 #include "ide/workspace.h"
 
-#define GPU_QUAD_CAPACITY 131072
-#define GPU_ATLAS_SIZE 2048
-#define GPU_IMAGE_PAGE_SIZE 512
-#define GPU_GLYPH_SLOTS 16384
-#define GPU_STATE_CAPACITY 4096
-#define GPU_MIN_CODE_POINTS 6.0f
-#define GPU_MAX_CODE_POINTS 48.0f
-#define GPU_DOCUMENT_SLOTS 16
-#define GPU_DOCUMENT_BYTES WORKSPACE_PREVIEW_MAX_BYTES   // largest file opened
-#define GPU_EDITOR_TEXT MB(2)                             // room to grow while editing
-#define GPU_EDITOR_LINES 262144
-#define GPU_EDITOR_UNDO_RECORDS 32768
-#define GPU_EDITOR_UNDO_TEXT MB(1)
-#define GPU_DOCUMENT_PATH 4096
-#define GPU_FIND_BYTES 256
-#define GPU_DETAILS_BYTES KB(64)
-#define GPU_STATUS_BYTES 1024
-#define GPU_TIMER_INDEX 1
-#define GPU_INDEX_TIMER_MS 250
-#define GPU_TIMER_FINDER 2
-#define GPU_FINDER_TIMER_MS 30
-#define GPU_DEFENDER_BYTES 8192
-#define GPU_DEFENDER_SECTION L"DefenderPrompt"
-#define GPU_EXPLORER_VIEWS 4
-#define GPU_LAYOUT_BYTES KB(16)
-#define GPU_KINDS_CACHE 4
-#define GPU_MAIN_HITS 8192
-#define GPU_FLOAT_HITS 2048
-#define GPU_TIMER_BUILD 3
-#define GPU_TIMER_REFERENCES 4
-#define GPU_BUILD_TIMER_MS 50
-#define GPU_OUTPUT_TEXT MB(4)                             // the Output panel keeps the newest 4 MiB
-#define GPU_OUTPUT_LINES 131072
-#define GPU_OUTPUT_CHUNK KB(64)                           // output moved into it per step
-#define GPU_BUILD_CONFIGS 1024                            // configuration names and platforms listed
-#define GPU_TIMER_COMPLETION 5
-#define GPU_COMPLETION_TIMER_MS 16                        // polls the completion worker while it works
-#define GPU_TERMINAL_COLUMNS 256                          // the widest terminal
-#define GPU_TERMINAL_ROWS 200                             // the highest
-#define GPU_TERMINAL_SCROLLBACK 5000                      // lines kept above the screen
-#define GPU_TERMINAL_CHUNK KB(64)                         // output read per step
-#define GPU_TERMINAL_INPUT KB(64)                         // input one frame can send (a paste)
+#define APP_QUAD_CAPACITY 131072
+#define APP_ATLAS_SIZE 2048
+#define APP_IMAGE_PAGE_SIZE 512
+#define APP_GLYPH_SLOTS 16384
+#define APP_STATE_CAPACITY 4096
+#define APP_MIN_CODE_POINTS 6.0f
+#define APP_MAX_CODE_POINTS 48.0f
+#define APP_DOCUMENT_SLOTS 16
+#define APP_DOCUMENT_BYTES WORKSPACE_PREVIEW_MAX_BYTES   // largest file opened
+#define APP_EDITOR_TEXT MB(2)                             // room to grow while editing
+#define APP_EDITOR_LINES 262144
+#define APP_EDITOR_UNDO_RECORDS 32768
+#define APP_EDITOR_UNDO_TEXT MB(1)
+#define APP_DOCUMENT_PATH 4096
+#define APP_FIND_BYTES 256
+#define APP_DETAILS_BYTES KB(64)
+#define APP_STATUS_BYTES 1024
+#define APP_TIMER_INDEX 1
+#define APP_INDEX_TIMER_MS 250
+#define APP_TIMER_FINDER 2
+#define APP_FINDER_TIMER_MS 30
+#define APP_DEFENDER_BYTES 8192
+#define APP_DEFENDER_SECTION L"DefenderPrompt"
+#define APP_EXPLORER_VIEWS 4
+#define APP_LAYOUT_BYTES KB(16)
+#define APP_KINDS_CACHE 4
+#define APP_MAIN_HITS 8192
+#define APP_FLOAT_HITS 2048
+#define APP_TIMER_BUILD 3
+#define APP_TIMER_REFERENCES 4
+#define APP_BUILD_TIMER_MS 50
+#define APP_OUTPUT_TEXT MB(4)                             // the Output panel keeps the newest 4 MiB
+#define APP_OUTPUT_LINES 131072
+#define APP_OUTPUT_CHUNK KB(64)                           // output moved into it per step
+#define APP_BUILD_CONFIGS 1024                            // configuration names and platforms listed
+#define APP_TIMER_COMPLETION 5
+#define APP_COMPLETION_TIMER_MS 16                        // polls the completion worker while it works
+#define APP_TERMINAL_COLUMNS 256                          // the widest terminal
+#define APP_TERMINAL_ROWS 200                             // the highest
+#define APP_TERMINAL_SCROLLBACK 5000                      // lines kept above the screen
+#define APP_TERMINAL_CHUNK KB(64)                         // output read per step
+#define APP_TERMINAL_INPUT KB(64)                         // input one frame can send (a paste)
 
 // Messages posted to the main window. They are numbered in this one list so
 // that two features can never pick the same number.
-enum GpuMessage {
-    GPU_WM_COMMAND = WM_APP + 1,  // a command chosen while building a frame
-    GPU_WM_WORKSPACE,             // the loader thread finished loading the solution
-    GPU_WM_SYNC_WINDOWS,          // the floating windows must match the layout
-    GPU_WM_BUILD,                 // the build changed phase
-    GPU_WM_COUNTERPART,           // the counterpart finder answered a Toggle Header/Source request
-    GPU_WM_ITEM_NAMES,            // the item name finder answered an Add New Item request
-    GPU_WM_ICONS,                 // the icon thread put the file icons of a solution in place
-    GPU_WM_REVEAL,                // the revealer could not open a folder in File Explorer or a terminal
-    GPU_WM_TERMINAL,              // the terminal's shell wrote output or changed state
-    GPU_WM_DOTNET_COLORS,         // the completion worker read a C# solution's assemblies: new colors
-    GPU_WM_WATCH,                 // another program changed the solution's files
+enum AppMessage {
+    APP_WM_COMMAND = WM_APP + 1,  // a command chosen while building a frame
+    APP_WM_WORKSPACE,             // the loader thread finished loading the solution
+    APP_WM_SYNC_WINDOWS,          // the floating windows must match the layout
+    APP_WM_BUILD,                 // the build changed phase
+    APP_WM_COUNTERPART,           // the counterpart finder answered a Toggle Header/Source request
+    APP_WM_ITEM_NAMES,            // the item name finder answered an Add New Item request
+    APP_WM_ICONS,                 // the icon thread put the file icons of a solution in place
+    APP_WM_REVEAL,                // the revealer could not open a folder in File Explorer or a terminal
+    APP_WM_TERMINAL,              // the terminal's shell wrote output or changed state
+    APP_WM_DOTNET_COLORS,         // the completion worker read a C# solution's assemblies: new colors
+    APP_WM_WATCH,                 // another program changed the solution's files
 };
 
-enum GpuCommand {
-    GPU_CMD_NONE = 0,
-    GPU_CMD_OPEN_SOLUTION,
-    GPU_CMD_OPEN_FILE,
-    GPU_CMD_RELOAD,
-    GPU_CMD_REBUILD_INDEX,
-    GPU_CMD_CLOSE_SOLUTION,
-    GPU_CMD_CLOSE_TAB,
-    GPU_CMD_EXIT,
-    GPU_CMD_EXPAND_ALL,
-    GPU_CMD_COLLAPSE_ALL,
-    GPU_CMD_OPEN_SELECTED,
-    GPU_CMD_ZOOM_IN,
-    GPU_CMD_ZOOM_OUT,
-    GPU_CMD_ZOOM_RESET,
-    GPU_CMD_DARK_MODE,
-    GPU_CMD_STATISTICS,
-    GPU_CMD_ABOUT,
-    GPU_CMD_MINIMIZE,
-    GPU_CMD_MAXIMIZE,
-    GPU_CMD_RESTORE,
-    GPU_CMD_CLOSE,
-    GPU_CMD_OPEN_ANY_FILE,
-    GPU_CMD_GOTO_SYMBOL,
-    GPU_CMD_FIND_IN_FILES,
-    GPU_CMD_FIND_REFERENCES,
-    GPU_CMD_FIND_REFERENCES_AT,   // the identifier at the active document's caret
-    GPU_CMD_DEFENDER_EXCLUDE,
-    GPU_CMD_DEFENDER_RUN,
-    GPU_CMD_SAVE,
-    GPU_CMD_SAVE_ALL,
-    GPU_CMD_UNDO,
-    GPU_CMD_REDO,
-    GPU_CMD_CUT,
-    GPU_CMD_COPY,
-    GPU_CMD_PASTE,
-    GPU_CMD_DELETE,
-    GPU_CMD_SELECT_ALL,
-    GPU_CMD_FIND,
-    GPU_CMD_FIND_NEXT,
-    GPU_CMD_FIND_PREVIOUS,
-    GPU_CMD_OPEN_PENDING,         // the solution path waiting for the unsaved changes question
-    GPU_CMD_RESET_LAYOUT,
-    GPU_CMD_SHOW_EXPLORER,
-    GPU_CMD_NEW_EXPLORER,         // another Solution Explorer view
+enum AppCommand {
+    APP_CMD_NONE = 0,
+    APP_CMD_OPEN_SOLUTION,
+    APP_CMD_OPEN_FILE,
+    APP_CMD_RELOAD,
+    APP_CMD_REBUILD_INDEX,
+    APP_CMD_CLOSE_SOLUTION,
+    APP_CMD_CLOSE_TAB,
+    APP_CMD_EXIT,
+    APP_CMD_EXPAND_ALL,
+    APP_CMD_COLLAPSE_ALL,
+    APP_CMD_OPEN_SELECTED,
+    APP_CMD_ZOOM_IN,
+    APP_CMD_ZOOM_OUT,
+    APP_CMD_ZOOM_RESET,
+    APP_CMD_DARK_MODE,
+    APP_CMD_STATISTICS,
+    APP_CMD_ABOUT,
+    APP_CMD_MINIMIZE,
+    APP_CMD_MAXIMIZE,
+    APP_CMD_RESTORE,
+    APP_CMD_CLOSE,
+    APP_CMD_OPEN_ANY_FILE,
+    APP_CMD_GOTO_SYMBOL,
+    APP_CMD_FIND_IN_FILES,
+    APP_CMD_FIND_REFERENCES,
+    APP_CMD_FIND_REFERENCES_AT,   // the identifier at the active document's caret
+    APP_CMD_DEFENDER_EXCLUDE,
+    APP_CMD_DEFENDER_RUN,
+    APP_CMD_SAVE,
+    APP_CMD_SAVE_ALL,
+    APP_CMD_UNDO,
+    APP_CMD_REDO,
+    APP_CMD_CUT,
+    APP_CMD_COPY,
+    APP_CMD_PASTE,
+    APP_CMD_DELETE,
+    APP_CMD_SELECT_ALL,
+    APP_CMD_FIND,
+    APP_CMD_FIND_NEXT,
+    APP_CMD_FIND_PREVIOUS,
+    APP_CMD_OPEN_PENDING,         // the solution path waiting for the unsaved changes question
+    APP_CMD_RESET_LAYOUT,
+    APP_CMD_SHOW_EXPLORER,
+    APP_CMD_NEW_EXPLORER,         // another Solution Explorer view
     // The panel whose tab was right clicked (context_panel):
-    GPU_CMD_PANEL_CLOSE,
-    GPU_CMD_PANEL_AUTO_HIDE,
-    GPU_CMD_PANEL_DOCK,           // an auto-hidden panel docks again
-    GPU_CMD_PANEL_GROUP_RIGHT,    // New Vertical Document Group
-    GPU_CMD_PANEL_GROUP_BELOW,    // New Horizontal Document Group
-    GPU_CMD_PANEL_REVEAL_EXPLORER, // Open Containing Folder in File Explorer
-    GPU_CMD_PANEL_REVEAL_TERMINAL, // Open Containing Folder in Terminal
+    APP_CMD_PANEL_CLOSE,
+    APP_CMD_PANEL_AUTO_HIDE,
+    APP_CMD_PANEL_DOCK,           // an auto-hidden panel docks again
+    APP_CMD_PANEL_GROUP_RIGHT,    // New Vertical Document Group
+    APP_CMD_PANEL_GROUP_BELOW,    // New Horizontal Document Group
+    APP_CMD_PANEL_REVEAL_EXPLORER, // Open Containing Folder in File Explorer
+    APP_CMD_PANEL_REVEAL_TERMINAL, // Open Containing Folder in Terminal
     // The selected Solution Explorer node:
-    GPU_CMD_REVEAL_EXPLORER,
-    GPU_CMD_REVEAL_TERMINAL,
-    GPU_CMD_BUILD_START,          // build the startup project, then start it (Ctrl+F5)
-    GPU_CMD_BUILD_DEBUG,          // build it, then start it under raddbg (F5)
-    GPU_CMD_TOGGLE_BREAKPOINT,    // in raddbg, on the caret's line (F9)
-    GPU_CMD_BUILD,                // Ctrl+Shift+B
-    GPU_CMD_BUILD_REBUILD,
-    GPU_CMD_BUILD_CLEAN,
-    GPU_CMD_BUILD_STOP,           // cancel the build, or stop the program started (Shift+F5)
-    GPU_CMD_SHOW_OUTPUT,          // Ctrl+Alt+O
-    GPU_CMD_SHOW_FIND_RESULTS,
-    GPU_CMD_SHOW_TERMINAL,        // Ctrl+`
-    GPU_CMD_LIST_MEMBERS,         // Ctrl+J (the editor's keys)
-    GPU_CMD_PARAMETER_INFO,       // Ctrl+Shift+Space
-    GPU_CMD_COMPLETE_WORD,        // Ctrl+Space
-    GPU_CMD_TOGGLE_HEADER_SOURCE, // the active C/C++ file's header or source file (Alt+O)
-    GPU_CMD_NEW_SOLUTION,         // File > New > Blank Solution (Ctrl+Shift+N)
-    GPU_CMD_ADD_PROJECT,          // File > Add > New Project
-    GPU_CMD_ADD_ITEM,             // File > Add > New Item (Ctrl+Shift+A)
-    GPU_CMD_ADD_REFERENCE,        // File > Add > Reference
-    GPU_CMD_CREATE_RUN,           // create what the dialog asked for
-    GPU_CMD_REMOVE_REFERENCE,     // the selected reference of a C# project (Del in the Solution Explorer)
-    GPU_CMD_RELOAD_CHANGED,       // the solution's files changed on disk
-    GPU_CMD_RECENT_BASE = 100,   // + index into the recent list
-    GPU_CMD_CLOSE_WINDOW_BASE = 200,   // + floating window: close it and its panels
+    APP_CMD_REVEAL_EXPLORER,
+    APP_CMD_REVEAL_TERMINAL,
+    APP_CMD_BUILD_START,          // build the startup project, then start it (Ctrl+F5)
+    APP_CMD_BUILD_DEBUG,          // build it, then start it under raddbg (F5)
+    APP_CMD_TOGGLE_BREAKPOINT,    // in raddbg, on the caret's line (F9)
+    APP_CMD_BUILD,                // Ctrl+Shift+B
+    APP_CMD_BUILD_REBUILD,
+    APP_CMD_BUILD_CLEAN,
+    APP_CMD_BUILD_STOP,           // cancel the build, or stop the program started (Shift+F5)
+    APP_CMD_SHOW_OUTPUT,          // Ctrl+Alt+O
+    APP_CMD_SHOW_FIND_RESULTS,
+    APP_CMD_SHOW_TERMINAL,        // Ctrl+`
+    APP_CMD_LIST_MEMBERS,         // Ctrl+J (the editor's keys)
+    APP_CMD_PARAMETER_INFO,       // Ctrl+Shift+Space
+    APP_CMD_COMPLETE_WORD,        // Ctrl+Space
+    APP_CMD_TOGGLE_HEADER_SOURCE, // the active C/C++ file's header or source file (Alt+O)
+    APP_CMD_NEW_SOLUTION,         // File > New > Blank Solution (Ctrl+Shift+N)
+    APP_CMD_ADD_PROJECT,          // File > Add > New Project
+    APP_CMD_ADD_ITEM,             // File > Add > New Item (Ctrl+Shift+A)
+    APP_CMD_ADD_REFERENCE,        // File > Add > Reference
+    APP_CMD_CREATE_RUN,           // create what the dialog asked for
+    APP_CMD_REMOVE_REFERENCE,     // the selected reference of a C# project (Del in the Solution Explorer)
+    APP_CMD_RELOAD_CHANGED,       // the solution's files changed on disk
+    APP_CMD_RECENT_BASE = 100,   // + index into the recent list
+    APP_CMD_CLOSE_WINDOW_BASE = 200,   // + floating window: close it and its panels
 };
 
 // Kinds of docking panels (Dock::panel_kind).
-enum GpuPanelKind {
-    GPU_PANEL_DOCUMENT = 0,      // instance: document slot
-    GPU_PANEL_WELCOME,           // the welcome page while no solution is open
-    GPU_PANEL_DETAILS,           // details of the selected node
-    GPU_PANEL_EXPLORER,          // instance: Solution Explorer view
-    GPU_PANEL_STATISTICS,
-    GPU_PANEL_OUTPUT,            // the build's output
-    GPU_PANEL_FIND_RESULTS,      // Find All References results
-    GPU_PANEL_TERMINAL,          // the shell
-    GPU_PANEL_KINDS,
+enum AppPanelKind {
+    APP_PANEL_DOCUMENT = 0,      // instance: document slot
+    APP_PANEL_WELCOME,           // the welcome page while no solution is open
+    APP_PANEL_DETAILS,           // details of the selected node
+    APP_PANEL_EXPLORER,          // instance: Solution Explorer view
+    APP_PANEL_STATISTICS,
+    APP_PANEL_OUTPUT,            // the build's output
+    APP_PANEL_FIND_RESULTS,      // Find All References results
+    APP_PANEL_TERMINAL,          // the shell
+    APP_PANEL_KINDS,
 };
 
 // Names in the saved layout.
-static const char* const g_panel_names[GPU_PANEL_KINDS] = {
+static const char* const g_panel_names[APP_PANEL_KINDS] = {
     "document", "welcome", "details", "solution-explorer", "statistics", "output", "find-results", "terminal",
 };
 
-struct GpuDocument;
+struct AppDocument;
 
 // Syntax colors of one document: a SyntaxKind per byte.
-struct GpuKinds {
-    u8*                kinds;     // GPU_EDITOR_TEXT
+struct AppKinds {
+    u8*                kinds;     // APP_EDITOR_TEXT
     u32                length;
-    const GpuDocument* document;
+    const AppDocument* document;
     u32                version;   // the text's version they were made for
     u32                epoch;     // the coloring table's epoch they were made with
     u64                used;
@@ -228,7 +227,7 @@ struct GpuKinds {
 
 // A Solution Explorer view. View 0 shows the workspace's Explorer; the
 // others have their own expanded nodes, carved when a solution loads.
-struct GpuExplorerView {
+struct AppExplorerView {
     Explorer    explorer;
     b32         ready;           // `explorer` belongs to the loaded solution
     UiTreeView  tree;
@@ -237,19 +236,19 @@ struct GpuExplorerView {
 
 // A document open in a tab: an editor buffer and its view. The buffers are
 // carved once at start; opening a file copies it into them.
-struct GpuDocument {
+struct AppDocument {
     b32   used;
     u32   panel;         // its docking panel
     u32   node;          // tree node, or INVALID_INDEX for files outside the solution
     u32   icon;          // Win32Icons slot
     u64   last_used;
-    char* path;          // GPU_DOCUMENT_PATH bytes
+    char* path;          // APP_DOCUMENT_PATH bytes
     u32   language;      // SyntaxLanguage
     EditorBuffer editor;
     UiEditorView view;
 };
 
-struct GpuApp {
+struct App {
     Memory      memory;
     UiMemory    ui_memory;
     Ui          ui;
@@ -258,7 +257,7 @@ struct GpuApp {
     GlyphAtlas  atlas;
     Win32Window window;          // the main window (dock window 0)
     Win32Window floats[DOCK_MAX_WINDOWS];   // floating windows by dock window (0 unused)
-    b32         sync_posted;     // GPU_WM_SYNC_WINDOWS is on its way
+    b32         sync_posted;     // APP_WM_SYNC_WINDOWS is on its way
     u32         drag_target;     // window that showed drop guides last
     u32         moving_window;   // floating window moved by its caption, or 0
     u32         moving_panel;    // ... and the panel it docks with
@@ -281,19 +280,19 @@ struct GpuApp {
     UiDock      ui_dock;
     wchar_t*    layout_file;     // %LOCALAPPDATA%\JooballinIDE\layout.txt, or empty
     wchar_t*    toolchain_file;  // %LOCALAPPDATA%\JooballinIDE\toolchain.ini (the MSBuild found), or empty
-    char*       layout_text;     // GPU_LAYOUT_BYTES
+    char*       layout_text;     // APP_LAYOUT_BYTES
     u32         context_panel;   // the panel whose tab menu is open
 
     // Views.
-    GpuExplorerView explorers[GPU_EXPLORER_VIEWS];
+    AppExplorerView explorers[APP_EXPLORER_VIEWS];
     u32         explorer_view;   // the view commands act on (the last one used)
     u32         selected_node;   // the node selected last in any view, INVALID_INDEX when none
-    GpuDocument documents[GPU_DOCUMENT_SLOTS];
+    AppDocument documents[APP_DOCUMENT_SLOTS];
     u64         document_clock;
-    GpuDocument welcome;         // read only, shown when nothing is open
+    AppDocument welcome;         // read only, shown when nothing is open
     // Syntax colors of the documents drawn last (several can be visible in
     // different groups), made again when their text changes.
-    GpuKinds    kinds[GPU_KINDS_CACHE];
+    AppKinds    kinds[APP_KINDS_CACHE];
     wchar_t*    kinds_wide;      // classifier scratch
     u8*         kinds_scratch;
     u64         kinds_clock;
@@ -307,17 +306,17 @@ struct GpuApp {
     // Find in the active document (Ctrl+F).
     b32         find_open;
     UiTextField find_field;
-    char        find_text[GPU_FIND_BYTES];
+    char        find_text[APP_FIND_BYTES];
     u32         find_count;
     u32         find_version;    // text version find_count was counted for
-    GpuDocument* find_document;
+    AppDocument* find_document;
     // New Blank Solution / Add New Project: the dialog, what it asked for
     // (created once unsaved changes are settled) and the project to select
     // once the solution shows it.
     UiCreateDialog create;
     u32         create_kind;     // SCAFFOLD_SOLUTION, SCAFFOLD_ITEM, SCAFFOLD_PACKAGE_REFERENCE (Add Reference),
                                  // or SCAFFOLD_CPP_PROJECT for any project
-    u32         create_request;  // the ScaffoldKind GPU_CMD_CREATE_RUN creates, or SCAFFOLD_NONE
+    u32         create_request;  // the ScaffoldKind APP_CMD_CREATE_RUN creates, or SCAFFOLD_NONE
     char*       create_solution; // WORKSPACE_PATH_CAPACITY: the solution created or added to
     char*       create_project;  // WORKSPACE_PATH_CAPACITY: the project created or added to (empty for a solution)
     char*       create_item;     // WORKSPACE_PATH_CAPACITY: the file created (SCAFFOLD_ITEM)
@@ -341,7 +340,7 @@ struct GpuApp {
     char        create_version[WORKSPACE_VERSION_CAPACITY];     // the package's version (Add Reference)
     // Add Reference: the project (an index into the loaded solution).
     u32         reference_project;
-    u32         remove_kind;     // the ReferenceKind of the reference GPU_CMD_CREATE_RUN removes
+    u32         remove_kind;     // the ReferenceKind of the reference APP_CMD_CREATE_RUN removes
     // Another program changed the solution's files: the watcher's thread
     // noticed, and the reload waits until nothing is in its way.
     SolutionWatcher watch;
@@ -355,7 +354,7 @@ struct GpuApp {
     b32         exit_confirmed;
     char        prompt_text[512];
     wchar_t*    pending_path;    // a dropped solution waiting for that answer
-    char*       details;         // details of `details_node` (GPU_DETAILS_BYTES)
+    char*       details;         // details of `details_node` (APP_DETAILS_BYTES)
     u32         details_length;
     u32         details_node;
     const char* details_error;   // why the selected file is not shown
@@ -398,11 +397,11 @@ struct GpuApp {
     u32*        build_platforms;
     u32         build_platform_count;
     BuildRequest* build_request;
-    u32         build_timer;         // the interval of GPU_TIMER_BUILD, 0 when stopped
+    u32         build_timer;         // the interval of APP_TIMER_BUILD, 0 when stopped
     u32         build_seen;          // phase, result and "program runs" the toolbar showed last
     b32         build_was_busy;      // a build ran when it was polled last
-    GpuDocument output;
-    char*       output_chunk;        // GPU_OUTPUT_CHUNK
+    AppDocument output;
+    char*       output_chunk;        // APP_OUTPUT_CHUNK
     b32         output_cr;           // the last chunk ended with a carriage return
 
     // The terminal: the shell's runner and the screen its output draws. The
@@ -413,9 +412,9 @@ struct GpuApp {
     b32         terminal_ready;
     TerminalScreen terminal_screen;
     UiTerminalView terminal_view;
-    char*       terminal_chunk;      // GPU_TERMINAL_CHUNK
-    char*       terminal_input;      // GPU_TERMINAL_INPUT: what a frame typed
-    char*       terminal_dir;        // GPU_DOCUMENT_PATH: where the session started
+    char*       terminal_chunk;      // APP_TERMINAL_CHUNK
+    char*       terminal_input;      // APP_TERMINAL_INPUT: what a frame typed
+    char*       terminal_dir;        // APP_DOCUMENT_PATH: where the session started
     u32         terminal_session;    // the session the screen shows
     b32         terminal_started;    // a shell was asked for
     b32         terminal_waiting;    // ... and its session has not shown yet
@@ -434,10 +433,10 @@ struct GpuApp {
     CounterpartFinder counterpart;
     b32         counterpart_ready;
     u32         counterpart_request;
-    char        counterpart_file[GPU_DOCUMENT_PATH];
+    char        counterpart_file[APP_DOCUMENT_PATH];
 
     // Microsoft Defender exclusion offer.
-    char*       defender_text;   // GPU_DEFENDER_BYTES
+    char*       defender_text;   // APP_DEFENDER_BYTES
     b32         defender_open;
     b32         defender_unprompted;   // offered by the IDE: No remembers the answer
     HANDLE      defender_process;
@@ -450,7 +449,7 @@ struct GpuApp {
     b32         overflowed;
 };
 
-static GpuApp g_gpu;
+static App g_app;
 
 static const char g_welcome_text[] =
     "Jooballin IDE\n"
@@ -477,7 +476,7 @@ static const char g_welcome_text[] =
 // ---------------------------------------------------------------------------
 // Strings and fonts.
 
-static u32 gpu_to_wide(String text, wchar_t* out, u32 capacity) {
+static u32 app_to_wide(String text, wchar_t* out, u32 capacity) {
     if (capacity == 0) return 0;
     int written = text.len ? MultiByteToWideChar(CP_UTF8, 0, text.data, (int)text.len, out, (int)capacity - 1) : 0;
     if (written < 0) written = 0;
@@ -485,7 +484,7 @@ static u32 gpu_to_wide(String text, wchar_t* out, u32 capacity) {
     return (u32)written;
 }
 
-static String gpu_to_utf8(Arena* arena, const wchar_t* text) {
+static String app_to_utf8(Arena* arena, const wchar_t* text) {
     int bytes = WideCharToMultiByte(CP_UTF8, 0, text, -1, 0, 0, 0, 0);
     if (bytes <= 1) return str_make("", 0);
     char* out = (char*)arena_push(arena, (u64)bytes, 1);
@@ -494,7 +493,7 @@ static String gpu_to_utf8(Arena* arena, const wchar_t* text) {
 }
 
 // Loads the first of `files` found in the Windows font directory.
-static b32 gpu_load_font(u32 id, const char* const* files, u32 count) {
+static b32 app_load_font(u32 id, const char* const* files, u32 count) {
     wchar_t windows[MAX_PATH];
     UINT length = GetWindowsDirectoryW(windows, MAX_PATH);
     if (length == 0 || length >= MAX_PATH) return 0;
@@ -503,12 +502,12 @@ static b32 gpu_load_font(u32 id, const char* const* files, u32 count) {
     for (u32 i = 0; i < count; ++i) {
         char path[MAX_PATH * 3 + 64];
         snprintf(path, sizeof(path), "%s\\Fonts\\%s", directory, files[i]);
-        ArenaMark mark = arena_mark(&g_gpu.ui_memory.fonts);
+        ArenaMark mark = arena_mark(&g_app.ui_memory.fonts);
         String contents;
-        if (platform_read_file(&g_gpu.ui_memory.fonts, &g_gpu.ui_memory.scratch, str_cstr(path), &contents) &&
-            font_init(&g_gpu.fonts[id], contents.data, contents.len, 0)) {
-            snprintf(g_gpu.font_files[id], sizeof(g_gpu.font_files[id]), "%s", files[i]);
-            g_gpu.font_loaded[id] = 1;
+        if (platform_read_file(&g_app.ui_memory.fonts, &g_app.ui_memory.scratch, str_cstr(path), &contents) &&
+            font_init(&g_app.fonts[id], contents.data, contents.len, 0)) {
+            snprintf(g_app.font_files[id], sizeof(g_app.font_files[id]), "%s", files[i]);
+            g_app.font_loaded[id] = 1;
             return 1;
         }
         arena_restore(mark);
@@ -516,82 +515,82 @@ static b32 gpu_load_font(u32 id, const char* const* files, u32 count) {
     return 0;
 }
 
-static Win32Window* gpu_window(u32 index) {
-    return index == 0 ? &g_gpu.window : &g_gpu.floats[index];
+static Win32Window* app_window(u32 index) {
+    return index == 0 ? &g_app.window : &g_app.floats[index];
 }
 
 // Everything shown may have changed: every window draws again.
-static void gpu_dirty(void) {
-    g_gpu.window.dirty = 1;
+static void app_dirty(void) {
+    g_app.window.dirty = 1;
     for (u32 i = 1; i < DOCK_MAX_WINDOWS; ++i) {
-        if (g_gpu.floats[i].hwnd) g_gpu.floats[i].dirty = 1;
+        if (g_app.floats[i].hwnd) g_app.floats[i].dirty = 1;
     }
 }
 
-static void gpu_post_sync(void);
-static void gpu_close_window(u32 index);
-static u32 gpu_dock_area(Ui* ui, UiRect r, u32 window);
-static u32 gpu_shortcuts(Ui* ui);
+static void app_post_sync(void);
+static void app_close_window(u32 index);
+static u32 app_dock_area(Ui* ui, UiRect r, u32 window);
+static u32 app_shortcuts(Ui* ui);
 
-static void gpu_show_error(const char* first, String detail) {
-    snprintf(g_gpu.error_text, sizeof(g_gpu.error_text), "%s%.*s", first, (int)MIN(detail.len, 900u), detail.data);
-    g_gpu.error_open = 1;
-    gpu_dirty();
+static void app_show_error(const char* first, String detail) {
+    snprintf(g_app.error_text, sizeof(g_app.error_text), "%s%.*s", first, (int)MIN(detail.len, 900u), detail.data);
+    g_app.error_open = 1;
+    app_dirty();
 }
 
 // ---------------------------------------------------------------------------
 // Recent solutions, kept in the user's local application data.
 
-static void gpu_recent_save(void) {
-    if (!g_gpu.recent_file || !g_gpu.recent_file[0]) return;
+static void app_recent_save(void) {
+    if (!g_app.recent_file || !g_app.recent_file[0]) return;
     for (u32 i = 0; i < WORKSPACE_RECENT_CAPACITY; ++i) {
         wchar_t key[] = L"Recent0";
         key[6] = (wchar_t)(L'0' + i);
         const wchar_t* value = 0;
-        if (i < g_gpu.recent.count) {
-            gpu_to_wide(recent_get(&g_gpu.recent, i), g_gpu.wide, WORKSPACE_PATH_CAPACITY);
-            value = g_gpu.wide;
+        if (i < g_app.recent.count) {
+            app_to_wide(recent_get(&g_app.recent, i), g_app.wide, WORKSPACE_PATH_CAPACITY);
+            value = g_app.wide;
         }
-        if (!WritePrivateProfileStringW(L"Recent", key, value, g_gpu.recent_file)) {
-            g_gpu.recent_error = 1;
+        if (!WritePrivateProfileStringW(L"Recent", key, value, g_app.recent_file)) {
+            g_app.recent_error = 1;
             return;
         }
     }
     // Flushing the profile cache returns zero even on success.
-    WritePrivateProfileStringW(0, 0, 0, g_gpu.recent_file);
+    WritePrivateProfileStringW(0, 0, 0, g_app.recent_file);
 }
 
-static void gpu_recent_load(void) {
-    g_gpu.recent_file = ARENA_PUSH_ARRAY(&g_gpu.memory.permanent, wchar_t, MAX_PATH + 64);
-    if (!g_gpu.recent_file) return;
-    g_gpu.recent_file[0] = 0;
+static void app_recent_load(void) {
+    g_app.recent_file = ARENA_PUSH_ARRAY(&g_app.memory.permanent, wchar_t, MAX_PATH + 64);
+    if (!g_app.recent_file) return;
+    g_app.recent_file[0] = 0;
     wchar_t base[MAX_PATH];
     if (FAILED(SHGetFolderPathW(0, CSIDL_LOCAL_APPDATA | CSIDL_FLAG_CREATE, 0, SHGFP_TYPE_CURRENT, base))) {
-        g_gpu.recent_error = 1;
+        g_app.recent_error = 1;
         return;
     }
-    swprintf(g_gpu.recent_file, MAX_PATH + 64, L"%ls\\JooballinIDE", base);
-    if (!CreateDirectoryW(g_gpu.recent_file, 0) && GetLastError() != ERROR_ALREADY_EXISTS) {
-        g_gpu.recent_file[0] = 0;
-        g_gpu.recent_error = 1;
+    swprintf(g_app.recent_file, MAX_PATH + 64, L"%ls\\JooballinIDE", base);
+    if (!CreateDirectoryW(g_app.recent_file, 0) && GetLastError() != ERROR_ALREADY_EXISTS) {
+        g_app.recent_file[0] = 0;
+        g_app.recent_error = 1;
         return;
     }
-    swprintf(g_gpu.recent_file, MAX_PATH + 64, L"%ls\\JooballinIDE\\recent.ini", base);
-    g_gpu.layout_file = ARENA_PUSH_ARRAY(&g_gpu.memory.permanent, wchar_t, MAX_PATH + 64);
-    if (g_gpu.layout_file) swprintf(g_gpu.layout_file, MAX_PATH + 64, L"%ls\\JooballinIDE\\layout.txt", base);
-    g_gpu.toolchain_file = ARENA_PUSH_ARRAY(&g_gpu.memory.permanent, wchar_t, MAX_PATH + 64);
-    if (g_gpu.toolchain_file) {
-        swprintf(g_gpu.toolchain_file, MAX_PATH + 64, L"%ls\\JooballinIDE\\toolchain.ini", base);
+    swprintf(g_app.recent_file, MAX_PATH + 64, L"%ls\\JooballinIDE\\recent.ini", base);
+    g_app.layout_file = ARENA_PUSH_ARRAY(&g_app.memory.permanent, wchar_t, MAX_PATH + 64);
+    if (g_app.layout_file) swprintf(g_app.layout_file, MAX_PATH + 64, L"%ls\\JooballinIDE\\layout.txt", base);
+    g_app.toolchain_file = ARENA_PUSH_ARRAY(&g_app.memory.permanent, wchar_t, MAX_PATH + 64);
+    if (g_app.toolchain_file) {
+        swprintf(g_app.toolchain_file, MAX_PATH + 64, L"%ls\\JooballinIDE\\toolchain.ini", base);
     }
     // Oldest first, so the newest ends up in front.
     for (u32 n = WORKSPACE_RECENT_CAPACITY; n > 0; --n) {
         wchar_t key[] = L"Recent0";
         key[6] = (wchar_t)(L'0' + n - 1);
-        DWORD length = GetPrivateProfileStringW(L"Recent", key, L"", g_gpu.wide, WORKSPACE_PATH_CAPACITY,
-                                                g_gpu.recent_file);
+        DWORD length = GetPrivateProfileStringW(L"Recent", key, L"", g_app.wide, WORKSPACE_PATH_CAPACITY,
+                                                g_app.recent_file);
         if (length == 0 || length >= WORKSPACE_PATH_CAPACITY - 1) continue;
-        ArenaMark mark = arena_mark(&g_gpu.ui_memory.temp);
-        recent_add(&g_gpu.recent, gpu_to_utf8(&g_gpu.ui_memory.temp, g_gpu.wide));
+        ArenaMark mark = arena_mark(&g_app.ui_memory.temp);
+        recent_add(&g_app.recent, app_to_utf8(&g_app.ui_memory.temp, g_app.wide));
         arena_restore(mark);
     }
 }
@@ -599,22 +598,22 @@ static void gpu_recent_load(void) {
 // ---------------------------------------------------------------------------
 // The docking layout, saved next to the recent list.
 
-static void gpu_place_document_panels(void);
+static void app_place_document_panels(void);
 
 // The tab group the panel of `kind` is docked in, or INVALID_INDEX (none,
 // or auto-hidden).
-static u32 gpu_docked_group(u32 kind) {
-    Dock* d = &g_gpu.dock;
+static u32 app_docked_group(u32 kind) {
+    Dock* d = &g_app.dock;
     u32 panel = dock_find(d, kind, 0);
     return panel != INVALID_INDEX && dock_is_group(d, d->panel_node[panel]) ? d->panel_node[panel] : INVALID_INDEX;
 }
 
 // A new Terminal panel under the documents (where the Output panel goes
 // too). Returns 0 (adding nothing) when the layout is full.
-static b32 gpu_add_terminal_panel(void) {
-    Dock* d = &g_gpu.dock;
+static b32 app_add_terminal_panel(void) {
+    Dock* d = &g_app.dock;
     u32 documents = dock_document_group(d);
-    u32 terminal = dock_panel_add(d, GPU_PANEL_TERMINAL, 0, 0);
+    u32 terminal = dock_panel_add(d, APP_PANEL_TERMINAL, 0, 0);
     if (terminal == INVALID_INDEX) return 0;
     if (!dock_is_group(d, documents) || !dock_place(d, terminal, documents, DOCK_BOTTOM, 0, 0.3f)) {
         dock_panel_remove(d, terminal);
@@ -625,166 +624,166 @@ static b32 gpu_add_terminal_panel(void) {
 
 // Explorer view 0 on the left, documents on the right with the terminal
 // under them.
-static void gpu_default_layout(void) {
-    Dock* d = &g_gpu.dock;
+static void app_default_layout(void) {
+    Dock* d = &g_app.dock;
     dock_init(d);
-    u32 explorer = dock_panel_add(d, GPU_PANEL_EXPLORER, 0, 0);
+    u32 explorer = dock_panel_add(d, APP_PANEL_EXPLORER, 0, 0);
     dock_place_edge(d, explorer, 0, DOCK_LEFT, 0.22f);
-    gpu_add_terminal_panel();
+    app_add_terminal_panel();
 }
 
 // A layout saved before the IDE had a terminal gets one, once (closing it
 // later is kept with the layout). Remembered next to the recent solutions.
-static void gpu_layout_add_terminal_once(void) {
-    if (!g_gpu.recent_file || !g_gpu.recent_file[0]) return;
-    if (GetPrivateProfileIntW(L"Layout", L"Terminal", 0, g_gpu.recent_file)) return;
-    Dock* d = &g_gpu.dock;
-    if (dock_find(d, GPU_PANEL_TERMINAL, 0) == INVALID_INDEX) {
+static void app_layout_add_terminal_once(void) {
+    if (!g_app.recent_file || !g_app.recent_file[0]) return;
+    if (GetPrivateProfileIntW(L"Layout", L"Terminal", 0, g_app.recent_file)) return;
+    Dock* d = &g_app.dock;
+    if (dock_find(d, APP_PANEL_TERMINAL, 0) == INVALID_INDEX) {
         // With the Output or Find Results panel when one is docked.
-        u32 group = gpu_docked_group(GPU_PANEL_OUTPUT);
-        if (group == INVALID_INDEX) group = gpu_docked_group(GPU_PANEL_FIND_RESULTS);
-        u32 terminal = group != INVALID_INDEX ? dock_panel_add(d, GPU_PANEL_TERMINAL, 0, 0) : INVALID_INDEX;
+        u32 group = app_docked_group(APP_PANEL_OUTPUT);
+        if (group == INVALID_INDEX) group = app_docked_group(APP_PANEL_FIND_RESULTS);
+        u32 terminal = group != INVALID_INDEX ? dock_panel_add(d, APP_PANEL_TERMINAL, 0, 0) : INVALID_INDEX;
         if (terminal != INVALID_INDEX && !dock_place(d, terminal, group, DOCK_CENTER, INVALID_INDEX, 0.0f)) {
             dock_panel_remove(d, terminal);
             terminal = INVALID_INDEX;
         }
-        if (terminal == INVALID_INDEX) gpu_add_terminal_panel();
+        if (terminal == INVALID_INDEX) app_add_terminal_panel();
     }
-    WritePrivateProfileStringW(L"Layout", L"Terminal", L"1", g_gpu.recent_file);
-    WritePrivateProfileStringW(0, 0, 0, g_gpu.recent_file);
+    WritePrivateProfileStringW(L"Layout", L"Terminal", L"1", g_app.recent_file);
+    WritePrivateProfileStringW(0, 0, 0, g_app.recent_file);
 }
 
 // Saved layouts only hold tool panels; any this version cannot show go.
-static void gpu_check_layout(void) {
-    Dock* d = &g_gpu.dock;
+static void app_check_layout(void) {
+    Dock* d = &g_app.dock;
     for (u32 p = 0; p < d->panel_count; ++p) {
         if (!dock_panel_used(d, p)) continue;
         u32 kind = d->panel_kind[p];
-        b32 ok = (kind == GPU_PANEL_EXPLORER && d->panel_instance[p] < GPU_EXPLORER_VIEWS) ||
-                 ((kind == GPU_PANEL_STATISTICS || kind == GPU_PANEL_OUTPUT || kind == GPU_PANEL_FIND_RESULTS ||
-                   kind == GPU_PANEL_TERMINAL) &&
+        b32 ok = (kind == APP_PANEL_EXPLORER && d->panel_instance[p] < APP_EXPLORER_VIEWS) ||
+                 ((kind == APP_PANEL_STATISTICS || kind == APP_PANEL_OUTPUT || kind == APP_PANEL_FIND_RESULTS ||
+                   kind == APP_PANEL_TERMINAL) &&
                   d->panel_instance[p] == 0);
         if (!ok) dock_panel_remove(d, p);
     }
 }
 
-static void gpu_layout_load(void) {
-    gpu_default_layout();
-    if (!g_gpu.layout_file || !g_gpu.layout_file[0] || !g_gpu.layout_text) return;
-    HANDLE file = CreateFileW(g_gpu.layout_file, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING,
+static void app_layout_load(void) {
+    app_default_layout();
+    if (!g_app.layout_file || !g_app.layout_file[0] || !g_app.layout_text) return;
+    HANDLE file = CreateFileW(g_app.layout_file, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING,
                               FILE_ATTRIBUTE_NORMAL, 0);
     if (file == INVALID_HANDLE_VALUE) return;
     DWORD read = 0;
-    BOOL ok = ReadFile(file, g_gpu.layout_text, GPU_LAYOUT_BYTES, &read, 0);
+    BOOL ok = ReadFile(file, g_app.layout_text, APP_LAYOUT_BYTES, &read, 0);
     CloseHandle(file);
-    if (!ok || read == 0 || read >= GPU_LAYOUT_BYTES) return;
-    if (dock_load(&g_gpu.dock, str_make(g_gpu.layout_text, read), g_panel_names, GPU_PANEL_KINDS)) {
-        gpu_check_layout();
-        dock_document_group(&g_gpu.dock);
-        gpu_layout_add_terminal_once();
+    if (!ok || read == 0 || read >= APP_LAYOUT_BYTES) return;
+    if (dock_load(&g_app.dock, str_make(g_app.layout_text, read), g_panel_names, APP_PANEL_KINDS)) {
+        app_check_layout();
+        dock_document_group(&g_app.dock);
+        app_layout_add_terminal_once();
     } else {
-        gpu_default_layout();
+        app_default_layout();
     }
 }
 
-static b32 gpu_layout_save(void) {
-    if (!g_gpu.layout_file || !g_gpu.layout_file[0] || !g_gpu.layout_text) return 0;
-    u32 length = dock_save(&g_gpu.dock, g_panel_names, GPU_PANEL_KINDS, g_gpu.layout_text, GPU_LAYOUT_BYTES);
-    if (length >= GPU_LAYOUT_BYTES) return 0;
-    HANDLE file = CreateFileW(g_gpu.layout_file, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+static b32 app_layout_save(void) {
+    if (!g_app.layout_file || !g_app.layout_file[0] || !g_app.layout_text) return 0;
+    u32 length = dock_save(&g_app.dock, g_panel_names, APP_PANEL_KINDS, g_app.layout_text, APP_LAYOUT_BYTES);
+    if (length >= APP_LAYOUT_BYTES) return 0;
+    HANDLE file = CreateFileW(g_app.layout_file, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
     if (file == INVALID_HANDLE_VALUE) return 0;
     DWORD written = 0;
-    BOOL ok = WriteFile(file, g_gpu.layout_text, length, &written, 0);
+    BOOL ok = WriteFile(file, g_app.layout_text, length, &written, 0);
     CloseHandle(file);
     return ok && written == length;
 }
 
 // View > Reset Layout: the default layout with the open documents in it.
-static void gpu_reset_layout(void) {
-    g_gpu.ui_dock.drag_panel = INVALID_INDEX;
-    gpu_default_layout();
-    gpu_place_document_panels();
-    gpu_dirty();
+static void app_reset_layout(void) {
+    g_app.ui_dock.drag_panel = INVALID_INDEX;
+    app_default_layout();
+    app_place_document_panels();
+    app_dirty();
 }
 
 // ---------------------------------------------------------------------------
 // Panels and documents.
 
 // Focus ids of panel contents (stable whatever group shows them).
-static UiId gpu_document_id(const GpuDocument* doc) {
-    u64 slot = doc == &g_gpu.welcome  ? (u64)GPU_DOCUMENT_SLOTS
-             : doc == &g_gpu.output ? (u64)GPU_DOCUMENT_SLOTS + 1
-                                    : (u64)(doc - g_gpu.documents);
+static UiId app_document_id(const AppDocument* doc) {
+    u64 slot = doc == &g_app.welcome  ? (u64)APP_DOCUMENT_SLOTS
+             : doc == &g_app.output ? (u64)APP_DOCUMENT_SLOTS + 1
+                                    : (u64)(doc - g_app.documents);
     return ui_part_id(0x646F63756D656E74ull, slot);
 }
 
-static UiId gpu_explorer_id(u32 view) {
+static UiId app_explorer_id(u32 view) {
     return ui_part_id(0x6578706C6F726572ull, view);
 }
 
-static UiId gpu_terminal_id(void) {
+static UiId app_terminal_id(void) {
     return ui_part_id(0x7465726D696E616Cull, 0);
 }
 
 // The document a panel shows (a file, the welcome page or the build's
 // output), or null.
-static GpuDocument* gpu_panel_document(u32 panel) {
-    Dock* d = &g_gpu.dock;
+static AppDocument* app_panel_document(u32 panel) {
+    Dock* d = &g_app.dock;
     if (!dock_panel_used(d, panel)) return 0;
-    if (d->panel_kind[panel] == GPU_PANEL_DOCUMENT) return &g_gpu.documents[d->panel_instance[panel]];
-    if (d->panel_kind[panel] == GPU_PANEL_WELCOME) return &g_gpu.welcome;
-    if (d->panel_kind[panel] == GPU_PANEL_OUTPUT) return &g_gpu.output;
+    if (d->panel_kind[panel] == APP_PANEL_DOCUMENT) return &g_app.documents[d->panel_instance[panel]];
+    if (d->panel_kind[panel] == APP_PANEL_WELCOME) return &g_app.welcome;
+    if (d->panel_kind[panel] == APP_PANEL_OUTPUT) return &g_app.output;
     return 0;
 }
 
 // The document of a panel that shows a file on disk, or null.
-static GpuDocument* gpu_file_panel_document(u32 panel) {
-    Dock* d = &g_gpu.dock;
-    if (!dock_panel_used(d, panel) || d->panel_kind[panel] != GPU_PANEL_DOCUMENT) return 0;
-    return &g_gpu.documents[d->panel_instance[panel]];
+static AppDocument* app_file_panel_document(u32 panel) {
+    Dock* d = &g_app.dock;
+    if (!dock_panel_used(d, panel) || d->panel_kind[panel] != APP_PANEL_DOCUMENT) return 0;
+    return &g_app.documents[d->panel_instance[panel]];
 }
 
 // Documents nothing edits: the welcome page and the build's output.
-static b32 gpu_read_only(const GpuDocument* doc) {
-    return doc == &g_gpu.welcome || doc == &g_gpu.output;
+static b32 app_read_only(const AppDocument* doc) {
+    return doc == &g_app.welcome || doc == &g_app.output;
 }
 
 // The file activated last (not the welcome page), or null.
-static GpuDocument* gpu_active_document(void) {
-    u32 panel = g_gpu.dock.active_document;
-    if (!dock_panel_used(&g_gpu.dock, panel) || g_gpu.dock.panel_kind[panel] != GPU_PANEL_DOCUMENT) return 0;
-    return &g_gpu.documents[g_gpu.dock.panel_instance[panel]];
+static AppDocument* app_active_document(void) {
+    u32 panel = g_app.dock.active_document;
+    if (!dock_panel_used(&g_app.dock, panel) || g_app.dock.panel_kind[panel] != APP_PANEL_DOCUMENT) return 0;
+    return &g_app.documents[g_app.dock.panel_instance[panel]];
 }
 
-static u32 gpu_document_count(void) {
+static u32 app_document_count(void) {
     u32 count = 0;
-    for (u32 i = 0; i < GPU_DOCUMENT_SLOTS; ++i) count += g_gpu.documents[i].used ? 1u : 0u;
+    for (u32 i = 0; i < APP_DOCUMENT_SLOTS; ++i) count += g_app.documents[i].used ? 1u : 0u;
     return count;
 }
 
 // Moves the keyboard focus into a panel.
-static void gpu_focus_panel(u32 panel) {
-    Dock* d = &g_gpu.dock;
+static void app_focus_panel(u32 panel) {
+    Dock* d = &g_app.dock;
     if (!dock_panel_used(d, panel)) return;
-    GpuDocument* doc = gpu_panel_document(panel);
-    if (doc) ui_set_focus(&g_gpu.ui, gpu_document_id(doc));
-    else if (d->panel_kind[panel] == GPU_PANEL_EXPLORER) ui_set_focus(&g_gpu.ui, gpu_explorer_id(d->panel_instance[panel]));
-    else if (d->panel_kind[panel] == GPU_PANEL_TERMINAL) ui_set_focus(&g_gpu.ui, gpu_terminal_id());
+    AppDocument* doc = app_panel_document(panel);
+    if (doc) ui_set_focus(&g_app.ui, app_document_id(doc));
+    else if (d->panel_kind[panel] == APP_PANEL_EXPLORER) ui_set_focus(&g_app.ui, app_explorer_id(d->panel_instance[panel]));
+    else if (d->panel_kind[panel] == APP_PANEL_TERMINAL) ui_set_focus(&g_app.ui, app_terminal_id());
 }
 
-static void gpu_activate_panel(u32 panel) {
-    dock_activate(&g_gpu.dock, panel);
-    GpuDocument* doc = gpu_panel_document(panel);
-    if (doc) doc->last_used = ++g_gpu.document_clock;
-    if (dock_panel_used(&g_gpu.dock, panel) && g_gpu.dock.panel_kind[panel] == GPU_PANEL_EXPLORER) {
-        g_gpu.explorer_view = g_gpu.dock.panel_instance[panel];
+static void app_activate_panel(u32 panel) {
+    dock_activate(&g_app.dock, panel);
+    AppDocument* doc = app_panel_document(panel);
+    if (doc) doc->last_used = ++g_app.document_clock;
+    if (dock_panel_used(&g_app.dock, panel) && g_app.dock.panel_kind[panel] == APP_PANEL_EXPLORER) {
+        g_app.explorer_view = g_app.dock.panel_instance[panel];
     }
-    gpu_dirty();
+    app_dirty();
 }
 
 // A panel of a kind placed where documents go (made when missing).
-static u32 gpu_show_document_panel(u32 kind) {
-    Dock* d = &g_gpu.dock;
+static u32 app_show_document_panel(u32 kind) {
+    Dock* d = &g_app.dock;
     u32 panel = dock_find(d, kind, 0);
     if (panel == INVALID_INDEX) {
         panel = dock_panel_add(d, kind, 0, DOCK_PANEL_DOCUMENT);
@@ -794,90 +793,90 @@ static u32 gpu_show_document_panel(u32 kind) {
             return INVALID_INDEX;
         }
     }
-    gpu_activate_panel(panel);
+    app_activate_panel(panel);
     return panel;
 }
 
-static void gpu_remove_kind(u32 kind) {
-    for (u32 panel = dock_find(&g_gpu.dock, kind, 0); panel != INVALID_INDEX; panel = dock_find(&g_gpu.dock, kind, 0)) {
-        dock_panel_remove(&g_gpu.dock, panel);
+static void app_remove_kind(u32 kind) {
+    for (u32 panel = dock_find(&g_app.dock, kind, 0); panel != INVALID_INDEX; panel = dock_find(&g_app.dock, kind, 0)) {
+        dock_panel_remove(&g_app.dock, panel);
     }
-    gpu_dirty();
+    app_dirty();
 }
 
-static void gpu_show_welcome(void) {
-    g_gpu.welcome.panel = gpu_show_document_panel(GPU_PANEL_WELCOME);
+static void app_show_welcome(void) {
+    g_app.welcome.panel = app_show_document_panel(APP_PANEL_WELCOME);
 }
 
-static void gpu_close_document(GpuDocument* doc) {
-    if (doc == &g_gpu.welcome) {
-        gpu_remove_kind(GPU_PANEL_WELCOME);
-        g_gpu.welcome.panel = INVALID_INDEX;
+static void app_close_document(AppDocument* doc) {
+    if (doc == &g_app.welcome) {
+        app_remove_kind(APP_PANEL_WELCOME);
+        g_app.welcome.panel = INVALID_INDEX;
         return;
     }
-    dock_panel_remove(&g_gpu.dock, doc->panel);
+    dock_panel_remove(&g_app.dock, doc->panel);
     doc->used = 0;
     doc->panel = INVALID_INDEX;
-    if (g_gpu.find_document == doc) g_gpu.find_document = 0;
-    gpu_dirty();
+    if (g_app.find_document == doc) g_app.find_document = 0;
+    app_dirty();
 }
 
-static void gpu_close_all_documents(void) {
-    for (u32 i = 0; i < GPU_DOCUMENT_SLOTS; ++i) {
-        if (g_gpu.documents[i].used) gpu_close_document(&g_gpu.documents[i]);
+static void app_close_all_documents(void) {
+    for (u32 i = 0; i < APP_DOCUMENT_SLOTS; ++i) {
+        if (g_app.documents[i].used) app_close_document(&g_app.documents[i]);
     }
-    gpu_remove_kind(GPU_PANEL_DETAILS);
+    app_remove_kind(APP_PANEL_DETAILS);
 }
 
 // A free document slot, closing the least recently used document without
 // unsaved changes when all are taken. INVALID_INDEX when every one has changes.
-static u32 gpu_free_slot(void) {
-    for (u32 i = 0; i < GPU_DOCUMENT_SLOTS; ++i) {
-        if (!g_gpu.documents[i].used) return i;
+static u32 app_free_slot(void) {
+    for (u32 i = 0; i < APP_DOCUMENT_SLOTS; ++i) {
+        if (!g_app.documents[i].used) return i;
     }
     u32 oldest = INVALID_INDEX;
-    for (u32 i = 0; i < GPU_DOCUMENT_SLOTS; ++i) {
-        GpuDocument* doc = &g_gpu.documents[i];
+    for (u32 i = 0; i < APP_DOCUMENT_SLOTS; ++i) {
+        AppDocument* doc = &g_app.documents[i];
         if (editor_dirty(&doc->editor)) continue;
-        if (oldest == INVALID_INDEX || doc->last_used < g_gpu.documents[oldest].last_used) oldest = i;
+        if (oldest == INVALID_INDEX || doc->last_used < g_app.documents[oldest].last_used) oldest = i;
     }
     if (oldest == INVALID_INDEX) return INVALID_INDEX;
-    gpu_close_document(&g_gpu.documents[oldest]);
+    app_close_document(&g_app.documents[oldest]);
     return oldest;
 }
 
-static b32 gpu_any_unsaved(void) {
-    for (u32 i = 0; i < GPU_DOCUMENT_SLOTS; ++i) {
-        if (g_gpu.documents[i].used && editor_dirty(&g_gpu.documents[i].editor)) return 1;
+static b32 app_any_unsaved(void) {
+    for (u32 i = 0; i < APP_DOCUMENT_SLOTS; ++i) {
+        if (g_app.documents[i].used && editor_dirty(&g_app.documents[i].editor)) return 1;
     }
     return 0;
 }
 
-static u32 gpu_file_icon(String path) {
+static u32 app_file_icon(String path) {
     // The icon table belongs to the loader while it runs.
-    if (g_gpu.workspace.thread_running) return g_gpu.icons.stock[WIN32_ICON_FILE];
-    return win32_icons_file(&g_gpu.icons, path, 1);
+    if (g_app.workspace.thread_running) return g_app.icons.stock[WIN32_ICON_FILE];
+    return win32_icons_file(&g_app.icons, path, 1);
 }
 
 // Opens `text` (copied) in a new tab named `path`.
-static b32 gpu_open_text(String path, u32 node, String text, const char** error) {
+static b32 app_open_text(String path, u32 node, String text, const char** error) {
     *error = 0;
-    if (text.len > GPU_DOCUMENT_BYTES) {
+    if (text.len > APP_DOCUMENT_BYTES) {
         *error = "File is too large to open here.";
         return 0;
     }
-    u32 slot = gpu_free_slot();
+    u32 slot = app_free_slot();
     if (slot == INVALID_INDEX) {
         *error = "Every tab has unsaved changes; save or close one first.";
         return 0;
     }
-    GpuDocument* doc = &g_gpu.documents[slot];
+    AppDocument* doc = &g_app.documents[slot];
     if (!editor_set_text(&doc->editor, text)) {
         *error = "File has too many lines to open here.";
         return 0;
     }
-    Dock* d = &g_gpu.dock;
-    u32 panel = dock_panel_add(d, GPU_PANEL_DOCUMENT, slot, DOCK_PANEL_DOCUMENT);
+    Dock* d = &g_app.dock;
+    u32 panel = dock_panel_add(d, APP_PANEL_DOCUMENT, slot, DOCK_PANEL_DOCUMENT);
     if (panel != INVALID_INDEX && !dock_place_document(d, panel)) {
         dock_panel_remove(d, panel);
         panel = INVALID_INDEX;
@@ -886,40 +885,40 @@ static b32 gpu_open_text(String path, u32 node, String text, const char** error)
         *error = "There is no room for another tab.";
         return 0;
     }
-    u32 path_len = MIN(path.len, (u32)GPU_DOCUMENT_PATH - 1);
+    u32 path_len = MIN(path.len, (u32)APP_DOCUMENT_PATH - 1);
     memcpy(doc->path, path.data, path_len);
     doc->path[path_len] = 0;
     doc->node = node;
     doc->language = (u32)syntax_language_from_path(path);
     ui_editor_view_init(&doc->view);
-    doc->icon = gpu_file_icon(path);
+    doc->icon = app_file_icon(path);
     doc->used = 1;
     doc->panel = panel;
-    gpu_activate_panel(panel);
+    app_activate_panel(panel);
     return 1;
 }
 
 // Opens a file in a tab (or activates the tab already showing it).
-static b32 gpu_open_file(String path, u32 node, const char** error) {
+static b32 app_open_file(String path, u32 node, const char** error) {
     *error = 0;
-    for (u32 i = 0; i < GPU_DOCUMENT_SLOTS; ++i) {
-        GpuDocument* doc = &g_gpu.documents[i];
+    for (u32 i = 0; i < APP_DOCUMENT_SLOTS; ++i) {
+        AppDocument* doc = &g_app.documents[i];
         if (doc->used && ((node != INVALID_INDEX && doc->node == node) || str_cstr(doc->path) == path)) {
             // A reload forgot the node: the path finds it again.
             if (node != INVALID_INDEX) doc->node = node;
-            gpu_activate_panel(doc->panel);
+            app_activate_panel(doc->panel);
             return 1;
         }
     }
-    if (path.len >= GPU_DOCUMENT_PATH) {
+    if (path.len >= APP_DOCUMENT_PATH) {
         *error = "The path of this file is too long.";
         return 0;
     }
-    Arena* temp = &g_gpu.ui_memory.temp;
+    Arena* temp = &g_app.ui_memory.temp;
     ArenaMark mark = arena_mark(temp);
     String text;
-    b32 ok = workspace_read_text(temp, &g_gpu.ui_memory.scratch, path, GPU_DOCUMENT_BYTES, &text, error) &&
-             gpu_open_text(path, node, text, error);
+    b32 ok = workspace_read_text(temp, &g_app.ui_memory.scratch, path, APP_DOCUMENT_BYTES, &text, error) &&
+             app_open_text(path, node, text, error);
     arena_restore(mark);
     return ok;
 }
@@ -928,121 +927,121 @@ static b32 gpu_open_file(String path, u32 node, const char** error) {
 // the source file of the active header: a solution file in the same folder
 // at once, else (after the counterpart finder looked on disk) the file next
 // to it on disk, else the solution's nearest one.
-static void gpu_open_counterpart(String path, u32 node) {
+static void app_open_counterpart(String path, u32 node) {
     const char* error = 0;
-    if (gpu_open_file(path, node, &error)) {
-        gpu_focus_panel(g_gpu.dock.active_document);
+    if (app_open_file(path, node, &error)) {
+        app_focus_panel(g_app.dock.active_document);
     } else {
         char first[160];
         snprintf(first, sizeof(first), "%s\n", error ? error : "Unable to open this file.");
-        gpu_show_error(first, path);
+        app_show_error(first, path);
     }
-    gpu_dirty();
+    app_dirty();
 }
 
 // The solution's file that pairs with `path`, or INVALID_INDEX.
-static u32 gpu_solution_counterpart(String path) {
-    if (!workspace_ready(&g_gpu.workspace) || !g_gpu.search_ready) return INVALID_INDEX;
-    return search_find_counterpart(&g_gpu.search, path);
+static u32 app_solution_counterpart(String path) {
+    if (!workspace_ready(&g_app.workspace) || !g_app.search_ready) return INVALID_INDEX;
+    return search_find_counterpart(&g_app.search, path);
 }
 
 // Opens the solution's file that pairs with `path`; beeps when there is none.
-static void gpu_open_solution_counterpart(String path) {
-    u32 file = gpu_solution_counterpart(path);
+static void app_open_solution_counterpart(String path) {
+    u32 file = app_solution_counterpart(path);
     if (file == INVALID_INDEX) {
         MessageBeep(MB_OK);
         return;
     }
-    gpu_open_counterpart(search_file_path(&g_gpu.search, file), g_gpu.search.file_node[file]);
+    app_open_counterpart(search_file_path(&g_app.search, file), g_app.search.file_node[file]);
 }
 
-static void gpu_toggle_header_source(void) {
-    GpuDocument* doc = gpu_active_document();
+static void app_toggle_header_source(void) {
+    AppDocument* doc = app_active_document();
     if (!doc) return;
     String path = str_cstr(doc->path);
     if (!tree_counterpart_kind(path)) {
         MessageBeep(MB_OK);
         return;
     }
-    u32 file = gpu_solution_counterpart(path);
-    String found = file != INVALID_INDEX ? search_file_path(&g_gpu.search, file) : str_make("", 0);
+    u32 file = app_solution_counterpart(path);
+    String found = file != INVALID_INDEX ? search_file_path(&g_app.search, file) : str_make("", 0);
     if (file != INVALID_INDEX && path_eq(path_directory(found), path_directory(path))) {
-        g_gpu.counterpart_request = 0;
-        gpu_open_counterpart(found, g_gpu.search.file_node[file]);
+        g_app.counterpart_request = 0;
+        app_open_counterpart(found, g_app.search.file_node[file]);
         return;
     }
-    u32 request = g_gpu.counterpart_ready ? counterpart_finder_post(&g_gpu.counterpart, path) : 0;
-    if (request && path.len < sizeof(g_gpu.counterpart_file)) {
-        g_gpu.counterpart_request = request;
-        memcpy(g_gpu.counterpart_file, path.data, path.len);
-        g_gpu.counterpart_file[path.len] = 0;
+    u32 request = g_app.counterpart_ready ? counterpart_finder_post(&g_app.counterpart, path) : 0;
+    if (request && path.len < sizeof(g_app.counterpart_file)) {
+        g_app.counterpart_request = request;
+        memcpy(g_app.counterpart_file, path.data, path.len);
+        g_app.counterpart_file[path.len] = 0;
         return;
     }
-    g_gpu.counterpart_request = 0;
-    gpu_open_solution_counterpart(path);
+    g_app.counterpart_request = 0;
+    app_open_solution_counterpart(path);
 }
 
 // Runs on the revealer's thread when a folder could not be opened.
-static void gpu_reveal_notify(void* user) {
+static void app_reveal_notify(void* user) {
     (void)user;
-    HWND hwnd = g_gpu.window.hwnd;
-    if (hwnd) PostMessageW(hwnd, GPU_WM_REVEAL, 0, 0);
+    HWND hwnd = g_app.window.hwnd;
+    if (hwnd) PostMessageW(hwnd, APP_WM_REVEAL, 0, 0);
 }
 
-static void gpu_reveal_poll(void) {
+static void app_reveal_poll(void) {
     u32 kind = 0;
-    if (!revealer_take_failure(&g_gpu.revealer, &kind)) return;
-    gpu_show_error(kind == REVEAL_TERMINAL ? "Unable to open a terminal in the folder." :
+    if (!revealer_take_failure(&g_app.revealer, &kind)) return;
+    app_show_error(kind == REVEAL_TERMINAL ? "Unable to open a terminal in the folder." :
                                             "Unable to open the folder in File Explorer.", STR(""));
 }
 
 // Opens the folder that holds `path` (a file, project or solution) in File
 // Explorer or a terminal, on the revealer's thread.
-static void gpu_reveal(u32 kind, String path) {
+static void app_reveal(u32 kind, String path) {
     if (!path.len) return;
-    if (!g_gpu.revealer_ready || !revealer_post(&g_gpu.revealer, kind, path)) {
-        gpu_show_error("The folder cannot be opened: ", path);
+    if (!g_app.revealer_ready || !revealer_post(&g_app.revealer, kind, path)) {
+        app_show_error("The folder cannot be opened: ", path);
     }
 }
 
 // Runs on the counterpart finder's thread when it has an answer.
-static void gpu_counterpart_notify(void* user) {
+static void app_counterpart_notify(void* user) {
     (void)user;
-    HWND hwnd = g_gpu.window.hwnd;
-    if (hwnd) PostMessageW(hwnd, GPU_WM_COUNTERPART, 0, 0);
+    HWND hwnd = g_app.window.hwnd;
+    if (hwnd) PostMessageW(hwnd, APP_WM_COUNTERPART, 0, 0);
 }
 
 // The answer to the waiting request, for the file it was asked for while it
 // is still the active one.
-static void gpu_counterpart_poll(void) {
-    if (!g_gpu.counterpart_request) return;
-    char found[GPU_DOCUMENT_PATH];
+static void app_counterpart_poll(void) {
+    if (!g_app.counterpart_request) return;
+    char found[APP_DOCUMENT_PATH];
     u32 length = 0;
-    if (!counterpart_finder_answer(&g_gpu.counterpart, g_gpu.counterpart_request, found, sizeof(found), &length)) {
+    if (!counterpart_finder_answer(&g_app.counterpart, g_app.counterpart_request, found, sizeof(found), &length)) {
         return;
     }
-    g_gpu.counterpart_request = 0;
-    GpuDocument* doc = gpu_active_document();
-    if (!doc || strcmp(doc->path, g_gpu.counterpart_file) != 0) return;
-    if (length) gpu_open_counterpart(str_make(found, length), INVALID_INDEX);
-    else gpu_open_solution_counterpart(str_cstr(doc->path));
+    g_app.counterpart_request = 0;
+    AppDocument* doc = app_active_document();
+    if (!doc || strcmp(doc->path, g_app.counterpart_file) != 0) return;
+    if (length) app_open_counterpart(str_make(found, length), INVALID_INDEX);
+    else app_open_solution_counterpart(str_cstr(doc->path));
 }
 
 // Opens a file chosen outside the solution (dialog, drop, command line).
-static void gpu_open_file_path(String path) {
+static void app_open_file_path(String path) {
     const char* error = 0;
-    if (gpu_open_file(path, INVALID_INDEX, &error)) return;
+    if (app_open_file(path, INVALID_INDEX, &error)) return;
     char first[160];
     snprintf(first, sizeof(first), "%s\n", error ? error : "Unable to open this file.");
-    gpu_show_error(first, path);
+    app_show_error(first, path);
 }
 
 // Writes a document to its file: to a temporary file next to it first, which
 // then replaces the original, so a failed save never leaves half a file.
-static b32 gpu_save_document(GpuDocument* doc) {
+static b32 app_save_document(AppDocument* doc) {
     String text = editor_text(&doc->editor);
-    Arena* temp = &g_gpu.ui_memory.temp;
-    Arena* scratch = &g_gpu.ui_memory.scratch;
+    Arena* temp = &g_app.ui_memory.temp;
+    Arena* scratch = &g_app.ui_memory.scratch;
     ArenaMark mark = arena_mark(temp);
     String path = str_cstr(doc->path);
     String saving = str_concat(temp, path, STR(".jooballin-save"));
@@ -1058,18 +1057,18 @@ static b32 gpu_save_document(GpuDocument* doc) {
     arena_restore(scratch_mark);
     arena_restore(mark);
     if (!ok) {
-        gpu_show_error("Unable to save\n", path);
+        app_show_error("Unable to save\n", path);
         return 0;
     }
     editor_mark_saved(&doc->editor);
-    gpu_dirty();
+    app_dirty();
     return 1;
 }
 
-static b32 gpu_save_all(void) {
-    for (u32 i = 0; i < GPU_DOCUMENT_SLOTS; ++i) {
-        GpuDocument* doc = &g_gpu.documents[i];
-        if (doc->used && editor_dirty(&doc->editor) && !gpu_save_document(doc)) return 0;
+static b32 app_save_all(void) {
+    for (u32 i = 0; i < APP_DOCUMENT_SLOTS; ++i) {
+        AppDocument* doc = &g_app.documents[i];
+        if (doc->used && editor_dirty(&doc->editor) && !app_save_document(doc)) return 0;
     }
     return 1;
 }
@@ -1077,128 +1076,128 @@ static b32 gpu_save_all(void) {
 // Asks before closing document `slot` (command 0), or before `command`
 // closes every document, throws away unsaved changes. Returns 1 when it may
 // go ahead now; otherwise the question is shown and the answer continues it.
-static b32 gpu_check_unsaved(u32 command, s32 slot) {
-    if (g_gpu.unsaved_answered) return 1;
-    b32 dirty = slot >= 0 ? editor_dirty(&g_gpu.documents[slot].editor) : gpu_any_unsaved();
+static b32 app_check_unsaved(u32 command, s32 slot) {
+    if (g_app.unsaved_answered) return 1;
+    b32 dirty = slot >= 0 ? editor_dirty(&g_app.documents[slot].editor) : app_any_unsaved();
     if (!dirty) return 1;
-    g_gpu.prompt_open = 1;
-    g_gpu.prompt_document = slot;
-    g_gpu.prompt_command = command;
+    g_app.prompt_open = 1;
+    g_app.prompt_document = slot;
+    g_app.prompt_command = command;
     if (slot >= 0) {
-        String name = path_file_name(str_cstr(g_gpu.documents[slot].path));
-        snprintf(g_gpu.prompt_text, sizeof(g_gpu.prompt_text), "Save changes to %.*s before closing it?",
+        String name = path_file_name(str_cstr(g_app.documents[slot].path));
+        snprintf(g_app.prompt_text, sizeof(g_app.prompt_text), "Save changes to %.*s before closing it?",
                  (int)MIN(name.len, 400u), name.data);
     } else {
-        snprintf(g_gpu.prompt_text, sizeof(g_gpu.prompt_text), "Save changes to open files before continuing?");
+        snprintf(g_app.prompt_text, sizeof(g_app.prompt_text), "Save changes to open files before continuing?");
     }
-    gpu_dirty();
+    app_dirty();
     return 0;
 }
 
 // Closes a panel's tab: documents ask about unsaved changes first.
-static void gpu_request_close_panel(u32 panel) {
-    Dock* d = &g_gpu.dock;
+static void app_request_close_panel(u32 panel) {
+    Dock* d = &g_app.dock;
     if (!dock_panel_used(d, panel)) return;
     u32 kind = d->panel_kind[panel];
-    if (kind == GPU_PANEL_DOCUMENT) {
+    if (kind == APP_PANEL_DOCUMENT) {
         s32 slot = (s32)d->panel_instance[panel];
-        if (gpu_check_unsaved(0, slot)) gpu_close_document(&g_gpu.documents[slot]);
-    } else if (kind == GPU_PANEL_WELCOME) {
-        gpu_close_document(&g_gpu.welcome);
+        if (app_check_unsaved(0, slot)) app_close_document(&g_app.documents[slot]);
+    } else if (kind == APP_PANEL_WELCOME) {
+        app_close_document(&g_app.welcome);
     } else {
-        if (kind == GPU_PANEL_EXPLORER && g_gpu.explorer_view == d->panel_instance[panel]) g_gpu.explorer_view = 0;
+        if (kind == APP_PANEL_EXPLORER && g_app.explorer_view == d->panel_instance[panel]) g_app.explorer_view = 0;
         dock_panel_remove(d, panel);
-        gpu_dirty();
+        app_dirty();
     }
 }
 
-static void gpu_post_command(u32 command);
-static void gpu_intellisense(u32 command);
+static void app_post_command(u32 command);
+static void app_intellisense(u32 command);
 
 // The answer to the unsaved changes question: 1 Save, 2 Don't Save, 3 Cancel.
-static void gpu_answer_unsaved(u32 answer) {
-    g_gpu.prompt_open = 0;
+static void app_answer_unsaved(u32 answer) {
+    g_app.prompt_open = 0;
     if (answer == 3 || answer == 0) return;
-    s32 slot = g_gpu.prompt_document;
-    if (slot >= 0 && slot < GPU_DOCUMENT_SLOTS && g_gpu.documents[slot].used) {
-        if (answer == 1 && !gpu_save_document(&g_gpu.documents[slot])) return;
-        gpu_close_document(&g_gpu.documents[slot]);
+    s32 slot = g_app.prompt_document;
+    if (slot >= 0 && slot < APP_DOCUMENT_SLOTS && g_app.documents[slot].used) {
+        if (answer == 1 && !app_save_document(&g_app.documents[slot])) return;
+        app_close_document(&g_app.documents[slot]);
         return;
     }
-    if (answer == 1 && !gpu_save_all()) return;
+    if (answer == 1 && !app_save_all()) return;
     // The command runs from the message loop (it may show dialogs).
-    g_gpu.unsaved_answered = 1;
-    if (g_gpu.prompt_command == GPU_CMD_EXIT || g_gpu.prompt_command == GPU_CMD_CLOSE) g_gpu.exit_confirmed = 1;
-    gpu_post_command(g_gpu.prompt_command);
+    g_app.unsaved_answered = 1;
+    if (g_app.prompt_command == APP_CMD_EXIT || g_app.prompt_command == APP_CMD_CLOSE) g_app.exit_confirmed = 1;
+    app_post_command(g_app.prompt_command);
 }
 
 // ---------------------------------------------------------------------------
 // Solution Explorer.
 
 // The Explorer of a view, or null while it has none.
-static Explorer* gpu_view_explorer(u32 view) {
-    Workspace* ws = &g_gpu.workspace;
-    if (!workspace_ready(ws) || view >= GPU_EXPLORER_VIEWS) return 0;
+static Explorer* app_view_explorer(u32 view) {
+    Workspace* ws = &g_app.workspace;
+    if (!workspace_ready(ws) || view >= APP_EXPLORER_VIEWS) return 0;
     if (view == 0) return &ws->explorer;
-    return g_gpu.explorers[view].ready ? &g_gpu.explorers[view].explorer : 0;
+    return g_app.explorers[view].ready ? &g_app.explorers[view].explorer : 0;
 }
 
 // Forgets every view's rows (a solution is about to load or close).
-static void gpu_reset_views(void) {
-    for (u32 v = 0; v < GPU_EXPLORER_VIEWS; ++v) {
-        GpuExplorerView* view = &g_gpu.explorers[v];
+static void app_reset_views(void) {
+    for (u32 v = 0; v < APP_EXPLORER_VIEWS; ++v) {
+        AppExplorerView* view = &g_app.explorers[v];
         view->ready = 0;
         memset(&view->explorer, 0, sizeof(view->explorer));
         ui_tree_view_init(&view->tree);
         view->selected_node = INVALID_INDEX;
     }
-    g_gpu.selected_node = INVALID_INDEX;
+    g_app.selected_node = INVALID_INDEX;
 }
 
-static void gpu_set_details(u32 node, const char* error) {
-    g_gpu.details_node = node;
-    g_gpu.details_error = error;
-    g_gpu.details_scroll = 0.0f;
-    ArenaMark mark = arena_mark(&g_gpu.ui_memory.temp);
-    String text = workspace_details(&g_gpu.workspace, &g_gpu.ui_memory.temp, node);
-    g_gpu.details_length = MIN(text.len, (u32)GPU_DETAILS_BYTES);
-    memcpy(g_gpu.details, text.data, g_gpu.details_length);
+static void app_set_details(u32 node, const char* error) {
+    g_app.details_node = node;
+    g_app.details_error = error;
+    g_app.details_scroll = 0.0f;
+    ArenaMark mark = arena_mark(&g_app.ui_memory.temp);
+    String text = workspace_details(&g_app.workspace, &g_app.ui_memory.temp, node);
+    g_app.details_length = MIN(text.len, (u32)APP_DETAILS_BYTES);
+    memcpy(g_app.details, text.data, g_app.details_length);
     arena_restore(mark);
-    gpu_dirty();
+    app_dirty();
 }
 
 // Shows a node: text files and project files open in a tab, anything else
 // shows its details.
-static void gpu_select_node(u32 node) {
-    Workspace* ws = &g_gpu.workspace;
-    g_gpu.selected_node = node;
+static void app_select_node(u32 node) {
+    Workspace* ws = &g_app.workspace;
+    g_app.selected_node = node;
     if (!workspace_ready(ws) || node >= ws->tree.count) return;
     TreeNode* n = &ws->tree.nodes[node];
     const char* error = 0;
     if (n->kind == NODE_FILE || n->kind == NODE_SOLUTION_FILE) {
         String path = tree_node_path(&ws->tree, &ws->sol, node);
-        if (workspace_is_text_file(path) && gpu_open_file(path, node, &error)) return;
+        if (workspace_is_text_file(path) && app_open_file(path, node, &error)) return;
     } else if (n->kind == NODE_PROJECT || n->kind == NODE_PROJECT_UNAVAILABLE) {
         // Project files are MSBuild XML, whatever their extension.
         String path = tree_node_path(&ws->tree, &ws->sol, node);
-        if (path.len && gpu_open_file(path, node, &error)) return;
+        if (path.len && app_open_file(path, node, &error)) return;
     }
-    gpu_set_details(node, error);
-    gpu_show_document_panel(GPU_PANEL_DETAILS);
+    app_set_details(node, error);
+    app_show_document_panel(APP_PANEL_DETAILS);
 }
 
 // Keeps a view's selected row on its selected node after rows changed.
-static void gpu_sync_tree_selection(u32 view) {
-    Explorer* e = gpu_view_explorer(view);
-    GpuExplorerView* v = &g_gpu.explorers[view];
+static void app_sync_tree_selection(u32 view) {
+    Explorer* e = app_view_explorer(view);
+    AppExplorerView* v = &g_app.explorers[view];
     v->tree.selected = e ? explorer_row(e, v->selected_node) : INVALID_INDEX;
-    gpu_dirty();
+    app_dirty();
 }
 
-static u32 gpu_node_icon(u32 node, b32 expanded) {
-    Workspace* ws = &g_gpu.workspace;
+static u32 app_node_icon(u32 node, b32 expanded) {
+    Workspace* ws = &g_app.workspace;
     const TreeNode* n = &ws->tree.nodes[node];
-    const u32* stock = g_gpu.icons.stock;
+    const u32* stock = g_app.icons.stock;
     switch (n->kind) {
     case NODE_SOLUTION: return stock[WIN32_ICON_SOLUTION];
     case NODE_SOLUTION_FOLDER:
@@ -1209,15 +1208,15 @@ static u32 gpu_node_icon(u32 node, b32 expanded) {
     case NODE_DIAGNOSTIC: return stock[WIN32_ICON_WARNING];
     case NODE_REFERENCE: return stock[WIN32_ICON_REFERENCE];
     case NODE_SOLUTION_FILE:
-    case NODE_FILE: return win32_icons_file(&g_gpu.icons, n->label, 0);
+    case NODE_FILE: return win32_icons_file(&g_app.icons, n->label, 0);
     default: return stock[WIN32_ICON_INFO];
     }
 }
 
-static void gpu_tree_row(void* user, u32 row, UiTreeRow* out) {
+static void app_tree_row(void* user, u32 row, UiTreeRow* out) {
     const Explorer* e = (const Explorer*)user;
     u32 node = e->rows[row];
-    const TreeNode* n = &g_gpu.workspace.tree.nodes[node];
+    const TreeNode* n = &g_app.workspace.tree.nodes[node];
     b32 expanded = e->expanded[node] != 0;
     out->label = n->label;
     out->depth = e->depths[row];
@@ -1225,29 +1224,29 @@ static void gpu_tree_row(void* user, u32 row, UiTreeRow* out) {
     if (n->child_count) out->flags |= UI_TREE_HAS_CHILDREN;
     if (expanded) out->flags |= UI_TREE_EXPANDED;
     if (n->kind == NODE_PROJECT_UNAVAILABLE) out->flags |= UI_TREE_DIM;
-    out->icon = win32_icons_image(&g_gpu.icons, gpu_node_icon(node, expanded), &g_gpu.atlas,
-                                  (u32)g_gpu.ui.m.icon_size);
+    out->icon = win32_icons_image(&g_app.icons, app_node_icon(node, expanded), &g_app.atlas,
+                                  (u32)g_app.ui.m.icon_size);
 }
 
-static void gpu_build_targets_reset(void);
-static b32 gpu_debugger_find(void);
-static void gpu_terminal_follow_solution(void);
+static void app_build_targets_reset(void);
+static b32 app_debugger_find(void);
+static void app_terminal_follow_solution(void);
 
-static void gpu_refs_post(void);
+static void app_refs_post(void);
 
-static void gpu_reveal_created(u32 node);
+static void app_reveal_created(u32 node);
 
 // Hands C# completion what the loaded solution's C# projects compile
 // against: it reads their namespaces on its own thread.
-static void gpu_post_references(void) {
-    Workspace* ws = &g_gpu.workspace;
-    if (!g_gpu.completion.worker) return;
+static void app_post_references(void) {
+    Workspace* ws = &g_app.workspace;
+    if (!g_app.completion.worker) return;
     String spec = workspace_ready(ws) ? str_make(ws->dotnet_spec, ws->dotnet_spec_len) : str_make("", 0);
-    completion_worker_references(g_gpu.completion.worker, spec, workspace_ready(ws) && ws->dotnet_spec_truncated);
+    completion_worker_references(g_app.completion.worker, spec, workspace_ready(ws) && ws->dotnet_spec_truncated);
 }
 
 // The first line of the message that says creating `kind` failed.
-static const char* gpu_create_failure(u32 kind) {
+static const char* app_create_failure(u32 kind) {
     switch (kind) {
     case SCAFFOLD_SOLUTION: return "Unable to create the solution:\n";
     case SCAFFOLD_ITEM: return "Unable to add the file:\n";
@@ -1258,226 +1257,226 @@ static const char* gpu_create_failure(u32 kind) {
     }
 }
 
-static void gpu_workspace_loaded(void) {
-    Workspace* ws = &g_gpu.workspace;
+static void app_workspace_loaded(void) {
+    Workspace* ws = &g_app.workspace;
     u32 created = SCAFFOLD_NONE;
     const char* create_error = 0;
     u32 created_node = INVALID_INDEX;
     b32 creation = workspace_take_creation(ws, &created, &create_error, &created_node);
     u32 kept_node = INVALID_INDEX;
     b32 kept = workspace_take_kept(ws, &kept_node);
-    gpu_build_targets_reset();
-    gpu_post_references();
+    app_build_targets_reset();
+    app_post_references();
     // The loader watches the files of a solution it loaded (a load thrown
     // away may have too).
-    if (ws->state != WORKSPACE_READY && g_gpu.watch_ready) watch_clear(&g_gpu.watch);
+    if (ws->state != WORKSPACE_READY && g_app.watch_ready) watch_clear(&g_app.watch);
     if (ws->state == WORKSPACE_READY) {
         // Find Results finds its identifier in the solution loaded now.
-        if (g_gpu.search_ready && g_gpu.refs_field.length) gpu_refs_post();
-        recent_add(&g_gpu.recent, str_cstr(ws->path));
-        gpu_recent_save();
-        ++g_gpu.symbols_epoch;
+        if (g_app.search_ready && g_app.refs_field.length) app_refs_post();
+        recent_add(&g_app.recent, str_cstr(ws->path));
+        app_recent_save();
+        ++g_app.symbols_epoch;
         // A reload with documents open stays on the one being edited: its
         // node is selected (and shown) in the Solution Explorer and the
         // keyboard stays where it was. Otherwise the solution is selected
         // and its details show.
-        GpuDocument* active = gpu_active_document();
+        AppDocument* active = app_active_document();
         b32 stay = kept && active != 0;
         u32 node = stay && kept_node != INVALID_INDEX ? kept_node : 0;
         if (stay) active->node = kept_node;
-        for (u32 v = 0; v < GPU_EXPLORER_VIEWS; ++v) {
-            GpuExplorerView* view = &g_gpu.explorers[v];
+        for (u32 v = 0; v < APP_EXPLORER_VIEWS; ++v) {
+            AppExplorerView* view = &g_app.explorers[v];
             ui_tree_view_init(&view->tree);
-            Explorer* e = gpu_view_explorer(v);
+            Explorer* e = app_view_explorer(v);
             u32 row = e && node ? explorer_reveal(e, node) : INVALID_INDEX;
             view->tree.selected = row != INVALID_INDEX ? row : 0;
             view->tree.reveal = row;
             view->selected_node = row != INVALID_INDEX ? node : 0;
         }
-        g_gpu.selected_node = node;
+        g_app.selected_node = node;
         if (!stay) {
-            gpu_set_details(0, 0);
-            gpu_show_document_panel(GPU_PANEL_DETAILS);
-            u32 explorer = dock_find(&g_gpu.dock, GPU_PANEL_EXPLORER, g_gpu.explorer_view);
-            if (explorer == INVALID_INDEX) explorer = dock_find(&g_gpu.dock, GPU_PANEL_EXPLORER, 0);
-            if (explorer != INVALID_INDEX) gpu_activate_panel(explorer);
-            ui_set_focus(&g_gpu.ui, gpu_explorer_id(g_gpu.explorer_view));
-        } else if (dock_find(&g_gpu.dock, GPU_PANEL_DETAILS, 0) != INVALID_INDEX) {
-            gpu_set_details(node, 0);
+            app_set_details(0, 0);
+            app_show_document_panel(APP_PANEL_DETAILS);
+            u32 explorer = dock_find(&g_app.dock, APP_PANEL_EXPLORER, g_app.explorer_view);
+            if (explorer == INVALID_INDEX) explorer = dock_find(&g_app.dock, APP_PANEL_EXPLORER, 0);
+            if (explorer != INVALID_INDEX) app_activate_panel(explorer);
+            ui_set_focus(&g_app.ui, app_explorer_id(g_app.explorer_view));
+        } else if (dock_find(&g_app.dock, APP_PANEL_DETAILS, 0) != INVALID_INDEX) {
+            app_set_details(node, 0);
         }
-        if (g_gpu.window.hwnd && !g_gpu.index_timer) {
-            g_gpu.index_timer = SetTimer(g_gpu.window.hwnd, GPU_TIMER_INDEX, GPU_INDEX_TIMER_MS, 0) != 0;
+        if (g_app.window.hwnd && !g_app.index_timer) {
+            g_app.index_timer = SetTimer(g_app.window.hwnd, APP_TIMER_INDEX, APP_INDEX_TIMER_MS, 0) != 0;
         }
-        if (creation && created_node != INVALID_INDEX) gpu_reveal_created(created_node);
-        gpu_terminal_follow_solution();
+        if (creation && created_node != INVALID_INDEX) app_reveal_created(created_node);
+        app_terminal_follow_solution();
     } else if (ws->state == WORKSPACE_FAILED && !(creation && create_error)) {
-        gpu_show_error("Unable to open solution:\n", str_cstr(ws->path));
+        app_show_error("Unable to open solution:\n", str_cstr(ws->path));
     } else if (ws->state == WORKSPACE_EMPTY && creation) {
-        gpu_show_welcome();
+        app_show_welcome();
     }
-    if (creation && create_error) gpu_show_error(gpu_create_failure(created), str_cstr(create_error));
-    gpu_dirty();
+    if (creation && create_error) app_show_error(app_create_failure(created), str_cstr(create_error));
+    app_dirty();
 }
 
-static void gpu_close_finder(void);
+static void app_close_finder(void);
 
 // Before a load of the solution that is open (Reload, Rebuild Index, a
 // change on disk, adding or removing something): the documents stay open
 // and the load keeps the user's place. What refers to the old tree goes;
 // documents find their nodes again by path.
-static void gpu_prepare_reload(void) {
-    GpuDocument* active = gpu_active_document();
-    workspace_keep(&g_gpu.workspace, active ? str_cstr(active->path) : str_make("", 0));
-    gpu_close_finder();
-    finder_reset(&g_gpu.finder);
-    for (u32 i = 0; i < GPU_DOCUMENT_SLOTS; ++i) g_gpu.documents[i].node = INVALID_INDEX;
-    gpu_reset_views();
-    g_gpu.details_node = INVALID_INDEX;
+static void app_prepare_reload(void) {
+    AppDocument* active = app_active_document();
+    workspace_keep(&g_app.workspace, active ? str_cstr(active->path) : str_make("", 0));
+    app_close_finder();
+    finder_reset(&g_app.finder);
+    for (u32 i = 0; i < APP_DOCUMENT_SLOTS; ++i) g_app.documents[i].node = INVALID_INDEX;
+    app_reset_views();
+    g_app.details_node = INVALID_INDEX;
     // The load's own writes are not news; the files are watched again once
     // it is done.
-    if (g_gpu.watch_ready) watch_clear(&g_gpu.watch);
-    g_gpu.watch_pending = 0;
+    if (g_app.watch_ready) watch_clear(&g_app.watch);
+    g_app.watch_pending = 0;
 }
 
 // Reloads the solution when the watcher said its files changed, once no
 // load, dialog or question is in the way.
-static void gpu_reload_changed(void) {
-    Workspace* ws = &g_gpu.workspace;
-    if (!g_gpu.watch_pending || !workspace_ready(ws) || ws->thread_running) return;
-    if (g_gpu.create.open || g_gpu.prompt_open || g_gpu.error_open) return;
-    gpu_prepare_reload();
+static void app_reload_changed(void) {
+    Workspace* ws = &g_app.workspace;
+    if (!g_app.watch_pending || !workspace_ready(ws) || ws->thread_running) return;
+    if (g_app.create.open || g_app.prompt_open || g_app.error_open) return;
+    app_prepare_reload();
     workspace_reload(ws, 0);
-    gpu_dirty();
+    app_dirty();
 }
 
 // Runs on the watcher's thread.
-static void gpu_watch_notify(void* user) {
+static void app_watch_notify(void* user) {
     (void)user;
-    HWND hwnd = g_gpu.window.hwnd;
-    if (hwnd) PostMessageW(hwnd, GPU_WM_WATCH, 0, 0);
+    HWND hwnd = g_app.window.hwnd;
+    if (hwnd) PostMessageW(hwnd, APP_WM_WATCH, 0, 0);
 }
 
-static void gpu_watch_poll(void) {
-    if (!g_gpu.watch_ready || !watch_take_change(&g_gpu.watch)) return;
+static void app_watch_poll(void) {
+    if (!g_app.watch_ready || !watch_take_change(&g_app.watch)) return;
     // News from a load's own list while it runs (or from one thrown away)
     // is not about the solution shown.
-    Workspace* ws = &g_gpu.workspace;
+    Workspace* ws = &g_app.workspace;
     if (!workspace_ready(ws) || ws->thread_running) return;
-    g_gpu.watch_pending = 1;
-    gpu_reload_changed();
+    g_app.watch_pending = 1;
+    app_reload_changed();
 }
 
-static void gpu_poll_workspace(void) {
-    if (workspace_poll(&g_gpu.workspace) && g_gpu.workspace.state != WORKSPACE_LOADING) gpu_workspace_loaded();
+static void app_poll_workspace(void) {
+    if (workspace_poll(&g_app.workspace) && g_app.workspace.state != WORKSPACE_LOADING) app_workspace_loaded();
 }
 
-static void gpu_close_finder(void);
+static void app_close_finder(void);
 
-static void gpu_open_solution(String path) {
-    if (g_gpu.watch_ready) watch_clear(&g_gpu.watch);
-    g_gpu.watch_pending = 0;
-    gpu_close_finder();
-    finder_reset(&g_gpu.finder);
-    gpu_close_all_documents();
-    gpu_close_document(&g_gpu.welcome);
-    gpu_reset_views();
-    g_gpu.details_node = INVALID_INDEX;
-    if (!workspace_open(&g_gpu.workspace, path)) gpu_show_error("Unable to open solution:\n", path);
-    gpu_dirty();
+static void app_open_solution(String path) {
+    if (g_app.watch_ready) watch_clear(&g_app.watch);
+    g_app.watch_pending = 0;
+    app_close_finder();
+    finder_reset(&g_app.finder);
+    app_close_all_documents();
+    app_close_document(&g_app.welcome);
+    app_reset_views();
+    g_app.details_node = INVALID_INDEX;
+    if (!workspace_open(&g_app.workspace, path)) app_show_error("Unable to open solution:\n", path);
+    app_dirty();
 }
 
-static b32 gpu_is_solution_path(String path) {
+static b32 app_is_solution_path(String path) {
     String ext = path_extension(path);
     return str_eq_nocase(ext, STR(".sln")) || str_eq_nocase(ext, STR(".slnx"));
 }
 
 // Opens a path given by the user: solutions load, other files open in tabs.
-static void gpu_open_path(const wchar_t* path) {
-    ArenaMark mark = arena_mark(&g_gpu.ui_memory.temp);
-    String utf8 = gpu_to_utf8(&g_gpu.ui_memory.temp, path);
-    String absolute = utf8.len ? platform_absolute_path(&g_gpu.ui_memory.temp, &g_gpu.ui_memory.scratch, utf8) : utf8;
+static void app_open_path(const wchar_t* path) {
+    ArenaMark mark = arena_mark(&g_app.ui_memory.temp);
+    String utf8 = app_to_utf8(&g_app.ui_memory.temp, path);
+    String absolute = utf8.len ? platform_absolute_path(&g_app.ui_memory.temp, &g_app.ui_memory.scratch, utf8) : utf8;
     if (absolute.len) {
-        if (!gpu_is_solution_path(absolute)) {
-            gpu_open_file_path(absolute);
-        } else if (gpu_check_unsaved(GPU_CMD_OPEN_PENDING, -1)) {
-            gpu_open_solution(absolute);
-        } else if (path != g_gpu.pending_path) {
+        if (!app_is_solution_path(absolute)) {
+            app_open_file_path(absolute);
+        } else if (app_check_unsaved(APP_CMD_OPEN_PENDING, -1)) {
+            app_open_solution(absolute);
+        } else if (path != g_app.pending_path) {
             // Kept for when the question is answered.
             u32 n = 0;
             while (path[n] && n + 1 < WORKSPACE_PATH_CAPACITY) {
-                g_gpu.pending_path[n] = path[n];
+                g_app.pending_path[n] = path[n];
                 ++n;
             }
-            g_gpu.pending_path[n] = 0;
+            g_app.pending_path[n] = 0;
         }
     }
     arena_restore(mark);
 }
 
 // Runs on the loader thread once the tree is built.
-static void gpu_workspace_worker(Workspace* ws, void* user) {
+static void app_workspace_worker(Workspace* ws, void* user) {
     (void)user;
-    win32_icons_add_solution(&g_gpu.icons, &ws->sol);
+    win32_icons_add_solution(&g_app.icons, &ws->sol);
     // Another program changing the solution's files reloads it; the files
     // as they are now are what this load read.
-    if (g_gpu.watch_ready) watch_solution(&g_gpu.watch, &ws->sol);
+    if (g_app.watch_ready) watch_solution(&g_app.watch, &ws->sol);
     // The other Solution Explorer views get their own expanded nodes.
-    for (u32 v = 1; v < GPU_EXPLORER_VIEWS; ++v) {
-        GpuExplorerView* view = &g_gpu.explorers[v];
+    for (u32 v = 1; v < APP_EXPLORER_VIEWS; ++v) {
+        AppExplorerView* view = &g_app.explorers[v];
         view->ready = explorer_init(&view->explorer, &ws->memory->scratch, &ws->tree);
     }
 }
 
-static void gpu_workspace_notify(Workspace* ws, void* user) {
+static void app_workspace_notify(Workspace* ws, void* user) {
     (void)ws;
     (void)user;
-    HWND hwnd = g_gpu.window.hwnd;
-    if (hwnd) PostMessageW(hwnd, GPU_WM_WORKSPACE, 0, 0);
+    HWND hwnd = g_app.window.hwnd;
+    if (hwnd) PostMessageW(hwnd, APP_WM_WORKSPACE, 0, 0);
 }
 
 // ---------------------------------------------------------------------------
 // Finder.
 
-static UiId gpu_finder_field_id(void) {
-    return ui_id(&g_gpu.ui, STR("finder field"));
+static UiId app_finder_field_id(void) {
+    return ui_id(&g_app.ui, STR("finder field"));
 }
 
-static void gpu_finder_post(void) {
-    finder_query(&g_gpu.finder, &g_gpu.search, g_gpu.finder.mode, ui_text_field_string(&g_gpu.finder_field),
-                 workspace_ready(&g_gpu.workspace));
-    ui_list_view_init(&g_gpu.finder_list);
-    gpu_dirty();
+static void app_finder_post(void) {
+    finder_query(&g_app.finder, &g_app.search, g_app.finder.mode, ui_text_field_string(&g_app.finder_field),
+                 workspace_ready(&g_app.workspace));
+    ui_list_view_init(&g_app.finder_list);
+    app_dirty();
 }
 
 // Shows the finder in `mode`. `text` (may be null) replaces the query; a
 // mode switch without text clears it; reopening keeps it, selected.
-static void gpu_show_finder(u32 mode, const char* text) {
-    if (!g_gpu.search_ready) return;
-    b32 switched = g_gpu.finder.mode != mode;
-    if (!g_gpu.finder_open) g_gpu.finder_return = g_gpu.ui.focus;
-    g_gpu.finder_open = 1;
-    g_gpu.finder.mode = mode;
-    if (text) ui_text_field_set(&g_gpu.finder_field, str_cstr(text));
-    else if (switched) ui_text_field_set(&g_gpu.finder_field, STR(""));
-    else ui_text_field_set(&g_gpu.finder_field, ui_text_field_string(&g_gpu.finder_field));
-    ui_set_focus(&g_gpu.ui, gpu_finder_field_id());
-    gpu_finder_post();
-    if (g_gpu.window.hwnd && !g_gpu.finder_timer) {
-        g_gpu.finder_timer = SetTimer(g_gpu.window.hwnd, GPU_TIMER_FINDER, GPU_FINDER_TIMER_MS, 0) != 0;
+static void app_show_finder(u32 mode, const char* text) {
+    if (!g_app.search_ready) return;
+    b32 switched = g_app.finder.mode != mode;
+    if (!g_app.finder_open) g_app.finder_return = g_app.ui.focus;
+    g_app.finder_open = 1;
+    g_app.finder.mode = mode;
+    if (text) ui_text_field_set(&g_app.finder_field, str_cstr(text));
+    else if (switched) ui_text_field_set(&g_app.finder_field, STR(""));
+    else ui_text_field_set(&g_app.finder_field, ui_text_field_string(&g_app.finder_field));
+    ui_set_focus(&g_app.ui, app_finder_field_id());
+    app_finder_post();
+    if (g_app.window.hwnd && !g_app.finder_timer) {
+        g_app.finder_timer = SetTimer(g_app.window.hwnd, APP_TIMER_FINDER, APP_FINDER_TIMER_MS, 0) != 0;
     }
 }
 
-static void gpu_close_finder(void) {
-    if (!g_gpu.finder_open) return;
-    g_gpu.finder_open = 0;
-    if (ui_has_focus(&g_gpu.ui, gpu_finder_field_id())) ui_set_focus(&g_gpu.ui, g_gpu.finder_return);
-    if (g_gpu.finder_timer && g_gpu.window.hwnd) KillTimer(g_gpu.window.hwnd, GPU_TIMER_FINDER);
-    g_gpu.finder_timer = 0;
-    gpu_dirty();
+static void app_close_finder(void) {
+    if (!g_app.finder_open) return;
+    g_app.finder_open = 0;
+    if (ui_has_focus(&g_app.ui, app_finder_field_id())) ui_set_focus(&g_app.ui, g_app.finder_return);
+    if (g_app.finder_timer && g_app.window.hwnd) KillTimer(g_app.window.hwnd, APP_TIMER_FINDER);
+    g_app.finder_timer = 0;
+    app_dirty();
 }
 
 // Byte offset on `line` (UTF-8) of a UTF-16 column.
-static u32 gpu_utf16_to_byte(String line, u32 column) {
+static u32 app_utf16_to_byte(String line, u32 column) {
     u32 units = 0;
     u32 i = 0;
     while (i < line.len && units < column) {
@@ -1491,55 +1490,55 @@ static u32 gpu_utf16_to_byte(String line, u32 column) {
 
 // Selects a result's file in the tree, opens it and shows the match.
 // Returns where the keyboard should go: the document, else the tree.
-static UiId gpu_open_target(const FinderTarget* target) {
-    Workspace* ws = &g_gpu.workspace;
-    if (!workspace_ready(ws) || target->node >= ws->tree.count) return g_gpu.ui.focus;
-    u32 view = g_gpu.explorer_view;
-    Explorer* explorer = gpu_view_explorer(view);
+static UiId app_open_target(const FinderTarget* target) {
+    Workspace* ws = &g_app.workspace;
+    if (!workspace_ready(ws) || target->node >= ws->tree.count) return g_app.ui.focus;
+    u32 view = g_app.explorer_view;
+    Explorer* explorer = app_view_explorer(view);
     if (explorer) {
         u32 row = explorer_reveal(explorer, target->node);
-        g_gpu.explorers[view].tree.selected = row;
-        g_gpu.explorers[view].tree.reveal = row;
-        g_gpu.explorers[view].selected_node = target->node;
+        g_app.explorers[view].tree.selected = row;
+        g_app.explorers[view].tree.reveal = row;
+        g_app.explorers[view].selected_node = target->node;
     }
-    gpu_select_node(target->node);
-    GpuDocument* doc = gpu_active_document();
+    app_select_node(target->node);
+    AppDocument* doc = app_active_document();
     if (doc && doc->node == target->node && target->line) {
         EditorBuffer* e = &doc->editor;
         u32 line = MIN(target->line, e->line_count) - 1;
         String text = editor_line(e, line);
-        u32 start = gpu_utf16_to_byte(text, target->column);
+        u32 start = app_utf16_to_byte(text, target->column);
         String rest = str_make(text.data + start, text.len - start);
-        u32 end = start + gpu_utf16_to_byte(rest, target->length);
+        u32 end = start + app_utf16_to_byte(rest, target->length);
         u32 base = editor_line_start(e, line);
         editor_set_caret(e, base + end, base + start);
         // The match shows a few lines below the top.
-        f32 line_h = MAX(ceilf(g_gpu.ui.font[UI_FONT_CODE].line_height), 1.0f);
+        f32 line_h = MAX(ceilf(g_app.ui.font[UI_FONT_CODE].line_height), 1.0f);
         doc->view.scroll_y = (f32)(line > 5 ? line - 5 : 0) * line_h;
         doc->view.reveal = 1;
-        gpu_dirty();
-        return gpu_document_id(doc);
+        app_dirty();
+        return app_document_id(doc);
     }
-    gpu_dirty();
-    return gpu_explorer_id(view);
+    app_dirty();
+    return app_explorer_id(view);
 }
 
-static String gpu_finder_cell(void* user, u32 row, u32 column, char* buffer, u32 capacity) {
+static String app_finder_cell(void* user, u32 row, u32 column, char* buffer, u32 capacity) {
     (void)user;
-    return finder_cell(&g_gpu.finder, &g_gpu.search, row, column, buffer, capacity);
+    return finder_cell(&g_app.finder, &g_app.search, row, column, buffer, capacity);
 }
 
-static void gpu_finder(Ui* ui, UiRect screen) {
-    if (!g_gpu.finder_open) return;
+static void app_finder(Ui* ui, UiRect screen) {
+    if (!g_app.finder_open) return;
     const UiColors* c = &ui->colors;
     const UiMetrics* m = &ui->m;
     UiInput* input = &ui->vp->input;
-    Finder* f = &g_gpu.finder;
-    b32 loaded = workspace_ready(&g_gpu.workspace);
+    Finder* f = &g_app.finder;
+    b32 loaded = workspace_ready(&g_app.workspace);
     // A press outside closes it; the press still reaches what is there.
-    if (input->buttons_pressed && ui_width(g_gpu.finder_rect) > 0.0f &&
-        !ui_contains(g_gpu.finder_rect, input->mouse_x, input->mouse_y)) {
-        gpu_close_finder();
+    if (input->buttons_pressed && ui_width(g_app.finder_rect) > 0.0f &&
+        !ui_contains(g_app.finder_rect, input->mouse_x, input->mouse_y)) {
+        app_close_finder();
         return;
     }
     if (!loaded) finder_reset(f);
@@ -1550,7 +1549,7 @@ static void gpu_finder(Ui* ui, UiRect screen) {
     f32 h = MIN(floorf(640.0f * m->scale), screen.y1 - top - 2.0f * pad);
     f32 x = floorf(screen.x0 + (ui_width(screen) - w) * 0.5f);
     UiRect box = ui_rect(x, top, x + w, top + MAX(h, 0.0f));
-    g_gpu.finder_rect = box;
+    g_app.finder_rect = box;
     ui_register_hit(ui, ui_id(ui, STR("finder")), box, 0);
     ui_fill(ui, box, c->popup_border);
     UiRect inner = ui_shrink(box, m->border);
@@ -1569,20 +1568,20 @@ static void gpu_finder(Ui* ui, UiRect screen) {
     ui_cut_top(&body, pad * 0.5f);
     UiRect status = ui_cut_bottom(&body, m->row_height);
 
-    if (loaded && finder_poll(f, &g_gpu.search)) {
-        g_gpu.finder_list.selected = f->selected;
-        g_gpu.finder_list.reveal = f->selected;
+    if (loaded && finder_poll(f, &g_app.search)) {
+        g_app.finder_list.selected = f->selected;
+        g_app.finder_list.reveal = f->selected;
     }
-    u32 result = ui_text_field(ui, gpu_finder_field_id(), field, &g_gpu.finder_field,
+    u32 result = ui_text_field(ui, app_finder_field_id(), field, &g_app.finder_field,
                                str_cstr(finder_placeholder(f->mode)));
-    if (result & UI_TEXT_CHANGED) gpu_finder_post();
+    if (result & UI_TEXT_CHANGED) app_finder_post();
     // The field keeps the keyboard; arrows and pages move through the results.
-    if (ui_has_focus(ui, gpu_finder_field_id())) {
-        s32 page = (s32)g_gpu.finder_list.page_rows;
-        if (ui_key(ui, UI_KEY_DOWN, 0)) ui_list_view_move(&g_gpu.finder_list, 1, f->count);
-        if (ui_key(ui, UI_KEY_UP, 0)) ui_list_view_move(&g_gpu.finder_list, -1, f->count);
-        if (ui_key(ui, UI_KEY_PAGE_DOWN, 0)) ui_list_view_move(&g_gpu.finder_list, page, f->count);
-        if (ui_key(ui, UI_KEY_PAGE_UP, 0)) ui_list_view_move(&g_gpu.finder_list, -page, f->count);
+    if (ui_has_focus(ui, app_finder_field_id())) {
+        s32 page = (s32)g_app.finder_list.page_rows;
+        if (ui_key(ui, UI_KEY_DOWN, 0)) ui_list_view_move(&g_app.finder_list, 1, f->count);
+        if (ui_key(ui, UI_KEY_UP, 0)) ui_list_view_move(&g_app.finder_list, -1, f->count);
+        if (ui_key(ui, UI_KEY_PAGE_DOWN, 0)) ui_list_view_move(&g_app.finder_list, page, f->count);
+        if (ui_key(ui, UI_KEY_PAGE_UP, 0)) ui_list_view_move(&g_app.finder_list, -page, f->count);
     }
     UiListColumn columns[FINDER_COLUMNS];
     b32 located = f->mode == SEARCH_FIND_ALL || f->mode == SEARCH_REFERENCES;
@@ -1593,11 +1592,11 @@ static void gpu_finder(Ui* ui, UiRect screen) {
         columns[i].weight = weight[i];
     }
     UiListResult list;
-    ui_list_view(ui, ui_id(ui, STR("finder list")), body, &g_gpu.finder_list, f->count, columns, FINDER_COLUMNS,
-                 gpu_finder_cell, 0, 0, &list);
-    f->selected = g_gpu.finder_list.selected;
+    ui_list_view(ui, ui_id(ui, STR("finder list")), body, &g_app.finder_list, f->count, columns, FINDER_COLUMNS,
+                 app_finder_cell, 0, 0, &list);
+    f->selected = g_app.finder_list.selected;
     char text[256];
-    u32 length = finder_status(f, &g_gpu.search, loaded, g_gpu.workspace.state == WORKSPACE_LOADING, text,
+    u32 length = finder_status(f, &g_app.search, loaded, g_app.workspace.state == WORKSPACE_LOADING, text,
                                sizeof(text));
     ui_text(ui, UI_FONT_UI, status, str_make(text, length), c->text_dim, UI_ALIGN_LEFT);
     ui_set_layer(ui, previous_layer);
@@ -1607,13 +1606,13 @@ static void gpu_finder(Ui* ui, UiRect screen) {
     else if ((result & UI_TEXT_SUBMITTED) && f->selected != INVALID_INDEX) open = f->selected;
     if (open != INVALID_INDEX) {
         FinderTarget target;
-        if (finder_target(f, &g_gpu.search, open, &target)) {
+        if (finder_target(f, &g_app.search, open, &target)) {
             // The target decides where the keyboard goes once the finder closes.
-            g_gpu.finder_return = gpu_open_target(&target);
-            gpu_close_finder();
+            g_app.finder_return = app_open_target(&target);
+            app_close_finder();
         }
     } else if ((result & UI_TEXT_CANCELLED) || close_resp.clicked) {
-        gpu_close_finder();
+        app_close_finder();
     }
 }
 
@@ -1621,74 +1620,74 @@ static void gpu_finder(Ui* ui, UiRect screen) {
 // Find Results: the results of Find All References in a tool panel docked
 // with the Output panel. There is one; finding again replaces its results.
 
-static u32 gpu_show_bottom_panel(u32 kind);
+static u32 app_show_bottom_panel(u32 kind);
 
-static UiId gpu_refs_field_id(void) {
-    return ui_id(&g_gpu.ui, STR("references field"));
+static UiId app_refs_field_id(void) {
+    return ui_id(&g_app.ui, STR("references field"));
 }
 
-static UiId gpu_refs_list_id(void) {
-    return ui_id(&g_gpu.ui, STR("references list"));
+static UiId app_refs_list_id(void) {
+    return ui_id(&g_app.ui, STR("references list"));
 }
 
 // Posts the field's identifier; results stream in on the timer.
-static void gpu_refs_post(void) {
-    g_gpu.refs_loaded = workspace_ready(&g_gpu.workspace);
-    finder_query(&g_gpu.refs, &g_gpu.search, SEARCH_REFERENCES, ui_text_field_string(&g_gpu.refs_field),
-                 g_gpu.refs_loaded);
-    ui_list_view_init(&g_gpu.refs_list);
-    if (g_gpu.window.hwnd && !g_gpu.refs_timer) {
-        g_gpu.refs_timer = SetTimer(g_gpu.window.hwnd, GPU_TIMER_REFERENCES, GPU_FINDER_TIMER_MS, 0) != 0;
+static void app_refs_post(void) {
+    g_app.refs_loaded = workspace_ready(&g_app.workspace);
+    finder_query(&g_app.refs, &g_app.search, SEARCH_REFERENCES, ui_text_field_string(&g_app.refs_field),
+                 g_app.refs_loaded);
+    ui_list_view_init(&g_app.refs_list);
+    if (g_app.window.hwnd && !g_app.refs_timer) {
+        g_app.refs_timer = SetTimer(g_app.window.hwnd, APP_TIMER_REFERENCES, APP_FINDER_TIMER_MS, 0) != 0;
     }
-    gpu_dirty();
+    app_dirty();
 }
 
 // Shows the Find Results panel (made with the Output panel and the terminal
 // when missing).
 // With `name`, finds its references and gives the keyboard to the results;
 // without, the identifier field takes it.
-static void gpu_show_references(const char* name) {
-    if (!g_gpu.search_ready) return;
-    if (gpu_show_bottom_panel(GPU_PANEL_FIND_RESULTS) == INVALID_INDEX) return;
+static void app_show_references(const char* name) {
+    if (!g_app.search_ready) return;
+    if (app_show_bottom_panel(APP_PANEL_FIND_RESULTS) == INVALID_INDEX) return;
     if (name) {
-        ui_text_field_set(&g_gpu.refs_field, str_cstr(name));
-        gpu_refs_post();
-        ui_set_focus(&g_gpu.ui, gpu_refs_list_id());
+        ui_text_field_set(&g_app.refs_field, str_cstr(name));
+        app_refs_post();
+        ui_set_focus(&g_app.ui, app_refs_list_id());
     } else {
-        ui_text_field_set(&g_gpu.refs_field, ui_text_field_string(&g_gpu.refs_field));
-        ui_set_focus(&g_gpu.ui, gpu_refs_field_id());
+        ui_text_field_set(&g_app.refs_field, ui_text_field_string(&g_app.refs_field));
+        ui_set_focus(&g_app.ui, app_refs_field_id());
     }
 }
 
 // Copies newer results; returns 1 when there is something to repaint. The
 // timer stops once the results are final.
-static b32 gpu_refs_poll(void) {
-    if (!g_gpu.search_ready || !workspace_ready(&g_gpu.workspace)) return 0;
-    b32 changed = finder_poll(&g_gpu.refs, &g_gpu.search);
+static b32 app_refs_poll(void) {
+    if (!g_app.search_ready || !workspace_ready(&g_app.workspace)) return 0;
+    b32 changed = finder_poll(&g_app.refs, &g_app.search);
     if (changed) {
-        g_gpu.refs_list.selected = g_gpu.refs.selected;
-        if (g_gpu.refs.selected != INVALID_INDEX) g_gpu.refs_list.reveal = g_gpu.refs.selected;
+        g_app.refs_list.selected = g_app.refs.selected;
+        if (g_app.refs.selected != INVALID_INDEX) g_app.refs_list.reveal = g_app.refs.selected;
     }
-    return changed || g_gpu.refs.searching;
+    return changed || g_app.refs.searching;
 }
 
-static String gpu_refs_cell(void* user, u32 row, u32 column, char* buffer, u32 capacity) {
+static String app_refs_cell(void* user, u32 row, u32 column, char* buffer, u32 capacity) {
     (void)user;
-    return finder_cell(&g_gpu.refs, &g_gpu.search, row, column, buffer, capacity);
+    return finder_cell(&g_app.refs, &g_app.search, row, column, buffer, capacity);
 }
 
-static void gpu_references_view(Ui* ui, UiRect r) {
+static void app_references_view(Ui* ui, UiRect r) {
     const UiColors* c = &ui->colors;
     const UiMetrics* m = &ui->m;
-    Finder* f = &g_gpu.refs;
-    b32 loaded = g_gpu.search_ready && workspace_ready(&g_gpu.workspace);
+    Finder* f = &g_app.refs;
+    b32 loaded = g_app.search_ready && workspace_ready(&g_app.workspace);
     ui_fill(ui, r, c->background);
-    if (!g_gpu.search_ready) return;
+    if (!g_app.search_ready) return;
     f->mode = SEARCH_REFERENCES;
     // The solution came or went since the query was posted: post it again.
-    if (loaded != g_gpu.refs_loaded) gpu_refs_post();
+    if (loaded != g_app.refs_loaded) app_refs_post();
     if (!loaded) finder_reset(f);
-    else gpu_refs_poll();
+    else app_refs_poll();
 
     UiRect body = ui_shrink(r, m->padding * 0.5f);
     UiRect top = ui_cut_top(&body, m->button_height);
@@ -1697,16 +1696,16 @@ static void gpu_references_view(Ui* ui, UiRect r) {
     UiRect label = ui_cut_left(&top, ui_text_width(ui, UI_FONT_UI, STR("References to")) + m->padding);
     ui_text(ui, UI_FONT_UI, label, STR("References to"), c->text_dim, UI_ALIGN_LEFT);
     UiRect field = ui_cut_left(&top, MIN(ui_width(top), floorf(360.0f * m->scale)));
-    UiId field_id = gpu_refs_field_id();
-    u32 edit = ui_text_field(ui, field_id, field, &g_gpu.refs_field, str_cstr(finder_placeholder(SEARCH_REFERENCES)));
-    if (edit & UI_TEXT_CHANGED) gpu_refs_post();
+    UiId field_id = app_refs_field_id();
+    u32 edit = ui_text_field(ui, field_id, field, &g_app.refs_field, str_cstr(finder_placeholder(SEARCH_REFERENCES)));
+    if (edit & UI_TEXT_CHANGED) app_refs_post();
     // The field keeps the keyboard; arrows and pages move through the results.
     if (ui_has_focus(ui, field_id)) {
-        s32 page = (s32)g_gpu.refs_list.page_rows;
-        if (ui_key(ui, UI_KEY_DOWN, 0)) ui_list_view_move(&g_gpu.refs_list, 1, f->count);
-        if (ui_key(ui, UI_KEY_UP, 0)) ui_list_view_move(&g_gpu.refs_list, -1, f->count);
-        if (ui_key(ui, UI_KEY_PAGE_DOWN, 0)) ui_list_view_move(&g_gpu.refs_list, page, f->count);
-        if (ui_key(ui, UI_KEY_PAGE_UP, 0)) ui_list_view_move(&g_gpu.refs_list, -page, f->count);
+        s32 page = (s32)g_app.refs_list.page_rows;
+        if (ui_key(ui, UI_KEY_DOWN, 0)) ui_list_view_move(&g_app.refs_list, 1, f->count);
+        if (ui_key(ui, UI_KEY_UP, 0)) ui_list_view_move(&g_app.refs_list, -1, f->count);
+        if (ui_key(ui, UI_KEY_PAGE_DOWN, 0)) ui_list_view_move(&g_app.refs_list, page, f->count);
+        if (ui_key(ui, UI_KEY_PAGE_UP, 0)) ui_list_view_move(&g_app.refs_list, -page, f->count);
     }
 
     UiListColumn columns[FINDER_COLUMNS];
@@ -1716,11 +1715,11 @@ static void gpu_references_view(Ui* ui, UiRect r) {
         columns[i].weight = weights[i];
     }
     UiListResult list;
-    ui_list_view(ui, gpu_refs_list_id(), body, &g_gpu.refs_list, f->count, columns, FINDER_COLUMNS, gpu_refs_cell, 0,
+    ui_list_view(ui, app_refs_list_id(), body, &g_app.refs_list, f->count, columns, FINDER_COLUMNS, app_refs_cell, 0,
                  1, &list);
-    f->selected = g_gpu.refs_list.selected;
+    f->selected = g_app.refs_list.selected;
     char text[256];
-    u32 length = finder_status(f, &g_gpu.search, loaded, g_gpu.workspace.state == WORKSPACE_LOADING, text,
+    u32 length = finder_status(f, &g_app.search, loaded, g_app.workspace.state == WORKSPACE_LOADING, text,
                                sizeof(text));
     ui_text(ui, UI_FONT_UI, status, str_make(text, length), c->text_dim, UI_ALIGN_LEFT);
 
@@ -1728,11 +1727,11 @@ static void gpu_references_view(Ui* ui, UiRect r) {
     u32 open = list.activated;
     if (open == INVALID_INDEX && (edit & UI_TEXT_SUBMITTED)) open = f->selected;
     FinderTarget target;
-    if (open != INVALID_INDEX && finder_target(f, &g_gpu.search, open, &target)) {
-        ui_set_focus(ui, gpu_open_target(&target));
+    if (open != INVALID_INDEX && finder_target(f, &g_app.search, open, &target)) {
+        ui_set_focus(ui, app_open_target(&target));
     } else if (edit & UI_TEXT_CANCELLED) {
-        GpuDocument* doc = gpu_active_document();
-        if (doc) ui_set_focus(ui, gpu_document_id(doc));
+        AppDocument* doc = app_active_document();
+        if (doc) ui_set_focus(ui, app_document_id(doc));
     }
 }
 
@@ -1747,31 +1746,31 @@ static void gpu_references_view(Ui* ui, UiRect r) {
 // solutions.
 
 // INI keys cannot hold arbitrary paths; a hash of the folded path can.
-static void gpu_defender_key(wchar_t* key, u32 capacity) {
+static void app_defender_key(wchar_t* key, u32 capacity) {
     u64 hash = 1469598103934665603ull;
-    for (const char* c = g_gpu.workspace.path; *c; ++c) {
+    for (const char* c = g_app.workspace.path; *c; ++c) {
         char folded = *c >= 'A' && *c <= 'Z' ? (char)(*c + ('a' - 'A')) : *c == '/' ? '\\' : *c;
         hash = (hash ^ (u8)folded) * 1099511628211ull;
     }
     swprintf(key, capacity, L"%016llx", (unsigned long long)hash);
 }
 
-static b32 gpu_defender_declined(void) {
-    if (!g_gpu.recent_file || !g_gpu.recent_file[0]) return 0;
+static b32 app_defender_declined(void) {
+    if (!g_app.recent_file || !g_app.recent_file[0]) return 0;
     wchar_t key[32], value[16];
-    gpu_defender_key(key, ARRAY_COUNT(key));
-    return GetPrivateProfileStringW(GPU_DEFENDER_SECTION, key, L"", value, ARRAY_COUNT(value), g_gpu.recent_file) != 0;
+    app_defender_key(key, ARRAY_COUNT(key));
+    return GetPrivateProfileStringW(APP_DEFENDER_SECTION, key, L"", value, ARRAY_COUNT(value), g_app.recent_file) != 0;
 }
 
-static void gpu_defender_decline(void) {
-    if (!g_gpu.recent_file || !g_gpu.recent_file[0]) return;
+static void app_defender_decline(void) {
+    if (!g_app.recent_file || !g_app.recent_file[0]) return;
     wchar_t key[32];
-    gpu_defender_key(key, ARRAY_COUNT(key));
-    WritePrivateProfileStringW(GPU_DEFENDER_SECTION, key, L"declined", g_gpu.recent_file);
+    app_defender_key(key, ARRAY_COUNT(key));
+    WritePrivateProfileStringW(APP_DEFENDER_SECTION, key, L"declined", g_app.recent_file);
 }
 
 // Folders that must never be excluded, nor any folder containing them.
-static u32 gpu_defender_protected(Arena* arena, String* out, u32 capacity) {
+static u32 app_defender_protected(Arena* arena, String* out, u32 capacity) {
     static const wchar_t* const variables[] = {
         L"USERPROFILE", L"SystemRoot", L"ProgramFiles", L"ProgramFiles(x86)", L"ProgramW6432",
         L"ProgramData", L"PUBLIC", L"TEMP", L"OneDrive",
@@ -1782,14 +1781,14 @@ static u32 gpu_defender_protected(Arena* arena, String* out, u32 capacity) {
     for (u32 i = 0; i < ARRAY_COUNT(variables) && count < capacity; ++i) {
         DWORD len = GetEnvironmentVariableW(variables[i], path, ARRAY_COUNT(path));
         if (len == 0 || len >= ARRAY_COUNT(path)) continue;
-        String dir = gpu_to_utf8(arena, path);
+        String dir = app_to_utf8(arena, path);
         if (dir.len) out[count++] = dir;
     }
     DWORD len = GetEnvironmentVariableW(L"USERPROFILE", path, ARRAY_COUNT(path));
     if (len == 0 || len + 16 >= ARRAY_COUNT(path)) return count;
     for (u32 i = 0; i < ARRAY_COUNT(profile_folders) && count < capacity; ++i) {
         swprintf(path + len, ARRAY_COUNT(path) - len, L"\\%ls", profile_folders[i]);
-        String dir = gpu_to_utf8(arena, path);
+        String dir = app_to_utf8(arena, path);
         if (dir.len) out[count++] = dir;
     }
     return count;
@@ -1797,37 +1796,37 @@ static u32 gpu_defender_protected(Arena* arena, String* out, u32 capacity) {
 
 // The folders holding the solution's source files (exclusions.h). The roots
 // point into the index, the solution path and `arena`.
-static void gpu_defender_roots(Arena* arena, ExclusionRoots* roots) {
+static void app_defender_roots(Arena* arena, ExclusionRoots* roots) {
     String* protected_dirs = ARENA_PUSH_ARRAY_NOZERO(arena, String, 16);
-    u32 protected_count = protected_dirs ? gpu_defender_protected(arena, protected_dirs, 16) : 0;
-    exclusion_roots_begin(roots, path_directory(str_cstr(g_gpu.workspace.path)), protected_dirs, protected_count);
-    SearchIndex* x = &g_gpu.search;
+    u32 protected_count = protected_dirs ? app_defender_protected(arena, protected_dirs, 16) : 0;
+    exclusion_roots_begin(roots, path_directory(str_cstr(g_app.workspace.path)), protected_dirs, protected_count);
+    SearchIndex* x = &g_app.search;
     for (u32 f = 0; f < x->file_count; ++f) {
         if (x->file_lang[f] != SOURCE_NONE) exclusion_roots_add_file(roots, search_file_path(x, f));
     }
     exclusion_roots_finish(roots);
 }
 
-static void gpu_defender_append(u32* length, const char* text) {
-    int n = snprintf(g_gpu.defender_text + *length, GPU_DEFENDER_BYTES - *length, "%s", text);
-    if (n > 0) *length = MIN(*length + (u32)n, (u32)GPU_DEFENDER_BYTES - 1);
+static void app_defender_append(u32* length, const char* text) {
+    int n = snprintf(g_app.defender_text + *length, APP_DEFENDER_BYTES - *length, "%s", text);
+    if (n > 0) *length = MIN(*length + (u32)n, (u32)APP_DEFENDER_BYTES - 1);
 }
 
 // Offers the exclusion: unprompted with the evidence of the index run that
 // warranted it, or on request (evidence = 0).
-static void gpu_defender_offer(const ExclusionEvidence* evidence) {
-    if (!workspace_ready(&g_gpu.workspace) || !g_gpu.search_ready) return;
-    if (g_gpu.defender_process) {
-        gpu_show_error("Microsoft Defender exclusions are already being added.", STR(""));
+static void app_defender_offer(const ExclusionEvidence* evidence) {
+    if (!workspace_ready(&g_app.workspace) || !g_app.search_ready) return;
+    if (g_app.defender_process) {
+        app_show_error("Microsoft Defender exclusions are already being added.", STR(""));
         return;
     }
-    Arena* temp = &g_gpu.ui_memory.temp;
+    Arena* temp = &g_app.ui_memory.temp;
     ArenaMark mark = arena_mark(temp);
     ExclusionRoots roots;
-    gpu_defender_roots(temp, &roots);
+    app_defender_roots(temp, &roots);
     if (!roots.count) {
         if (!evidence) {
-            gpu_show_error("The solution's files are only in folders that should not be excluded (such as your user "
+            app_show_error("The solution's files are only in folders that should not be excluded (such as your user "
                            "profile, Downloads or Program Files), so no folders can be suggested.",
                            STR(""));
         }
@@ -1835,39 +1834,39 @@ static void gpu_defender_offer(const ExclusionEvidence* evidence) {
         return;
     }
     u32 length = 0;
-    g_gpu.defender_text[0] = 0;
+    g_app.defender_text[0] = 0;
     if (evidence) {
         char line[512];
         snprintf(line, sizeof(line),
                  "Microsoft Defender used %.1f s of CPU time scanning files while Jooballin IDE indexed %u source "
                  "files (the IDE itself used %.1f s).\n\n",
                  (f64)evidence->antimalware_ms / 1000.0, evidence->files_parsed, (f64)evidence->process_ms / 1000.0);
-        gpu_defender_append(&length, line);
+        app_defender_append(&length, line);
     }
-    gpu_defender_append(&length, "Excluding these folders from real-time scanning usually makes indexing (and "
+    app_defender_append(&length, "Excluding these folders from real-time scanning usually makes indexing (and "
                                  "building) much faster:\n\n");
     for (u32 i = 0; i < roots.count; ++i) {
         char line[1100];
         snprintf(line, sizeof(line), "    %.*s\n", (int)MIN(roots.roots[i].len, 1000u), roots.roots[i].data);
-        gpu_defender_append(&length, line);
+        app_defender_append(&length, line);
     }
-    gpu_defender_append(&length, "\nFiles in excluded folders are no longer scanned for malware, so only exclude "
+    app_defender_append(&length, "\nFiles in excluded folders are no longer scanned for malware, so only exclude "
                                  "folders whose contents you trust. Windows will ask for administrator permission."
                                  "\n\nExclude these folders now?");
     if (evidence) {
-        gpu_defender_append(&length, "\n\n(No stops asking for this solution. File > Exclude Solution Folders from "
+        app_defender_append(&length, "\n\n(No stops asking for this solution. File > Exclude Solution Folders from "
                                      "Defender offers this again at any time.)");
     }
     arena_restore(mark);
-    g_gpu.defender_open = 1;
-    g_gpu.defender_unprompted = evidence != 0;
-    gpu_dirty();
+    g_app.defender_open = 1;
+    g_app.defender_unprompted = evidence != 0;
+    app_dirty();
 }
 
 // Appends a UTF-8 path as a PowerShell single-quoted string. Doubling is the
 // only escape such a string has; it applies to the typographic single quotes
 // PowerShell also accepts as delimiters.
-static b32 gpu_defender_quoted(wchar_t* out, u32 capacity, u32* len, String path) {
+static b32 app_defender_quoted(wchar_t* out, u32 capacity, u32* len, String path) {
     wchar_t wide[1024];
     int n = path.len ? MultiByteToWideChar(CP_UTF8, 0, path.data, (int)path.len, wide, (int)ARRAY_COUNT(wide)) : 0;
     if (n <= 0) return 0;
@@ -1883,7 +1882,7 @@ static b32 gpu_defender_quoted(wchar_t* out, u32 capacity, u32* len, String path
     return 1;
 }
 
-static b32 gpu_defender_wide(wchar_t* out, u32 capacity, u32* len, const wchar_t* text) {
+static b32 app_defender_wide(wchar_t* out, u32 capacity, u32* len, const wchar_t* text) {
     u32 n = (u32)wcslen(text);
     if (*len + n >= capacity) return 0;
     memcpy(out + *len, text, (n + 1) * sizeof(wchar_t));
@@ -1891,33 +1890,33 @@ static b32 gpu_defender_wide(wchar_t* out, u32 capacity, u32* len, const wchar_t
     return 1;
 }
 
-static void gpu_defender_exclude(void) {
-    Arena* temp = &g_gpu.ui_memory.temp;
+static void app_defender_exclude(void) {
+    Arena* temp = &g_app.ui_memory.temp;
     ArenaMark mark = arena_mark(temp);
     ExclusionRoots roots;
-    gpu_defender_roots(temp, &roots);
-    const u32 capacity = GPU_DEFENDER_BYTES;
+    app_defender_roots(temp, &roots);
+    const u32 capacity = APP_DEFENDER_BYTES;
     wchar_t* params = ARENA_PUSH_ARRAY_NOZERO(temp, wchar_t, capacity);
     u32 len = 0;
     b32 ok = params != 0 && roots.count != 0 &&
-             gpu_defender_wide(params, capacity, &len,
+             app_defender_wide(params, capacity, &len,
                                L"-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -Command \"try { "
                                L"Add-MpPreference -ExclusionPath ");
     for (u32 i = 0; ok && i < roots.count; ++i) {
-        ok = (i == 0 || gpu_defender_wide(params, capacity, &len, L",")) &&
-             gpu_defender_quoted(params, capacity, &len, roots.roots[i]);
+        ok = (i == 0 || app_defender_wide(params, capacity, &len, L",")) &&
+             app_defender_quoted(params, capacity, &len, roots.roots[i]);
     }
-    ok = ok && gpu_defender_wide(params, capacity, &len, L" -ErrorAction Stop; exit 0 } catch { exit 1 }\"");
+    ok = ok && app_defender_wide(params, capacity, &len, L" -ErrorAction Stop; exit 0 } catch { exit 1 }\"");
     if (!ok) {
         arena_restore(mark);
-        gpu_show_error("The folder paths are too long to pass to Microsoft Defender.", STR(""));
+        app_show_error("The folder paths are too long to pass to Microsoft Defender.", STR(""));
         return;
     }
     SHELLEXECUTEINFOW info;
     ZeroMemory(&info, sizeof(info));
     info.cbSize = sizeof(info);
     info.fMask = SEE_MASK_NOCLOSEPROCESS;
-    info.hwnd = g_gpu.window.hwnd;
+    info.hwnd = g_app.window.hwnd;
     info.lpVerb = L"runas";
     info.lpFile = L"powershell.exe";
     info.lpParameters = params;
@@ -1926,28 +1925,28 @@ static void gpu_defender_exclude(void) {
     DWORD error = started ? 0 : GetLastError();
     arena_restore(mark);
     if (started) {
-        g_gpu.defender_process = info.hProcess;
-        if (g_gpu.window.hwnd && !g_gpu.index_timer) {
-            g_gpu.index_timer = SetTimer(g_gpu.window.hwnd, GPU_TIMER_INDEX, GPU_INDEX_TIMER_MS, 0) != 0;
+        g_app.defender_process = info.hProcess;
+        if (g_app.window.hwnd && !g_app.index_timer) {
+            g_app.index_timer = SetTimer(g_app.window.hwnd, APP_TIMER_INDEX, APP_INDEX_TIMER_MS, 0) != 0;
         }
     } else if (error != ERROR_CANCELLED) {   // declining the elevation prompt is an answer, not an error
-        gpu_show_error("Unable to start PowerShell to add the Microsoft Defender exclusions.", STR(""));
+        app_show_error("Unable to start PowerShell to add the Microsoft Defender exclusions.", STR(""));
     }
 }
 
 // Reports the outcome of the elevated PowerShell once it exits.
-static void gpu_defender_poll(void) {
-    if (!g_gpu.defender_process || WaitForSingleObject(g_gpu.defender_process, 0) != WAIT_OBJECT_0) return;
+static void app_defender_poll(void) {
+    if (!g_app.defender_process || WaitForSingleObject(g_app.defender_process, 0) != WAIT_OBJECT_0) return;
     DWORD code = 1;
-    if (!GetExitCodeProcess(g_gpu.defender_process, &code)) code = 1;
-    CloseHandle(g_gpu.defender_process);
-    g_gpu.defender_process = 0;
+    if (!GetExitCodeProcess(g_app.defender_process, &code)) code = 1;
+    CloseHandle(g_app.defender_process);
+    g_app.defender_process = 0;
     if (code == 0) {
-        gpu_show_error("The folders were excluded from Microsoft Defender real-time scanning.\n\nUse File > Rebuild "
+        app_show_error("The folders were excluded from Microsoft Defender real-time scanning.\n\nUse File > Rebuild "
                        "Symbol Index to index the solution again without scanning.",
                        STR(""));
     } else {
-        gpu_show_error("Microsoft Defender did not accept the exclusions. Defender settings may be managed by your "
+        app_show_error("Microsoft Defender did not accept the exclusions. Defender settings may be managed by your "
                        "organization; ask your administrator to exclude the solution folders.",
                        STR(""));
     }
@@ -1955,58 +1954,58 @@ static void gpu_defender_poll(void) {
 
 // Judges a finished index run once and offers the exclusion when the
 // antivirus scanner cost a lot.
-static void gpu_defender_check_index(void) {
+static void app_defender_check_index(void) {
     ExclusionEvidence evidence;
-    if (!workspace_take_index_evidence(&g_gpu.workspace, &g_gpu.ui_memory.temp, &evidence)) return;
-    if (exclusion_worth_offering(&evidence) && !gpu_defender_declined()) gpu_defender_offer(&evidence);
+    if (!workspace_take_index_evidence(&g_app.workspace, &g_app.ui_memory.temp, &evidence)) return;
+    if (exclusion_worth_offering(&evidence) && !app_defender_declined()) app_defender_offer(&evidence);
 }
 
 // ---------------------------------------------------------------------------
 // Building: the toolbar's choices, MSBuild runs and the Output panel.
 
-static Solution* gpu_build_solution(void) {
-    return g_gpu.build_ready && workspace_ready(&g_gpu.workspace) ? &g_gpu.workspace.sol : 0;
+static Solution* app_build_solution(void) {
+    return g_app.build_ready && workspace_ready(&g_app.workspace) ? &g_app.workspace.sol : 0;
 }
 
 // The toolbar's lists and choices for the solution that just loaded: the
 // choices saved for it, else the defaults.
-static void gpu_build_targets_reset(void) {
-    g_gpu.build_project_count = 0;
-    g_gpu.build_name_count = 0;
-    g_gpu.build_platform_count = 0;
-    g_gpu.build_selection.project = INVALID_INDEX;
-    g_gpu.build_selection.config = INVALID_INDEX;
-    Solution* sol = gpu_build_solution();
+static void app_build_targets_reset(void) {
+    g_app.build_project_count = 0;
+    g_app.build_name_count = 0;
+    g_app.build_platform_count = 0;
+    g_app.build_selection.project = INVALID_INDEX;
+    g_app.build_selection.config = INVALID_INDEX;
+    Solution* sol = app_build_solution();
     if (!sol) return;
-    gpu_debugger_find();
-    g_gpu.build_project_count = build_projects(sol, g_gpu.build_projects, solution_default_capacity().projects);
-    g_gpu.build_name_count = build_configuration_names(sol, g_gpu.build_names, GPU_BUILD_CONFIGS);
-    g_gpu.build_platform_count = build_platform_names(sol, g_gpu.build_platforms, GPU_BUILD_CONFIGS);
-    build_selection_load(sol, &g_gpu.ui_memory.temp, &g_gpu.build_selection);
+    app_debugger_find();
+    g_app.build_project_count = build_projects(sol, g_app.build_projects, solution_default_capacity().projects);
+    g_app.build_name_count = build_configuration_names(sol, g_app.build_names, APP_BUILD_CONFIGS);
+    g_app.build_platform_count = build_platform_names(sol, g_app.build_platforms, APP_BUILD_CONFIGS);
+    build_selection_load(sol, &g_app.ui_memory.temp, &g_app.build_selection);
 }
 
 // A choice that cannot be saved (a read-only folder) is simply not
 // remembered.
-static void gpu_build_save(void) {
-    Solution* sol = gpu_build_solution();
-    if (sol) build_selection_save(sol, &g_gpu.ui_memory.temp, &g_gpu.build_selection);
-    gpu_dirty();
+static void app_build_save(void) {
+    Solution* sol = app_build_solution();
+    if (sol) build_selection_save(sol, &g_app.ui_memory.temp, &g_app.build_selection);
+    app_dirty();
 }
 
-static b32 gpu_build_possible(void) {
-    Solution* sol = gpu_build_solution();
-    return sol && !build_runner_busy(&g_gpu.build) && g_gpu.build_selection.project < sol->project_count &&
-           g_gpu.build_selection.config < sol->config_count;
+static b32 app_build_possible(void) {
+    Solution* sol = app_build_solution();
+    return sol && !build_runner_busy(&g_app.build) && g_app.build_selection.project < sol->project_count &&
+           g_app.build_selection.config < sol->config_count;
 }
 
-static void gpu_build_timer(u32 ms) {
-    HWND hwnd = g_gpu.window.hwnd;
-    if (!hwnd || ms == g_gpu.build_timer) return;
+static void app_build_timer(u32 ms) {
+    HWND hwnd = g_app.window.hwnd;
+    if (!hwnd || ms == g_app.build_timer) return;
     if (ms) {
-        g_gpu.build_timer = SetTimer(hwnd, GPU_TIMER_BUILD, ms, 0) != 0 ? ms : 0;
+        g_app.build_timer = SetTimer(hwnd, APP_TIMER_BUILD, ms, 0) != 0 ? ms : 0;
     } else {
-        KillTimer(hwnd, GPU_TIMER_BUILD);
-        g_gpu.build_timer = 0;
+        KillTimer(hwnd, APP_TIMER_BUILD);
+        g_app.build_timer = 0;
     }
 }
 
@@ -2015,20 +2014,20 @@ static void gpu_build_timer(u32 ms) {
 // tab of its group, else along the bottom of the main window (the terminal:
 // under the documents, as in the default layout). INVALID_INDEX when the
 // layout is full.
-static u32 gpu_show_bottom_panel(u32 kind) {
-    Dock* d = &g_gpu.dock;
+static u32 app_show_bottom_panel(u32 kind) {
+    Dock* d = &g_app.dock;
     u32 panel = dock_find(d, kind, 0);
-    if (panel == INVALID_INDEX && kind == GPU_PANEL_TERMINAL && gpu_docked_group(GPU_PANEL_OUTPUT) == INVALID_INDEX &&
-        gpu_docked_group(GPU_PANEL_FIND_RESULTS) == INVALID_INDEX && gpu_add_terminal_panel()) {
+    if (panel == INVALID_INDEX && kind == APP_PANEL_TERMINAL && app_docked_group(APP_PANEL_OUTPUT) == INVALID_INDEX &&
+        app_docked_group(APP_PANEL_FIND_RESULTS) == INVALID_INDEX && app_add_terminal_panel()) {
         panel = dock_find(d, kind, 0);
     }
     if (panel == INVALID_INDEX) {
         panel = dock_panel_add(d, kind, 0, 0);
         if (panel == INVALID_INDEX) return INVALID_INDEX;
-        static const u32 companions[] = { GPU_PANEL_TERMINAL, GPU_PANEL_OUTPUT, GPU_PANEL_FIND_RESULTS };
+        static const u32 companions[] = { APP_PANEL_TERMINAL, APP_PANEL_OUTPUT, APP_PANEL_FIND_RESULTS };
         u32 group = INVALID_INDEX;
         for (u32 i = 0; i < ARRAY_COUNT(companions) && group == INVALID_INDEX; ++i) {
-            if (companions[i] != kind) group = gpu_docked_group(companions[i]);
+            if (companions[i] != kind) group = app_docked_group(companions[i]);
         }
         b32 placed = dock_is_group(d, group) ? dock_place(d, panel, group, DOCK_CENTER, INVALID_INDEX, 0.0f)
                                              : dock_place_edge(d, panel, 0, DOCK_BOTTOM, 0.3f);
@@ -2037,40 +2036,40 @@ static u32 gpu_show_bottom_panel(u32 kind) {
             return INVALID_INDEX;
         }
     }
-    gpu_activate_panel(panel);
-    gpu_dirty();
+    app_activate_panel(panel);
+    app_dirty();
     return panel;
 }
 
 // Shows the Output panel.
-static void gpu_show_output(b32 focus) {
-    u32 panel = gpu_show_bottom_panel(GPU_PANEL_OUTPUT);
-    if (panel != INVALID_INDEX && focus) gpu_focus_panel(panel);
+static void app_show_output(b32 focus) {
+    u32 panel = app_show_bottom_panel(APP_PANEL_OUTPUT);
+    if (panel != INVALID_INDEX && focus) app_focus_panel(panel);
 }
 
 // Moves the build's output into the Output panel (which follows the end
 // while its caret is there) and keeps the timer going while there is
 // something to watch.
-static void gpu_build_poll(void) {
-    if (!g_gpu.build_ready) return;
-    BuildRunner* r = &g_gpu.build;
-    GpuDocument* out = &g_gpu.output;
+static void app_build_poll(void) {
+    if (!g_app.build_ready) return;
+    BuildRunner* r = &g_app.build;
+    AppDocument* out = &g_app.output;
     EditorBuffer* e = &out->editor;
-    char* chunk = g_gpu.output_chunk;
+    char* chunk = g_app.output_chunk;
     b32 changed = 0;
     for (u32 step = 0; step < 64; ++step) {
-        u32 n = build_runner_read(r, chunk, GPU_OUTPUT_CHUNK);
+        u32 n = build_runner_read(r, chunk, APP_OUTPUT_CHUNK);
         if (n == 0) break;
         // Line breaks become "\n"; a carriage return on its own ends a line.
         u32 kept = 0;
-        b32 cr = g_gpu.output_cr;
+        b32 cr = g_app.output_cr;
         for (u32 i = 0; i < n; ++i) {
             char ch = chunk[i];
             b32 skip = ch == '\n' && cr;
             cr = ch == '\r';
             if (!skip) chunk[kept++] = cr ? '\n' : ch;
         }
-        g_gpu.output_cr = cr;
+        g_app.output_cr = cr;
         u32 length = editor_length(e);
         b32 follow = e->caret_count == 1 && e->carets[0].head == length && e->carets[0].anchor == length;
         editor_append(e, str_make(chunk, kept));
@@ -2085,103 +2084,103 @@ static void gpu_build_poll(void) {
     b32 running = build_runner_program_running(r);
     u32 seen = atomic_load_u32(&r->phase) | (atomic_load_u32(&r->result) << 8) | (running ? 1u << 16 : 0u) |
                (atomic_load_u32(&r->errors) << 17);
-    if (seen != g_gpu.build_seen) changed = 1;
-    g_gpu.build_seen = seen;
+    if (seen != g_app.build_seen) changed = 1;
+    g_app.build_seen = seen;
     // A build restores NuGet packages: their namespaces can now be read.
-    if (g_gpu.build_was_busy && !busy) gpu_post_references();
-    g_gpu.build_was_busy = busy;
-    gpu_build_timer(busy ? GPU_BUILD_TIMER_MS : running ? 250 : 0);
-    if (changed) gpu_dirty();
+    if (g_app.build_was_busy && !busy) app_post_references();
+    g_app.build_was_busy = busy;
+    app_build_timer(busy ? APP_BUILD_TIMER_MS : running ? 250 : 0);
+    if (changed) app_dirty();
 }
 
 // Runs on the build thread when its phase changes.
-static void gpu_build_notify(void* user) {
+static void app_build_notify(void* user) {
     (void)user;
-    HWND hwnd = g_gpu.window.hwnd;
-    if (hwnd) PostMessageW(hwnd, GPU_WM_BUILD, 0, 0);
+    HWND hwnd = g_app.window.hwnd;
+    if (hwnd) PostMessageW(hwnd, APP_WM_BUILD, 0, 0);
 }
 
 // Finds raddbg (JOOBALLIN_RADDBG, a command line prefix, comes first; then
 // raddbg.exe next to the IDE, then on PATH) and keeps its command line
-// prefix in g_gpu.debugger. Looked for again until it is found, so one
+// prefix in g_app.debugger. Looked for again until it is found, so one
 // installed while the IDE runs is picked up.
-static b32 gpu_debugger_find(void) {
-    if (g_gpu.debugger[0]) return 1;
-    Arena* temp = &g_gpu.ui_memory.temp;
-    Arena* scratch = &g_gpu.ui_memory.scratch;
+static b32 app_debugger_find(void) {
+    if (g_app.debugger[0]) return 1;
+    Arena* temp = &g_app.ui_memory.temp;
+    Arena* scratch = &g_app.ui_memory.scratch;
     ArenaMark mark = arena_mark(temp);
     String command = str_make("", 0);
     b32 found = platform_environment(temp, scratch, "JOOBALLIN_RADDBG", &command) && command.len;
     if (found) {
-        found = command.len < sizeof(g_gpu.debugger);
-        if (found) memcpy(g_gpu.debugger, command.data, command.len);
+        found = command.len < sizeof(g_app.debugger);
+        if (found) memcpy(g_app.debugger, command.data, command.len);
     } else {
         String exe_dir = str_make("", 0), path_list = str_make("", 0), path = str_make("", 0);
         platform_executable_directory(temp, scratch, &exe_dir);
         platform_environment(temp, scratch, "PATH", &path_list);
         found = debugger_find(temp, scratch, exe_dir, path_list, &path);
         u32 length = 0;
-        if (found) found = platform_append_argument(g_gpu.debugger, &length, sizeof(g_gpu.debugger), path);
+        if (found) found = platform_append_argument(g_app.debugger, &length, sizeof(g_app.debugger), path);
     }
-    if (!found) g_gpu.debugger[0] = 0;
+    if (!found) g_app.debugger[0] = 0;
     arena_restore(mark);
     return found;
 }
 
-static void gpu_build_run(u32 action) {
-    Solution* sol = gpu_build_solution();
-    BuildRunner* r = &g_gpu.build;
+static void app_build_run(u32 action) {
+    Solution* sol = app_build_solution();
+    BuildRunner* r = &g_app.build;
     if (!sol || build_runner_busy(r)) return;
-    BuildSelection* selection = &g_gpu.build_selection;
+    BuildSelection* selection = &g_app.build_selection;
     if (selection->project >= sol->project_count) {
-        gpu_show_error("No project of this solution can be built with MSBuild.", STR(""));
+        app_show_error("No project of this solution can be built with MSBuild.", STR(""));
         return;
     }
     if (selection->config >= sol->config_count) {
-        gpu_show_error("The solution has no configurations to build.", STR(""));
+        app_show_error("The solution has no configurations to build.", STR(""));
         return;
     }
-    if (action == BUILD_ACTION_DEBUG && !gpu_debugger_find()) {
-        gpu_show_error("The RAD Debugger was not found. Put raddbg.exe next to JooballinIDE.exe or in a folder "
+    if (action == BUILD_ACTION_DEBUG && !app_debugger_find()) {
+        app_show_error("The RAD Debugger was not found. Put raddbg.exe next to JooballinIDE.exe or in a folder "
                        "on PATH (or set JOOBALLIN_RADDBG to its command).", STR(""));
         return;
     }
     // Like Visual Studio, building saves the changed documents first.
-    if (!gpu_save_all()) return;
-    if (!build_request_init(g_gpu.build_request, sol, selection->project, selection->config, action)) {
-        gpu_show_error("The project's path or configuration name is too long to build:\n",
+    if (!app_save_all()) return;
+    if (!build_request_init(g_app.build_request, sol, selection->project, selection->config, action)) {
+        app_show_error("The project's path or configuration name is too long to build:\n",
                        sol->projects[selection->project].abs_path);
         return;
     }
     if (action == BUILD_ACTION_DEBUG) {
-        memcpy(g_gpu.build_request->debugger, g_gpu.debugger, sizeof(g_gpu.debugger));
+        memcpy(g_app.build_request->debugger, g_app.debugger, sizeof(g_app.debugger));
     }
-    gpu_build_poll();   // what is left of the last run
-    editor_set_text(&g_gpu.output.editor, STR(""));
-    ui_editor_view_init(&g_gpu.output.view);
-    g_gpu.output.view.read_only = 1;
-    g_gpu.output_cr = 0;
-    gpu_show_output(0);
-    if (build_runner_start(r, g_gpu.build_request)) gpu_build_timer(GPU_BUILD_TIMER_MS);
-    gpu_dirty();
+    app_build_poll();   // what is left of the last run
+    editor_set_text(&g_app.output.editor, STR(""));
+    ui_editor_view_init(&g_app.output.view);
+    g_app.output.view.read_only = 1;
+    g_app.output_cr = 0;
+    app_show_output(0);
+    if (build_runner_start(r, g_app.build_request)) app_build_timer(APP_BUILD_TIMER_MS);
+    app_dirty();
 }
 
 // While the raddbg Start Debugging ran runs, it shows what the active
 // document shows: the file, at the primary caret when the caret is on
 // screen, else at the line in the middle of the view (so scrolling moves
 // raddbg too). Called after every frame; only changes are sent.
-static void gpu_debugger_follow(void) {
-    if (!g_gpu.debugger_sync_ready || !g_gpu.build_ready) return;
-    b32 debugging = build_runner_debugger_running(&g_gpu.build);
-    if (debugging != g_gpu.debugger_following) {
-        debugger_sync_enable(&g_gpu.debugger_sync, debugging, str_cstr(g_gpu.build.request.debugger));
-        g_gpu.debugger_following = debugging;
+static void app_debugger_follow(void) {
+    if (!g_app.debugger_sync_ready || !g_app.build_ready) return;
+    b32 debugging = build_runner_debugger_running(&g_app.build);
+    if (debugging != g_app.debugger_following) {
+        debugger_sync_enable(&g_app.debugger_sync, debugging, str_cstr(g_app.build.request.debugger));
+        g_app.debugger_following = debugging;
     }
     if (!debugging) return;
-    GpuDocument* doc = gpu_active_document();
+    AppDocument* doc = app_active_document();
     if (!doc || !doc->used || !doc->path[0]) return;
     EditorBuffer* e = &doc->editor;
-    f32 line_h = MAX(ceilf(g_gpu.ui.font[UI_FONT_CODE].line_height), 1.0f);
+    f32 line_h = MAX(ceilf(g_app.ui.font[UI_FONT_CODE].line_height), 1.0f);
     u32 top = (u32)MAX(doc->view.scroll_y / line_h, 0.0f);
     u32 visible = MAX(doc->view.visible_lines, 1u);
     u32 head = e->carets[e->primary].head;
@@ -2191,128 +2190,128 @@ static void gpu_debugger_follow(void) {
         line = MIN(top + visible / 2, e->line_count ? e->line_count - 1 : 0);
         column = 1;
     }
-    debugger_sync_post(&g_gpu.debugger_sync, str_cstr(doc->path), line + 1, column);
+    debugger_sync_post(&g_app.debugger_sync, str_cstr(doc->path), line + 1, column);
 }
 
 // F9: places or removes a breakpoint in the raddbg Start Debugging ran, on
 // the line of the active document's primary caret. The Output panel says
 // what was sent (raddbg shows the breakpoint).
-static void gpu_toggle_breakpoint(void) {
-    GpuDocument* doc = gpu_active_document();
-    if (!doc || !doc->path[0] || !g_gpu.debugger_following) return;
+static void app_toggle_breakpoint(void) {
+    AppDocument* doc = app_active_document();
+    if (!doc || !doc->path[0] || !g_app.debugger_following) return;
     EditorBuffer* e = &doc->editor;
     u32 line = editor_line_of(e, e->carets[e->primary].head) + 1;
     String path = str_cstr(doc->path);
     char text[BUILD_PATH_CAPACITY + 96];
     int n;
-    if (debugger_sync_toggle_breakpoint(&g_gpu.debugger_sync, path, line)) {
+    if (debugger_sync_toggle_breakpoint(&g_app.debugger_sync, path, line)) {
         n = snprintf(text, sizeof(text), "raddbg: toggle breakpoint at %.*s(%u)\n", (int)MIN(path.len, 4000u), path.data, line);
     } else {
         n = snprintf(text, sizeof(text), "raddbg: unable to toggle a breakpoint at %.*s(%u)\n", (int)MIN(path.len, 4000u),
                      path.data, line);
     }
     if (n <= 0) return;
-    EditorBuffer* out = &g_gpu.output.editor;
+    EditorBuffer* out = &g_app.output.editor;
     u32 length = editor_length(out);
     b32 follow = out->caret_count == 1 && out->carets[0].head == length && out->carets[0].anchor == length;
     editor_append(out, str_make(text, MIN((u32)n, (u32)sizeof(text) - 1)));
     if (follow) {
         u32 end = editor_length(out);
         editor_set_caret(out, end, end);
-        g_gpu.output.view.reveal = 1;
+        g_app.output.view.reveal = 1;
     }
-    gpu_dirty();
+    app_dirty();
 }
 
 // Cancels the build, or else stops the program Start ran.
-static void gpu_build_stop(void) {
-    if (!g_gpu.build_ready) return;
-    if (build_runner_busy(&g_gpu.build)) build_runner_cancel(&g_gpu.build);
-    else build_runner_stop_program(&g_gpu.build);
-    gpu_build_poll();
+static void app_build_stop(void) {
+    if (!g_app.build_ready) return;
+    if (build_runner_busy(&g_app.build)) build_runner_cancel(&g_app.build);
+    else build_runner_stop_program(&g_app.build);
+    app_build_poll();
 }
 
 // ---------------------------------------------------------------------------
 // The terminal.
 
 // Runs on a terminal thread when output arrives or the shell's state changes.
-static void gpu_terminal_notify(void* user) {
+static void app_terminal_notify(void* user) {
     (void)user;
-    HWND hwnd = g_gpu.window.hwnd;
-    if (hwnd) PostMessageW(hwnd, GPU_WM_TERMINAL, 0, 0);
+    HWND hwnd = g_app.window.hwnd;
+    if (hwnd) PostMessageW(hwnd, APP_WM_TERMINAL, 0, 0);
 }
 
 // Starts a session (ending the one that runs) in the solution's folder, or
 // the user's profile without a solution. JOOBALLIN_TERMINAL replaces the
 // shell (a command line).
-static void gpu_terminal_start(void) {
-    if (!g_gpu.terminal_ready) return;
-    Workspace* ws = &g_gpu.workspace;
-    Arena* temp = &g_gpu.ui_memory.temp;
-    Arena* scratch = &g_gpu.ui_memory.scratch;
+static void app_terminal_start(void) {
+    if (!g_app.terminal_ready) return;
+    Workspace* ws = &g_app.workspace;
+    Arena* temp = &g_app.ui_memory.temp;
+    Arena* scratch = &g_app.ui_memory.scratch;
     ArenaMark mark = arena_mark(temp);
     String dir = str_make("", 0);
     if (workspace_ready(ws)) dir = path_directory(str_cstr(ws->path));
     else platform_environment(temp, scratch, "USERPROFILE", &dir);
-    if (dir.len >= GPU_DOCUMENT_PATH) dir = str_make("", 0);
+    if (dir.len >= APP_DOCUMENT_PATH) dir = str_make("", 0);
     String command = str_make("", 0);
     platform_environment(temp, scratch, "JOOBALLIN_TERMINAL", &command);
-    UiTerminalView* view = &g_gpu.terminal_view;
+    UiTerminalView* view = &g_app.terminal_view;
     u32 columns = view->columns ? view->columns : 120;
     u32 rows = view->rows ? view->rows : 30;
-    if (terminal_runner_start(&g_gpu.terminal, command, dir, columns, rows)) {
-        g_gpu.terminal_started = 1;
-        g_gpu.terminal_waiting = 1;
-        g_gpu.terminal_typed = 0;
-        g_gpu.terminal_ended = 0;
-        memcpy(g_gpu.terminal_dir, dir.data, dir.len);
-        g_gpu.terminal_dir[dir.len] = 0;
+    if (terminal_runner_start(&g_app.terminal, command, dir, columns, rows)) {
+        g_app.terminal_started = 1;
+        g_app.terminal_waiting = 1;
+        g_app.terminal_typed = 0;
+        g_app.terminal_ended = 0;
+        memcpy(g_app.terminal_dir, dir.data, dir.len);
+        g_app.terminal_dir[dir.len] = 0;
     }
     arena_restore(mark);
-    gpu_dirty();
+    app_dirty();
 }
 
 // A solution loaded: a session nothing was typed into moves to its folder.
-static void gpu_terminal_follow_solution(void) {
-    Workspace* ws = &g_gpu.workspace;
-    if (!g_gpu.terminal_started || g_gpu.terminal_typed || !workspace_ready(ws)) return;
-    if (str_eq_nocase(path_directory(str_cstr(ws->path)), str_cstr(g_gpu.terminal_dir))) return;
-    gpu_terminal_start();
+static void app_terminal_follow_solution(void) {
+    Workspace* ws = &g_app.workspace;
+    if (!g_app.terminal_started || g_app.terminal_typed || !workspace_ready(ws)) return;
+    if (str_eq_nocase(path_directory(str_cstr(ws->path)), str_cstr(g_app.terminal_dir))) return;
+    app_terminal_start();
 }
 
 // Feeds the shell's output to the screen. A step reads at most
-// GPU_TERMINAL_CHUNK bytes a few times; more output comes back after the
+// APP_TERMINAL_CHUNK bytes a few times; more output comes back after the
 // next frame, so a flood never holds up the UI.
-static void gpu_terminal_poll(void) {
-    if (!g_gpu.terminal_ready) return;
-    TerminalRunner* r = &g_gpu.terminal;
-    TerminalScreen* s = &g_gpu.terminal_screen;
+static void app_terminal_poll(void) {
+    if (!g_app.terminal_ready) return;
+    TerminalRunner* r = &g_app.terminal;
+    TerminalScreen* s = &g_app.terminal_screen;
     terminal_runner_notified(r);
     b32 changed = 0;
     for (u32 step = 0; step < 4; ++step) {
         b32 restarted = 0;
-        u32 n = terminal_runner_read(r, g_gpu.terminal_chunk, GPU_TERMINAL_CHUNK, &g_gpu.terminal_session, &restarted);
+        u32 n = terminal_runner_read(r, g_app.terminal_chunk, APP_TERMINAL_CHUNK, &g_app.terminal_session, &restarted);
         if (restarted) {
             // A new session starts on a clean screen.
             terminal_screen_reset(s);
-            g_gpu.terminal_view.scroll_back = 0;
-            g_gpu.terminal_view.selected = 0;
-            g_gpu.terminal_waiting = 0;
-            g_gpu.terminal_ended = 0;
+            g_app.terminal_view.scroll_back = 0;
+            g_app.terminal_view.selected = 0;
+            g_app.terminal_waiting = 0;
+            g_app.terminal_ended = 0;
             changed = 1;
         }
         if (n == 0) break;
-        terminal_screen_feed(s, g_gpu.terminal_chunk, n);
+        terminal_screen_feed(s, g_app.terminal_chunk, n);
         // Answers to the shell's queries (cursor position, ...).
         if (s->answer_length) terminal_runner_write(r, s->answer, s->answer_length);
         s->answer_length = 0;
         changed = 1;
     }
     b32 pending = terminal_runner_pending(r);
-    if (pending && g_gpu.window.hwnd) PostMessageW(g_gpu.window.hwnd, GPU_WM_TERMINAL, 0, 0);
+    if (pending && g_app.window.hwnd) PostMessageW(g_app.window.hwnd, APP_WM_TERMINAL, 0, 0);
     // A session that ended says so under its output, once.
     u32 state = terminal_runner_state(r);
-    if (!pending && !g_gpu.terminal_waiting && !g_gpu.terminal_ended &&
+    if (!pending && !g_app.terminal_waiting && !g_app.terminal_ended &&
         (state == TERMINAL_EXITED || state == TERMINAL_FAILED)) {
         char text[160];
         int n = state == TERMINAL_EXITED
@@ -2321,94 +2320,94 @@ static void gpu_terminal_poll(void) {
                                (s32)atomic_load_u32(&r->exit_code))
                     : snprintf(text, sizeof(text), "\r\n\x1b[0m[Press Enter to try again.]\r\n");
         if (n > 0) terminal_screen_feed(s, text, MIN((u32)n, (u32)sizeof(text) - 1));
-        g_gpu.terminal_ended = 1;
+        g_app.terminal_ended = 1;
         changed = 1;
     }
-    if (changed) gpu_dirty();
+    if (changed) app_dirty();
 }
 
 // Shows the Terminal panel (made where the Output panel is when missing).
-static void gpu_show_terminal(b32 focus) {
-    u32 panel = gpu_show_bottom_panel(GPU_PANEL_TERMINAL);
-    if (panel != INVALID_INDEX && focus) gpu_focus_panel(panel);
+static void app_show_terminal(b32 focus) {
+    u32 panel = app_show_bottom_panel(APP_PANEL_TERMINAL);
+    if (panel != INVALID_INDEX && focus) app_focus_panel(panel);
 }
 
-static void gpu_terminal_view(Ui* ui, UiRect r) {
-    if (!g_gpu.terminal_ready) {
+static void app_terminal_view(Ui* ui, UiRect r) {
+    if (!g_app.terminal_ready) {
         ui_fill(ui, r, ui->colors.background);
         UiRect text = ui_shrink(r, ui->m.padding);
         text.y1 = text.y0 + ui->m.row_height;
         ui_text(ui, UI_FONT_UI, text, STR("The terminal could not be started."), ui->colors.text_dim, UI_ALIGN_LEFT);
         return;
     }
-    UiTerminalView* view = &g_gpu.terminal_view;
+    UiTerminalView* view = &g_app.terminal_view;
     u32 length = 0;
     UiTerminalResult result;
-    ui_terminal(ui, gpu_terminal_id(), r, &g_gpu.terminal_screen, view, g_gpu.terminal_input, &length,
-                (u32)GPU_TERMINAL_INPUT, &result);
+    ui_terminal(ui, app_terminal_id(), r, &g_app.terminal_screen, view, g_app.terminal_input, &length,
+                (u32)APP_TERMINAL_INPUT, &result);
     // The shell starts the first time the panel shows (once a solution that
     // is loading has loaded, so it starts in its folder).
-    if (!g_gpu.terminal_started && g_gpu.workspace.state != WORKSPACE_LOADING) gpu_terminal_start();
-    else if (result.resized && g_gpu.terminal_started) terminal_runner_resize(&g_gpu.terminal, view->columns, view->rows);
+    if (!g_app.terminal_started && g_app.workspace.state != WORKSPACE_LOADING) app_terminal_start();
+    else if (result.resized && g_app.terminal_started) terminal_runner_resize(&g_app.terminal, view->columns, view->rows);
     if (!length) return;
-    if (g_gpu.terminal_ended) {
+    if (g_app.terminal_ended) {
         // Enter starts a new session.
         for (u32 i = 0; i < length; ++i) {
-            if (g_gpu.terminal_input[i] == '\r') {
-                gpu_terminal_start();
+            if (g_app.terminal_input[i] == '\r') {
+                app_terminal_start();
                 break;
             }
         }
-    } else if (g_gpu.terminal_started && !g_gpu.terminal_waiting) {
-        if (terminal_runner_write(&g_gpu.terminal, g_gpu.terminal_input, length)) g_gpu.terminal_typed = 1;
+    } else if (g_app.terminal_started && !g_app.terminal_waiting) {
+        if (terminal_runner_write(&g_app.terminal, g_app.terminal_input, length)) g_app.terminal_typed = 1;
     }
 }
 
 // ---------------------------------------------------------------------------
 // Commands.
 
-static void gpu_zoom(f32 points) {
+static void app_zoom(f32 points) {
     f32 size = points;
-    if (size < GPU_MIN_CODE_POINTS) size = GPU_MIN_CODE_POINTS;
-    if (size > GPU_MAX_CODE_POINTS) size = GPU_MAX_CODE_POINTS;
-    g_gpu.code_points = size;
-    g_gpu.ui.font_points[UI_FONT_CODE] = size;
-    gpu_dirty();
+    if (size < APP_MIN_CODE_POINTS) size = APP_MIN_CODE_POINTS;
+    if (size > APP_MAX_CODE_POINTS) size = APP_MAX_CODE_POINTS;
+    g_app.code_points = size;
+    g_app.ui.font_points[UI_FONT_CODE] = size;
+    app_dirty();
 }
 
 // The editor the Edit menu acts on: the active document's tab, or the
 // welcome page.
-static GpuDocument* gpu_edit_document(void) {
-    return gpu_panel_document(g_gpu.dock.active_document);
+static AppDocument* app_edit_document(void) {
+    return app_panel_document(g_app.dock.active_document);
 }
 
-static void gpu_edit(u32 command) {
-    GpuDocument* doc = gpu_edit_document();
+static void app_edit(u32 command) {
+    AppDocument* doc = app_edit_document();
     if (!doc) return;
     EditorBuffer* e = &doc->editor;
-    b32 read_only = gpu_read_only(doc);
+    b32 read_only = app_read_only(doc);
     switch (command) {
-    case GPU_CMD_COPY: ui_editor_copy(&g_gpu.ui, e); break;
-    case GPU_CMD_SELECT_ALL: editor_select_all(e); break;
+    case APP_CMD_COPY: ui_editor_copy(&g_app.ui, e); break;
+    case APP_CMD_SELECT_ALL: editor_select_all(e); break;
     default:
         if (read_only) break;
-        if (command == GPU_CMD_UNDO) editor_undo(e);
-        else if (command == GPU_CMD_REDO) editor_redo(e);
-        else if (command == GPU_CMD_CUT) {
-            ui_editor_copy(&g_gpu.ui, e);
+        if (command == APP_CMD_UNDO) editor_undo(e);
+        else if (command == APP_CMD_REDO) editor_redo(e);
+        else if (command == APP_CMD_CUT) {
+            ui_editor_copy(&g_app.ui, e);
             editor_cut(e);
-        } else if (command == GPU_CMD_PASTE) ui_editor_paste(&g_gpu.ui, e);
-        else if (command == GPU_CMD_DELETE) editor_delete(e, 1, 0);
+        } else if (command == APP_CMD_PASTE) ui_editor_paste(&g_app.ui, e);
+        else if (command == APP_CMD_DELETE) editor_delete(e, 1, 0);
         break;
     }
     doc->view.reveal = 1;
-    gpu_dirty();
+    app_dirty();
 }
 
 // The identifier at the active document's caret, copied into `out`.
-static b32 gpu_caret_word(char* out, u32 capacity) {
+static b32 app_caret_word(char* out, u32 capacity) {
     out[0] = 0;
-    GpuDocument* doc = gpu_active_document();
+    AppDocument* doc = app_active_document();
     if (!doc) return 0;
     EditorBuffer* e = &doc->editor;
     u32 from, to;
@@ -2421,43 +2420,43 @@ static b32 gpu_caret_word(char* out, u32 capacity) {
 }
 
 // Find in the active document.
-static UiId gpu_find_field_id(void) {
-    return ui_id(&g_gpu.ui, STR("find field"));
+static UiId app_find_field_id(void) {
+    return ui_id(&g_app.ui, STR("find field"));
 }
 
-static void gpu_open_find(void) {
-    GpuDocument* doc = gpu_active_document();
+static void app_open_find(void) {
+    AppDocument* doc = app_active_document();
     if (!doc) return;
     EditorBuffer* e = &doc->editor;
     const EditorCaret* c = &e->carets[e->primary];
     // A one-line selection, else the word at the caret, becomes the query.
-    char text[GPU_FIND_BYTES];
+    char text[APP_FIND_BYTES];
     u32 from = editor_caret_start(c), to = editor_caret_end(c);
     if (from == to || editor_line_of(e, from) != editor_line_of(e, to)) editor_word_at(e, c->head, &from, &to);
     if (to > from && to - from < sizeof(text)) {
         editor_copy(e, from, to, text);
-        ui_text_field_set(&g_gpu.find_field, str_make(text, to - from));
+        ui_text_field_set(&g_app.find_field, str_make(text, to - from));
     } else {
-        ui_text_field_set(&g_gpu.find_field, ui_text_field_string(&g_gpu.find_field));
+        ui_text_field_set(&g_app.find_field, ui_text_field_string(&g_app.find_field));
     }
-    g_gpu.find_open = 1;
-    g_gpu.find_document = 0;
-    ui_set_focus(&g_gpu.ui, gpu_find_field_id());
-    gpu_dirty();
+    g_app.find_open = 1;
+    g_app.find_document = 0;
+    ui_set_focus(&g_app.ui, app_find_field_id());
+    app_dirty();
 }
 
-static void gpu_close_find(void) {
-    if (!g_gpu.find_open) return;
-    g_gpu.find_open = 0;
-    GpuDocument* doc = gpu_active_document();
-    if (ui_has_focus(&g_gpu.ui, gpu_find_field_id()) && doc) ui_set_focus(&g_gpu.ui, gpu_document_id(doc));
-    gpu_dirty();
+static void app_close_find(void) {
+    if (!g_app.find_open) return;
+    g_app.find_open = 0;
+    AppDocument* doc = app_active_document();
+    if (ui_has_focus(&g_app.ui, app_find_field_id()) && doc) ui_set_focus(&g_app.ui, app_document_id(doc));
+    app_dirty();
 }
 
 // Selects the next (or previous) match after the primary caret.
-static void gpu_find_step(b32 forward) {
-    GpuDocument* doc = gpu_active_document();
-    String needle = ui_text_field_string(&g_gpu.find_field);
+static void app_find_step(b32 forward) {
+    AppDocument* doc = app_active_document();
+    String needle = ui_text_field_string(&g_app.find_field);
     if (!doc || !needle.len) return;
     EditorBuffer* e = &doc->editor;
     const EditorCaret* c = &e->carets[e->primary];
@@ -2465,40 +2464,40 @@ static void gpu_find_step(b32 forward) {
     if (at == INVALID_INDEX) return;
     editor_set_caret(e, at + needle.len, at);
     doc->view.reveal = 1;
-    gpu_dirty();
+    app_dirty();
 }
 
 // View > Renderer Statistics: shows the panel along the right edge, or
 // closes it.
-static void gpu_toggle_statistics(void) {
-    Dock* d = &g_gpu.dock;
-    u32 panel = dock_find(d, GPU_PANEL_STATISTICS, 0);
+static void app_toggle_statistics(void) {
+    Dock* d = &g_app.dock;
+    u32 panel = dock_find(d, APP_PANEL_STATISTICS, 0);
     if (panel != INVALID_INDEX) {
         dock_panel_remove(d, panel);
         return;
     }
-    panel = dock_panel_add(d, GPU_PANEL_STATISTICS, 0, 0);
+    panel = dock_panel_add(d, APP_PANEL_STATISTICS, 0, 0);
     if (panel != INVALID_INDEX && !dock_place_edge(d, panel, 0, DOCK_RIGHT, 0.22f)) dock_panel_remove(d, panel);
 }
 
 // View > Solution Explorer shows (or makes) the first view; New Solution
 // Explorer View adds the next free one beside it.
-static void gpu_show_explorer(b32 another) {
-    Dock* d = &g_gpu.dock;
+static void app_show_explorer(b32 another) {
+    Dock* d = &g_app.dock;
     u32 first = INVALID_INDEX;
     u32 free_view = INVALID_INDEX;
-    for (u32 v = 0; v < GPU_EXPLORER_VIEWS; ++v) {
-        u32 panel = dock_find(d, GPU_PANEL_EXPLORER, v);
+    for (u32 v = 0; v < APP_EXPLORER_VIEWS; ++v) {
+        u32 panel = dock_find(d, APP_PANEL_EXPLORER, v);
         if (panel != INVALID_INDEX && first == INVALID_INDEX) first = panel;
         if (panel == INVALID_INDEX && free_view == INVALID_INDEX) free_view = v;
     }
     if (!another && first != INVALID_INDEX) {
-        gpu_activate_panel(first);
-        gpu_focus_panel(first);
+        app_activate_panel(first);
+        app_focus_panel(first);
         return;
     }
     if (free_view == INVALID_INDEX) return;
-    u32 panel = dock_panel_add(d, GPU_PANEL_EXPLORER, free_view, 0);
+    u32 panel = dock_panel_add(d, APP_PANEL_EXPLORER, free_view, 0);
     if (panel == INVALID_INDEX) return;
     b32 placed = first != INVALID_INDEX && d->panel_node[first] != INVALID_INDEX
                      ? dock_place(d, panel, d->panel_node[first], DOCK_BOTTOM, 0, 0.5f)
@@ -2508,26 +2507,26 @@ static void gpu_show_explorer(b32 another) {
         return;
     }
     // A new view starts like the first one: same expanded nodes and selection.
-    GpuExplorerView* view = &g_gpu.explorers[free_view];
-    Explorer* e = gpu_view_explorer(free_view);
-    Explorer* source = gpu_view_explorer(0);
+    AppExplorerView* view = &g_app.explorers[free_view];
+    Explorer* e = app_view_explorer(free_view);
+    Explorer* source = app_view_explorer(0);
     if (e && source && e != source) {
-        memcpy(e->expanded, source->expanded, g_gpu.workspace.tree.count);
+        memcpy(e->expanded, source->expanded, g_app.workspace.tree.count);
         explorer_rebuild(e);
     }
     ui_tree_view_init(&view->tree);
-    view->selected_node = g_gpu.selected_node;
-    gpu_sync_tree_selection(free_view);
-    gpu_activate_panel(panel);
-    gpu_focus_panel(panel);
+    view->selected_node = g_app.selected_node;
+    app_sync_tree_selection(free_view);
+    app_activate_panel(panel);
+    app_focus_panel(panel);
 }
 
-static b32 gpu_file_dialog(const wchar_t* title, const wchar_t* filter, wchar_t* path) {
+static b32 app_file_dialog(const wchar_t* title, const wchar_t* filter, wchar_t* path) {
     path[0] = 0;
     OPENFILENAMEW ofn;
     ZeroMemory(&ofn, sizeof(ofn));
     ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = g_gpu.window.hwnd;
+    ofn.hwndOwner = g_app.window.hwnd;
     ofn.lpstrFilter = filter;
     ofn.lpstrFile = path;
     ofn.nMaxFile = WORKSPACE_PATH_CAPACITY;
@@ -2556,27 +2555,27 @@ static const ItemNameTemplate g_csharp_items[] = {
 };
 static const String g_csharp_item_labels[] = { STR("Code File (.cs)") };
 
-static const ItemNameTemplate* gpu_item_templates(u32 kind, u32* count) {
+static const ItemNameTemplate* app_item_templates(u32 kind, u32* count) {
     *count = kind == SCAFFOLD_CSHARP_PROJECT ? ARRAY_COUNT(g_csharp_items) : ARRAY_COUNT(g_cpp_items);
-    // At most as many as GpuApp::item_defaults holds.
-    *count = MIN(*count, (u32)ARRAY_COUNT(g_gpu.item_defaults));
+    // At most as many as App::item_defaults holds.
+    *count = MIN(*count, (u32)ARRAY_COUNT(g_app.item_defaults));
     return kind == SCAFFOLD_CSHARP_PROJECT ? g_csharp_items : g_cpp_items;
 }
 
 // Where a new solution goes: where the last one went, else Visual Studio's
 // %USERPROFILE%\source\repos.
-static String gpu_create_default_location(Arena* arena) {
-    if (g_gpu.create_location[0]) return str_cstr(g_gpu.create_location);
+static String app_create_default_location(Arena* arena) {
+    if (g_app.create_location[0]) return str_cstr(g_app.create_location);
     wchar_t profile[1024];
     DWORD length = GetEnvironmentVariableW(L"USERPROFILE", profile, ARRAY_COUNT(profile));
     if (length == 0 || length + 16 >= ARRAY_COUNT(profile)) return str_make("", 0);
     swprintf(profile + length, ARRAY_COUNT(profile) - length, L"\\source\\repos");
-    return gpu_to_utf8(arena, profile);
+    return app_to_utf8(arena, profile);
 }
 
 // The project of the loaded solution named `name` (ignoring case), or INVALID_INDEX.
-static u32 gpu_find_project(String name) {
-    Workspace* ws = &g_gpu.workspace;
+static u32 app_find_project(String name) {
+    Workspace* ws = &g_app.workspace;
     for (u32 i = 0; i < ws->sol.project_count; ++i) {
         if (str_eq_nocase(ws->sol.projects[i].name, name)) return i;
     }
@@ -2585,71 +2584,71 @@ static u32 gpu_find_project(String name) {
 
 // Shows the dialog for a blank solution (SCAFFOLD_SOLUTION) or a project
 // added to the loaded solution (any other kind).
-static void gpu_show_create(u32 kind) {
-    Workspace* ws = &g_gpu.workspace;
+static void app_show_create(u32 kind) {
+    Workspace* ws = &g_app.workspace;
     b32 solution = kind == SCAFFOLD_SOLUTION;
-    if (g_gpu.create.open || (!solution && !workspace_ready(ws))) return;
-    gpu_close_finder();
-    ArenaMark mark = arena_mark(&g_gpu.ui_memory.temp);
+    if (g_app.create.open || (!solution && !workspace_ready(ws))) return;
+    app_close_finder();
+    ArenaMark mark = arena_mark(&g_app.ui_memory.temp);
     if (solution) {
-        ui_create_dialog_open(&g_gpu.create, STR("Solution1"), gpu_create_default_location(&g_gpu.ui_memory.temp), 0);
+        ui_create_dialog_open(&g_app.create, STR("Solution1"), app_create_default_location(&g_app.ui_memory.temp), 0);
     } else {
         // Project1, or the first ProjectN the solution does not have yet.
         char name[32] = "Project1";
-        for (u32 n = 2; n <= ws->sol.project_count + 1 && gpu_find_project(str_cstr(name)) != INVALID_INDEX; ++n) {
+        for (u32 n = 2; n <= ws->sol.project_count + 1 && app_find_project(str_cstr(name)) != INVALID_INDEX; ++n) {
             snprintf(name, sizeof(name), "Project%u", n);
         }
-        ui_create_dialog_open(&g_gpu.create, str_cstr(name), ws->sol.dir, g_gpu.create_template);
+        ui_create_dialog_open(&g_app.create, str_cstr(name), ws->sol.dir, g_app.create_template);
     }
     arena_restore(mark);
-    g_gpu.create_kind = solution ? (u32)SCAFFOLD_SOLUTION : (u32)SCAFFOLD_CPP_PROJECT;
-    gpu_dirty();
+    g_app.create_kind = solution ? (u32)SCAFFOLD_SOLUTION : (u32)SCAFFOLD_CPP_PROJECT;
+    app_dirty();
 }
 
 // Asks the item name finder for the default names in the folder the
 // dialog's location names, unless it was asked for that folder already.
-static void gpu_item_names_post(void) {
-    String folder = str_trim(ui_text_field_string(&g_gpu.create.location));
-    if (!g_gpu.item_names_ready || str_cstr(g_gpu.item_folder) == folder || folder.len >= sizeof(g_gpu.item_folder)) {
+static void app_item_names_post(void) {
+    String folder = str_trim(ui_text_field_string(&g_app.create.location));
+    if (!g_app.item_names_ready || str_cstr(g_app.item_folder) == folder || folder.len >= sizeof(g_app.item_folder)) {
         return;
     }
-    memcpy(g_gpu.item_folder, folder.data, folder.len);
-    g_gpu.item_folder[folder.len] = 0;
+    memcpy(g_app.item_folder, folder.data, folder.len);
+    g_app.item_folder[folder.len] = 0;
     u32 count = 0;
-    const ItemNameTemplate* templates = gpu_item_templates(g_gpu.item_kind, &count);
-    g_gpu.item_request = item_name_finder_post(&g_gpu.item_names, folder, templates, count);
+    const ItemNameTemplate* templates = app_item_templates(g_app.item_kind, &count);
+    g_app.item_request = item_name_finder_post(&g_app.item_names, folder, templates, count);
 }
 
 // Takes the finder's answer: the default names change, and so does the name
 // shown unless it was typed.
-static void gpu_item_names_poll(void) {
-    if (!g_gpu.item_request || !g_gpu.create.open || g_gpu.create_kind != SCAFFOLD_ITEM) return;
+static void app_item_names_poll(void) {
+    if (!g_app.item_request || !g_app.create.open || g_app.create_kind != SCAFFOLD_ITEM) return;
     char names[ITEM_NAME_MAX_TEMPLATES][ITEM_NAME_CAPACITY];
     u32 count = 0;
-    gpu_item_templates(g_gpu.item_kind, &count);
-    if (!item_name_finder_answer(&g_gpu.item_names, g_gpu.item_request, names, count)) return;
-    g_gpu.item_request = 0;
-    u32 shown = g_gpu.item_choice < count ? g_gpu.item_choice : 0;
-    b32 untouched = str_eq_nocase(ui_text_field_string(&g_gpu.create.name), str_cstr(g_gpu.item_defaults[shown]));
+    app_item_templates(g_app.item_kind, &count);
+    if (!item_name_finder_answer(&g_app.item_names, g_app.item_request, names, count)) return;
+    g_app.item_request = 0;
+    u32 shown = g_app.item_choice < count ? g_app.item_choice : 0;
+    b32 untouched = str_eq_nocase(ui_text_field_string(&g_app.create.name), str_cstr(g_app.item_defaults[shown]));
     for (u32 t = 0; t < count; ++t) {
-        if (names[t][0]) memcpy(g_gpu.item_defaults[t], names[t], sizeof(names[t]));
+        if (names[t][0]) memcpy(g_app.item_defaults[t], names[t], sizeof(names[t]));
     }
-    if (untouched) ui_text_field_set(&g_gpu.create.name, str_cstr(g_gpu.item_defaults[shown]));
-    gpu_dirty();
+    if (untouched) ui_text_field_set(&g_app.create.name, str_cstr(g_app.item_defaults[shown]));
+    app_dirty();
 }
 
 // Runs on the item name finder's thread when it has an answer.
-static void gpu_item_names_notify(void* user) {
+static void app_item_names_notify(void* user) {
     (void)user;
-    HWND hwnd = g_gpu.window.hwnd;
-    if (hwnd) PostMessageW(hwnd, GPU_WM_ITEM_NAMES, 0, 0);
+    HWND hwnd = g_app.window.hwnd;
+    if (hwnd) PostMessageW(hwnd, APP_WM_ITEM_NAMES, 0, 0);
 }
 
 // The project Add New Item adds to: the one holding the Solution Explorer's
 // selection, else the startup project. INVALID_INDEX when there is none.
-static u32 gpu_item_target_project(void) {
-    Workspace* ws = &g_gpu.workspace;
-    u32 node = g_gpu.explorers[g_gpu.explorer_view].selected_node;
+static u32 app_item_target_project(void) {
+    Workspace* ws = &g_app.workspace;
+    u32 node = g_app.explorers[g_app.explorer_view].selected_node;
     // Up the selection's parents (as deep as the tree, not as big as it).
     for (u32 depth = 0; node < ws->tree.count && depth < 256; ++depth) {
         const TreeNode* n = &ws->tree.nodes[node];
@@ -2657,18 +2656,18 @@ static u32 gpu_item_target_project(void) {
         if (n->parent == node) break;
         node = n->parent;
     }
-    u32 startup = g_gpu.build_selection.project;
+    u32 startup = g_app.build_selection.project;
     return startup < ws->sol.project_count ? startup : INVALID_INDEX;
 }
 
 // Shows Add New Item for the project holding the selection: an empty file
 // with a name the project does not have yet.
-static void gpu_show_add_item(void) {
-    Workspace* ws = &g_gpu.workspace;
-    if (g_gpu.create.open || !workspace_ready(ws)) return;
-    u32 project = gpu_item_target_project();
+static void app_show_add_item(void) {
+    Workspace* ws = &g_app.workspace;
+    if (g_app.create.open || !workspace_ready(ws)) return;
+    u32 project = app_item_target_project();
     if (project == INVALID_INDEX) {
-        gpu_show_error("Unable to add a file:\n", STR("Select a project in the Solution Explorer."));
+        app_show_error("Unable to add a file:\n", STR("Select a project in the Solution Explorer."));
         return;
     }
     const Project* p = &ws->sol.projects[project];
@@ -2676,52 +2675,52 @@ static void gpu_show_add_item(void) {
                : p->kind == PROJECT_KIND_CSHARP ? (u32)SCAFFOLD_CSHARP_PROJECT
                                                 : (u32)SCAFFOLD_NONE;
     if (kind == SCAFFOLD_NONE || !(p->flags & PROJECT_FLAG_LOADED)) {
-        gpu_show_error("Unable to add a file:\n", STR("New files can only be added to loaded C++ and C# projects."));
+        app_show_error("Unable to add a file:\n", STR("New files can only be added to loaded C++ and C# projects."));
         return;
     }
-    gpu_close_finder();
+    app_close_finder();
     // The dialog opens at once with the first names (Source.cpp,
     // CodeFile1.cs); the item name finder looks at the disk for the ones
     // that are free and they replace these when it answers.
-    g_gpu.create_kind = SCAFFOLD_ITEM;
-    g_gpu.item_project = project;
-    g_gpu.item_kind = kind;
-    g_gpu.item_choice = 0;
+    g_app.create_kind = SCAFFOLD_ITEM;
+    g_app.item_project = project;
+    g_app.item_kind = kind;
+    g_app.item_choice = 0;
     u32 count = 0;
-    const ItemNameTemplate* templates = gpu_item_templates(kind, &count);
+    const ItemNameTemplate* templates = app_item_templates(kind, &count);
     for (u32 t = 0; t < count; ++t) {
-        snprintf(g_gpu.item_defaults[t], sizeof(g_gpu.item_defaults[t]), "%.*s%s%.*s", (int)templates[t].stem.len,
+        snprintf(g_app.item_defaults[t], sizeof(g_app.item_defaults[t]), "%.*s%s%.*s", (int)templates[t].stem.len,
                  templates[t].stem.data, templates[t].numbered ? "1" : "", (int)templates[t].extension.len,
                  templates[t].extension.data);
     }
-    ui_create_dialog_open(&g_gpu.create, str_cstr(g_gpu.item_defaults[0]), p->dir, 0);
-    g_gpu.item_folder[0] = 0;
-    g_gpu.item_request = 0;
-    gpu_item_names_post();
-    gpu_dirty();
+    ui_create_dialog_open(&g_app.create, str_cstr(g_app.item_defaults[0]), p->dir, 0);
+    g_app.item_folder[0] = 0;
+    g_app.item_request = 0;
+    app_item_names_post();
+    app_dirty();
 }
 
 // Add New Item's frame: draws the dialog; when Create is chosen with usable
 // fields, closes it and returns the command that creates the file.
-static u32 gpu_add_item_frame(Ui* ui) {
-    Workspace* ws = &g_gpu.workspace;
-    UiCreateDialog* d = &g_gpu.create;
-    if (!workspace_ready(ws) || g_gpu.item_project >= ws->sol.project_count) {
+static u32 app_add_item_frame(Ui* ui) {
+    Workspace* ws = &g_app.workspace;
+    UiCreateDialog* d = &g_app.create;
+    if (!workspace_ready(ws) || g_app.item_project >= ws->sol.project_count) {
         // The solution went away (it is being reloaded).
         ui_create_dialog_close(ui, d);
         return 0;
     }
-    const Project* p = &ws->sol.projects[g_gpu.item_project];
-    gpu_item_names_poll();
+    const Project* p = &ws->sol.projects[g_app.item_project];
+    app_item_names_poll();
     u32 count = 0;
-    const ItemNameTemplate* templates = gpu_item_templates(g_gpu.item_kind, &count);
+    const ItemNameTemplate* templates = app_item_templates(g_app.item_kind, &count);
     if (d->choice >= count) d->choice = 0;
     const ItemNameTemplate* chosen = &templates[d->choice];
     String name = str_trim(ui_text_field_string(&d->name));
     String location = str_trim(ui_text_field_string(&d->location));
     const char* error = scaffold_check_name(name);
     if (!error) error = scaffold_check_location(location);
-    Arena* temp = &g_gpu.ui_memory.temp;
+    Arena* temp = &g_app.ui_memory.temp;
     ArenaMark mark = arena_mark(temp);
     String path = str_make("", 0);
     if (!error) {
@@ -2740,7 +2739,7 @@ static u32 gpu_add_item_frame(Ui* ui) {
     memset(&text, 0, sizeof(text));
     text.title = STR("Add New Item");
     text.choice_label = STR("Template");
-    text.choices = g_gpu.item_kind == SCAFFOLD_CSHARP_PROJECT ? g_csharp_item_labels : g_cpp_item_labels;
+    text.choices = g_app.item_kind == SCAFFOLD_CSHARP_PROJECT ? g_csharp_item_labels : g_cpp_item_labels;
     text.choice_count = count;
     text.detail = str_make(detail, (u32)MIN(MAX(detail_length, 0), (int)sizeof(detail) - 1));
     u32 command = 0;
@@ -2752,35 +2751,35 @@ static u32 gpu_add_item_frame(Ui* ui) {
             snprintf(d->error, sizeof(d->error), "%s", error);
         } else {
             String sol_path = str_cstr(ws->path);
-            memcpy(g_gpu.create_solution, sol_path.data, sol_path.len);
-            g_gpu.create_solution[sol_path.len] = 0;
+            memcpy(g_app.create_solution, sol_path.data, sol_path.len);
+            g_app.create_solution[sol_path.len] = 0;
             u32 project_length = MIN(p->abs_path.len, (u32)WORKSPACE_PATH_CAPACITY - 1);
-            memcpy(g_gpu.create_project, p->abs_path.data, project_length);
-            g_gpu.create_project[project_length] = 0;
-            memcpy(g_gpu.create_item, path.data, path.len);
-            g_gpu.create_item[path.len] = 0;
-            g_gpu.create_request = SCAFFOLD_ITEM;
+            memcpy(g_app.create_project, p->abs_path.data, project_length);
+            g_app.create_project[project_length] = 0;
+            memcpy(g_app.create_item, path.data, path.len);
+            g_app.create_item[path.len] = 0;
+            g_app.create_request = SCAFFOLD_ITEM;
             ui_create_dialog_close(ui, d);
-            command = GPU_CMD_CREATE_RUN;
+            command = APP_CMD_CREATE_RUN;
         }
-    } else if (action == UI_CREATE_NONE && d->choice != g_gpu.item_choice && d->choice < count) {
+    } else if (action == UI_CREATE_NONE && d->choice != g_app.item_choice && d->choice < count) {
         // Another template: its default name replaces the old one's, and a
         // typed name keeps its stem with the new extension.
-        const ItemNameTemplate* old = &templates[g_gpu.item_choice < count ? g_gpu.item_choice : 0];
+        const ItemNameTemplate* old = &templates[g_app.item_choice < count ? g_app.item_choice : 0];
         String typed = ui_text_field_string(&d->name);
         String replaced = str_make("", 0);
-        if (str_eq_nocase(typed, str_cstr(g_gpu.item_defaults[g_gpu.item_choice % ARRAY_COUNT(g_gpu.item_defaults)]))) {
-            replaced = str_cstr(g_gpu.item_defaults[d->choice % ARRAY_COUNT(g_gpu.item_defaults)]);
+        if (str_eq_nocase(typed, str_cstr(g_app.item_defaults[g_app.item_choice % ARRAY_COUNT(g_app.item_defaults)]))) {
+            replaced = str_cstr(g_app.item_defaults[d->choice % ARRAY_COUNT(g_app.item_defaults)]);
         } else if (typed.len > old->extension.len && str_ends_with_nocase(typed, old->extension)) {
             replaced = str_concat(temp, str_prefix(typed, typed.len - old->extension.len), chosen->extension);
         }
         if (replaced.len) ui_text_field_set(&d->name, replaced);
-        g_gpu.item_choice = d->choice;
-        gpu_dirty();
+        g_app.item_choice = d->choice;
+        app_dirty();
     }
     // A new location asks for the names free there; the newest request
     // replaces the one in flight.
-    if (d->open) gpu_item_names_post();
+    if (d->open) app_item_names_post();
     arena_restore(mark);
     return command;
 }
@@ -2790,37 +2789,37 @@ static const String g_reference_kinds[] = { STR("NuGet Package"), STR("Assembly 
 
 // Shows Add Reference for the C# project holding the selection: a NuGet
 // package (by its id, at a version or the latest) or an assembly file.
-static void gpu_show_add_reference(void) {
-    Workspace* ws = &g_gpu.workspace;
-    if (g_gpu.create.open || !workspace_ready(ws)) return;
-    u32 project = gpu_item_target_project();
+static void app_show_add_reference(void) {
+    Workspace* ws = &g_app.workspace;
+    if (g_app.create.open || !workspace_ready(ws)) return;
+    u32 project = app_item_target_project();
     if (project == INVALID_INDEX) {
-        gpu_show_error("Unable to add a reference:\n", STR("Select a project in the Solution Explorer."));
+        app_show_error("Unable to add a reference:\n", STR("Select a project in the Solution Explorer."));
         return;
     }
     const Project* p = &ws->sol.projects[project];
     if (p->kind != PROJECT_KIND_CSHARP || !(p->flags & PROJECT_FLAG_LOADED)) {
-        gpu_show_error("Unable to add a reference:\n", STR("References can only be added to loaded C# projects."));
+        app_show_error("Unable to add a reference:\n", STR("References can only be added to loaded C# projects."));
         return;
     }
-    gpu_close_finder();
-    g_gpu.create_kind = SCAFFOLD_PACKAGE_REFERENCE;
-    g_gpu.reference_project = project;
-    ui_create_dialog_open(&g_gpu.create, STR(""), STR(""), 0);
-    gpu_dirty();
+    app_close_finder();
+    g_app.create_kind = SCAFFOLD_PACKAGE_REFERENCE;
+    g_app.reference_project = project;
+    ui_create_dialog_open(&g_app.create, STR(""), STR(""), 0);
+    app_dirty();
 }
 
 // Add Reference's frame: draws the dialog; when Create is chosen with
 // usable fields, closes it and returns the command that adds the reference.
-static u32 gpu_add_reference_frame(Ui* ui) {
-    Workspace* ws = &g_gpu.workspace;
-    UiCreateDialog* d = &g_gpu.create;
-    if (!workspace_ready(ws) || g_gpu.reference_project >= ws->sol.project_count) {
+static u32 app_add_reference_frame(Ui* ui) {
+    Workspace* ws = &g_app.workspace;
+    UiCreateDialog* d = &g_app.create;
+    if (!workspace_ready(ws) || g_app.reference_project >= ws->sol.project_count) {
         // The solution went away (it is being reloaded).
         ui_create_dialog_close(ui, d);
         return 0;
     }
-    const Project* p = &ws->sol.projects[g_gpu.reference_project];
+    const Project* p = &ws->sol.projects[g_app.reference_project];
     b32 package = d->choice == 0;
     u32 kind = package ? (u32)SCAFFOLD_PACKAGE_REFERENCE : (u32)SCAFFOLD_ASSEMBLY_REFERENCE;
     String name = str_trim(ui_text_field_string(&d->name));
@@ -2859,18 +2858,18 @@ static u32 gpu_add_reference_frame(Ui* ui) {
             snprintf(d->error, sizeof(d->error), "%s", error);
         } else {
             String sol_path = str_cstr(ws->path);
-            memcpy(g_gpu.create_solution, sol_path.data, sol_path.len);
-            g_gpu.create_solution[sol_path.len] = 0;
+            memcpy(g_app.create_solution, sol_path.data, sol_path.len);
+            g_app.create_solution[sol_path.len] = 0;
             u32 project_length = MIN(p->abs_path.len, (u32)WORKSPACE_PATH_CAPACITY - 1);
-            memcpy(g_gpu.create_project, p->abs_path.data, project_length);
-            g_gpu.create_project[project_length] = 0;
-            memcpy(g_gpu.create_item, name.data, name.len);
-            g_gpu.create_item[name.len] = 0;
-            memcpy(g_gpu.create_version, version.data, version.len);
-            g_gpu.create_version[version.len] = 0;
-            g_gpu.create_request = kind;
+            memcpy(g_app.create_project, p->abs_path.data, project_length);
+            g_app.create_project[project_length] = 0;
+            memcpy(g_app.create_item, name.data, name.len);
+            g_app.create_item[name.len] = 0;
+            memcpy(g_app.create_version, version.data, version.len);
+            g_app.create_version[version.len] = 0;
+            g_app.create_request = kind;
             ui_create_dialog_close(ui, d);
-            command = GPU_CMD_CREATE_RUN;
+            command = APP_CMD_CREATE_RUN;
         }
     }
     return command;
@@ -2878,10 +2877,10 @@ static u32 gpu_add_reference_frame(Ui* ui) {
 
 // Draws the dialog; when Create is chosen with usable fields, closes it and
 // returns the command that creates.
-static u32 gpu_create_frame(Ui* ui) {
-    Workspace* ws = &g_gpu.workspace;
-    UiCreateDialog* d = &g_gpu.create;
-    b32 solution = g_gpu.create_kind == SCAFFOLD_SOLUTION;
+static u32 app_create_frame(Ui* ui) {
+    Workspace* ws = &g_app.workspace;
+    UiCreateDialog* d = &g_app.create;
+    b32 solution = g_app.create_kind == SCAFFOLD_SOLUTION;
     if (!solution && !workspace_ready(ws)) {
         // The solution went away (it is being reloaded).
         ui_create_dialog_close(ui, d);
@@ -2892,7 +2891,7 @@ static u32 gpu_create_frame(Ui* ui) {
     String location = str_trim(ui_text_field_string(&d->location));
     const char* error = scaffold_check_name(name);
     if (!error) error = scaffold_check_location(location);
-    Arena* temp = &g_gpu.ui_memory.temp;
+    Arena* temp = &g_app.ui_memory.temp;
     ArenaMark mark = arena_mark(temp);
     String path = str_make("", 0);
     if (!error) {
@@ -2923,7 +2922,7 @@ static u32 gpu_create_frame(Ui* ui) {
     }
     u32 command = 0;
     if (ui_create_dialog(ui, ui_id(ui, STR("create")), d, &text) == UI_CREATE_OK) {
-        if (!error && !solution && gpu_find_project(name) != INVALID_INDEX) {
+        if (!error && !solution && app_find_project(name) != INVALID_INDEX) {
             error = "The solution already has a project with this name.";
         }
         if (error) {
@@ -2931,21 +2930,21 @@ static u32 gpu_create_frame(Ui* ui) {
         } else {
             String sol_path = solution ? path : str_cstr(ws->path);
             String project = solution ? str_make("", 0) : path;
-            memcpy(g_gpu.create_solution, sol_path.data, sol_path.len);
-            g_gpu.create_solution[sol_path.len] = 0;
-            memcpy(g_gpu.create_project, project.data, project.len);
-            g_gpu.create_project[project.len] = 0;
-            g_gpu.create_request = kind;
-            g_gpu.create_flags = kind == SCAFFOLD_CSHARP_PROJECT && d->option ? (u32)SCAFFOLD_PROGRAM : 0u;
+            memcpy(g_app.create_solution, sol_path.data, sol_path.len);
+            g_app.create_solution[sol_path.len] = 0;
+            memcpy(g_app.create_project, project.data, project.len);
+            g_app.create_project[project.len] = 0;
+            g_app.create_request = kind;
+            g_app.create_flags = kind == SCAFFOLD_CSHARP_PROJECT && d->option ? (u32)SCAFFOLD_PROGRAM : 0u;
             if (solution) {
-                snprintf(g_gpu.create_location, sizeof(g_gpu.create_location), "%.*s", (int)location.len, location.data);
+                snprintf(g_app.create_location, sizeof(g_app.create_location), "%.*s", (int)location.len, location.data);
             } else {
-                g_gpu.create_template = d->choice;
+                g_app.create_template = d->choice;
             }
             ui_create_dialog_close(ui, d);
             // Creating closes the documents: it runs from the message loop,
             // after asking about unsaved changes.
-            command = GPU_CMD_CREATE_RUN;
+            command = APP_CMD_CREATE_RUN;
         }
     }
     arena_restore(mark);
@@ -2954,74 +2953,74 @@ static u32 gpu_create_frame(Ui* ui) {
 
 // Creates what the dialog asked for on the workspace's loader thread, then
 // shows the solution.
-static void gpu_create_run(void) {
-    Workspace* ws = &g_gpu.workspace;
-    u32 kind = g_gpu.create_request;
-    g_gpu.create_request = SCAFFOLD_NONE;
-    String solution = str_cstr(g_gpu.create_solution);
-    String project = str_cstr(g_gpu.create_project);
-    String item = str_cstr(g_gpu.create_item);
+static void app_create_run(void) {
+    Workspace* ws = &g_app.workspace;
+    u32 kind = g_app.create_request;
+    g_app.create_request = SCAFFOLD_NONE;
+    String solution = str_cstr(g_app.create_solution);
+    String project = str_cstr(g_app.create_project);
+    String item = str_cstr(g_app.create_item);
     // A project (or file) goes into the solution the dialog was shown for.
-    if (kind != SCAFFOLD_SOLUTION && (!workspace_ready(ws) || strcmp(ws->path, g_gpu.create_solution) != 0)) return;
+    if (kind != SCAFFOLD_SOLUTION && (!workspace_ready(ws) || strcmp(ws->path, g_app.create_solution) != 0)) return;
     if (kind == SCAFFOLD_SOLUTION) {
-        if (g_gpu.watch_ready) watch_clear(&g_gpu.watch);
-        g_gpu.watch_pending = 0;
-        gpu_close_finder();
-        finder_reset(&g_gpu.finder);
-        gpu_close_all_documents();
-        gpu_close_document(&g_gpu.welcome);
-        gpu_reset_views();
-        g_gpu.details_node = INVALID_INDEX;
+        if (g_app.watch_ready) watch_clear(&g_app.watch);
+        g_app.watch_pending = 0;
+        app_close_finder();
+        finder_reset(&g_app.finder);
+        app_close_all_documents();
+        app_close_document(&g_app.welcome);
+        app_reset_views();
+        g_app.details_node = INVALID_INDEX;
     } else {
         // The solution that is open changes: the documents stay.
-        gpu_prepare_reload();
+        app_prepare_reload();
     }
-    u32 flags = kind == SCAFFOLD_CSHARP_PROJECT     ? g_gpu.create_flags
-                : kind == SCAFFOLD_REMOVE_REFERENCE ? g_gpu.remove_kind
+    u32 flags = kind == SCAFFOLD_CSHARP_PROJECT     ? g_app.create_flags
+                : kind == SCAFFOLD_REMOVE_REFERENCE ? g_app.remove_kind
                                                     : 0u;
-    if (!workspace_create(ws, kind, solution, project, item, flags, str_cstr(g_gpu.create_version))) {
+    if (!workspace_create(ws, kind, solution, project, item, flags, str_cstr(g_app.create_version))) {
         b32 adds = kind == SCAFFOLD_ITEM || kind == SCAFFOLD_PACKAGE_REFERENCE || kind == SCAFFOLD_ASSEMBLY_REFERENCE ||
                    kind == SCAFFOLD_REMOVE_REFERENCE;
-        gpu_show_error(gpu_create_failure(kind), kind == SCAFFOLD_SOLUTION ? solution : adds ? item : project);
+        app_show_error(app_create_failure(kind), kind == SCAFFOLD_SOLUTION ? solution : adds ? item : project);
     }
-    gpu_dirty();
+    app_dirty();
 }
 
 // Selects the project or file just added (its tree node, found by the
 // loader) in the Solution Explorer; a file also opens, a project shows its
 // details (like Visual Studio, which does not open the project file).
-static void gpu_reveal_created(u32 node) {
-    u32 view = g_gpu.explorer_view;
-    Explorer* e = gpu_view_explorer(view);
-    if (!e || node >= g_gpu.workspace.tree.count) return;
-    GpuExplorerView* v = &g_gpu.explorers[view];
+static void app_reveal_created(u32 node) {
+    u32 view = g_app.explorer_view;
+    Explorer* e = app_view_explorer(view);
+    if (!e || node >= g_app.workspace.tree.count) return;
+    AppExplorerView* v = &g_app.explorers[view];
     u32 row = explorer_reveal(e, node);
     v->tree.selected = row;
     v->tree.reveal = row;
     v->selected_node = node;
-    if (g_gpu.workspace.tree.nodes[node].kind != NODE_PROJECT) {
-        gpu_select_node(node);
+    if (g_app.workspace.tree.nodes[node].kind != NODE_PROJECT) {
+        app_select_node(node);
         return;
     }
-    g_gpu.selected_node = node;
-    gpu_set_details(node, 0);
-    gpu_show_document_panel(GPU_PANEL_DETAILS);
+    g_app.selected_node = node;
+    app_set_details(node, 0);
+    app_show_document_panel(APP_PANEL_DETAILS);
 }
 
 // The reference selected in the Solution Explorer when it can be removed (a
 // package, assembly or project reference of a loaded C# project), with its
 // project in *project; else INVALID_INDEX.
-static u32 gpu_selected_reference(u32* project) {
-    Workspace* ws = &g_gpu.workspace;
+static u32 app_selected_reference(u32* project) {
+    Workspace* ws = &g_app.workspace;
     *project = INVALID_INDEX;
     if (!workspace_ready(ws)) return INVALID_INDEX;
-    u32 node = g_gpu.explorers[g_gpu.explorer_view].selected_node;
+    u32 node = g_app.explorers[g_app.explorer_view].selected_node;
     if (node >= ws->tree.count || ws->tree.nodes[node].kind != NODE_REFERENCE) return INVALID_INDEX;
     u32 reference = ws->tree.nodes[node].ref;
     if (reference >= ws->sol.reference_count) return INVALID_INDEX;
     u32 kind = ws->sol.references[reference].kind;
     if (kind != REFERENCE_PACKAGE && kind != REFERENCE_ASSEMBLY && kind != REFERENCE_PROJECT) return INVALID_INDEX;
-    u32 p = gpu_item_target_project();
+    u32 p = app_item_target_project();
     if (p >= ws->sol.project_count) return INVALID_INDEX;
     const Project* owner = &ws->sol.projects[p];
     if (owner->kind != PROJECT_KIND_CSHARP || !(owner->flags & PROJECT_FLAG_LOADED)) return INVALID_INDEX;
@@ -3034,11 +3033,11 @@ static u32 gpu_selected_reference(u32* project) {
 
 // Removes the reference selected in the Solution Explorer from its project
 // (on the loader thread, which then shows the solution again).
-static void gpu_remove_reference(void) {
-    Workspace* ws = &g_gpu.workspace;
-    if (g_gpu.create.open || !workspace_ready(ws)) return;
+static void app_remove_reference(void) {
+    Workspace* ws = &g_app.workspace;
+    if (g_app.create.open || !workspace_ready(ws)) return;
     u32 project = INVALID_INDEX;
-    u32 reference = gpu_selected_reference(&project);
+    u32 reference = app_selected_reference(&project);
     if (reference == INVALID_INDEX) {
         MessageBeep(MB_OK);
         return;
@@ -3049,342 +3048,342 @@ static void gpu_remove_reference(void) {
     String sol_path = str_cstr(ws->path);
     String project_path = ws->sol.projects[project].abs_path;
     if (!name.len || name.len >= WORKSPACE_PATH_CAPACITY || project_path.len >= WORKSPACE_PATH_CAPACITY) {
-        gpu_show_error("Unable to remove the reference:\n", name);
+        app_show_error("Unable to remove the reference:\n", name);
         return;
     }
-    memcpy(g_gpu.create_solution, sol_path.data, sol_path.len);
-    g_gpu.create_solution[sol_path.len] = 0;
-    memcpy(g_gpu.create_project, project_path.data, project_path.len);
-    g_gpu.create_project[project_path.len] = 0;
-    memcpy(g_gpu.create_item, name.data, name.len);
-    g_gpu.create_item[name.len] = 0;
-    g_gpu.create_version[0] = 0;
-    g_gpu.remove_kind = r->kind;
-    g_gpu.create_request = SCAFFOLD_REMOVE_REFERENCE;
-    gpu_create_run();
+    memcpy(g_app.create_solution, sol_path.data, sol_path.len);
+    g_app.create_solution[sol_path.len] = 0;
+    memcpy(g_app.create_project, project_path.data, project_path.len);
+    g_app.create_project[project_path.len] = 0;
+    memcpy(g_app.create_item, name.data, name.len);
+    g_app.create_item[name.len] = 0;
+    g_app.create_version[0] = 0;
+    g_app.remove_kind = r->kind;
+    g_app.create_request = SCAFFOLD_REMOVE_REFERENCE;
+    app_create_run();
 }
 
-static void gpu_execute(u32 command) {
-    g_gpu.last_command = command;
-    HWND hwnd = g_gpu.window.hwnd;
-    Workspace* ws = &g_gpu.workspace;
-    if (command > GPU_CMD_CLOSE_WINDOW_BASE && command < GPU_CMD_CLOSE_WINDOW_BASE + DOCK_MAX_WINDOWS) {
-        gpu_close_window(command - GPU_CMD_CLOSE_WINDOW_BASE);
+static void app_execute(u32 command) {
+    g_app.last_command = command;
+    HWND hwnd = g_app.window.hwnd;
+    Workspace* ws = &g_app.workspace;
+    if (command > APP_CMD_CLOSE_WINDOW_BASE && command < APP_CMD_CLOSE_WINDOW_BASE + DOCK_MAX_WINDOWS) {
+        app_close_window(command - APP_CMD_CLOSE_WINDOW_BASE);
         return;
     }
-    if (command >= GPU_CMD_RECENT_BASE && command < GPU_CMD_RECENT_BASE + WORKSPACE_RECENT_CAPACITY) {
-        u32 index = command - GPU_CMD_RECENT_BASE;
-        if (index < g_gpu.recent.count && gpu_check_unsaved(command, -1)) {
+    if (command >= APP_CMD_RECENT_BASE && command < APP_CMD_RECENT_BASE + WORKSPACE_RECENT_CAPACITY) {
+        u32 index = command - APP_CMD_RECENT_BASE;
+        if (index < g_app.recent.count && app_check_unsaved(command, -1)) {
             // The list changes when the solution loads; open a copy.
-            ArenaMark mark = arena_mark(&g_gpu.ui_memory.temp);
-            String path = recent_get(&g_gpu.recent, index);
-            char* copy = (char*)arena_push(&g_gpu.ui_memory.temp, (u64)path.len + 1, 1);
+            ArenaMark mark = arena_mark(&g_app.ui_memory.temp);
+            String path = recent_get(&g_app.recent, index);
+            char* copy = (char*)arena_push(&g_app.ui_memory.temp, (u64)path.len + 1, 1);
             if (copy) {
                 memcpy(copy, path.data, path.len);
                 copy[path.len] = 0;
-                gpu_open_solution(str_make(copy, path.len));
+                app_open_solution(str_make(copy, path.len));
             }
             arena_restore(mark);
         }
-        g_gpu.unsaved_answered = 0;
-        gpu_dirty();
+        g_app.unsaved_answered = 0;
+        app_dirty();
         return;
     }
     switch (command) {
-    case GPU_CMD_OPEN_SOLUTION:
-        if (!gpu_check_unsaved(command, -1)) break;
-        if (gpu_file_dialog(L"Open Solution", L"Solution Files (*.sln;*.slnx)\0*.sln;*.slnx\0All Files (*.*)\0*.*\0",
-                            g_gpu.wide)) {
-            gpu_open_path(g_gpu.wide);
+    case APP_CMD_OPEN_SOLUTION:
+        if (!app_check_unsaved(command, -1)) break;
+        if (app_file_dialog(L"Open Solution", L"Solution Files (*.sln;*.slnx)\0*.sln;*.slnx\0All Files (*.*)\0*.*\0",
+                            g_app.wide)) {
+            app_open_path(g_app.wide);
         }
         break;
-    case GPU_CMD_NEW_SOLUTION: gpu_show_create(SCAFFOLD_SOLUTION); break;
-    case GPU_CMD_ADD_PROJECT: gpu_show_create(SCAFFOLD_CPP_PROJECT); break;
-    case GPU_CMD_ADD_ITEM: gpu_show_add_item(); break;
-    case GPU_CMD_ADD_REFERENCE: gpu_show_add_reference(); break;
-    case GPU_CMD_CREATE_RUN:
+    case APP_CMD_NEW_SOLUTION: app_show_create(SCAFFOLD_SOLUTION); break;
+    case APP_CMD_ADD_PROJECT: app_show_create(SCAFFOLD_CPP_PROJECT); break;
+    case APP_CMD_ADD_ITEM: app_show_add_item(); break;
+    case APP_CMD_ADD_REFERENCE: app_show_add_reference(); break;
+    case APP_CMD_CREATE_RUN:
         // Only a new solution closes the documents.
-        if (g_gpu.create_request == SCAFFOLD_SOLUTION && !gpu_check_unsaved(command, -1)) break;
-        if (g_gpu.create_request != SCAFFOLD_NONE) gpu_create_run();
+        if (g_app.create_request == SCAFFOLD_SOLUTION && !app_check_unsaved(command, -1)) break;
+        if (g_app.create_request != SCAFFOLD_NONE) app_create_run();
         break;
-    case GPU_CMD_REMOVE_REFERENCE: gpu_remove_reference(); break;
-    case GPU_CMD_RELOAD_CHANGED: gpu_reload_changed(); break;
-    case GPU_CMD_OPEN_FILE:
-        if (gpu_file_dialog(L"Open File", L"All Files (*.*)\0*.*\0", g_gpu.wide)) gpu_open_path(g_gpu.wide);
+    case APP_CMD_REMOVE_REFERENCE: app_remove_reference(); break;
+    case APP_CMD_RELOAD_CHANGED: app_reload_changed(); break;
+    case APP_CMD_OPEN_FILE:
+        if (app_file_dialog(L"Open File", L"All Files (*.*)\0*.*\0", g_app.wide)) app_open_path(g_app.wide);
         break;
-    case GPU_CMD_RELOAD:
-    case GPU_CMD_REBUILD_INDEX:
+    case APP_CMD_RELOAD:
+    case APP_CMD_REBUILD_INDEX:
         // The documents stay open, unsaved changes and all.
         if (ws->path[0]) {
-            gpu_prepare_reload();
-            workspace_reload(ws, command == GPU_CMD_REBUILD_INDEX);
+            app_prepare_reload();
+            workspace_reload(ws, command == APP_CMD_REBUILD_INDEX);
         }
         break;
-    case GPU_CMD_CLOSE_SOLUTION:
-        if (!gpu_check_unsaved(command, -1)) break;
-        if (g_gpu.watch_ready) watch_clear(&g_gpu.watch);
-        g_gpu.watch_pending = 0;
-        gpu_close_finder();
-        finder_reset(&g_gpu.finder);
-        gpu_close_all_documents();
+    case APP_CMD_CLOSE_SOLUTION:
+        if (!app_check_unsaved(command, -1)) break;
+        if (g_app.watch_ready) watch_clear(&g_app.watch);
+        g_app.watch_pending = 0;
+        app_close_finder();
+        finder_reset(&g_app.finder);
+        app_close_all_documents();
         workspace_close(ws);
-        gpu_reset_views();
-        g_gpu.details_node = INVALID_INDEX;
-        gpu_show_welcome();
+        app_reset_views();
+        g_app.details_node = INVALID_INDEX;
+        app_show_welcome();
         break;
-    case GPU_CMD_CLOSE_TAB:
-        gpu_request_close_panel(g_gpu.dock.active_document);
+    case APP_CMD_CLOSE_TAB:
+        app_request_close_panel(g_app.dock.active_document);
         break;
-    case GPU_CMD_SAVE:
-        if (gpu_active_document()) gpu_save_document(gpu_active_document());
+    case APP_CMD_SAVE:
+        if (app_active_document()) app_save_document(app_active_document());
         break;
-    case GPU_CMD_SAVE_ALL: gpu_save_all(); break;
-    case GPU_CMD_UNDO:
-    case GPU_CMD_REDO:
-    case GPU_CMD_CUT:
-    case GPU_CMD_COPY:
-    case GPU_CMD_PASTE:
-    case GPU_CMD_DELETE:
-    case GPU_CMD_SELECT_ALL: gpu_edit(command); break;
-    case GPU_CMD_FIND: gpu_open_find(); break;
-    case GPU_CMD_LIST_MEMBERS:
-    case GPU_CMD_PARAMETER_INFO:
-    case GPU_CMD_COMPLETE_WORD: gpu_intellisense(command); break;
-    case GPU_CMD_FIND_NEXT: gpu_find_step(1); break;
-    case GPU_CMD_FIND_PREVIOUS: gpu_find_step(0); break;
-    case GPU_CMD_OPEN_PENDING:
-        if (g_gpu.pending_path[0]) gpu_open_path(g_gpu.pending_path);
-        g_gpu.pending_path[0] = 0;
+    case APP_CMD_SAVE_ALL: app_save_all(); break;
+    case APP_CMD_UNDO:
+    case APP_CMD_REDO:
+    case APP_CMD_CUT:
+    case APP_CMD_COPY:
+    case APP_CMD_PASTE:
+    case APP_CMD_DELETE:
+    case APP_CMD_SELECT_ALL: app_edit(command); break;
+    case APP_CMD_FIND: app_open_find(); break;
+    case APP_CMD_LIST_MEMBERS:
+    case APP_CMD_PARAMETER_INFO:
+    case APP_CMD_COMPLETE_WORD: app_intellisense(command); break;
+    case APP_CMD_FIND_NEXT: app_find_step(1); break;
+    case APP_CMD_FIND_PREVIOUS: app_find_step(0); break;
+    case APP_CMD_OPEN_PENDING:
+        if (g_app.pending_path[0]) app_open_path(g_app.pending_path);
+        g_app.pending_path[0] = 0;
         break;
-    case GPU_CMD_EXPAND_ALL:
-    case GPU_CMD_COLLAPSE_ALL: {
-        u32 view = g_gpu.explorer_view;
-        Explorer* e = gpu_view_explorer(view);
+    case APP_CMD_EXPAND_ALL:
+    case APP_CMD_COLLAPSE_ALL: {
+        u32 view = g_app.explorer_view;
+        Explorer* e = app_view_explorer(view);
         if (!e) break;
-        GpuExplorerView* v = &g_gpu.explorers[view];
-        if (command == GPU_CMD_EXPAND_ALL) {
+        AppExplorerView* v = &g_app.explorers[view];
+        if (command == APP_CMD_EXPAND_ALL) {
             explorer_expand_all(e);
         } else {
             explorer_collapse_all(e);
             if (explorer_row(e, v->selected_node) == INVALID_INDEX) v->selected_node = 0;
         }
-        gpu_sync_tree_selection(view);
+        app_sync_tree_selection(view);
         v->tree.reveal = v->tree.selected;
         break;
     }
-    case GPU_CMD_OPEN_SELECTED: {
-        u32 node = g_gpu.explorers[g_gpu.explorer_view].selected_node;
-        if (workspace_ready(ws) && node != INVALID_INDEX) gpu_select_node(node);
+    case APP_CMD_OPEN_SELECTED: {
+        u32 node = g_app.explorers[g_app.explorer_view].selected_node;
+        if (workspace_ready(ws) && node != INVALID_INDEX) app_select_node(node);
         break;
     }
-    case GPU_CMD_RESET_LAYOUT:
-        gpu_reset_layout();
-        gpu_post_sync();
+    case APP_CMD_RESET_LAYOUT:
+        app_reset_layout();
+        app_post_sync();
         break;
-    case GPU_CMD_SHOW_EXPLORER:
-    case GPU_CMD_NEW_EXPLORER: gpu_show_explorer(command == GPU_CMD_NEW_EXPLORER); break;
-    case GPU_CMD_PANEL_CLOSE: gpu_request_close_panel(g_gpu.context_panel); break;
-    case GPU_CMD_PANEL_AUTO_HIDE:
-        if (dock_panel_used(&g_gpu.dock, g_gpu.context_panel)) dock_auto_hide(&g_gpu.dock, g_gpu.dock.panel_node[g_gpu.context_panel]);
+    case APP_CMD_SHOW_EXPLORER:
+    case APP_CMD_NEW_EXPLORER: app_show_explorer(command == APP_CMD_NEW_EXPLORER); break;
+    case APP_CMD_PANEL_CLOSE: app_request_close_panel(g_app.context_panel); break;
+    case APP_CMD_PANEL_AUTO_HIDE:
+        if (dock_panel_used(&g_app.dock, g_app.context_panel)) dock_auto_hide(&g_app.dock, g_app.dock.panel_node[g_app.context_panel]);
         break;
-    case GPU_CMD_PANEL_DOCK: dock_restore(&g_gpu.dock, g_gpu.context_panel); break;
-    case GPU_CMD_PANEL_REVEAL_EXPLORER:
-    case GPU_CMD_PANEL_REVEAL_TERMINAL: {
-        GpuDocument* doc = gpu_file_panel_document(g_gpu.context_panel);
+    case APP_CMD_PANEL_DOCK: dock_restore(&g_app.dock, g_app.context_panel); break;
+    case APP_CMD_PANEL_REVEAL_EXPLORER:
+    case APP_CMD_PANEL_REVEAL_TERMINAL: {
+        AppDocument* doc = app_file_panel_document(g_app.context_panel);
         if (doc) {
-            gpu_reveal(command == GPU_CMD_PANEL_REVEAL_EXPLORER ? REVEAL_EXPLORER : REVEAL_TERMINAL,
+            app_reveal(command == APP_CMD_PANEL_REVEAL_EXPLORER ? REVEAL_EXPLORER : REVEAL_TERMINAL,
                        str_cstr(doc->path));
         }
         break;
     }
-    case GPU_CMD_REVEAL_EXPLORER:
-    case GPU_CMD_REVEAL_TERMINAL: {
-        u32 node = g_gpu.explorers[g_gpu.explorer_view].selected_node;
+    case APP_CMD_REVEAL_EXPLORER:
+    case APP_CMD_REVEAL_TERMINAL: {
+        u32 node = g_app.explorers[g_app.explorer_view].selected_node;
         if (workspace_ready(ws) && node < ws->tree.count) {
-            gpu_reveal(command == GPU_CMD_REVEAL_EXPLORER ? REVEAL_EXPLORER : REVEAL_TERMINAL,
+            app_reveal(command == APP_CMD_REVEAL_EXPLORER ? REVEAL_EXPLORER : REVEAL_TERMINAL,
                        tree_node_path(&ws->tree, &ws->sol, node));
         }
         break;
     }
-    case GPU_CMD_PANEL_GROUP_RIGHT:
-    case GPU_CMD_PANEL_GROUP_BELOW: {
-        u32 panel = g_gpu.context_panel;
-        if (dock_panel_used(&g_gpu.dock, panel) && g_gpu.dock.panel_node[panel] != INVALID_INDEX) {
-            dock_place(&g_gpu.dock, panel, g_gpu.dock.panel_node[panel],
-                       command == GPU_CMD_PANEL_GROUP_RIGHT ? DOCK_RIGHT : DOCK_BOTTOM, 0, 0.5f);
-            gpu_focus_panel(panel);
+    case APP_CMD_PANEL_GROUP_RIGHT:
+    case APP_CMD_PANEL_GROUP_BELOW: {
+        u32 panel = g_app.context_panel;
+        if (dock_panel_used(&g_app.dock, panel) && g_app.dock.panel_node[panel] != INVALID_INDEX) {
+            dock_place(&g_app.dock, panel, g_app.dock.panel_node[panel],
+                       command == APP_CMD_PANEL_GROUP_RIGHT ? DOCK_RIGHT : DOCK_BOTTOM, 0, 0.5f);
+            app_focus_panel(panel);
         }
         break;
     }
-    case GPU_CMD_EXIT:
-    case GPU_CMD_CLOSE:
+    case APP_CMD_EXIT:
+    case APP_CMD_CLOSE:
         if (hwnd) PostMessageW(hwnd, WM_CLOSE, 0, 0);
         break;
-    case GPU_CMD_ZOOM_IN: gpu_zoom(g_gpu.code_points + 1.0f); break;
-    case GPU_CMD_ZOOM_OUT: gpu_zoom(g_gpu.code_points - 1.0f); break;
-    case GPU_CMD_ZOOM_RESET: gpu_zoom(10.0f); break;
-    case GPU_CMD_DARK_MODE: ui_set_theme(&g_gpu.ui, !g_gpu.ui.light); break;
-    case GPU_CMD_STATISTICS: gpu_toggle_statistics(); break;
-    case GPU_CMD_ABOUT: g_gpu.about_open = 1; break;
-    case GPU_CMD_OPEN_ANY_FILE: gpu_show_finder(SEARCH_FILES, 0); break;
-    case GPU_CMD_GOTO_SYMBOL: gpu_show_finder(SEARCH_SYMBOLS, 0); break;
-    case GPU_CMD_FIND_IN_FILES: gpu_show_finder(SEARCH_FIND_ALL, 0); break;
-    case GPU_CMD_FIND_REFERENCES:
-    case GPU_CMD_SHOW_FIND_RESULTS: gpu_show_references(0); break;
-    case GPU_CMD_FIND_REFERENCES_AT: {
+    case APP_CMD_ZOOM_IN: app_zoom(g_app.code_points + 1.0f); break;
+    case APP_CMD_ZOOM_OUT: app_zoom(g_app.code_points - 1.0f); break;
+    case APP_CMD_ZOOM_RESET: app_zoom(10.0f); break;
+    case APP_CMD_DARK_MODE: ui_set_theme(&g_app.ui, !g_app.ui.light); break;
+    case APP_CMD_STATISTICS: app_toggle_statistics(); break;
+    case APP_CMD_ABOUT: g_app.about_open = 1; break;
+    case APP_CMD_OPEN_ANY_FILE: app_show_finder(SEARCH_FILES, 0); break;
+    case APP_CMD_GOTO_SYMBOL: app_show_finder(SEARCH_SYMBOLS, 0); break;
+    case APP_CMD_FIND_IN_FILES: app_show_finder(SEARCH_FIND_ALL, 0); break;
+    case APP_CMD_FIND_REFERENCES:
+    case APP_CMD_SHOW_FIND_RESULTS: app_show_references(0); break;
+    case APP_CMD_FIND_REFERENCES_AT: {
         char word[SEARCH_MAX_QUERY + 1];
-        gpu_close_finder();
-        gpu_show_references(gpu_caret_word(word, sizeof(word)) ? word : 0);
+        app_close_finder();
+        app_show_references(app_caret_word(word, sizeof(word)) ? word : 0);
         break;
     }
-    case GPU_CMD_TOGGLE_HEADER_SOURCE: gpu_toggle_header_source(); break;
-    case GPU_CMD_BUILD_START: gpu_build_run(BUILD_ACTION_RUN); break;
-    case GPU_CMD_BUILD_DEBUG: gpu_build_run(BUILD_ACTION_DEBUG); break;
-    case GPU_CMD_TOGGLE_BREAKPOINT: gpu_toggle_breakpoint(); break;
-    case GPU_CMD_BUILD: gpu_build_run(BUILD_ACTION_BUILD); break;
-    case GPU_CMD_BUILD_REBUILD: gpu_build_run(BUILD_ACTION_REBUILD); break;
-    case GPU_CMD_BUILD_CLEAN: gpu_build_run(BUILD_ACTION_CLEAN); break;
-    case GPU_CMD_BUILD_STOP: gpu_build_stop(); break;
-    case GPU_CMD_SHOW_OUTPUT: gpu_show_output(1); break;
-    case GPU_CMD_SHOW_TERMINAL: gpu_show_terminal(1); break;
-    case GPU_CMD_DEFENDER_EXCLUDE: gpu_defender_offer(0); break;
-    case GPU_CMD_DEFENDER_RUN:
-        if (workspace_ready(ws)) gpu_defender_exclude();
+    case APP_CMD_TOGGLE_HEADER_SOURCE: app_toggle_header_source(); break;
+    case APP_CMD_BUILD_START: app_build_run(BUILD_ACTION_RUN); break;
+    case APP_CMD_BUILD_DEBUG: app_build_run(BUILD_ACTION_DEBUG); break;
+    case APP_CMD_TOGGLE_BREAKPOINT: app_toggle_breakpoint(); break;
+    case APP_CMD_BUILD: app_build_run(BUILD_ACTION_BUILD); break;
+    case APP_CMD_BUILD_REBUILD: app_build_run(BUILD_ACTION_REBUILD); break;
+    case APP_CMD_BUILD_CLEAN: app_build_run(BUILD_ACTION_CLEAN); break;
+    case APP_CMD_BUILD_STOP: app_build_stop(); break;
+    case APP_CMD_SHOW_OUTPUT: app_show_output(1); break;
+    case APP_CMD_SHOW_TERMINAL: app_show_terminal(1); break;
+    case APP_CMD_DEFENDER_EXCLUDE: app_defender_offer(0); break;
+    case APP_CMD_DEFENDER_RUN:
+        if (workspace_ready(ws)) app_defender_exclude();
         break;
-    case GPU_CMD_MINIMIZE: ShowWindow(hwnd, SW_MINIMIZE); break;
-    case GPU_CMD_MAXIMIZE: ShowWindow(hwnd, SW_MAXIMIZE); break;
-    case GPU_CMD_RESTORE: ShowWindow(hwnd, SW_RESTORE); break;
+    case APP_CMD_MINIMIZE: ShowWindow(hwnd, SW_MINIMIZE); break;
+    case APP_CMD_MAXIMIZE: ShowWindow(hwnd, SW_MAXIMIZE); break;
+    case APP_CMD_RESTORE: ShowWindow(hwnd, SW_RESTORE); break;
     default: break;
     }
-    g_gpu.unsaved_answered = 0;
-    gpu_dirty();
+    g_app.unsaved_answered = 0;
+    app_dirty();
 }
 
 // Commands chosen while building a frame run after it, from the message loop,
 // so they can show native dialogs or resize the window.
-static void gpu_post_command(u32 command) {
-    if (command && g_gpu.window.hwnd) PostMessageW(g_gpu.window.hwnd, GPU_WM_COMMAND, command, 0);
+static void app_post_command(u32 command) {
+    if (command && g_app.window.hwnd) PostMessageW(g_app.window.hwnd, APP_WM_COMMAND, command, 0);
 }
 
 // ---------------------------------------------------------------------------
 // Frame.
 
-static f32 gpu_round(f32 value) {
+static f32 app_round(f32 value) {
     return floorf(value + 0.5f);
 }
 
-static void gpu_panel_line(Ui* ui, UiRect* area, u32 color, const char* text) {
+static void app_panel_line(Ui* ui, UiRect* area, u32 color, const char* text) {
     f32 h = ceilf(ui->font[UI_FONT_UI].line_height);
     ui_text(ui, UI_FONT_UI, ui_cut_top(area, h), str_cstr(text), color, UI_ALIGN_LEFT);
 }
 
-static void gpu_panel_heading(Ui* ui, UiRect* area, const char* text) {
+static void app_panel_heading(Ui* ui, UiRect* area, const char* text) {
     f32 h = ceilf(ui->font[UI_FONT_UI].line_height);
     ui_cut_top(area, h * 0.5f);
     ui_text(ui, UI_FONT_UI, ui_cut_top(area, h * 1.3f), str_cstr(text), ui->colors.accent, UI_ALIGN_LEFT);
 }
 
-static void gpu_stats_panel(Ui* ui, UiRect r) {
+static void app_stats_panel(Ui* ui, UiRect r) {
     const UiColors* c = &ui->colors;
     ui_fill(ui, r, c->panel);
     ui_set_clip(ui, r);
     UiRect area = ui_shrink(r, ui->m.padding);
-    const RendererInfo* info = renderer_info(g_gpu.renderer);
-    const GlyphAtlasStats* glyphs = &g_gpu.atlas.stats;
+    const RendererInfo* info = renderer_info(g_app.renderer);
+    const GlyphAtlasStats* glyphs = &g_app.atlas.stats;
     char line[256];
-    gpu_panel_heading(ui, &area, "RENDERER");
-    gpu_panel_line(ui, &area, c->text, info->software ? "Direct3D 11 (WARP software)" : "Direct3D 11 (hardware)");
-    gpu_panel_line(ui, &area, c->text_dim, info->adapter);
+    app_panel_heading(ui, &area, "RENDERER");
+    app_panel_line(ui, &area, c->text, info->software ? "Direct3D 11 (WARP software)" : "Direct3D 11 (hardware)");
+    app_panel_line(ui, &area, c->text_dim, info->adapter);
     snprintf(line, sizeof(line), "Feature level %u_%u", info->feature_level >> 12, (info->feature_level >> 8) & 0xF);
-    gpu_panel_line(ui, &area, c->text_dim, line);
-    snprintf(line, sizeof(line), "DPI %u (%u%%)", g_gpu.window.dpi, (u32)gpu_round(ui->m.scale * 100.0f));
-    gpu_panel_line(ui, &area, c->text_dim, line);
+    app_panel_line(ui, &area, c->text_dim, line);
+    snprintf(line, sizeof(line), "DPI %u (%u%%)", g_app.window.dpi, (u32)app_round(ui->m.scale * 100.0f));
+    app_panel_line(ui, &area, c->text_dim, line);
 
-    gpu_panel_heading(ui, &area, "LAST FRAME");
-    snprintf(line, sizeof(line), "Build %.3f ms, submit %.3f ms", g_gpu.build_ms, g_gpu.submit_ms);
-    gpu_panel_line(ui, &area, c->text, line);
-    snprintf(line, sizeof(line), "%u quads", g_gpu.quads);
-    gpu_panel_line(ui, &area, c->text, line);
-    snprintf(line, sizeof(line), "Frame memory %.1f of %u KB", (f64)g_gpu.frame_bytes / 1024.0,
-             (u32)(ui_memory_frame(&g_gpu.ui_memory)->capacity / 1024));
-    gpu_panel_line(ui, &area, c->text_dim, line);
-    snprintf(line, sizeof(line), "%u frames drawn", g_gpu.window.frames);
-    gpu_panel_line(ui, &area, c->text_dim, line);
-    if (g_gpu.overflowed) gpu_panel_line(ui, &area, c->close_hover, "Draw list full: quads dropped");
+    app_panel_heading(ui, &area, "LAST FRAME");
+    snprintf(line, sizeof(line), "Build %.3f ms, submit %.3f ms", g_app.build_ms, g_app.submit_ms);
+    app_panel_line(ui, &area, c->text, line);
+    snprintf(line, sizeof(line), "%u quads", g_app.quads);
+    app_panel_line(ui, &area, c->text, line);
+    snprintf(line, sizeof(line), "Frame memory %.1f of %u KB", (f64)g_app.frame_bytes / 1024.0,
+             (u32)(ui_memory_frame(&g_app.ui_memory)->capacity / 1024));
+    app_panel_line(ui, &area, c->text_dim, line);
+    snprintf(line, sizeof(line), "%u frames drawn", g_app.window.frames);
+    app_panel_line(ui, &area, c->text_dim, line);
+    if (g_app.overflowed) app_panel_line(ui, &area, c->close_hover, "Draw list full: quads dropped");
 
-    gpu_panel_heading(ui, &area, "GLYPH ATLAS");
-    snprintf(line, sizeof(line), "%u x %u, 8-bit coverage", g_gpu.atlas.width, g_gpu.atlas.height);
-    gpu_panel_line(ui, &area, c->text, line);
+    app_panel_heading(ui, &area, "GLYPH ATLAS");
+    snprintf(line, sizeof(line), "%u x %u, 8-bit coverage", g_app.atlas.width, g_app.atlas.height);
+    app_panel_line(ui, &area, c->text, line);
     snprintf(line, sizeof(line), "%u glyphs cached, %u rasterized", glyphs->glyphs, glyphs->rasterized);
-    gpu_panel_line(ui, &area, c->text, line);
+    app_panel_line(ui, &area, c->text, line);
     snprintf(line, sizeof(line), "%u shelves evicted, %u failures", glyphs->evicted_shelves, glyphs->failures);
-    gpu_panel_line(ui, &area, c->text_dim, line);
-    snprintf(line, sizeof(line), "%u icons, image page %u x %u", g_gpu.icons.slot_count, g_gpu.atlas.image_width,
-             g_gpu.atlas.image_height);
-    gpu_panel_line(ui, &area, c->text_dim, line);
+    app_panel_line(ui, &area, c->text_dim, line);
+    snprintf(line, sizeof(line), "%u icons, image page %u x %u", g_app.icons.slot_count, g_app.atlas.image_width,
+             g_app.atlas.image_height);
+    app_panel_line(ui, &area, c->text_dim, line);
 
-    gpu_panel_heading(ui, &area, "FONTS");
-    gpu_panel_line(ui, &area, c->text, g_gpu.font_files[UI_FONT_UI]);
-    snprintf(line, sizeof(line), "%s, %.0f pt", g_gpu.font_files[UI_FONT_CODE], (f64)g_gpu.code_points);
-    gpu_panel_line(ui, &area, c->text, line);
-    gpu_panel_line(ui, &area, c->text_dim,
-                   g_gpu.font_loaded[UI_FONT_ICON] ? g_gpu.font_files[UI_FONT_ICON] : "(no symbol font)");
+    app_panel_heading(ui, &area, "FONTS");
+    app_panel_line(ui, &area, c->text, g_app.font_files[UI_FONT_UI]);
+    snprintf(line, sizeof(line), "%s, %.0f pt", g_app.font_files[UI_FONT_CODE], (f64)g_app.code_points);
+    app_panel_line(ui, &area, c->text, line);
+    app_panel_line(ui, &area, c->text_dim,
+                   g_app.font_loaded[UI_FONT_ICON] ? g_app.font_files[UI_FONT_ICON] : "(no symbol font)");
     ui_reset_clip(ui);
 }
 
 static const UiMenuItem g_document_context[] = {
-    { STR("Find All &References"), STR("Alt+Shift+F"), GPU_CMD_FIND_REFERENCES_AT, 0, 0, 0 },
-    { STR("Toggle &Header/Source File"), STR("Alt+O"), GPU_CMD_TOGGLE_HEADER_SOURCE, 0, 0, 0 },
+    { STR("Find All &References"), STR("Alt+Shift+F"), APP_CMD_FIND_REFERENCES_AT, 0, 0, 0 },
+    { STR("Toggle &Header/Source File"), STR("Alt+O"), APP_CMD_TOGGLE_HEADER_SOURCE, 0, 0, 0 },
     { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
-    { STR("&Undo"), STR("Ctrl+Z"), GPU_CMD_UNDO, 0, 0, 0 },
-    { STR("&Redo"), STR("Ctrl+Y"), GPU_CMD_REDO, 0, 0, 0 },
+    { STR("&Undo"), STR("Ctrl+Z"), APP_CMD_UNDO, 0, 0, 0 },
+    { STR("&Redo"), STR("Ctrl+Y"), APP_CMD_REDO, 0, 0, 0 },
     { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
-    { STR("Cu&t"), STR("Ctrl+X"), GPU_CMD_CUT, 0, 0, 0 },
-    { STR("&Copy"), STR("Ctrl+C"), GPU_CMD_COPY, 0, 0, 0 },
-    { STR("&Paste"), STR("Ctrl+V"), GPU_CMD_PASTE, 0, 0, 0 },
-    { STR("&Delete"), STR("Del"), GPU_CMD_DELETE, 0, 0, 0 },
+    { STR("Cu&t"), STR("Ctrl+X"), APP_CMD_CUT, 0, 0, 0 },
+    { STR("&Copy"), STR("Ctrl+C"), APP_CMD_COPY, 0, 0, 0 },
+    { STR("&Paste"), STR("Ctrl+V"), APP_CMD_PASTE, 0, 0, 0 },
+    { STR("&Delete"), STR("Del"), APP_CMD_DELETE, 0, 0, 0 },
     { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
-    { STR("Select &All"), STR("Ctrl+A"), GPU_CMD_SELECT_ALL, 0, 0, 0 },
+    { STR("Select &All"), STR("Ctrl+A"), APP_CMD_SELECT_ALL, 0, 0, 0 },
 };
 
 static_assert(UI_CODE_COLORS == SYNTAX_KIND_COUNT, "the editor palette needs a color per SyntaxKind");
 
 // Syntax colors of a document drawn this frame (made again only when its
 // text, the solution's declared names or the .NET colors changed).
-static const GpuKinds* gpu_classify(GpuDocument* doc) {
-    GpuKinds* entry = 0;
-    for (u32 i = 0; i < GPU_KINDS_CACHE; ++i) {
-        GpuKinds* k = &g_gpu.kinds[i];
+static const AppKinds* app_classify(AppDocument* doc) {
+    AppKinds* entry = 0;
+    for (u32 i = 0; i < APP_KINDS_CACHE; ++i) {
+        AppKinds* k = &g_app.kinds[i];
         if (k->document == doc) {
             entry = k;
             break;
         }
         if (!entry || k->used < entry->used) entry = k;
     }
-    entry->used = ++g_gpu.kinds_clock;
-    if (entry->document == doc && entry->version == doc->editor.version && entry->epoch == g_gpu.symbols_epoch) {
+    entry->used = ++g_app.kinds_clock;
+    if (entry->document == doc && entry->version == doc->editor.version && entry->epoch == g_app.symbols_epoch) {
         return entry;
     }
     String text = editor_text(&doc->editor);
-    syntax_classify_utf8(text.data, text.len, (SyntaxLanguage)doc->language, g_gpu.kinds_wide, g_gpu.kinds_scratch,
+    syntax_classify_utf8(text.data, text.len, (SyntaxLanguage)doc->language, g_app.kinds_wide, g_app.kinds_scratch,
                          entry->kinds);
     b32 code = doc->language == SYNTAX_LANG_C || doc->language == SYNTAX_LANG_CSHARP;
-    if (code && g_gpu.search_ready && workspace_ready(&g_gpu.workspace)) {
-        symbol_colors_apply(&g_gpu.search, text.data, text.len, entry->kinds);
+    if (code && g_app.search_ready && workspace_ready(&g_app.workspace)) {
+        symbol_colors_apply(&g_app.search, text.data, text.len, entry->kinds);
     }
     // C# colors the types of its assemblies once the worker read them.
-    if (doc->language == SYNTAX_LANG_CSHARP && g_gpu.completion.worker) {
-        completion_worker_want_dotnet(g_gpu.completion.worker);
-        symbol_colors_apply_dotnet(g_gpu.dotnet_colors, text.data, text.len, entry->kinds);
+    if (doc->language == SYNTAX_LANG_CSHARP && g_app.completion.worker) {
+        completion_worker_want_dotnet(g_app.completion.worker);
+        symbol_colors_apply_dotnet(g_app.dotnet_colors, text.data, text.len, entry->kinds);
     }
     entry->document = doc;
     entry->version = doc->editor.version;
-    entry->epoch = g_gpu.symbols_epoch;
+    entry->epoch = g_app.symbols_epoch;
     entry->length = text.len;
     return entry;
 }
 
-static f32 gpu_button(Ui* ui, UiRect* row, const char* label, UiId id, b32* clicked) {
+static f32 app_button(Ui* ui, UiRect* row, const char* label, UiId id, b32* clicked) {
     const UiColors* c = &ui->colors;
     f32 w = ui_text_width(ui, UI_FONT_UI, str_cstr(label)) + 2.0f * ui->m.padding;
     UiRect b = ui_cut_left(row, w);
@@ -3395,83 +3394,83 @@ static f32 gpu_button(Ui* ui, UiRect* row, const char* label, UiId id, b32* clic
     return w;
 }
 
-static void gpu_dotnet_colors_notify(void* user) {
+static void app_dotnet_colors_notify(void* user) {
     (void)user;
-    HWND hwnd = g_gpu.window.hwnd;
-    if (hwnd) PostMessageW(hwnd, GPU_WM_DOTNET_COLORS, 0, 0);
+    HWND hwnd = g_app.window.hwnd;
+    if (hwnd) PostMessageW(hwnd, APP_WM_DOTNET_COLORS, 0, 0);
 }
 
 // Takes the worker's newest .NET colors: C# documents color again.
-static void gpu_dotnet_colors_poll(void) {
-    const DotnetColors* colors = g_gpu.completion.worker ? completion_worker_colors(g_gpu.completion.worker) : 0;
+static void app_dotnet_colors_poll(void) {
+    const DotnetColors* colors = g_app.completion.worker ? completion_worker_colors(g_app.completion.worker) : 0;
     if (!colors) return;
-    g_gpu.dotnet_colors = colors;
-    ++g_gpu.symbols_epoch;
-    gpu_dirty();
+    g_app.dotnet_colors = colors;
+    ++g_app.symbols_epoch;
+    app_dirty();
 }
 
 // Tells completion about the document drawn next (the one with the focus
 // uses it). Code gets symbol completion; other text the document's words.
-static void gpu_completion_configure(GpuDocument* doc) {
-    UiCompletion* c = &g_gpu.completion;
-    b32 editable = doc != &g_gpu.output && !gpu_read_only(doc);
+static void app_completion_configure(AppDocument* doc) {
+    UiCompletion* c = &g_app.completion;
+    b32 editable = doc != &g_app.output && !app_read_only(doc);
     u32 lang = doc->language;
     c->enabled = editable && lang != SYNTAX_LANG_PLAIN && lang != SYNTAX_LANG_JSON && lang != SYNTAX_LANG_MARKUP;
     c->language = lang == SYNTAX_LANG_C ? SOURCE_C_FAMILY : lang == SYNTAX_LANG_CSHARP ? SOURCE_CSHARP : SOURCE_NONE;
-    c->use_index = g_gpu.search_ready && workspace_ready(&g_gpu.workspace);
-    c->file = c->use_index ? search_file_index(&g_gpu.search, str_cstr(doc->path)) : INVALID_INDEX;
+    c->use_index = g_app.search_ready && workspace_ready(&g_app.workspace);
+    c->file = c->use_index ? search_file_index(&g_app.search, str_cstr(doc->path)) : INVALID_INDEX;
     doc->view.completion = editable ? c : 0;
 }
 
 // Repaints while the completion worker still has results coming.
-static void gpu_completion_timer(b32 waiting) {
-    HWND hwnd = g_gpu.window.hwnd;
-    if (waiting && !g_gpu.completion_timer && hwnd) {
-        g_gpu.completion_timer = SetTimer(hwnd, GPU_TIMER_COMPLETION, GPU_COMPLETION_TIMER_MS, 0) != 0;
-    } else if (!waiting && g_gpu.completion_timer) {
-        KillTimer(hwnd, GPU_TIMER_COMPLETION);
-        g_gpu.completion_timer = 0;
+static void app_completion_timer(b32 waiting) {
+    HWND hwnd = g_app.window.hwnd;
+    if (waiting && !g_app.completion_timer && hwnd) {
+        g_app.completion_timer = SetTimer(hwnd, APP_TIMER_COMPLETION, APP_COMPLETION_TIMER_MS, 0) != 0;
+    } else if (!waiting && g_app.completion_timer) {
+        KillTimer(hwnd, APP_TIMER_COMPLETION);
+        g_app.completion_timer = 0;
     }
 }
 
 // Edit > IntelliSense.
-static void gpu_intellisense(u32 command) {
-    GpuDocument* doc = gpu_active_document();
+static void app_intellisense(u32 command) {
+    AppDocument* doc = app_active_document();
     if (!doc) return;
-    gpu_completion_configure(doc);
-    if (command == GPU_CMD_LIST_MEMBERS) ui_completion_list_members(&g_gpu.completion, &doc->editor);
-    else if (command == GPU_CMD_COMPLETE_WORD) ui_completion_complete_word(&g_gpu.completion, &doc->editor);
-    else ui_completion_parameter_info(&g_gpu.completion, &doc->editor);
-    ui_set_focus(&g_gpu.ui, gpu_document_id(doc));
-    gpu_dirty();
+    app_completion_configure(doc);
+    if (command == APP_CMD_LIST_MEMBERS) ui_completion_list_members(&g_app.completion, &doc->editor);
+    else if (command == APP_CMD_COMPLETE_WORD) ui_completion_complete_word(&g_app.completion, &doc->editor);
+    else ui_completion_parameter_info(&g_app.completion, &doc->editor);
+    ui_set_focus(&g_app.ui, app_document_id(doc));
+    app_dirty();
 }
 
 // The find bar over the active document.
-static void gpu_find_bar(Ui* ui, UiRect r, GpuDocument* doc) {
+static void app_find_bar(Ui* ui, UiRect r, AppDocument* doc) {
     const UiColors* c = &ui->colors;
     const UiMetrics* m = &ui->m;
     ui_fill(ui, r, c->panel);
     UiRect row = ui_shrink(r, m->padding * 0.5f);
     UiRect field = ui_cut_left(&row, MIN(floorf(320.0f * m->scale), ui_width(row) * 0.5f));
-    u32 result = ui_text_field(ui, gpu_find_field_id(), field, &g_gpu.find_field, STR("Find"));
-    b32 focused = ui_has_focus(ui, gpu_find_field_id());
-    if (focused && ui_key(ui, UI_KEY_ENTER, UI_MOD_SHIFT)) gpu_find_step(0);
-    else if (result & UI_TEXT_SUBMITTED) gpu_find_step(1);
+    u32 result = ui_text_field(ui, app_find_field_id(), field, &g_app.find_field, STR("Find"));
+    b32 focused = ui_has_focus(ui, app_find_field_id());
+    if (focused && ui_key(ui, UI_KEY_ENTER, UI_MOD_SHIFT)) app_find_step(0);
+    else if (result & UI_TEXT_SUBMITTED) app_find_step(1);
     if (result & UI_TEXT_CANCELLED) {
-        gpu_close_find();
+        app_close_find();
         return;
     }
-    String needle = ui_text_field_string(&g_gpu.find_field);
-    if ((result & UI_TEXT_CHANGED) || g_gpu.find_document != doc || g_gpu.find_version != doc->editor.version) {
-        g_gpu.find_count = editor_count_matches(&doc->editor, needle, 100000);
-        g_gpu.find_document = doc;
-        g_gpu.find_version = doc->editor.version;
+    String needle = ui_text_field_string(&g_app.find_field);
+    if ((result & UI_TEXT_CHANGED) || g_app.find_document != doc || g_app.find_version != doc->editor.version) {
+        g_app.find_count = editor_count_matches(&doc->editor, needle, 100000);
+        g_app.find_document = doc;
+        g_app.find_version = doc->editor.version;
     }
     ui_cut_left(&row, m->padding);
     b32 previous = 0, next = 0, close = 0;
-    gpu_button(ui, &row, "Previous", ui_id(ui, STR("find previous")), &previous);
+    app_button(ui, &row, "Previous", ui_id(ui, STR("find previous")), &previous);
     ui_cut_left(&row, m->padding * 0.5f);
-    gpu_button(ui, &row, "Next", ui_id(ui, STR("find next")), &next);
+    app_button(ui, &row, "Next", ui_id(ui, STR("find next")), &next);
     ui_cut_left(&row, m->padding);
     UiRect close_rect = ui_cut_right(&row, ui_height(row));
     UiResponse close_resp = ui_interact(ui, ui_id(ui, STR("find close")), close_rect, 0);
@@ -3480,42 +3479,42 @@ static void gpu_find_bar(Ui* ui, UiRect r, GpuDocument* doc) {
     close = close_resp.clicked;
     char status[64];
     int n = !needle.len ? 0
-            : g_gpu.find_count == 0 ? snprintf(status, sizeof(status), "No results")
-            : snprintf(status, sizeof(status), "%u match%s", g_gpu.find_count, g_gpu.find_count == 1 ? "" : "es");
+            : g_app.find_count == 0 ? snprintf(status, sizeof(status), "No results")
+            : snprintf(status, sizeof(status), "%u match%s", g_app.find_count, g_app.find_count == 1 ? "" : "es");
     ui_text(ui, UI_FONT_UI, row, str_make(status, (u32)MAX(n, 0)), c->text_dim, UI_ALIGN_LEFT);
-    if (previous) gpu_find_step(0);
-    if (next) gpu_find_step(1);
-    if (close) gpu_close_find();
+    if (previous) app_find_step(0);
+    if (next) app_find_step(1);
+    if (close) app_close_find();
 }
 
-static u32 gpu_document_view(Ui* ui, UiRect r, GpuDocument* doc) {
+static u32 app_document_view(Ui* ui, UiRect r, AppDocument* doc) {
     UiInput* input = &ui->vp->input;
-    UiId id = gpu_document_id(doc);
-    b32 read_only = gpu_read_only(doc);
-    b32 active = doc == gpu_active_document();
+    UiId id = app_document_id(doc);
+    b32 read_only = app_read_only(doc);
+    b32 active = doc == app_active_document();
     // Ctrl + wheel over the text zooms.
     if (input->wheel != 0.0f && (input->modifiers & UI_MOD_CTRL) && ui_mouse_over(ui, r)) {
-        gpu_zoom(g_gpu.code_points + input->wheel);
+        app_zoom(g_app.code_points + input->wheel);
         input->wheel = 0.0f;
     }
     // Find works on the active document.
-    b32 find = g_gpu.find_open && active;
-    if (find) gpu_find_bar(ui, ui_cut_top(&r, ui->m.button_height + ui->m.padding), doc);
+    b32 find = g_app.find_open && active;
+    if (find) app_find_bar(ui, ui_cut_top(&r, ui->m.button_height + ui->m.padding), doc);
     // The build's output is plain text that changes while it streams in.
-    const GpuKinds* kinds = doc == &g_gpu.output ? 0 : gpu_classify(doc);
-    doc->view.find = find ? ui_text_field_string(&g_gpu.find_field) : str_make("", 0);
+    const AppKinds* kinds = doc == &g_app.output ? 0 : app_classify(doc);
+    doc->view.find = find ? ui_text_field_string(&g_app.find_field) : str_make("", 0);
     doc->view.read_only = read_only;
-    gpu_completion_configure(doc);
+    app_completion_configure(doc);
     UiEditorResult result;
     ui_editor(ui, id, r, &doc->editor, &doc->view, kinds ? kinds->kinds : 0, kinds ? kinds->length : 0, &result);
     if (ui_has_focus(ui, id)) {
-        ui_completion_frame(&g_gpu.completion, ui, &doc->editor, &result);
-        gpu_completion_timer(ui_completion_waiting(&g_gpu.completion));
-    } else if (g_gpu.completion.editor == &doc->editor) {
-        ui_completion_close(&g_gpu.completion);
-        gpu_completion_timer(0);
+        ui_completion_frame(&g_app.completion, ui, &doc->editor, &result);
+        app_completion_timer(ui_completion_waiting(&g_app.completion));
+    } else if (g_app.completion.editor == &doc->editor) {
+        ui_completion_close(&g_app.completion);
+        app_completion_timer(0);
     }
-    if (result.changed) gpu_dirty();
+    if (result.changed) app_dirty();
     if (result.context) ui_open_context_menu(ui, id, result.context_x, result.context_y, 0);
     if (ui_has_focus(ui, id) && ui_key(ui, UI_KEY_MENU, 0)) {
         ui_open_context_menu(ui, id, r.x0 + ui->m.padding * 4.0f, r.y0 + ui->m.padding * 4.0f, 1);
@@ -3523,27 +3522,27 @@ static u32 gpu_document_view(Ui* ui, UiRect r, GpuDocument* doc) {
     UiMenuItem items[ARRAY_COUNT(g_document_context)];
     memcpy(items, g_document_context, sizeof(items));
     char word[SEARCH_MAX_QUERY + 1];
-    if (read_only || !workspace_ready(&g_gpu.workspace) || !gpu_caret_word(word, sizeof(word))) {
+    if (read_only || !workspace_ready(&g_app.workspace) || !app_caret_word(word, sizeof(word))) {
         items[0].flags = UI_MENU_DISABLED;
     }
     if (read_only || !tree_counterpart_kind(str_cstr(doc->path))) items[1].flags = UI_MENU_DISABLED;
     if (read_only) {
         for (u32 i = 3; i < ARRAY_COUNT(items); ++i) {
             u32 command = items[i].command;
-            if (command && command != GPU_CMD_COPY && command != GPU_CMD_SELECT_ALL) items[i].flags = UI_MENU_DISABLED;
+            if (command && command != APP_CMD_COPY && command != APP_CMD_SELECT_ALL) items[i].flags = UI_MENU_DISABLED;
         }
     }
     return ui_context_menu(ui, id, items, ARRAY_COUNT(items));
 }
 
 // "Name: value" lines of the selected node, names in one column.
-static void gpu_details_view(Ui* ui, UiRect r) {
+static void app_details_view(Ui* ui, UiRect r) {
     const UiColors* c = &ui->colors;
     ui_fill(ui, r, c->background);
     UiRect area = ui_shrink(r, ui->m.padding);
     f32 line_h = ceilf(ui->font[UI_FONT_UI].line_height * 1.25f);
-    String text = str_make(g_gpu.details, g_gpu.details_length);
-    u32 lines = g_gpu.details_error ? 2u : 0u;
+    String text = str_make(g_app.details, g_app.details_length);
+    u32 lines = g_app.details_error ? 2u : 0u;
     f32 name_w = 0.0f;
     for (u32 i = 0; i < text.len;) {
         u32 end = str_find_char(text, '\n', i);
@@ -3555,9 +3554,9 @@ static void gpu_details_view(Ui* ui, UiRect r) {
     }
     name_w += ui->m.padding * 2.0f;
     f32 content = (f32)lines * line_h;
-    ui_wheel_scroll(ui, r, 3.0f * line_h, content - ui_height(area), &g_gpu.details_scroll);
+    ui_wheel_scroll(ui, r, 3.0f * line_h, content - ui_height(area), &g_app.details_scroll);
     ui_set_clip(ui, r);
-    f32 y = area.y0 - floorf(g_gpu.details_scroll);
+    f32 y = area.y0 - floorf(g_app.details_scroll);
     for (u32 i = 0; i < text.len;) {
         u32 end = str_find_char(text, '\n', i);
         if (end == INVALID_INDEX) end = text.len;
@@ -3576,33 +3575,33 @@ static void gpu_details_view(Ui* ui, UiRect r) {
         y += line_h;
         i = end + 1;
     }
-    if (g_gpu.details_error) {
+    if (g_app.details_error) {
         y += line_h;
-        ui_text(ui, UI_FONT_UI, ui_rect(area.x0, y, area.x1, y + line_h), str_cstr(g_gpu.details_error), c->text_dim,
+        ui_text(ui, UI_FONT_UI, ui_rect(area.x0, y, area.x1, y + line_h), str_cstr(g_app.details_error), c->text_dim,
                 UI_ALIGN_LEFT);
     }
     ui_reset_clip(ui);
 }
 
 static const UiMenuItem g_explorer_context[] = {
-    { STR("&Open"), STR("Enter"), GPU_CMD_OPEN_SELECTED, 0, 0, 0 },
-    { STR("Add New &Project..."), STR(""), GPU_CMD_ADD_PROJECT, 0, 0, 0 },
-    { STR("Add New &Item..."), STR("Ctrl+Shift+A"), GPU_CMD_ADD_ITEM, 0, 0, 0 },
-    { STR("Add &Reference..."), STR(""), GPU_CMD_ADD_REFERENCE, 0, 0, 0 },
-    { STR("Re&move"), STR("Del"), GPU_CMD_REMOVE_REFERENCE, 0, 0, 0 },
+    { STR("&Open"), STR("Enter"), APP_CMD_OPEN_SELECTED, 0, 0, 0 },
+    { STR("Add New &Project..."), STR(""), APP_CMD_ADD_PROJECT, 0, 0, 0 },
+    { STR("Add New &Item..."), STR("Ctrl+Shift+A"), APP_CMD_ADD_ITEM, 0, 0, 0 },
+    { STR("Add &Reference..."), STR(""), APP_CMD_ADD_REFERENCE, 0, 0, 0 },
+    { STR("Re&move"), STR("Del"), APP_CMD_REMOVE_REFERENCE, 0, 0, 0 },
     { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
-    { STR("&Expand All"), STR(""), GPU_CMD_EXPAND_ALL, 0, 0, 0 },
-    { STR("&Collapse All"), STR(""), GPU_CMD_COLLAPSE_ALL, 0, 0, 0 },
+    { STR("&Expand All"), STR(""), APP_CMD_EXPAND_ALL, 0, 0, 0 },
+    { STR("&Collapse All"), STR(""), APP_CMD_COLLAPSE_ALL, 0, 0, 0 },
     { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
-    { STR("Open Containing Folder in File E&xplorer"), STR(""), GPU_CMD_REVEAL_EXPLORER, 0, 0, 0 },
-    { STR("Open Containing Folder in &Terminal"), STR(""), GPU_CMD_REVEAL_TERMINAL, 0, 0, 0 },
+    { STR("Open Containing Folder in File E&xplorer"), STR(""), APP_CMD_REVEAL_EXPLORER, 0, 0, 0 },
+    { STR("Open Containing Folder in &Terminal"), STR(""), APP_CMD_REVEAL_TERMINAL, 0, 0, 0 },
 };
 
-static u32 gpu_explorer(Ui* ui, UiRect r, u32 view) {
+static u32 app_explorer(Ui* ui, UiRect r, u32 view) {
     const UiColors* c = &ui->colors;
-    Workspace* ws = &g_gpu.workspace;
+    Workspace* ws = &g_app.workspace;
     ui_fill(ui, r, c->panel);
-    Explorer* e = gpu_view_explorer(view);
+    Explorer* e = app_view_explorer(view);
     if (!e) {
         UiRect text = ui_shrink(r, ui->m.padding);
         text.y1 = text.y0 + ui->m.row_height;
@@ -3612,37 +3611,37 @@ static u32 gpu_explorer(Ui* ui, UiRect r, u32 view) {
         ui_text(ui, UI_FONT_UI, text, str_cstr(message), c->text_dim, UI_ALIGN_LEFT);
         return 0;
     }
-    GpuExplorerView* v = &g_gpu.explorers[view];
-    UiId id = gpu_explorer_id(view);
+    AppExplorerView* v = &g_app.explorers[view];
+    UiId id = app_explorer_id(view);
     UiTreeResult result;
-    ui_tree_view(ui, id, r, &v->tree, e->row_count, gpu_tree_row, e, &result);
+    ui_tree_view(ui, id, r, &v->tree, e->row_count, app_tree_row, e, &result);
     if (result.selected != INVALID_INDEX) {
         v->selected_node = e->rows[result.selected];
-        g_gpu.explorer_view = view;
-        gpu_select_node(v->selected_node);
+        g_app.explorer_view = view;
+        app_select_node(v->selected_node);
     }
     if (result.toggled != INVALID_INDEX) {
         explorer_toggle(e, e->rows[result.toggled]);
-        gpu_sync_tree_selection(view);
+        app_sync_tree_selection(view);
     }
     if (result.activated != INVALID_INDEX) {
         u32 node = e->rows[result.activated];
         if (ws->tree.nodes[node].child_count) {
             explorer_toggle(e, node);
-            gpu_sync_tree_selection(view);
+            app_sync_tree_selection(view);
         } else {
-            gpu_select_node(node);
+            app_select_node(node);
         }
     }
     if (result.context != INVALID_INDEX) {
-        g_gpu.explorer_view = view;
+        g_app.explorer_view = view;
         ui_open_context_menu(ui, id, result.context_x, result.context_y, result.context_keyboard);
     }
     if (!ui_context_menu_open(ui, id)) {
         // Del removes the selected reference, like Visual Studio's.
         if (ui_has_focus(ui, id) && ui_key(ui, UI_KEY_DELETE, 0)) {
-            g_gpu.explorer_view = view;
-            return GPU_CMD_REMOVE_REFERENCE;
+            g_app.explorer_view = view;
+            return APP_CMD_REMOVE_REFERENCE;
         }
         return 0;
     }
@@ -3653,11 +3652,11 @@ static u32 gpu_explorer(Ui* ui, UiRect r, u32 view) {
     u32 node = v->selected_node;
     b32 no_path = node >= ws->tree.count || tree_node_path(&ws->tree, &ws->sol, node).len == 0;
     u32 owner = INVALID_INDEX;
-    b32 removable = gpu_selected_reference(&owner) != INVALID_INDEX;
+    b32 removable = app_selected_reference(&owner) != INVALID_INDEX;
     for (u32 i = 0; i < ARRAY_COUNT(items); ++i) {
         u32 command = items[i].command;
-        if ((no_path && (command == GPU_CMD_REVEAL_EXPLORER || command == GPU_CMD_REVEAL_TERMINAL)) ||
-            (!removable && command == GPU_CMD_REMOVE_REFERENCE)) {
+        if ((no_path && (command == APP_CMD_REVEAL_EXPLORER || command == APP_CMD_REVEAL_TERMINAL)) ||
+            (!removable && command == APP_CMD_REMOVE_REFERENCE)) {
             items[i].flags = UI_MENU_DISABLED;
         }
     }
@@ -3665,55 +3664,55 @@ static u32 gpu_explorer(Ui* ui, UiRect r, u32 view) {
 }
 
 // Draws a panel's content; returns the command chosen in it.
-static u32 gpu_panel_view(Ui* ui, u32 panel, UiRect r) {
-    Dock* d = &g_gpu.dock;
+static u32 app_panel_view(Ui* ui, u32 panel, UiRect r) {
+    Dock* d = &g_app.dock;
     u32 command = 0;
     u32 kind = d->panel_kind[panel];
     UiId focus_id = 0;
-    GpuDocument* doc = gpu_panel_document(panel);
+    AppDocument* doc = app_panel_document(panel);
     if (doc) {
-        command = gpu_document_view(ui, r, doc);
-        focus_id = gpu_document_id(doc);
-    } else if (kind == GPU_PANEL_EXPLORER) {
-        command = gpu_explorer(ui, r, d->panel_instance[panel]);
-        focus_id = gpu_explorer_id(d->panel_instance[panel]);
-    } else if (kind == GPU_PANEL_DETAILS) {
-        if (workspace_ready(&g_gpu.workspace) && g_gpu.details_node != INVALID_INDEX) gpu_details_view(ui, r);
+        command = app_document_view(ui, r, doc);
+        focus_id = app_document_id(doc);
+    } else if (kind == APP_PANEL_EXPLORER) {
+        command = app_explorer(ui, r, d->panel_instance[panel]);
+        focus_id = app_explorer_id(d->panel_instance[panel]);
+    } else if (kind == APP_PANEL_DETAILS) {
+        if (workspace_ready(&g_app.workspace) && g_app.details_node != INVALID_INDEX) app_details_view(ui, r);
         else ui_fill(ui, r, ui->colors.background);
-    } else if (kind == GPU_PANEL_FIND_RESULTS) {
-        gpu_references_view(ui, r);
-        focus_id = ui_has_focus(ui, gpu_refs_field_id()) ? gpu_refs_field_id() : gpu_refs_list_id();
-    } else if (kind == GPU_PANEL_TERMINAL) {
-        gpu_terminal_view(ui, r);
-        focus_id = gpu_terminal_id();
+    } else if (kind == APP_PANEL_FIND_RESULTS) {
+        app_references_view(ui, r);
+        focus_id = ui_has_focus(ui, app_refs_field_id()) ? app_refs_field_id() : app_refs_list_id();
+    } else if (kind == APP_PANEL_TERMINAL) {
+        app_terminal_view(ui, r);
+        focus_id = app_terminal_id();
     } else {
-        gpu_stats_panel(ui, r);
+        app_stats_panel(ui, r);
     }
     // Working in a panel makes it the active one.
-    if (focus_id && ui_has_focus(ui, focus_id) && d->active_panel != panel) gpu_activate_panel(panel);
+    if (focus_id && ui_has_focus(ui, focus_id) && d->active_panel != panel) app_activate_panel(panel);
     return command;
 }
 
 // Re-adds the open documents' panels where documents go (after the layout
 // was replaced), most recently used last so it is shown.
-static void gpu_place_document_panels(void) {
-    Dock* d = &g_gpu.dock;
-    if (g_gpu.workspace.state == WORKSPACE_EMPTY) gpu_show_welcome();
-    if (g_gpu.details_node != INVALID_INDEX && workspace_ready(&g_gpu.workspace)) gpu_show_document_panel(GPU_PANEL_DETAILS);
-    u32 order[GPU_DOCUMENT_SLOTS];
+static void app_place_document_panels(void) {
+    Dock* d = &g_app.dock;
+    if (g_app.workspace.state == WORKSPACE_EMPTY) app_show_welcome();
+    if (g_app.details_node != INVALID_INDEX && workspace_ready(&g_app.workspace)) app_show_document_panel(APP_PANEL_DETAILS);
+    u32 order[APP_DOCUMENT_SLOTS];
     u32 count = 0;
-    for (u32 i = 0; i < GPU_DOCUMENT_SLOTS; ++i) {
-        if (!g_gpu.documents[i].used) continue;
+    for (u32 i = 0; i < APP_DOCUMENT_SLOTS; ++i) {
+        if (!g_app.documents[i].used) continue;
         u32 at = count++;
-        while (at > 0 && g_gpu.documents[order[at - 1]].last_used > g_gpu.documents[i].last_used) {
+        while (at > 0 && g_app.documents[order[at - 1]].last_used > g_app.documents[i].last_used) {
             order[at] = order[at - 1];
             --at;
         }
         order[at] = i;
     }
     for (u32 i = 0; i < count; ++i) {
-        GpuDocument* doc = &g_gpu.documents[order[i]];
-        u32 panel = dock_panel_add(d, GPU_PANEL_DOCUMENT, order[i], DOCK_PANEL_DOCUMENT);
+        AppDocument* doc = &g_app.documents[order[i]];
+        u32 panel = dock_panel_add(d, APP_PANEL_DOCUMENT, order[i], DOCK_PANEL_DOCUMENT);
         if (panel != INVALID_INDEX && dock_place_document(d, panel)) {
             doc->panel = panel;
             dock_activate(d, panel);
@@ -3726,29 +3725,29 @@ static void gpu_place_document_panels(void) {
     }
 }
 
-static void gpu_dock_panel_info(void* user, u32 panel, UiDockPanel* out) {
+static void app_dock_panel_info(void* user, u32 panel, UiDockPanel* out) {
     (void)user;
-    Dock* d = &g_gpu.dock;
-    Ui* ui = &g_gpu.ui;
+    Dock* d = &g_app.dock;
+    Ui* ui = &g_app.ui;
     switch (d->panel_kind[panel]) {
-    case GPU_PANEL_DOCUMENT: {
-        GpuDocument* doc = &g_gpu.documents[d->panel_instance[panel]];
+    case APP_PANEL_DOCUMENT: {
+        AppDocument* doc = &g_app.documents[d->panel_instance[panel]];
         out->label = path_file_name(str_cstr(doc->path));
-        out->icon = win32_icons_image(&g_gpu.icons, doc->icon, &g_gpu.atlas, (u32)ui->m.icon_size);
+        out->icon = win32_icons_image(&g_app.icons, doc->icon, &g_app.atlas, (u32)ui->m.icon_size);
         out->flags = editor_dirty(&doc->editor) ? (u32)UI_TAB_DIRTY : 0u;
         break;
     }
-    case GPU_PANEL_WELCOME: out->label = STR("Welcome"); break;
-    case GPU_PANEL_DETAILS: out->label = STR("Details"); break;
-    case GPU_PANEL_OUTPUT: out->label = STR("Output"); break;
-    case GPU_PANEL_FIND_RESULTS: out->label = STR("Find Results"); break;
-    case GPU_PANEL_TERMINAL: out->label = STR("Terminal"); break;
-    case GPU_PANEL_EXPLORER: {
-        static const String names[GPU_EXPLORER_VIEWS] = {
+    case APP_PANEL_WELCOME: out->label = STR("Welcome"); break;
+    case APP_PANEL_DETAILS: out->label = STR("Details"); break;
+    case APP_PANEL_OUTPUT: out->label = STR("Output"); break;
+    case APP_PANEL_FIND_RESULTS: out->label = STR("Find Results"); break;
+    case APP_PANEL_TERMINAL: out->label = STR("Terminal"); break;
+    case APP_PANEL_EXPLORER: {
+        static const String names[APP_EXPLORER_VIEWS] = {
             STR("Solution Explorer"), STR("Solution Explorer (2)"), STR("Solution Explorer (3)"),
             STR("Solution Explorer (4)"),
         };
-        out->label = names[MIN(d->panel_instance[panel], (u32)GPU_EXPLORER_VIEWS - 1)];
+        out->label = names[MIN(d->panel_instance[panel], (u32)APP_EXPLORER_VIEWS - 1)];
         break;
     }
     default: out->label = STR("Renderer Statistics"); break;
@@ -3759,16 +3758,16 @@ static void gpu_dock_panel_info(void* user, u32 panel, UiDockPanel* out) {
 // Floating windows: each dock window but the main one is an OS window owned
 // by the main window, made and destroyed as the layout gains and loses them.
 
-static void gpu_post_sync(void) {
-    if (g_gpu.sync_posted || !g_gpu.window.hwnd) return;
-    g_gpu.sync_posted = PostMessageW(g_gpu.window.hwnd, GPU_WM_SYNC_WINDOWS, 0, 0) != 0;
+static void app_post_sync(void) {
+    if (g_app.sync_posted || !g_app.window.hwnd) return;
+    g_app.sync_posted = PostMessageW(g_app.window.hwnd, APP_WM_SYNC_WINDOWS, 0, 0) != 0;
 }
 
 // Our window under a screen point (topmost first), or INVALID_INDEX.
-static u32 gpu_window_at(POINT pt, u32 exclude) {
+static u32 app_window_at(POINT pt, u32 exclude) {
     for (HWND h = GetTopWindow(0); h; h = GetWindow(h, GW_HWNDNEXT)) {
         for (u32 w = 0; w < DOCK_MAX_WINDOWS; ++w) {
-            Win32Window* window = gpu_window(w);
+            Win32Window* window = app_window(w);
             if (w == exclude || window->hwnd != h) continue;
             if (!IsWindowVisible(h) || IsIconic(h)) break;
             RECT client;
@@ -3783,24 +3782,24 @@ static u32 gpu_window_at(POINT pt, u32 exclude) {
 
 // Tells the window that showed the guides and the one that shows them now
 // to draw again.
-static void gpu_set_drag_target(u32 target) {
-    if (target == g_gpu.drag_target) return;
-    if (g_gpu.drag_target != INVALID_INDEX) gpu_window(g_gpu.drag_target)->dirty = 1;
-    if (target != INVALID_INDEX) gpu_window(target)->dirty = 1;
-    g_gpu.drag_target = target;
+static void app_set_drag_target(u32 target) {
+    if (target == g_app.drag_target) return;
+    if (g_app.drag_target != INVALID_INDEX) app_window(g_app.drag_target)->dirty = 1;
+    if (target != INVALID_INDEX) app_window(target)->dirty = 1;
+    g_app.drag_target = target;
 }
 
 // UiDock's locate function: dragged tabs can cross between windows.
-static b32 gpu_dock_locate(void* user, u32 source, f32 x, f32 y, u32* window, f32* window_x, f32* window_y) {
+static b32 app_dock_locate(void* user, u32 source, f32 x, f32 y, u32* window, f32* window_x, f32* window_y) {
     (void)user;
-    Win32Window* from = gpu_window(source);
+    Win32Window* from = app_window(source);
     POINT pt = { (LONG)floorf(x), (LONG)floorf(y) };
     if (!from->hwnd) return 0;
     ClientToScreen(from->hwnd, &pt);
-    u32 target = gpu_window_at(pt, INVALID_INDEX);
-    gpu_set_drag_target(target);
+    u32 target = app_window_at(pt, INVALID_INDEX);
+    app_set_drag_target(target);
     if (target == INVALID_INDEX) return 0;
-    ScreenToClient(gpu_window(target)->hwnd, &pt);
+    ScreenToClient(app_window(target)->hwnd, &pt);
     *window = target;
     *window_x = (f32)pt.x + (x - floorf(x));
     *window_y = (f32)pt.y + (y - floorf(y));
@@ -3809,58 +3808,58 @@ static b32 gpu_dock_locate(void* user, u32 source, f32 x, f32 y, u32* window, f3
 
 // A panel dropped where nothing docks: it floats in its own window under the
 // mouse (point `x`, `y` of window `source`), as large as its group was.
-static void gpu_float_panel(u32 panel, u32 source, f32 x, f32 y) {
-    Dock* d = &g_gpu.dock;
-    Win32Window* from = gpu_window(source);
+static void app_float_panel(u32 panel, u32 source, f32 x, f32 y) {
+    Dock* d = &g_app.dock;
+    Win32Window* from = app_window(source);
     if (!dock_panel_used(d, panel) || !from->hwnd) return;
     f32 scale = from->viewport.scale;
     UiRect r = d->panel_node[panel] != INVALID_INDEX ? d->node_rect[d->panel_node[panel]] : ui_rect(0, 0, 0, 0);
     s32 w = (s32)MAX(ui_width(r), 360.0f * scale);
-    s32 h = (s32)MAX(ui_height(r) + g_gpu.ui.m.title_height, 260.0f * scale);
+    s32 h = (s32)MAX(ui_height(r) + g_app.ui.m.title_height, 260.0f * scale);
     POINT pt = { (LONG)x, (LONG)y };
     ClientToScreen(from->hwnd, &pt);
     s32 left = pt.x - (s32)(60.0f * scale);
     s32 top = pt.y - (s32)(12.0f * scale);
     if (dock_float(d, panel, left, top, w, h) != INVALID_INDEX) {
-        gpu_post_sync();
-        gpu_dirty();
+        app_post_sync();
+        app_dirty();
     }
 }
 
 // A saved position that is on no monitor anymore moves next to the main window.
-static void gpu_float_rect(u32 index, RECT* out) {
-    Dock* d = &g_gpu.dock;
+static void app_float_rect(u32 index, RECT* out) {
+    Dock* d = &g_app.dock;
     RECT r = { d->window_x[index], d->window_y[index], d->window_x[index] + MAX(d->window_w[index], 200),
                d->window_y[index] + MAX(d->window_h[index], 150) };
-    if (!MonitorFromRect(&r, MONITOR_DEFAULTTONULL) && g_gpu.window.hwnd) {
+    if (!MonitorFromRect(&r, MONITOR_DEFAULTTONULL) && g_app.window.hwnd) {
         RECT main;
-        GetWindowRect(g_gpu.window.hwnd, &main);
+        GetWindowRect(g_app.window.hwnd, &main);
         OffsetRect(&r, main.left + 80 - r.left, main.top + 80 - r.top);
     }
     *out = r;
 }
 
-static void gpu_frame(Win32Window* window, void* user);
-static b32 gpu_hook(Win32Window* window, UINT message, WPARAM wparam, LPARAM lparam, LRESULT* result, void* user);
+static void app_frame(Win32Window* window, void* user);
+static b32 app_hook(Win32Window* window, UINT message, WPARAM wparam, LPARAM lparam, LRESULT* result, void* user);
 
 // Makes the OS windows match the layout's floating windows.
-static void gpu_sync_windows(void) {
-    g_gpu.sync_posted = 0;
-    Dock* d = &g_gpu.dock;
+static void app_sync_windows(void) {
+    g_app.sync_posted = 0;
+    Dock* d = &g_app.dock;
     for (u32 i = 1; i < DOCK_MAX_WINDOWS; ++i) {
-        Win32Window* window = &g_gpu.floats[i];
+        Win32Window* window = &g_app.floats[i];
         if (!d->window_used[i] && window->hwnd) {
-            if (g_gpu.drag_target == i) g_gpu.drag_target = INVALID_INDEX;
+            if (g_app.drag_target == i) g_app.drag_target = INVALID_INDEX;
             win32_window_destroy(window);
             continue;
         }
         if (!d->window_used[i]) continue;
         RECT r;
-        gpu_float_rect(i, &r);
+        app_float_rect(i, &r);
         if (!window->hwnd) {
-            if (!g_gpu.window.hwnd ||
-                !win32_window_create(window, g_gpu.instance, g_gpu.renderer, g_gpu.window.hwnd, L"Jooballin IDE", r.left,
-                                     r.top, r.right - r.left, r.bottom - r.top, gpu_frame, gpu_hook,
+            if (!g_app.window.hwnd ||
+                !win32_window_create(window, g_app.instance, g_app.renderer, g_app.window.hwnd, L"Jooballin IDE", r.left,
+                                     r.top, r.right - r.left, r.bottom - r.top, app_frame, app_hook,
                                      (void*)(uintptr_t)i)) {
                 // No window for it: its panels go back to the main window.
                 for (u32 p = 0; p < d->panel_count; ++p) {
@@ -3884,10 +3883,10 @@ static void gpu_sync_windows(void) {
 }
 
 // The caption of a floating window: the shown panel's name and a close
-// button; dragging it moves the window (and can dock it, gpu_float_move).
-static u32 gpu_float_caption(Ui* ui, UiRect r, u32 index) {
+// button; dragging it moves the window (and can dock it, app_float_move).
+static u32 app_float_caption(Ui* ui, UiRect r, u32 index) {
     const UiColors* c = &ui->colors;
-    Dock* d = &g_gpu.dock;
+    Dock* d = &g_app.dock;
     ui_fill(ui, r, c->title_bar);
     ui_register_hit(ui, ui_id(ui, STR("##caption")), r, UI_HIT_CAPTION);
     UiRect close = ui_cut_right(&r, ui->m.caption_button_width);
@@ -3899,76 +3898,76 @@ static u32 gpu_float_caption(Ui* ui, UiRect r, u32 index) {
     if (dock_is_group(d, root) && d->node_active[root] != INVALID_INDEX) {
         UiDockPanel info;
         memset(&info, 0, sizeof(info));
-        gpu_dock_panel_info(0, d->node_active[root], &info);
+        app_dock_panel_info(0, d->node_active[root], &info);
         title = info.label;
     }
     ui_cut_left(&r, ui->m.padding);
     ui_text(ui, UI_FONT_UI, r, title, ui->vp->active ? c->title_text : c->title_text_inactive, UI_ALIGN_LEFT);
-    return resp.clicked ? (u32)GPU_CMD_CLOSE_WINDOW_BASE + index : 0u;
+    return resp.clicked ? (u32)APP_CMD_CLOSE_WINDOW_BASE + index : 0u;
 }
 
-static u32 gpu_build_float(Ui* ui, UiRect screen, u32 index) {
+static u32 app_build_float(Ui* ui, UiRect screen, u32 index) {
     UiRect rest = screen;
-    u32 command = gpu_float_caption(ui, ui_cut_top(&rest, ui->m.title_height), index);
-    u32 dock_command = gpu_dock_area(ui, rest, index);
+    u32 command = app_float_caption(ui, ui_cut_top(&rest, ui->m.title_height), index);
+    u32 dock_command = app_dock_area(ui, rest, index);
     if (dock_command) command = dock_command;
-    u32 shortcut = gpu_shortcuts(ui);
+    u32 shortcut = app_shortcuts(ui);
     if (shortcut) command = shortcut;
     return command;
 }
 
 // Closing a floating window closes its panels (documents ask about unsaved
 // changes; the window stays while one is asked about).
-static void gpu_close_window(u32 index) {
-    Dock* d = &g_gpu.dock;
+static void app_close_window(u32 index) {
+    Dock* d = &g_app.dock;
     if (index == 0 || index >= DOCK_MAX_WINDOWS) return;
-    for (u32 p = 0; p < d->panel_count && !g_gpu.prompt_open; ++p) {
-        if (dock_panel_window(d, p) == index) gpu_request_close_panel(p);
+    for (u32 p = 0; p < d->panel_count && !g_app.prompt_open; ++p) {
+        if (dock_panel_window(d, p) == index) app_request_close_panel(p);
     }
-    gpu_post_sync();
-    gpu_dirty();
+    app_post_sync();
+    app_dirty();
 }
 
 // Moving a floating window by its caption shows the drop guides of the
 // window under the mouse; releasing over a guide docks the window's panels
 // there (Visual Studio's way of docking a floating window).
-static void gpu_float_move(u32 index, POINT pt) {
-    Dock* d = &g_gpu.dock;
-    UiDock* ud = &g_gpu.ui_dock;
+static void app_float_move(u32 index, POINT pt) {
+    Dock* d = &g_app.dock;
+    UiDock* ud = &g_app.ui_dock;
     u32 root = d->window_root[index];
     if (!dock_is_group(d, root) || d->node_active[root] == INVALID_INDEX) return;
-    g_gpu.moving_window = index;
-    g_gpu.moving_panel = d->node_active[root];
-    u32 target = gpu_window_at(pt, index);
-    gpu_set_drag_target(target);
-    ud->drag_panel = g_gpu.moving_panel;
+    g_app.moving_window = index;
+    g_app.moving_panel = d->node_active[root];
+    u32 target = app_window_at(pt, index);
+    app_set_drag_target(target);
+    ud->drag_panel = g_app.moving_panel;
     ud->drag_window = target;
     ud->drag_inside = target != INVALID_INDEX;
     if (target != INVALID_INDEX) {
-        ScreenToClient(gpu_window(target)->hwnd, &pt);
+        ScreenToClient(app_window(target)->hwnd, &pt);
         ud->drag_x = (f32)pt.x;
         ud->drag_y = (f32)pt.y;
         // The modal move loop does not return to the message loop: draw now.
-        win32_window_render(gpu_window(target));
+        win32_window_render(app_window(target));
     } else {
         memset(&ud->drop, 0, sizeof(ud->drop));
     }
 }
 
-static void gpu_float_move_end(u32 index) {
-    Dock* d = &g_gpu.dock;
-    UiDock* ud = &g_gpu.ui_dock;
-    if (g_gpu.moving_window != index) return;
-    u32 panel = g_gpu.moving_panel;
+static void app_float_move_end(u32 index) {
+    Dock* d = &g_app.dock;
+    UiDock* ud = &g_app.ui_dock;
+    if (g_app.moving_window != index) return;
+    u32 panel = g_app.moving_panel;
     UiDockDrop drop = ud->drop;
     u32 target = ud->drag_inside ? ud->drag_window : INVALID_INDEX;
-    g_gpu.moving_window = 0;
-    g_gpu.moving_panel = INVALID_INDEX;
+    g_app.moving_window = 0;
+    g_app.moving_panel = INVALID_INDEX;
     ud->drag_panel = INVALID_INDEX;
     ud->drag_window = INVALID_INDEX;
     ud->drag_inside = 0;
     memset(&ud->drop, 0, sizeof(ud->drop));
-    gpu_set_drag_target(INVALID_INDEX);
+    app_set_drag_target(INVALID_INDEX);
     if (target != INVALID_INDEX && dock_panel_used(d, panel) && drop.kind != UI_DOCK_DROP_NONE) {
         // Every tab of the window goes along, the shown one first.
         u32 panels[DOCK_MAX_PANELS];
@@ -3981,15 +3980,15 @@ static void gpu_float_move_end(u32 index) {
         }
         if (placed) dock_activate(d, panel);
     }
-    gpu_post_sync();
-    gpu_dirty();
+    app_post_sync();
+    app_dirty();
 }
 
 // The main window's panels: the dock, each group's shown panel, the
 // auto-hidden panel that slid out and the drop guides while dragging.
-static u32 gpu_dock_area(Ui* ui, UiRect r, u32 window) {
-    Dock* d = &g_gpu.dock;
-    UiDock* ud = &g_gpu.ui_dock;
+static u32 app_dock_area(Ui* ui, UiRect r, u32 window) {
+    Dock* d = &g_app.dock;
+    UiDock* ud = &g_app.ui_dock;
     u32 command = 0;
     UiDockResult out;
     ui_dock_result_init(&out);
@@ -4002,52 +4001,52 @@ static u32 gpu_dock_area(Ui* ui, UiRect r, u32 window) {
             ui_fill(ui, content, ui->colors.background);
             continue;
         }
-        u32 chosen = gpu_panel_view(ui, panel, content);
+        u32 chosen = app_panel_view(ui, panel, content);
         if (chosen) command = chosen;
     }
     UiRect flyout;
     u32 shown = ui_dock_flyout(ui, ud, window, &flyout, &out);
     if (shown != INVALID_INDEX) {
-        u32 chosen = gpu_panel_view(ui, shown, flyout);
+        u32 chosen = app_panel_view(ui, shown, flyout);
         if (chosen) command = chosen;
     }
     ui_dock_overlay(ui, ud, window, &out);
-    if (out.float_panel != INVALID_INDEX) gpu_float_panel(out.float_panel, window, out.float_x, out.float_y);
+    if (out.float_panel != INVALID_INDEX) app_float_panel(out.float_panel, window, out.float_x, out.float_y);
     // A drag that ended leaves no guides behind in the window it was over.
-    if (!ui_dock_dragging(ud) && g_gpu.drag_target != INVALID_INDEX) gpu_set_drag_target(INVALID_INDEX);
-    if (out.closed != INVALID_INDEX) gpu_request_close_panel(out.closed);
+    if (!ui_dock_dragging(ud) && g_app.drag_target != INVALID_INDEX) app_set_drag_target(INVALID_INDEX);
+    if (out.closed != INVALID_INDEX) app_request_close_panel(out.closed);
     if (out.activated != INVALID_INDEX && dock_panel_used(d, out.activated)) {
-        gpu_activate_panel(out.activated);
-        gpu_focus_panel(out.activated);
+        app_activate_panel(out.activated);
+        app_focus_panel(out.activated);
     }
-    if (out.changed) gpu_dirty();
+    if (out.changed) app_dirty();
     // The tab menu.
     UiId menu = ui_id(ui, STR("tab menu"));
     if (out.context != INVALID_INDEX && dock_panel_used(d, out.context)) {
-        g_gpu.context_panel = out.context;
+        g_app.context_panel = out.context;
         ui_open_context_menu(ui, menu, out.context_x, out.context_y, 0);
     }
-    u32 panel = g_gpu.context_panel;
+    u32 panel = g_app.context_panel;
     if (dock_panel_used(d, panel)) {
         b32 document = dock_is_document(d, panel);
         b32 hidden = d->panel_hidden[panel] != 0;
         b32 alone = d->panel_node[panel] == INVALID_INDEX || dock_tab_count(d, d->panel_node[panel]) < 2;
         u32 unless_split = document && !alone ? 0u : (u32)UI_MENU_DISABLED;
-        GpuDocument* doc = gpu_file_panel_document(panel);
+        AppDocument* doc = app_file_panel_document(panel);
         u32 unless_file = doc && doc->path[0] ? 0u : (u32)UI_MENU_DISABLED;
         UiMenuItem items[] = {
-            { STR("&Close"), document ? STR("Ctrl+W") : STR(""), GPU_CMD_PANEL_CLOSE, 0, 0, 0 },
+            { STR("&Close"), document ? STR("Ctrl+W") : STR(""), APP_CMD_PANEL_CLOSE, 0, 0, 0 },
             { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
-            { STR("New &Vertical Document Group"), STR(""), GPU_CMD_PANEL_GROUP_RIGHT, unless_split, 0, 0 },
-            { STR("New &Horizontal Document Group"), STR(""), GPU_CMD_PANEL_GROUP_BELOW, unless_split, 0, 0 },
+            { STR("New &Vertical Document Group"), STR(""), APP_CMD_PANEL_GROUP_RIGHT, unless_split, 0, 0 },
+            { STR("New &Horizontal Document Group"), STR(""), APP_CMD_PANEL_GROUP_BELOW, unless_split, 0, 0 },
             { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
             { hidden ? STR("&Dock") : STR("&Auto Hide"), STR(""),
-              hidden ? (u32)GPU_CMD_PANEL_DOCK : (u32)GPU_CMD_PANEL_AUTO_HIDE,
+              hidden ? (u32)APP_CMD_PANEL_DOCK : (u32)APP_CMD_PANEL_AUTO_HIDE,
               !hidden && dock_group_has_documents(d, d->panel_node[panel]) ? (u32)UI_MENU_DISABLED : 0u, 0, 0 },
             { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
-            { STR("Open Containing Folder in File E&xplorer"), STR(""), GPU_CMD_PANEL_REVEAL_EXPLORER,
+            { STR("Open Containing Folder in File E&xplorer"), STR(""), APP_CMD_PANEL_REVEAL_EXPLORER,
               unless_file, 0, 0 },
-            { STR("Open Containing Folder in &Terminal"), STR(""), GPU_CMD_PANEL_REVEAL_TERMINAL,
+            { STR("Open Containing Folder in &Terminal"), STR(""), APP_CMD_PANEL_REVEAL_TERMINAL,
               unless_file, 0, 0 },
         };
         u32 chosen = ui_context_menu(ui, menu, items, ARRAY_COUNT(items));
@@ -4059,46 +4058,46 @@ static u32 gpu_dock_area(Ui* ui, UiRect r, u32 window) {
 // ---------------------------------------------------------------------------
 // The toolbar: configuration, platform, startup project, Start, Build, Stop.
 
-static String gpu_build_name_item(void* user, u32 index) {
+static String app_build_name_item(void* user, u32 index) {
     (void)user;
-    return g_gpu.workspace.sol.configs[g_gpu.build_names[index]].configuration;
+    return g_app.workspace.sol.configs[g_app.build_names[index]].configuration;
 }
 
-static String gpu_build_platform_item(void* user, u32 index) {
+static String app_build_platform_item(void* user, u32 index) {
     (void)user;
-    return g_gpu.workspace.sol.configs[g_gpu.build_platforms[index]].platform;
+    return g_app.workspace.sol.configs[g_app.build_platforms[index]].platform;
 }
 
-static String gpu_build_project_item(void* user, u32 index) {
+static String app_build_project_item(void* user, u32 index) {
     (void)user;
-    return g_gpu.workspace.sol.projects[g_gpu.build_projects[index]].name;
+    return g_app.workspace.sol.projects[g_app.build_projects[index]].name;
 }
 
 // Wide enough for the widest item (and the chevron), within limits.
-static f32 gpu_combo_width(Ui* ui, u32 count, UiComboItemFn item, f32 min_width, f32 max_width) {
+static f32 app_combo_width(Ui* ui, u32 count, UiComboItemFn item, f32 min_width, f32 max_width) {
     f32 w = 0.0f;
     for (u32 i = 0; i < MIN(count, 256u); ++i) w = MAX(w, ui_text_width(ui, UI_FONT_UI, item(0, i)));
     w += ui->m.button_height + 1.5f * ui->m.padding;
-    return gpu_round(MIN(MAX(w, min_width * ui->m.scale), max_width * ui->m.scale));
+    return app_round(MIN(MAX(w, min_width * ui->m.scale), max_width * ui->m.scale));
 }
 
-enum GpuToolIcon {
-    GPU_TOOL_NONE = 0,
-    GPU_TOOL_PLAY,    // a green triangle
-    GPU_TOOL_STOP,    // a red square
+enum AppToolIcon {
+    APP_TOOL_NONE = 0,
+    APP_TOOL_PLAY,    // a green triangle
+    APP_TOOL_STOP,    // a red square
 };
 
-static f32 gpu_toolbar_height(const UiMetrics* m) {
-    return gpu_round(m->button_height + 0.75f * m->padding);
+static f32 app_toolbar_height(const UiMetrics* m) {
+    return app_round(m->button_height + 0.75f * m->padding);
 }
 
 // A flat toolbar button with an icon and/or a label. Returns 1 when clicked.
-static b32 gpu_tool_button(Ui* ui, UiRect* row, UiId id, u32 icon, String label, b32 enabled) {
+static b32 app_tool_button(Ui* ui, UiRect* row, UiId id, u32 icon, String label, b32 enabled) {
     const UiColors* c = &ui->colors;
     const UiMetrics* m = &ui->m;
     f32 h = ui_height(*row);
     f32 w = (icon ? h : m->padding) + (label.len ? ui_text_width(ui, UI_FONT_UI, label) + m->padding : 0.0f);
-    UiRect b = ui_cut_left(row, gpu_round(w));
+    UiRect b = ui_cut_left(row, app_round(w));
     UiResponse resp;
     memset(&resp, 0, sizeof(resp));
     if (enabled) resp = ui_interact(ui, id, b, 0);
@@ -4108,22 +4107,22 @@ static b32 gpu_tool_button(Ui* ui, UiRect* row, UiId id, u32 icon, String label,
     if (icon) {
         UiRect glyph = ui_cut_left(&content, h);
         u32 color = !enabled ? c->text_disabled
-                  : icon == GPU_TOOL_PLAY ? (ui->light ? DRAW_RGB(0x38, 0x8A, 0x34) : DRAW_RGB(0x89, 0xD1, 0x85))
+                  : icon == APP_TOOL_PLAY ? (ui->light ? DRAW_RGB(0x38, 0x8A, 0x34) : DRAW_RGB(0x89, 0xD1, 0x85))
                                           : (ui->light ? DRAW_RGB(0xC5, 0x0F, 0x1F) : DRAW_RGB(0xF4, 0x87, 0x71));
-        if (icon == GPU_TOOL_PLAY) {
+        if (icon == APP_TOOL_PLAY) {
             // Rows of a triangle pointing right.
-            f32 size = gpu_round(12.0f * m->scale);
-            f32 x = gpu_round(glyph.x0 + (h - size * 0.8f) * 0.5f);
-            f32 y = gpu_round(glyph.y0 + (h - size) * 0.5f);
+            f32 size = app_round(12.0f * m->scale);
+            f32 x = app_round(glyph.x0 + (h - size * 0.8f) * 0.5f);
+            f32 y = app_round(glyph.y0 + (h - size) * 0.5f);
             for (u32 i = 0; i < (u32)size; ++i) {
                 f32 t = ((f32)i + 0.5f) / size;
-                f32 span = gpu_round(size * 0.8f * (1.0f - fabsf(2.0f * t - 1.0f)));
+                f32 span = app_round(size * 0.8f * (1.0f - fabsf(2.0f * t - 1.0f)));
                 if (span > 0.0f) ui_fill(ui, ui_rect(x, y + (f32)i, x + span, y + (f32)i + 1.0f), color);
             }
         } else {
-            f32 size = gpu_round(9.0f * m->scale);
-            f32 x = gpu_round(glyph.x0 + (h - size) * 0.5f);
-            f32 y = gpu_round(glyph.y0 + (h - size) * 0.5f);
+            f32 size = app_round(9.0f * m->scale);
+            f32 x = app_round(glyph.x0 + (h - size) * 0.5f);
+            f32 y = app_round(glyph.y0 + (h - size) * 0.5f);
             ui_fill(ui, ui_rect(x, y, x + size, y + size), color);
         }
     } else {
@@ -4133,84 +4132,84 @@ static b32 gpu_tool_button(Ui* ui, UiRect* row, UiId id, u32 icon, String label,
     return resp.clicked;
 }
 
-static u32 gpu_toolbar(Ui* ui, UiRect r) {
+static u32 app_toolbar(Ui* ui, UiRect r) {
     const UiColors* c = &ui->colors;
     const UiMetrics* m = &ui->m;
     u32 command = 0;
     ui_fill(ui, r, c->title_bar);
     ui_fill(ui, ui_rect(r.x0, r.y1 - m->border, r.x1, r.y1), c->border);
-    Solution* sol = gpu_build_solution();
-    BuildSelection* selection = &g_gpu.build_selection;
-    BuildRunner* runner = &g_gpu.build;
-    b32 busy = g_gpu.build_ready && build_runner_busy(runner);
-    b32 running = g_gpu.build_ready && build_runner_program_running(runner);
+    Solution* sol = app_build_solution();
+    BuildSelection* selection = &g_app.build_selection;
+    BuildRunner* runner = &g_app.build;
+    b32 busy = g_app.build_ready && build_runner_busy(runner);
+    b32 running = g_app.build_ready && build_runner_program_running(runner);
     b32 choose = sol != 0 && !busy;
-    f32 inset = gpu_round((ui_height(r) - m->button_height) * 0.5f);
+    f32 inset = app_round((ui_height(r) - m->button_height) * 0.5f);
     UiRect row = ui_rect(r.x0 + m->padding, r.y0 + inset, r.x1 - m->padding, r.y0 + inset + m->button_height);
-    f32 gap = gpu_round(m->padding * 0.5f);
+    f32 gap = app_round(m->padding * 0.5f);
 
     // Configuration and platform.
-    u32 names = sol ? g_gpu.build_name_count : 0;
-    u32 platforms = sol ? g_gpu.build_platform_count : 0;
+    u32 names = sol ? g_app.build_name_count : 0;
+    u32 platforms = sol ? g_app.build_platform_count : 0;
     s32 name = -1, platform = -1;
     if (sol && selection->config < sol->config_count) {
         const SolutionConfig* current = &sol->configs[selection->config];
         for (u32 i = 0; i < names && name < 0; ++i) {
-            if (str_eq_nocase(sol->configs[g_gpu.build_names[i]].configuration, current->configuration)) name = (s32)i;
+            if (str_eq_nocase(sol->configs[g_app.build_names[i]].configuration, current->configuration)) name = (s32)i;
         }
         for (u32 i = 0; i < platforms && platform < 0; ++i) {
-            if (str_eq_nocase(sol->configs[g_gpu.build_platforms[i]].platform, current->platform)) platform = (s32)i;
+            if (str_eq_nocase(sol->configs[g_app.build_platforms[i]].platform, current->platform)) platform = (s32)i;
         }
     }
-    UiRect box = ui_cut_left(&row, gpu_combo_width(ui, names, gpu_build_name_item, 96.0f, 220.0f));
-    s32 chosen = ui_combo(ui, ui_id(ui, STR("build configuration")), box, names, name, gpu_build_name_item, 0,
+    UiRect box = ui_cut_left(&row, app_combo_width(ui, names, app_build_name_item, 96.0f, 220.0f));
+    s32 chosen = ui_combo(ui, ui_id(ui, STR("build configuration")), box, names, name, app_build_name_item, 0,
                           choose && names > 0);
     if (chosen >= 0 && sol) {
         selection->config = build_pick_configuration(sol, selection->config,
-                                                     sol->configs[g_gpu.build_names[chosen]].configuration);
-        gpu_build_save();
+                                                     sol->configs[g_app.build_names[chosen]].configuration);
+        app_build_save();
     }
     ui_cut_left(&row, gap);
-    box = ui_cut_left(&row, gpu_combo_width(ui, platforms, gpu_build_platform_item, 72.0f, 160.0f));
-    chosen = ui_combo(ui, ui_id(ui, STR("build platform")), box, platforms, platform, gpu_build_platform_item, 0,
+    box = ui_cut_left(&row, app_combo_width(ui, platforms, app_build_platform_item, 72.0f, 160.0f));
+    chosen = ui_combo(ui, ui_id(ui, STR("build platform")), box, platforms, platform, app_build_platform_item, 0,
                       choose && platforms > 0);
     if (chosen >= 0 && sol) {
         selection->config = build_pick_platform(sol, selection->config,
-                                                sol->configs[g_gpu.build_platforms[chosen]].platform);
-        gpu_build_save();
+                                                sol->configs[g_app.build_platforms[chosen]].platform);
+        app_build_save();
     }
     ui_cut_left(&row, 3.0f * gap);
 
     // The startup project and what to do with it.
-    u32 projects = sol ? g_gpu.build_project_count : 0;
+    u32 projects = sol ? g_app.build_project_count : 0;
     s32 project = -1;
     for (u32 i = 0; i < projects && project < 0; ++i) {
-        if (g_gpu.build_projects[i] == selection->project) project = (s32)i;
+        if (g_app.build_projects[i] == selection->project) project = (s32)i;
     }
-    box = ui_cut_left(&row, gpu_combo_width(ui, projects, gpu_build_project_item, 140.0f, 280.0f));
-    chosen = ui_combo(ui, ui_id(ui, STR("build project")), box, projects, project, gpu_build_project_item, 0,
+    box = ui_cut_left(&row, app_combo_width(ui, projects, app_build_project_item, 140.0f, 280.0f));
+    chosen = ui_combo(ui, ui_id(ui, STR("build project")), box, projects, project, app_build_project_item, 0,
                       choose && projects > 0);
     if (chosen >= 0) {
-        selection->project = g_gpu.build_projects[chosen];
-        gpu_build_save();
+        selection->project = g_app.build_projects[chosen];
+        app_build_save();
     }
     ui_cut_left(&row, gap);
-    b32 possible = gpu_build_possible();
-    if (gpu_tool_button(ui, &row, ui_id(ui, STR("build debug")), GPU_TOOL_PLAY, STR("Debug"),
-                        possible && g_gpu.debugger[0])) {
-        command = GPU_CMD_BUILD_DEBUG;
+    b32 possible = app_build_possible();
+    if (app_tool_button(ui, &row, ui_id(ui, STR("build debug")), APP_TOOL_PLAY, STR("Debug"),
+                        possible && g_app.debugger[0])) {
+        command = APP_CMD_BUILD_DEBUG;
     }
     ui_cut_left(&row, gap);
-    if (gpu_tool_button(ui, &row, ui_id(ui, STR("build start")), GPU_TOOL_PLAY, STR("Start"), possible)) {
-        command = GPU_CMD_BUILD_START;
+    if (app_tool_button(ui, &row, ui_id(ui, STR("build start")), APP_TOOL_PLAY, STR("Start"), possible)) {
+        command = APP_CMD_BUILD_START;
     }
     ui_cut_left(&row, gap);
-    if (gpu_tool_button(ui, &row, ui_id(ui, STR("build build")), GPU_TOOL_NONE, STR("Build"), possible)) {
-        command = GPU_CMD_BUILD;
+    if (app_tool_button(ui, &row, ui_id(ui, STR("build build")), APP_TOOL_NONE, STR("Build"), possible)) {
+        command = APP_CMD_BUILD;
     }
     ui_cut_left(&row, gap);
-    if (gpu_tool_button(ui, &row, ui_id(ui, STR("build stop")), GPU_TOOL_STOP, STR(""), busy || running)) {
-        command = GPU_CMD_BUILD_STOP;
+    if (app_tool_button(ui, &row, ui_id(ui, STR("build stop")), APP_TOOL_STOP, STR(""), busy || running)) {
+        command = APP_CMD_BUILD_STOP;
     }
     ui_cut_left(&row, m->padding);
 
@@ -4218,7 +4217,7 @@ static u32 gpu_toolbar(Ui* ui, UiRect r) {
     char text[BUILD_MESSAGE_CAPACITY + 2 * BUILD_NAME_CAPACITY + 64];
     int n = 0;
     u32 color = c->text_dim;
-    if (g_gpu.build_ready) {
+    if (g_app.build_ready) {
         u32 phase = atomic_load_u32(&runner->phase);
         const BuildRequest* q = &runner->request;
         const char* verb = q->action == BUILD_ACTION_CLEAN ? "Cleaning" : q->action == BUILD_ACTION_REBUILD ? "Rebuilding" : "Building";
@@ -4248,7 +4247,7 @@ static u32 gpu_toolbar(Ui* ui, UiRect r) {
         UiRect status = row;
         status.x1 = MIN(status.x1, status.x0 + ui_text_width(ui, UI_FONT_UI, label) + m->padding);
         UiResponse resp = ui_interact(ui, ui_id(ui, STR("build status")), status, 0);
-        if (resp.clicked) command = GPU_CMD_SHOW_OUTPUT;
+        if (resp.clicked) command = APP_CMD_SHOW_OUTPUT;
         ui_set_clip(ui, row);
         ui_text(ui, UI_FONT_UI, row, label, resp.hovered ? c->text : color, UI_ALIGN_LEFT);
         ui_reset_clip(ui);
@@ -4256,21 +4255,21 @@ static u32 gpu_toolbar(Ui* ui, UiRect r) {
     return command;
 }
 
-static void gpu_status(Ui* ui, UiRect r) {
-    char left[GPU_STATUS_BYTES];
-    u32 left_length = workspace_status(&g_gpu.workspace, left, sizeof(left));
+static void app_status(Ui* ui, UiRect r) {
+    char left[APP_STATUS_BYTES];
+    u32 left_length = workspace_status(&g_app.workspace, left, sizeof(left));
     char right[160];
     u32 used = 0;
-    if (workspace_ready(&g_gpu.workspace) && g_gpu.search_ready) {
+    if (workspace_ready(&g_app.workspace) && g_app.search_ready) {
         SearchProgress progress;
-        search_progress(&g_gpu.search, &progress);
+        search_progress(&g_app.search, &progress);
         int n = progress.state == SEARCH_STATE_INDEXING
                     ? snprintf(right, sizeof(right), "Indexing %u of %u files   ", progress.files_done,
                                progress.source_files)
                     : snprintf(right, sizeof(right), "%u symbols   ", progress.symbols);
         used = n > 0 ? MIN((u32)n, (u32)sizeof(right) - 1) : 0;
     }
-    GpuDocument* doc = gpu_active_document();
+    AppDocument* doc = app_active_document();
     if (doc) {
         // Line and character column of the primary caret.
         EditorBuffer* e = &doc->editor;
@@ -4286,7 +4285,7 @@ static void gpu_status(Ui* ui, UiRect r) {
     ui_status_bar(ui, r, str_make(left, left_length), str_make(right, used));
 }
 
-static void gpu_menu_item(UiMenuItem* item, String label, u32 command, u32 flags) {
+static void app_menu_item(UiMenuItem* item, String label, u32 command, u32 flags) {
     item->label = label;
     item->shortcut = STR("");
     item->command = command;
@@ -4296,133 +4295,133 @@ static void gpu_menu_item(UiMenuItem* item, String label, u32 command, u32 flags
 }
 
 // Builds the whole window; returns the command chosen in this frame.
-static u32 gpu_build_ui(Ui* ui, UiRect screen) {
+static u32 app_build_ui(Ui* ui, UiRect screen) {
     const UiMetrics* m = &ui->m;
-    Workspace* ws = &g_gpu.workspace;
+    Workspace* ws = &g_app.workspace;
     u32 command = 0;
     u32 unless_loaded = workspace_ready(ws) ? 0u : (u32)UI_MENU_DISABLED;
     u32 unless_solution = ws->path[0] ? 0u : (u32)UI_MENU_DISABLED;
-    u32 unless_tab = gpu_active_document() ? 0u : (u32)UI_MENU_DISABLED;
-    u32 unless_panel = dock_panel_used(&g_gpu.dock, g_gpu.dock.active_document) ? 0u : (u32)UI_MENU_DISABLED;
-    u32 unless_search = g_gpu.search_ready ? 0u : (u32)UI_MENU_DISABLED;
-    GpuDocument* edited = gpu_active_document();
+    u32 unless_tab = app_active_document() ? 0u : (u32)UI_MENU_DISABLED;
+    u32 unless_panel = dock_panel_used(&g_app.dock, g_app.dock.active_document) ? 0u : (u32)UI_MENU_DISABLED;
+    u32 unless_search = g_app.search_ready ? 0u : (u32)UI_MENU_DISABLED;
+    AppDocument* edited = app_active_document();
     u32 unless_cpp = edited && tree_counterpart_kind(str_cstr(edited->path)) ? 0u : (u32)UI_MENU_DISABLED;
 
     UiMenuItem recent_items[WORKSPACE_RECENT_CAPACITY];
     u32 recent_count = 0;
-    for (u32 i = 0; i < g_gpu.recent.count; ++i) {
-        gpu_menu_item(&recent_items[recent_count++], recent_get(&g_gpu.recent, i), GPU_CMD_RECENT_BASE + i, 0);
+    for (u32 i = 0; i < g_app.recent.count; ++i) {
+        app_menu_item(&recent_items[recent_count++], recent_get(&g_app.recent, i), APP_CMD_RECENT_BASE + i, 0);
     }
-    if (recent_count == 0) gpu_menu_item(&recent_items[recent_count++], STR("No Recent Solutions"), 0, UI_MENU_DISABLED);
+    if (recent_count == 0) app_menu_item(&recent_items[recent_count++], STR("No Recent Solutions"), 0, UI_MENU_DISABLED);
     const UiMenuItem new_items[] = {
-        { STR("Blank &Solution..."), STR("Ctrl+Shift+N"), GPU_CMD_NEW_SOLUTION, 0, 0, 0 },
+        { STR("Blank &Solution..."), STR("Ctrl+Shift+N"), APP_CMD_NEW_SOLUTION, 0, 0, 0 },
     };
     const UiMenuItem add_items[] = {
-        { STR("New &Project..."), STR(""), GPU_CMD_ADD_PROJECT, unless_loaded, 0, 0 },
-        { STR("New &Item..."), STR("Ctrl+Shift+A"), GPU_CMD_ADD_ITEM, unless_loaded, 0, 0 },
-        { STR("&Reference..."), STR(""), GPU_CMD_ADD_REFERENCE, unless_loaded, 0, 0 },
+        { STR("New &Project..."), STR(""), APP_CMD_ADD_PROJECT, unless_loaded, 0, 0 },
+        { STR("New &Item..."), STR("Ctrl+Shift+A"), APP_CMD_ADD_ITEM, unless_loaded, 0, 0 },
+        { STR("&Reference..."), STR(""), APP_CMD_ADD_REFERENCE, unless_loaded, 0, 0 },
     };
     const UiMenuItem file_items[] = {
         { STR("&New"), STR(""), 0, 0, new_items, ARRAY_COUNT(new_items) },
         { STR("A&dd"), STR(""), 0, 0, add_items, ARRAY_COUNT(add_items) },
         { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
-        { STR("&Open Solution..."), STR("Ctrl+O"), GPU_CMD_OPEN_SOLUTION, 0, 0, 0 },
-        { STR("Open &File..."), STR(""), GPU_CMD_OPEN_FILE, 0, 0, 0 },
+        { STR("&Open Solution..."), STR("Ctrl+O"), APP_CMD_OPEN_SOLUTION, 0, 0, 0 },
+        { STR("Open &File..."), STR(""), APP_CMD_OPEN_FILE, 0, 0, 0 },
         { STR("Open &Recent"), STR(""), 0, 0, recent_items, recent_count },
         { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
-        { STR("&Reload Solution"), STR(""), GPU_CMD_RELOAD, unless_solution, 0, 0 },
-        { STR("Re&build Symbol Index"), STR(""), GPU_CMD_REBUILD_INDEX, unless_solution, 0, 0 },
-        { STR("&Close Solution"), STR(""), GPU_CMD_CLOSE_SOLUTION, unless_solution, 0, 0 },
-        { STR("&Save"), STR("Ctrl+S"), GPU_CMD_SAVE, unless_tab, 0, 0 },
-        { STR("Save A&ll"), STR("Ctrl+Shift+S"), GPU_CMD_SAVE_ALL, gpu_document_count() ? 0u : (u32)UI_MENU_DISABLED,
+        { STR("&Reload Solution"), STR(""), APP_CMD_RELOAD, unless_solution, 0, 0 },
+        { STR("Re&build Symbol Index"), STR(""), APP_CMD_REBUILD_INDEX, unless_solution, 0, 0 },
+        { STR("&Close Solution"), STR(""), APP_CMD_CLOSE_SOLUTION, unless_solution, 0, 0 },
+        { STR("&Save"), STR("Ctrl+S"), APP_CMD_SAVE, unless_tab, 0, 0 },
+        { STR("Save A&ll"), STR("Ctrl+Shift+S"), APP_CMD_SAVE_ALL, app_document_count() ? 0u : (u32)UI_MENU_DISABLED,
           0, 0 },
-        { STR("Close &Tab"), STR("Ctrl+W"), GPU_CMD_CLOSE_TAB, unless_panel, 0, 0 },
-        { STR("Exclude Solution Folders from &Defender..."), STR(""), GPU_CMD_DEFENDER_EXCLUDE, unless_loaded, 0, 0 },
+        { STR("Close &Tab"), STR("Ctrl+W"), APP_CMD_CLOSE_TAB, unless_panel, 0, 0 },
+        { STR("Exclude Solution Folders from &Defender..."), STR(""), APP_CMD_DEFENDER_EXCLUDE, unless_loaded, 0, 0 },
         { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
-        { STR("Open &Any File..."), STR("Alt+Shift+O"), GPU_CMD_OPEN_ANY_FILE, unless_search, 0, 0 },
-        { STR("Go To &Symbol..."), STR("Alt+Shift+S"), GPU_CMD_GOTO_SYMBOL, unless_search, 0, 0 },
-        { STR("Toggle &Header/Source File"), STR("Alt+O"), GPU_CMD_TOGGLE_HEADER_SOURCE, unless_cpp, 0, 0 },
+        { STR("Open &Any File..."), STR("Alt+Shift+O"), APP_CMD_OPEN_ANY_FILE, unless_search, 0, 0 },
+        { STR("Go To &Symbol..."), STR("Alt+Shift+S"), APP_CMD_GOTO_SYMBOL, unless_search, 0, 0 },
+        { STR("Toggle &Header/Source File"), STR("Alt+O"), APP_CMD_TOGGLE_HEADER_SOURCE, unless_cpp, 0, 0 },
         { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
-        { STR("E&xit"), STR("Alt+F4"), GPU_CMD_EXIT, 0, 0, 0 },
+        { STR("E&xit"), STR("Alt+F4"), APP_CMD_EXIT, 0, 0, 0 },
     };
     u32 unless_undo = edited && edited->editor.undo_position > 0 ? 0u : (u32)UI_MENU_DISABLED;
     u32 unless_redo = edited && edited->editor.undo_position < edited->editor.undo_count ? 0u : (u32)UI_MENU_DISABLED;
     const UiMenuItem intellisense_items[] = {
-        { STR("List &Members"), STR("Ctrl+J"), GPU_CMD_LIST_MEMBERS, unless_tab, 0, 0 },
-        { STR("&Parameter Info"), STR("Ctrl+Shift+Space"), GPU_CMD_PARAMETER_INFO, unless_tab, 0, 0 },
-        { STR("Complete &Word"), STR("Ctrl+Space"), GPU_CMD_COMPLETE_WORD, unless_tab, 0, 0 },
+        { STR("List &Members"), STR("Ctrl+J"), APP_CMD_LIST_MEMBERS, unless_tab, 0, 0 },
+        { STR("&Parameter Info"), STR("Ctrl+Shift+Space"), APP_CMD_PARAMETER_INFO, unless_tab, 0, 0 },
+        { STR("Complete &Word"), STR("Ctrl+Space"), APP_CMD_COMPLETE_WORD, unless_tab, 0, 0 },
     };
     const UiMenuItem edit_items[] = {
-        { STR("&Undo"), STR("Ctrl+Z"), GPU_CMD_UNDO, unless_undo, 0, 0 },
-        { STR("&Redo"), STR("Ctrl+Y"), GPU_CMD_REDO, unless_redo, 0, 0 },
+        { STR("&Undo"), STR("Ctrl+Z"), APP_CMD_UNDO, unless_undo, 0, 0 },
+        { STR("&Redo"), STR("Ctrl+Y"), APP_CMD_REDO, unless_redo, 0, 0 },
         { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
-        { STR("Cu&t"), STR("Ctrl+X"), GPU_CMD_CUT, unless_tab, 0, 0 },
-        { STR("&Copy"), STR("Ctrl+C"), GPU_CMD_COPY, 0, 0, 0 },
-        { STR("&Paste"), STR("Ctrl+V"), GPU_CMD_PASTE, unless_tab, 0, 0 },
-        { STR("Select &All"), STR("Ctrl+A"), GPU_CMD_SELECT_ALL, 0, 0, 0 },
+        { STR("Cu&t"), STR("Ctrl+X"), APP_CMD_CUT, unless_tab, 0, 0 },
+        { STR("&Copy"), STR("Ctrl+C"), APP_CMD_COPY, 0, 0, 0 },
+        { STR("&Paste"), STR("Ctrl+V"), APP_CMD_PASTE, unless_tab, 0, 0 },
+        { STR("Select &All"), STR("Ctrl+A"), APP_CMD_SELECT_ALL, 0, 0, 0 },
         { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
-        { STR("&Find..."), STR("Ctrl+F"), GPU_CMD_FIND, unless_tab, 0, 0 },
-        { STR("Find &Next"), STR("F3"), GPU_CMD_FIND_NEXT, unless_tab, 0, 0 },
-        { STR("Find Pre&vious"), STR("Shift+F3"), GPU_CMD_FIND_PREVIOUS, unless_tab, 0, 0 },
-        { STR("Find in F&iles..."), STR("Ctrl+Shift+F"), GPU_CMD_FIND_IN_FILES, unless_search, 0, 0 },
-        { STR("Find All Re&ferences"), STR("Alt+Shift+F"), GPU_CMD_FIND_REFERENCES_AT, unless_search, 0, 0 },
+        { STR("&Find..."), STR("Ctrl+F"), APP_CMD_FIND, unless_tab, 0, 0 },
+        { STR("Find &Next"), STR("F3"), APP_CMD_FIND_NEXT, unless_tab, 0, 0 },
+        { STR("Find Pre&vious"), STR("Shift+F3"), APP_CMD_FIND_PREVIOUS, unless_tab, 0, 0 },
+        { STR("Find in F&iles..."), STR("Ctrl+Shift+F"), APP_CMD_FIND_IN_FILES, unless_search, 0, 0 },
+        { STR("Find All Re&ferences"), STR("Alt+Shift+F"), APP_CMD_FIND_REFERENCES_AT, unless_search, 0, 0 },
         { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
         { STR("I&ntelliSense"), STR(""), 0, 0, intellisense_items, ARRAY_COUNT(intellisense_items) },
     };
     b32 every_view = 1;
-    for (u32 v = 0; v < GPU_EXPLORER_VIEWS; ++v) {
-        if (dock_find(&g_gpu.dock, GPU_PANEL_EXPLORER, v) == INVALID_INDEX) every_view = 0;
+    for (u32 v = 0; v < APP_EXPLORER_VIEWS; ++v) {
+        if (dock_find(&g_app.dock, APP_PANEL_EXPLORER, v) == INVALID_INDEX) every_view = 0;
     }
-    b32 statistics = dock_find(&g_gpu.dock, GPU_PANEL_STATISTICS, 0) != INVALID_INDEX;
+    b32 statistics = dock_find(&g_app.dock, APP_PANEL_STATISTICS, 0) != INVALID_INDEX;
     const UiMenuItem view_items[] = {
-        { STR("Solution E&xplorer"), STR("Ctrl+Alt+L"), GPU_CMD_SHOW_EXPLORER, 0, 0, 0 },
-        { STR("&New Solution Explorer View"), STR(""), GPU_CMD_NEW_EXPLORER, every_view ? (u32)UI_MENU_DISABLED : 0u,
+        { STR("Solution E&xplorer"), STR("Ctrl+Alt+L"), APP_CMD_SHOW_EXPLORER, 0, 0, 0 },
+        { STR("&New Solution Explorer View"), STR(""), APP_CMD_NEW_EXPLORER, every_view ? (u32)UI_MENU_DISABLED : 0u,
           0, 0 },
-        { STR("O&utput"), STR("Ctrl+Alt+O"), GPU_CMD_SHOW_OUTPUT, 0, 0, 0 },
-        { STR("&Terminal"), STR("Ctrl+`"), GPU_CMD_SHOW_TERMINAL, 0, 0, 0 },
-        { STR("&Find Results"), STR(""), GPU_CMD_SHOW_FIND_RESULTS, unless_search, 0, 0 },
+        { STR("O&utput"), STR("Ctrl+Alt+O"), APP_CMD_SHOW_OUTPUT, 0, 0, 0 },
+        { STR("&Terminal"), STR("Ctrl+`"), APP_CMD_SHOW_TERMINAL, 0, 0, 0 },
+        { STR("&Find Results"), STR(""), APP_CMD_SHOW_FIND_RESULTS, unless_search, 0, 0 },
         { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
-        { STR("&Expand All"), STR(""), GPU_CMD_EXPAND_ALL, unless_loaded, 0, 0 },
-        { STR("&Collapse All"), STR(""), GPU_CMD_COLLAPSE_ALL, unless_loaded, 0, 0 },
+        { STR("&Expand All"), STR(""), APP_CMD_EXPAND_ALL, unless_loaded, 0, 0 },
+        { STR("&Collapse All"), STR(""), APP_CMD_COLLAPSE_ALL, unless_loaded, 0, 0 },
         { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
-        { STR("Zoom &In"), STR("Ctrl++"), GPU_CMD_ZOOM_IN, 0, 0, 0 },
-        { STR("Zoom &Out"), STR("Ctrl+-"), GPU_CMD_ZOOM_OUT, 0, 0, 0 },
-        { STR("&Reset Zoom"), STR("Ctrl+0"), GPU_CMD_ZOOM_RESET, 0, 0, 0 },
+        { STR("Zoom &In"), STR("Ctrl++"), APP_CMD_ZOOM_IN, 0, 0, 0 },
+        { STR("Zoom &Out"), STR("Ctrl+-"), APP_CMD_ZOOM_OUT, 0, 0, 0 },
+        { STR("&Reset Zoom"), STR("Ctrl+0"), APP_CMD_ZOOM_RESET, 0, 0, 0 },
         { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
-        { STR("Renderer &Statistics"), STR(""), GPU_CMD_STATISTICS, statistics ? (u32)UI_MENU_CHECKED : 0u, 0, 0 },
-        { STR("&Dark Mode"), STR(""), GPU_CMD_DARK_MODE, ui->light ? 0u : (u32)UI_MENU_CHECKED, 0, 0 },
+        { STR("Renderer &Statistics"), STR(""), APP_CMD_STATISTICS, statistics ? (u32)UI_MENU_CHECKED : 0u, 0, 0 },
+        { STR("&Dark Mode"), STR(""), APP_CMD_DARK_MODE, ui->light ? 0u : (u32)UI_MENU_CHECKED, 0, 0 },
         { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
-        { STR("Reset &Layout"), STR(""), GPU_CMD_RESET_LAYOUT, 0, 0, 0 },
+        { STR("Reset &Layout"), STR(""), APP_CMD_RESET_LAYOUT, 0, 0, 0 },
     };
     // Build.
-    Solution* build_sol = gpu_build_solution();
-    String startup = build_sol && g_gpu.build_selection.project < build_sol->project_count
-                         ? build_sol->projects[g_gpu.build_selection.project].name
+    Solution* build_sol = app_build_solution();
+    String startup = build_sol && g_app.build_selection.project < build_sol->project_count
+                         ? build_sol->projects[g_app.build_selection.project].name
                          : STR("Startup Project");
     char build_label[BUILD_NAME_CAPACITY + 16], rebuild_label[BUILD_NAME_CAPACITY + 16], clean_label[BUILD_NAME_CAPACITY + 16];
     int build_n = snprintf(build_label, sizeof(build_label), "&Build %.*s", (int)MIN(startup.len, 200u), startup.data);
     int rebuild_n = snprintf(rebuild_label, sizeof(rebuild_label), "&Rebuild %.*s", (int)MIN(startup.len, 200u), startup.data);
     int clean_n = snprintf(clean_label, sizeof(clean_label), "&Clean %.*s", (int)MIN(startup.len, 200u), startup.data);
-    b32 build_busy = g_gpu.build_ready && build_runner_busy(&g_gpu.build);
-    b32 program_running = g_gpu.build_ready && build_runner_program_running(&g_gpu.build);
-    u32 unless_build = gpu_build_possible() ? 0u : (u32)UI_MENU_DISABLED;
+    b32 build_busy = g_app.build_ready && build_runner_busy(&g_app.build);
+    b32 program_running = g_app.build_ready && build_runner_program_running(&g_app.build);
+    u32 unless_build = app_build_possible() ? 0u : (u32)UI_MENU_DISABLED;
     const UiMenuItem build_items[] = {
-        { STR("Start &Debugging (raddbg)"), STR("F5"), GPU_CMD_BUILD_DEBUG,
-          g_gpu.debugger[0] ? unless_build : (u32)UI_MENU_DISABLED, 0, 0 },
-        { STR("&Start Without Debugging"), STR("Ctrl+F5"), GPU_CMD_BUILD_START, unless_build, 0, 0 },
-        { STR("Toggle Brea&kpoint (raddbg)"), STR("F9"), GPU_CMD_TOGGLE_BREAKPOINT,
-          g_gpu.debugger_following && gpu_active_document() ? 0u : (u32)UI_MENU_DISABLED, 0, 0 },
+        { STR("Start &Debugging (raddbg)"), STR("F5"), APP_CMD_BUILD_DEBUG,
+          g_app.debugger[0] ? unless_build : (u32)UI_MENU_DISABLED, 0, 0 },
+        { STR("&Start Without Debugging"), STR("Ctrl+F5"), APP_CMD_BUILD_START, unless_build, 0, 0 },
+        { STR("Toggle Brea&kpoint (raddbg)"), STR("F9"), APP_CMD_TOGGLE_BREAKPOINT,
+          g_app.debugger_following && app_active_document() ? 0u : (u32)UI_MENU_DISABLED, 0, 0 },
         { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
-        { str_make(build_label, (u32)MAX(build_n, 0)), STR("Ctrl+Shift+B"), GPU_CMD_BUILD, unless_build, 0, 0 },
-        { str_make(rebuild_label, (u32)MAX(rebuild_n, 0)), STR(""), GPU_CMD_BUILD_REBUILD, unless_build, 0, 0 },
-        { str_make(clean_label, (u32)MAX(clean_n, 0)), STR(""), GPU_CMD_BUILD_CLEAN, unless_build, 0, 0 },
-        { build_busy ? STR("Cance&l Build") : STR("S&top Program"), STR("Shift+F5"), GPU_CMD_BUILD_STOP,
+        { str_make(build_label, (u32)MAX(build_n, 0)), STR("Ctrl+Shift+B"), APP_CMD_BUILD, unless_build, 0, 0 },
+        { str_make(rebuild_label, (u32)MAX(rebuild_n, 0)), STR(""), APP_CMD_BUILD_REBUILD, unless_build, 0, 0 },
+        { str_make(clean_label, (u32)MAX(clean_n, 0)), STR(""), APP_CMD_BUILD_CLEAN, unless_build, 0, 0 },
+        { build_busy ? STR("Cance&l Build") : STR("S&top Program"), STR("Shift+F5"), APP_CMD_BUILD_STOP,
           build_busy || program_running ? 0u : (u32)UI_MENU_DISABLED, 0, 0 },
         { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
-        { STR("&Output"), STR("Ctrl+Alt+O"), GPU_CMD_SHOW_OUTPUT, 0, 0, 0 },
+        { STR("&Output"), STR("Ctrl+Alt+O"), APP_CMD_SHOW_OUTPUT, 0, 0, 0 },
     };
     static const UiMenuItem help_items[] = {
-        { STR("&About Jooballin IDE"), STR(""), GPU_CMD_ABOUT, 0, 0, 0 },
+        { STR("&About Jooballin IDE"), STR(""), APP_CMD_ABOUT, 0, 0, 0 },
     };
     const UiMenu menus[] = {
         { STR("&File"), file_items, ARRAY_COUNT(file_items) },
@@ -4433,15 +4432,15 @@ static u32 gpu_build_ui(Ui* ui, UiRect screen) {
     };
 
     // The finder floats over everything (except menus) and takes the keys first.
-    gpu_finder(ui, screen);
+    app_finder(ui, screen);
 
     UiRect rest = screen;
     UiRect title_bar = ui_cut_top(&rest, m->title_height);
     String name = ws->path[0] ? path_file_name(str_cstr(ws->path)) : STR("");
-    GpuDocument* active = gpu_active_document();
+    AppDocument* active = app_active_document();
     if (!name.len && active) name = path_file_name(str_cstr(active->path));
     char title[512];
-    const char* changed = gpu_any_unsaved() ? " *" : "";
+    const char* changed = app_any_unsaved() ? " *" : "";
     int title_length = name.len ? snprintf(title, sizeof(title), "%.*s%s - Jooballin IDE", (int)MIN(name.len, 400u),
                                            name.data, changed)
                                 : snprintf(title, sizeof(title), "Jooballin IDE");
@@ -4449,116 +4448,116 @@ static u32 gpu_build_ui(Ui* ui, UiRect screen) {
     u32 action = ui_title_bar(ui, title_bar, str_make(title, (u32)MAX(title_length, 0)), menus, ARRAY_COUNT(menus),
                               &menu_command);
     if (menu_command) command = menu_command;
-    if (action == UI_CHROME_MINIMIZE) command = GPU_CMD_MINIMIZE;
-    else if (action == UI_CHROME_MAXIMIZE) command = GPU_CMD_MAXIMIZE;
-    else if (action == UI_CHROME_RESTORE) command = GPU_CMD_RESTORE;
-    else if (action == UI_CHROME_CLOSE) command = GPU_CMD_CLOSE;
+    if (action == UI_CHROME_MINIMIZE) command = APP_CMD_MINIMIZE;
+    else if (action == UI_CHROME_MAXIMIZE) command = APP_CMD_MAXIMIZE;
+    else if (action == UI_CHROME_RESTORE) command = APP_CMD_RESTORE;
+    else if (action == UI_CHROME_CLOSE) command = APP_CMD_CLOSE;
 
-    u32 tool_command = gpu_toolbar(ui, ui_cut_top(&rest, gpu_toolbar_height(m)));
+    u32 tool_command = app_toolbar(ui, ui_cut_top(&rest, app_toolbar_height(m)));
     if (tool_command) command = tool_command;
-    gpu_status(ui, ui_cut_bottom(&rest, m->status_height));
-    u32 dock_command = gpu_dock_area(ui, rest, 0);
+    app_status(ui, ui_cut_bottom(&rest, m->status_height));
+    u32 dock_command = app_dock_area(ui, rest, 0);
     if (dock_command) command = dock_command;
 
     static const String ok[] = { STR("OK") };
-    if (g_gpu.create.open) {
-        u32 create_command = g_gpu.create_kind == SCAFFOLD_ITEM                ? gpu_add_item_frame(ui)
-                             : g_gpu.create_kind == SCAFFOLD_PACKAGE_REFERENCE ? gpu_add_reference_frame(ui)
-                                                                               : gpu_create_frame(ui);
+    if (g_app.create.open) {
+        u32 create_command = g_app.create_kind == SCAFFOLD_ITEM                ? app_add_item_frame(ui)
+                             : g_app.create_kind == SCAFFOLD_PACKAGE_REFERENCE ? app_add_reference_frame(ui)
+                                                                               : app_create_frame(ui);
         if (create_command) command = create_command;
-    } else if (g_gpu.about_open) {
+    } else if (g_app.about_open) {
         u32 chosen = ui_message_box(ui, ui_id(ui, STR("about")), STR("About Jooballin IDE"),
                                     STR("Jooballin IDE\n\nEverything here is drawn by the IDE's "
                                         "own renderer, font rasterizer and user interface."),
                                     ok, 1, 0);
-        if (chosen) g_gpu.about_open = 0;
-    } else if (g_gpu.prompt_open) {
+        if (chosen) g_app.about_open = 0;
+    } else if (g_app.prompt_open) {
         static const String answers[] = { STR("Save"), STR("Don't Save"), STR("Cancel") };
-        u32 chosen = ui_message_box(ui, ui_id(ui, STR("unsaved")), STR("Unsaved Changes"), str_cstr(g_gpu.prompt_text),
+        u32 chosen = ui_message_box(ui, ui_id(ui, STR("unsaved")), STR("Unsaved Changes"), str_cstr(g_app.prompt_text),
                                     answers, 3, 2);
-        if (chosen) gpu_answer_unsaved(chosen);
-    } else if (g_gpu.defender_open) {
+        if (chosen) app_answer_unsaved(chosen);
+    } else if (g_app.defender_open) {
         static const String yes_no[] = { STR("Yes"), STR("No") };
         u32 chosen = ui_message_box(ui, ui_id(ui, STR("defender")), STR("Speed up indexing"),
-                                    str_cstr(g_gpu.defender_text), yes_no, 2, 0);
+                                    str_cstr(g_app.defender_text), yes_no, 2, 0);
         if (chosen) {
-            g_gpu.defender_open = 0;
+            g_app.defender_open = 0;
             // Elevation shows a system dialog: run it from the message loop.
-            if (chosen == 1) command = GPU_CMD_DEFENDER_RUN;
-            else if (g_gpu.defender_unprompted) gpu_defender_decline();
+            if (chosen == 1) command = APP_CMD_DEFENDER_RUN;
+            else if (g_app.defender_unprompted) app_defender_decline();
         }
-    } else if (g_gpu.error_open) {
-        u32 chosen = ui_message_box(ui, ui_id(ui, STR("error")), STR("Jooballin IDE"), str_cstr(g_gpu.error_text), ok,
+    } else if (g_app.error_open) {
+        u32 chosen = ui_message_box(ui, ui_id(ui, STR("error")), STR("Jooballin IDE"), str_cstr(g_app.error_text), ok,
                                     1, 0);
-        if (chosen) g_gpu.error_open = 0;
+        if (chosen) g_app.error_open = 0;
     }
 
-    u32 shortcut = gpu_shortcuts(ui);
+    u32 shortcut = app_shortcuts(ui);
     if (shortcut) command = shortcut;
     // A change on disk that waited for a dialog reloads once it is closed.
-    if (!command && g_gpu.watch_pending && workspace_ready(ws) && !ws->thread_running && !g_gpu.create.open &&
-        !g_gpu.prompt_open && !g_gpu.error_open) {
-        command = GPU_CMD_RELOAD_CHANGED;
+    if (!command && g_app.watch_pending && workspace_ready(ws) && !ws->thread_running && !g_app.create.open &&
+        !g_app.prompt_open && !g_app.error_open) {
+        command = APP_CMD_RELOAD_CHANGED;
     }
     return command;
 }
 
 // Shortcuts get the keys nothing else used (in every window).
-static u32 gpu_shortcuts(Ui* ui) {
+static u32 app_shortcuts(Ui* ui) {
     u32 command = 0;
-    if (ui_key(ui, 'O', UI_MOD_CTRL)) command = GPU_CMD_OPEN_SOLUTION;
-    if (ui_key(ui, 'W', UI_MOD_CTRL)) command = GPU_CMD_CLOSE_TAB;
-    if (ui_key(ui, 'O', UI_MOD_ALT | UI_MOD_SHIFT)) command = GPU_CMD_OPEN_ANY_FILE;
-    if (ui_key(ui, 'O', UI_MOD_ALT)) command = GPU_CMD_TOGGLE_HEADER_SOURCE;
-    if (ui_key(ui, 'S', UI_MOD_ALT | UI_MOD_SHIFT)) command = GPU_CMD_GOTO_SYMBOL;
-    if (ui_key(ui, 'F', UI_MOD_CTRL | UI_MOD_SHIFT)) command = GPU_CMD_FIND_IN_FILES;
-    if (ui_key(ui, 'F', UI_MOD_ALT | UI_MOD_SHIFT)) command = GPU_CMD_FIND_REFERENCES_AT;
-    if (ui_key(ui, 'S', UI_MOD_CTRL)) command = GPU_CMD_SAVE;
-    if (ui_key(ui, 'S', UI_MOD_CTRL | UI_MOD_SHIFT)) command = GPU_CMD_SAVE_ALL;
-    if (ui_key(ui, 'N', UI_MOD_CTRL | UI_MOD_SHIFT)) command = GPU_CMD_NEW_SOLUTION;
-    if (ui_key(ui, 'A', UI_MOD_CTRL | UI_MOD_SHIFT)) command = GPU_CMD_ADD_ITEM;
-    if (ui_key(ui, 'F', UI_MOD_CTRL)) command = GPU_CMD_FIND;
-    if (ui_key(ui, UI_KEY_F1 + 2, 0)) command = GPU_CMD_FIND_NEXT;
-    if (ui_key(ui, UI_KEY_F1 + 2, UI_MOD_SHIFT)) command = GPU_CMD_FIND_PREVIOUS;
-    if (ui_key(ui, UI_KEY_ESCAPE, 0) && g_gpu.find_open) gpu_close_find();
+    if (ui_key(ui, 'O', UI_MOD_CTRL)) command = APP_CMD_OPEN_SOLUTION;
+    if (ui_key(ui, 'W', UI_MOD_CTRL)) command = APP_CMD_CLOSE_TAB;
+    if (ui_key(ui, 'O', UI_MOD_ALT | UI_MOD_SHIFT)) command = APP_CMD_OPEN_ANY_FILE;
+    if (ui_key(ui, 'O', UI_MOD_ALT)) command = APP_CMD_TOGGLE_HEADER_SOURCE;
+    if (ui_key(ui, 'S', UI_MOD_ALT | UI_MOD_SHIFT)) command = APP_CMD_GOTO_SYMBOL;
+    if (ui_key(ui, 'F', UI_MOD_CTRL | UI_MOD_SHIFT)) command = APP_CMD_FIND_IN_FILES;
+    if (ui_key(ui, 'F', UI_MOD_ALT | UI_MOD_SHIFT)) command = APP_CMD_FIND_REFERENCES_AT;
+    if (ui_key(ui, 'S', UI_MOD_CTRL)) command = APP_CMD_SAVE;
+    if (ui_key(ui, 'S', UI_MOD_CTRL | UI_MOD_SHIFT)) command = APP_CMD_SAVE_ALL;
+    if (ui_key(ui, 'N', UI_MOD_CTRL | UI_MOD_SHIFT)) command = APP_CMD_NEW_SOLUTION;
+    if (ui_key(ui, 'A', UI_MOD_CTRL | UI_MOD_SHIFT)) command = APP_CMD_ADD_ITEM;
+    if (ui_key(ui, 'F', UI_MOD_CTRL)) command = APP_CMD_FIND;
+    if (ui_key(ui, UI_KEY_F1 + 2, 0)) command = APP_CMD_FIND_NEXT;
+    if (ui_key(ui, UI_KEY_F1 + 2, UI_MOD_SHIFT)) command = APP_CMD_FIND_PREVIOUS;
+    if (ui_key(ui, UI_KEY_ESCAPE, 0) && g_app.find_open) app_close_find();
     if (ui_key(ui, UI_KEY_PLUS, UI_MOD_CTRL) || ui_key(ui, UI_KEY_PLUS, UI_MOD_CTRL | UI_MOD_SHIFT)) {
-        command = GPU_CMD_ZOOM_IN;
+        command = APP_CMD_ZOOM_IN;
     }
-    if (ui_key(ui, UI_KEY_MINUS, UI_MOD_CTRL)) command = GPU_CMD_ZOOM_OUT;
-    if (ui_key(ui, '0', UI_MOD_CTRL)) command = GPU_CMD_ZOOM_RESET;
-    if (ui_key(ui, 'L', UI_MOD_CTRL | UI_MOD_ALT)) command = GPU_CMD_SHOW_EXPLORER;
-    if (ui_key(ui, UI_KEY_F1 + 4, UI_MOD_CTRL)) command = GPU_CMD_BUILD_START;
-    if (ui_key(ui, UI_KEY_F1 + 4, 0)) command = GPU_CMD_BUILD_DEBUG;
-    if (ui_key(ui, UI_KEY_F1 + 8, 0)) command = GPU_CMD_TOGGLE_BREAKPOINT;
-    if (ui_key(ui, UI_KEY_F1 + 4, UI_MOD_SHIFT)) command = GPU_CMD_BUILD_STOP;
-    if (ui_key(ui, 'B', UI_MOD_CTRL | UI_MOD_SHIFT)) command = GPU_CMD_BUILD;
-    if (ui_key(ui, 'O', UI_MOD_CTRL | UI_MOD_ALT)) command = GPU_CMD_SHOW_OUTPUT;
-    if (ui_key(ui, UI_KEY_BACKQUOTE, UI_MOD_CTRL)) command = GPU_CMD_SHOW_TERMINAL;
+    if (ui_key(ui, UI_KEY_MINUS, UI_MOD_CTRL)) command = APP_CMD_ZOOM_OUT;
+    if (ui_key(ui, '0', UI_MOD_CTRL)) command = APP_CMD_ZOOM_RESET;
+    if (ui_key(ui, 'L', UI_MOD_CTRL | UI_MOD_ALT)) command = APP_CMD_SHOW_EXPLORER;
+    if (ui_key(ui, UI_KEY_F1 + 4, UI_MOD_CTRL)) command = APP_CMD_BUILD_START;
+    if (ui_key(ui, UI_KEY_F1 + 4, 0)) command = APP_CMD_BUILD_DEBUG;
+    if (ui_key(ui, UI_KEY_F1 + 8, 0)) command = APP_CMD_TOGGLE_BREAKPOINT;
+    if (ui_key(ui, UI_KEY_F1 + 4, UI_MOD_SHIFT)) command = APP_CMD_BUILD_STOP;
+    if (ui_key(ui, 'B', UI_MOD_CTRL | UI_MOD_SHIFT)) command = APP_CMD_BUILD;
+    if (ui_key(ui, 'O', UI_MOD_CTRL | UI_MOD_ALT)) command = APP_CMD_SHOW_OUTPUT;
+    if (ui_key(ui, UI_KEY_BACKQUOTE, UI_MOD_CTRL)) command = APP_CMD_SHOW_TERMINAL;
     return command;
 }
 
-static void gpu_frame(Win32Window* window, void* user) {
+static void app_frame(Win32Window* window, void* user) {
     u32 index = (u32)(uintptr_t)user;
     u64 start = platform_ticks();
-    Arena* frame = ui_memory_next_frame(&g_gpu.ui_memory);
-    glyph_atlas_begin_frame(&g_gpu.atlas);
-    Ui* ui = &g_gpu.ui;
-    if (!ui_begin_frame(ui, &window->viewport, &g_gpu.atlas, &g_gpu.ui_memory.scratch, frame, GPU_QUAD_CAPACITY)) {
+    Arena* frame = ui_memory_next_frame(&g_app.ui_memory);
+    glyph_atlas_begin_frame(&g_app.atlas);
+    Ui* ui = &g_app.ui;
+    if (!ui_begin_frame(ui, &window->viewport, &g_app.atlas, &g_app.ui_memory.scratch, frame, APP_QUAD_CAPACITY)) {
         return;
     }
     // Index threads enter declared names as they publish them (the index
     // timer keeps frames coming while they do); documents color again when
     // the names changed.
-    if (g_gpu.search_ready) {
-        u32 names = atomic_load_u32(&g_gpu.search.names_version);
-        if (names != g_gpu.names_seen) {
-            g_gpu.names_seen = names;
-            ++g_gpu.symbols_epoch;
+    if (g_app.search_ready) {
+        u32 names = atomic_load_u32(&g_app.search.names_version);
+        if (names != g_app.names_seen) {
+            g_app.names_seen = names;
+            ++g_app.symbols_epoch;
         }
     }
     UiRect screen = ui_rect(0.0f, 0.0f, window->viewport.width, window->viewport.height);
-    u32 command = index == 0 ? gpu_build_ui(ui, screen) : gpu_build_float(ui, screen, index);
-    gpu_debugger_follow();
+    u32 command = index == 0 ? app_build_ui(ui, screen) : app_build_float(ui, screen, index);
+    app_debugger_follow();
     u32 quads = 0;
     b32 overflowed = 0;
     for (u32 i = 0; i < UI_LAYER_COUNT; ++i) {
@@ -4567,57 +4566,57 @@ static void gpu_frame(Win32Window* window, void* user) {
     }
     const DrawList* const* lists = ui_end_frame(ui);
     u64 built = platform_ticks();
-    RenderResult result = renderer_draw_lists(g_gpu.renderer, window->surface, lists, UI_LAYER_COUNT, &g_gpu.atlas,
+    RenderResult result = renderer_draw_lists(g_app.renderer, window->surface, lists, UI_LAYER_COUNT, &g_app.atlas,
                                               ui->colors.background, 1);
     u64 done = platform_ticks();
     if (index == 0) {
-        g_gpu.build_ms = platform_ticks_to_ms(built - start);
-        g_gpu.submit_ms = platform_ticks_to_ms(done - built);
-        g_gpu.quads = quads;
-        g_gpu.overflowed = overflowed;
-        g_gpu.frame_bytes = frame->used;
+        g_app.build_ms = platform_ticks_to_ms(built - start);
+        g_app.submit_ms = platform_ticks_to_ms(done - built);
+        g_app.quads = quads;
+        g_app.overflowed = overflowed;
+        g_app.frame_bytes = frame->used;
     }
     if (result == RENDER_OCCLUDED) {
         window->occluded = 1;
     } else if (result == RENDER_DEVICE_LOST) {
         // The atlas is uploaded again in full by the recreated device.
-        if (renderer_recover(g_gpu.renderer)) window->dirty = 1;
+        if (renderer_recover(g_app.renderer)) window->dirty = 1;
         else window->render_failed = 1;
     } else if (result == RENDER_FAILED) {
         window->render_failed = 1;
     }
-    gpu_post_command(command);
+    app_post_command(command);
     // The layout gained or lost a floating window.
     for (u32 i = 1; i < DOCK_MAX_WINDOWS; ++i) {
-        if ((g_gpu.dock.window_used[i] != 0) != (g_gpu.floats[i].hwnd != 0)) gpu_post_sync();
+        if ((g_app.dock.window_used[i] != 0) != (g_app.floats[i].hwnd != 0)) app_post_sync();
     }
 }
 
 // Messages of floating windows.
-static b32 gpu_float_hook(Win32Window* window, u32 index, UINT message, LRESULT* result) {
+static b32 app_float_hook(Win32Window* window, u32 index, UINT message, LRESULT* result) {
     switch (message) {
     case WM_CLOSE:
-        gpu_close_window(index);
+        app_close_window(index);
         *result = 0;
         return 1;
     case WM_MOVING: {
         POINT pt;
         GetCursorPos(&pt);
-        gpu_float_move(index, pt);
+        app_float_move(index, pt);
         return 0;
     }
     case WM_EXITSIZEMOVE:
-        gpu_float_move_end(index);
+        app_float_move_end(index);
         return 0;
     case WM_WINDOWPOSCHANGED:
         // The layout remembers where the window is.
-        if (window->hwnd && !IsIconic(window->hwnd) && !IsZoomed(window->hwnd) && g_gpu.dock.window_used[index]) {
+        if (window->hwnd && !IsIconic(window->hwnd) && !IsZoomed(window->hwnd) && g_app.dock.window_used[index]) {
             RECT r;
             GetWindowRect(window->hwnd, &r);
-            g_gpu.dock.window_x[index] = r.left;
-            g_gpu.dock.window_y[index] = r.top;
-            g_gpu.dock.window_w[index] = r.right - r.left;
-            g_gpu.dock.window_h[index] = r.bottom - r.top;
+            g_app.dock.window_x[index] = r.left;
+            g_app.dock.window_y[index] = r.top;
+            g_app.dock.window_w[index] = r.right - r.left;
+            g_app.dock.window_h[index] = r.bottom - r.top;
         }
         return 0;
     default:
@@ -4625,113 +4624,113 @@ static b32 gpu_float_hook(Win32Window* window, u32 index, UINT message, LRESULT*
     }
 }
 
-static b32 gpu_hook(Win32Window* window, UINT message, WPARAM wparam, LPARAM lparam, LRESULT* result, void* user) {
+static b32 app_hook(Win32Window* window, UINT message, WPARAM wparam, LPARAM lparam, LRESULT* result, void* user) {
     (void)lparam;
     u32 index = (u32)(uintptr_t)user;
-    if (index != 0) return gpu_float_hook(window, index, message, result);
+    if (index != 0) return app_float_hook(window, index, message, result);
     switch (message) {
-    case GPU_WM_SYNC_WINDOWS:
-        gpu_sync_windows();
+    case APP_WM_SYNC_WINDOWS:
+        app_sync_windows();
         *result = 0;
         return 1;
-    case GPU_WM_COMMAND:
-        gpu_execute((u32)wparam);
+    case APP_WM_COMMAND:
+        app_execute((u32)wparam);
         *result = 0;
         return 1;
-    case GPU_WM_WORKSPACE:
-        gpu_poll_workspace();
+    case APP_WM_WORKSPACE:
+        app_poll_workspace();
         *result = 0;
         return 1;
-    case GPU_WM_BUILD:
-        gpu_build_poll();
+    case APP_WM_BUILD:
+        app_build_poll();
         *result = 0;
         return 1;
-    case GPU_WM_TERMINAL:
-        gpu_terminal_poll();
+    case APP_WM_TERMINAL:
+        app_terminal_poll();
         *result = 0;
         return 1;
-    case GPU_WM_COUNTERPART:
-        gpu_counterpart_poll();
+    case APP_WM_COUNTERPART:
+        app_counterpart_poll();
         *result = 0;
         return 1;
-    case GPU_WM_ITEM_NAMES:
-        gpu_item_names_poll();
+    case APP_WM_ITEM_NAMES:
+        app_item_names_poll();
         *result = 0;
         return 1;
-    case GPU_WM_REVEAL:
-        gpu_reveal_poll();
+    case APP_WM_REVEAL:
+        app_reveal_poll();
         *result = 0;
         return 1;
-    case GPU_WM_DOTNET_COLORS:
-        gpu_dotnet_colors_poll();
+    case APP_WM_DOTNET_COLORS:
+        app_dotnet_colors_poll();
         *result = 0;
         return 1;
-    case GPU_WM_ICONS:
-        gpu_dirty();
+    case APP_WM_ICONS:
+        app_dirty();
         *result = 0;
         return 1;
-    case GPU_WM_WATCH:
-        gpu_watch_poll();
+    case APP_WM_WATCH:
+        app_watch_poll();
         *result = 0;
         return 1;
     case WM_ACTIVATEAPP:
         // Files are checked while the IDE is the active application; coming
         // back checks at once. The window handles the message too.
-        if (g_gpu.watch_ready) watch_set_active(&g_gpu.watch, wparam != 0);
+        if (g_app.watch_ready) watch_set_active(&g_app.watch, wparam != 0);
         return 0;
     case WM_TIMER:
-        if (wparam == GPU_TIMER_BUILD) {
-            gpu_build_poll();
+        if (wparam == APP_TIMER_BUILD) {
+            app_build_poll();
             *result = 0;
             return 1;
         }
-        if (wparam == GPU_TIMER_REFERENCES) {
+        if (wparam == APP_TIMER_REFERENCES) {
             // Results stream into the Find Results panel; the timer stops with them.
-            if (gpu_refs_poll()) gpu_dirty();
-            if (!g_gpu.refs.searching || !workspace_ready(&g_gpu.workspace)) {
-                KillTimer(window->hwnd, GPU_TIMER_REFERENCES);
-                g_gpu.refs_timer = 0;
+            if (app_refs_poll()) app_dirty();
+            if (!g_app.refs.searching || !workspace_ready(&g_app.workspace)) {
+                KillTimer(window->hwnd, APP_TIMER_REFERENCES);
+                g_app.refs_timer = 0;
             }
             *result = 0;
             return 1;
         }
-        if (wparam == GPU_TIMER_COMPLETION) {
+        if (wparam == APP_TIMER_COMPLETION) {
             // The frame takes the newest result and stops the timer when none are expected.
-            gpu_dirty();
+            app_dirty();
             *result = 0;
             return 1;
         }
-        if (wparam == GPU_TIMER_FINDER) {
+        if (wparam == APP_TIMER_FINDER) {
             // Results stream in from the search thread.
-            if (g_gpu.finder_open && workspace_ready(&g_gpu.workspace) &&
-                (finder_poll(&g_gpu.finder, &g_gpu.search) || g_gpu.finder.searching)) {
-                g_gpu.finder_list.selected = g_gpu.finder.selected;
-                gpu_dirty();
+            if (g_app.finder_open && workspace_ready(&g_app.workspace) &&
+                (finder_poll(&g_app.finder, &g_app.search) || g_app.finder.searching)) {
+                g_app.finder_list.selected = g_app.finder.selected;
+                app_dirty();
             }
             *result = 0;
             return 1;
         }
-        if (wparam != GPU_TIMER_INDEX) return 0;
-        gpu_poll_workspace();
-        gpu_defender_poll();
-        if (g_gpu.search_ready && workspace_ready(&g_gpu.workspace)) {
-            gpu_defender_check_index();
+        if (wparam != APP_TIMER_INDEX) return 0;
+        app_poll_workspace();
+        app_defender_poll();
+        if (g_app.search_ready && workspace_ready(&g_app.workspace)) {
+            app_defender_check_index();
             SearchProgress progress;
-            search_progress(&g_gpu.search, &progress);
-            if (progress.state != SEARCH_STATE_INDEXING && !g_gpu.defender_process && !g_gpu.workspace.index_watch) {
-                KillTimer(window->hwnd, GPU_TIMER_INDEX);
-                g_gpu.index_timer = 0;
+            search_progress(&g_app.search, &progress);
+            if (progress.state != SEARCH_STATE_INDEXING && !g_app.defender_process && !g_app.workspace.index_watch) {
+                KillTimer(window->hwnd, APP_TIMER_INDEX);
+                g_app.index_timer = 0;
             }
-        } else if (!g_gpu.defender_process && g_gpu.workspace.state != WORKSPACE_LOADING) {
-            KillTimer(window->hwnd, GPU_TIMER_INDEX);
-            g_gpu.index_timer = 0;
+        } else if (!g_app.defender_process && g_app.workspace.state != WORKSPACE_LOADING) {
+            KillTimer(window->hwnd, APP_TIMER_INDEX);
+            g_app.index_timer = 0;
         }
-        gpu_dirty();
+        app_dirty();
         *result = 0;
         return 1;
     case WM_DROPFILES: {
         HDROP drop = (HDROP)wparam;
-        if (DragQueryFileW(drop, 0, g_gpu.wide, WORKSPACE_PATH_CAPACITY)) gpu_open_path(g_gpu.wide);
+        if (DragQueryFileW(drop, 0, g_app.wide, WORKSPACE_PATH_CAPACITY)) app_open_path(g_app.wide);
         DragFinish(drop);
         *result = 0;
         return 1;
@@ -4741,8 +4740,8 @@ static b32 gpu_hook(Win32Window* window, UINT message, WPARAM wparam, LPARAM lpa
         // Then the layout is saved and the process ends at once: the OS
         // reclaims memory, threads, handles and windows faster than tearing
         // them down would, and the index cache is only ever replaced whole.
-        if (g_gpu.exit_confirmed || gpu_check_unsaved(GPU_CMD_CLOSE, -1)) {
-            gpu_layout_save();
+        if (g_app.exit_confirmed || app_check_unsaved(APP_CMD_CLOSE, -1)) {
+            app_layout_save();
             TerminateProcess(GetCurrentProcess(), 0);
         }
         *result = 0;
@@ -4755,38 +4754,38 @@ static b32 gpu_hook(Win32Window* window, UINT message, WPARAM wparam, LPARAM lpa
 // ---------------------------------------------------------------------------
 // Lifetime.
 
-static void gpu_error(const wchar_t* text) {
-    MessageBoxW(g_gpu.window.hwnd, text, L"Jooballin IDE", MB_OK | MB_ICONERROR);
+static void app_error(const wchar_t* text) {
+    MessageBoxW(g_app.window.hwnd, text, L"Jooballin IDE", MB_OK | MB_ICONERROR);
 }
 
-static u64 gpu_document_memory(void) {
-    u64 editors = (u64)GPU_DOCUMENT_SLOTS *
-                  (editor_memory_required(GPU_EDITOR_TEXT, GPU_EDITOR_LINES, GPU_EDITOR_UNDO_RECORDS, GPU_EDITOR_UNDO_TEXT) +
-                   GPU_DOCUMENT_PATH + 64);
+static u64 app_document_memory(void) {
+    u64 editors = (u64)APP_DOCUMENT_SLOTS *
+                  (editor_memory_required(APP_EDITOR_TEXT, APP_EDITOR_LINES, APP_EDITOR_UNDO_RECORDS, APP_EDITOR_UNDO_TEXT) +
+                   APP_DOCUMENT_PATH + 64);
     u64 welcome = editor_memory_required(sizeof(g_welcome_text), 64, 0, 0);
-    u64 kinds = (u64)GPU_EDITOR_TEXT * (GPU_KINDS_CACHE + 1 + sizeof(wchar_t)) + (GPU_KINDS_CACHE + 2) * 64 +
-                (u64)WORKSPACE_PATH_CAPACITY * sizeof(wchar_t) + GPU_LAYOUT_BYTES + 64;
-    u64 build = editor_memory_required(GPU_OUTPUT_TEXT, GPU_OUTPUT_LINES, 0, 0) + GPU_OUTPUT_CHUNK +
+    u64 kinds = (u64)APP_EDITOR_TEXT * (APP_KINDS_CACHE + 1 + sizeof(wchar_t)) + (APP_KINDS_CACHE + 2) * 64 +
+                (u64)WORKSPACE_PATH_CAPACITY * sizeof(wchar_t) + APP_LAYOUT_BYTES + 64;
+    u64 build = editor_memory_required(APP_OUTPUT_TEXT, APP_OUTPUT_LINES, 0, 0) + APP_OUTPUT_CHUNK +
                 sizeof(BuildRequest) + build_runner_memory_required() +
-                ((u64)solution_default_capacity().projects + 2 * GPU_BUILD_CONFIGS) * sizeof(u32) + 8 * 64;
+                ((u64)solution_default_capacity().projects + 2 * APP_BUILD_CONFIGS) * sizeof(u32) + 8 * 64;
     u64 terminal = terminal_runner_memory_required() +
-                   terminal_screen_memory_required(GPU_TERMINAL_COLUMNS, GPU_TERMINAL_ROWS, GPU_TERMINAL_SCROLLBACK) +
-                   GPU_TERMINAL_CHUNK + GPU_TERMINAL_INPUT + GPU_DOCUMENT_PATH + 4 * 64;
+                   terminal_screen_memory_required(APP_TERMINAL_COLUMNS, APP_TERMINAL_ROWS, APP_TERMINAL_SCROLLBACK) +
+                   APP_TERMINAL_CHUNK + APP_TERMINAL_INPUT + APP_DOCUMENT_PATH + 4 * 64;
     return editors + welcome + kinds + build + terminal + 64;
 }
 
-static b32 gpu_init_documents(void) {
-    Arena* arena = &g_gpu.memory.permanent;
-    for (u32 i = 0; i < GPU_DOCUMENT_SLOTS; ++i) {
-        GpuDocument* doc = &g_gpu.documents[i];
-        doc->path = (char*)arena_push_zero(arena, GPU_DOCUMENT_PATH, 64);
-        if (!doc->path || !editor_init(&doc->editor, arena, GPU_EDITOR_TEXT, GPU_EDITOR_LINES, GPU_EDITOR_UNDO_RECORDS,
-                                       GPU_EDITOR_UNDO_TEXT)) {
+static b32 app_init_documents(void) {
+    Arena* arena = &g_app.memory.permanent;
+    for (u32 i = 0; i < APP_DOCUMENT_SLOTS; ++i) {
+        AppDocument* doc = &g_app.documents[i];
+        doc->path = (char*)arena_push_zero(arena, APP_DOCUMENT_PATH, 64);
+        if (!doc->path || !editor_init(&doc->editor, arena, APP_EDITOR_TEXT, APP_EDITOR_LINES, APP_EDITOR_UNDO_RECORDS,
+                                       APP_EDITOR_UNDO_TEXT)) {
             return 0;
         }
     }
     // The welcome page is a small read-only document without undo.
-    GpuDocument* welcome = &g_gpu.welcome;
+    AppDocument* welcome = &g_app.welcome;
     welcome->path = (char*)"Welcome";
     welcome->node = INVALID_INDEX;
     welcome->language = SYNTAX_LANG_PLAIN;
@@ -4794,187 +4793,187 @@ static b32 gpu_init_documents(void) {
     if (!editor_init(&welcome->editor, arena, text.len, 64, 0, 0) || !editor_set_text(&welcome->editor, text)) return 0;
     ui_editor_view_init(&welcome->view);
     // The Output panel: the build's log, read only and without undo.
-    GpuDocument* output = &g_gpu.output;
+    AppDocument* output = &g_app.output;
     output->path = (char*)"Output";
     output->node = INVALID_INDEX;
     output->language = SYNTAX_LANG_PLAIN;
-    if (!editor_init(&output->editor, arena, GPU_OUTPUT_TEXT, GPU_OUTPUT_LINES, 0, 0)) return 0;
+    if (!editor_init(&output->editor, arena, APP_OUTPUT_TEXT, APP_OUTPUT_LINES, 0, 0)) return 0;
     ui_editor_view_init(&output->view);
     output->view.read_only = 1;
-    g_gpu.output_chunk = (char*)arena_push(arena, GPU_OUTPUT_CHUNK, 64);
-    // The terminal's screen and buffers (its runner is made in gpu_init).
-    g_gpu.terminal_chunk = (char*)arena_push(arena, GPU_TERMINAL_CHUNK, 64);
-    g_gpu.terminal_input = (char*)arena_push(arena, GPU_TERMINAL_INPUT, 64);
-    g_gpu.terminal_dir = (char*)arena_push_zero(arena, GPU_DOCUMENT_PATH, 64);
-    if (!g_gpu.terminal_chunk || !g_gpu.terminal_input || !g_gpu.terminal_dir ||
-        !terminal_screen_init(&g_gpu.terminal_screen, arena, GPU_TERMINAL_COLUMNS, GPU_TERMINAL_ROWS,
-                              GPU_TERMINAL_SCROLLBACK, 120, 30)) {
+    g_app.output_chunk = (char*)arena_push(arena, APP_OUTPUT_CHUNK, 64);
+    // The terminal's screen and buffers (its runner is made in app_init).
+    g_app.terminal_chunk = (char*)arena_push(arena, APP_TERMINAL_CHUNK, 64);
+    g_app.terminal_input = (char*)arena_push(arena, APP_TERMINAL_INPUT, 64);
+    g_app.terminal_dir = (char*)arena_push_zero(arena, APP_DOCUMENT_PATH, 64);
+    if (!g_app.terminal_chunk || !g_app.terminal_input || !g_app.terminal_dir ||
+        !terminal_screen_init(&g_app.terminal_screen, arena, APP_TERMINAL_COLUMNS, APP_TERMINAL_ROWS,
+                              APP_TERMINAL_SCROLLBACK, 120, 30)) {
         return 0;
     }
-    ui_terminal_view_init(&g_gpu.terminal_view);
-    g_gpu.build_request = ARENA_PUSH_STRUCT(arena, BuildRequest);
-    g_gpu.build_projects = ARENA_PUSH_ARRAY_NOZERO(arena, u32, solution_default_capacity().projects);
-    g_gpu.build_names = ARENA_PUSH_ARRAY_NOZERO(arena, u32, GPU_BUILD_CONFIGS);
-    g_gpu.build_platforms = ARENA_PUSH_ARRAY_NOZERO(arena, u32, GPU_BUILD_CONFIGS);
-    if (!g_gpu.output_chunk || !g_gpu.build_request || !g_gpu.build_projects || !g_gpu.build_names ||
-        !g_gpu.build_platforms) {
+    ui_terminal_view_init(&g_app.terminal_view);
+    g_app.build_request = ARENA_PUSH_STRUCT(arena, BuildRequest);
+    g_app.build_projects = ARENA_PUSH_ARRAY_NOZERO(arena, u32, solution_default_capacity().projects);
+    g_app.build_names = ARENA_PUSH_ARRAY_NOZERO(arena, u32, APP_BUILD_CONFIGS);
+    g_app.build_platforms = ARENA_PUSH_ARRAY_NOZERO(arena, u32, APP_BUILD_CONFIGS);
+    if (!g_app.output_chunk || !g_app.build_request || !g_app.build_projects || !g_app.build_names ||
+        !g_app.build_platforms) {
         return 0;
     }
     b32 kinds_ok = 1;
-    for (u32 i = 0; i < GPU_KINDS_CACHE; ++i) {
-        g_gpu.kinds[i].kinds = (u8*)arena_push(arena, GPU_EDITOR_TEXT, 64);
-        kinds_ok = kinds_ok && g_gpu.kinds[i].kinds;
+    for (u32 i = 0; i < APP_KINDS_CACHE; ++i) {
+        g_app.kinds[i].kinds = (u8*)arena_push(arena, APP_EDITOR_TEXT, 64);
+        kinds_ok = kinds_ok && g_app.kinds[i].kinds;
     }
-    g_gpu.layout_text = (char*)arena_push(arena, GPU_LAYOUT_BYTES, 64);
-    g_gpu.kinds_wide = ARENA_PUSH_ARRAY_NOZERO(arena, wchar_t, GPU_EDITOR_TEXT);
-    g_gpu.kinds_scratch = (u8*)arena_push(arena, GPU_EDITOR_TEXT, 64);
-    g_gpu.details = (char*)arena_push(arena, GPU_DETAILS_BYTES, 64);
-    g_gpu.wide = ARENA_PUSH_ARRAY(arena, wchar_t, WORKSPACE_PATH_CAPACITY);
-    g_gpu.pending_path = ARENA_PUSH_ARRAY(arena, wchar_t, WORKSPACE_PATH_CAPACITY);
-    g_gpu.create_solution = (char*)arena_push_zero(arena, WORKSPACE_PATH_CAPACITY, 1);
-    g_gpu.create_project = (char*)arena_push_zero(arena, WORKSPACE_PATH_CAPACITY, 1);
-    g_gpu.create_item = (char*)arena_push_zero(arena, WORKSPACE_PATH_CAPACITY, 1);
-    g_gpu.defender_text = (char*)arena_push_zero(arena, GPU_DEFENDER_BYTES, 64);
-    ui_text_field_init(&g_gpu.finder_field, g_gpu.finder_text, sizeof(g_gpu.finder_text));
-    ui_text_field_init(&g_gpu.refs_field, g_gpu.refs_text, sizeof(g_gpu.refs_text));
-    ui_list_view_init(&g_gpu.refs_list);
-    ui_text_field_init(&g_gpu.find_field, g_gpu.find_text, sizeof(g_gpu.find_text));
-    ui_list_view_init(&g_gpu.finder_list);
-    return kinds_ok && g_gpu.layout_text && g_gpu.kinds_wide && g_gpu.kinds_scratch && g_gpu.details && g_gpu.wide && g_gpu.pending_path &&
-           g_gpu.create_solution && g_gpu.create_project && g_gpu.create_item &&
-           g_gpu.defender_text && finder_init(&g_gpu.finder, arena) && finder_init(&g_gpu.refs, arena);
+    g_app.layout_text = (char*)arena_push(arena, APP_LAYOUT_BYTES, 64);
+    g_app.kinds_wide = ARENA_PUSH_ARRAY_NOZERO(arena, wchar_t, APP_EDITOR_TEXT);
+    g_app.kinds_scratch = (u8*)arena_push(arena, APP_EDITOR_TEXT, 64);
+    g_app.details = (char*)arena_push(arena, APP_DETAILS_BYTES, 64);
+    g_app.wide = ARENA_PUSH_ARRAY(arena, wchar_t, WORKSPACE_PATH_CAPACITY);
+    g_app.pending_path = ARENA_PUSH_ARRAY(arena, wchar_t, WORKSPACE_PATH_CAPACITY);
+    g_app.create_solution = (char*)arena_push_zero(arena, WORKSPACE_PATH_CAPACITY, 1);
+    g_app.create_project = (char*)arena_push_zero(arena, WORKSPACE_PATH_CAPACITY, 1);
+    g_app.create_item = (char*)arena_push_zero(arena, WORKSPACE_PATH_CAPACITY, 1);
+    g_app.defender_text = (char*)arena_push_zero(arena, APP_DEFENDER_BYTES, 64);
+    ui_text_field_init(&g_app.finder_field, g_app.finder_text, sizeof(g_app.finder_text));
+    ui_text_field_init(&g_app.refs_field, g_app.refs_text, sizeof(g_app.refs_text));
+    ui_list_view_init(&g_app.refs_list);
+    ui_text_field_init(&g_app.find_field, g_app.find_text, sizeof(g_app.find_text));
+    ui_list_view_init(&g_app.finder_list);
+    return kinds_ok && g_app.layout_text && g_app.kinds_wide && g_app.kinds_scratch && g_app.details && g_app.wide && g_app.pending_path &&
+           g_app.create_solution && g_app.create_project && g_app.create_item &&
+           g_app.defender_text && finder_init(&g_app.finder, arena) && finder_init(&g_app.refs, arena);
 }
 
 // Creates the window and everything it draws with. `path` may name a
 // solution or a file to open, or be null.
-static b32 gpu_init(HINSTANCE instance, b32 force_software, const wchar_t* path, int show) {
-    memset(&g_gpu, 0, sizeof(g_gpu));
-    g_gpu.instance = instance;
-    g_gpu.force_software = force_software;
-    g_gpu.code_points = 10.0f;
-    g_gpu.details_node = INVALID_INDEX;
-    g_gpu.welcome.panel = INVALID_INDEX;
-    g_gpu.output.panel = INVALID_INDEX;
-    g_gpu.build_selection.project = INVALID_INDEX;
-    g_gpu.build_selection.config = INVALID_INDEX;
-    g_gpu.context_panel = INVALID_INDEX;
-    for (u32 i = 0; i < GPU_DOCUMENT_SLOTS; ++i) g_gpu.documents[i].panel = INVALID_INDEX;
-    gpu_reset_views();
-    ui_dock_init(&g_gpu.ui_dock, &g_gpu.dock, gpu_dock_panel_info, 0);
-    g_gpu.ui_dock.locate = gpu_dock_locate;
-    g_gpu.drag_target = INVALID_INDEX;
-    g_gpu.moving_panel = INVALID_INDEX;
-    gpu_default_layout();
+static b32 app_init(HINSTANCE instance, b32 force_software, const wchar_t* path, int show) {
+    memset(&g_app, 0, sizeof(g_app));
+    g_app.instance = instance;
+    g_app.force_software = force_software;
+    g_app.code_points = 10.0f;
+    g_app.details_node = INVALID_INDEX;
+    g_app.welcome.panel = INVALID_INDEX;
+    g_app.output.panel = INVALID_INDEX;
+    g_app.build_selection.project = INVALID_INDEX;
+    g_app.build_selection.config = INVALID_INDEX;
+    g_app.context_panel = INVALID_INDEX;
+    for (u32 i = 0; i < APP_DOCUMENT_SLOTS; ++i) g_app.documents[i].panel = INVALID_INDEX;
+    app_reset_views();
+    ui_dock_init(&g_app.ui_dock, &g_app.dock, app_dock_panel_info, 0);
+    g_app.ui_dock.locate = app_dock_locate;
+    g_app.drag_target = INVALID_INDEX;
+    g_app.moving_panel = INVALID_INDEX;
+    app_default_layout();
     (void)CoInitializeEx(0, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
 
     MemoryBudget budget = memory_default_budget();
     UiBudget ui_budget = ui_default_budget();
     budget.ui = ui_budget_total(ui_budget);
-    budget.permanent += gpu_document_memory() + win32_icons_memory_required() +
+    budget.permanent += app_document_memory() + win32_icons_memory_required() +
                         (u64)WORKSPACE_RECENT_CAPACITY * WORKSPACE_PATH_CAPACITY + 11 * WORKSPACE_PATH_CAPACITY +
                         2 * ((u64)SEARCH_MAX_RESULTS * sizeof(SearchResult) + (u64)SEARCH_MAX_REFERENCES * sizeof(u64)) +
-                        GPU_DEFENDER_BYTES + completion_worker_memory_required((u32)GPU_EDITOR_TEXT) + MB(1);
-    if (!memory_init(&g_gpu.memory, budget) || !ui_memory_init(&g_gpu.ui_memory, &g_gpu.memory.ui, ui_budget) ||
-        !glyph_atlas_init(&g_gpu.atlas, &g_gpu.ui_memory.glyphs, GPU_ATLAS_SIZE, GPU_ATLAS_SIZE, GPU_GLYPH_SLOTS) ||
-        !glyph_atlas_init_images(&g_gpu.atlas, &g_gpu.ui_memory.glyphs, GPU_IMAGE_PAGE_SIZE, GPU_IMAGE_PAGE_SIZE) ||
-        !ui_init(&g_gpu.ui, &g_gpu.ui_memory.widgets, GPU_STATE_CAPACITY) || !gpu_init_documents() ||
-        !recent_init(&g_gpu.recent, &g_gpu.memory.permanent) ||
-        !win32_icons_init(&g_gpu.icons, &g_gpu.memory.permanent)) {
-        gpu_error(L"Unable to reserve the memory required to start.");
+                        APP_DEFENDER_BYTES + completion_worker_memory_required((u32)APP_EDITOR_TEXT) + MB(1);
+    if (!memory_init(&g_app.memory, budget) || !ui_memory_init(&g_app.ui_memory, &g_app.memory.ui, ui_budget) ||
+        !glyph_atlas_init(&g_app.atlas, &g_app.ui_memory.glyphs, APP_ATLAS_SIZE, APP_ATLAS_SIZE, APP_GLYPH_SLOTS) ||
+        !glyph_atlas_init_images(&g_app.atlas, &g_app.ui_memory.glyphs, APP_IMAGE_PAGE_SIZE, APP_IMAGE_PAGE_SIZE) ||
+        !ui_init(&g_app.ui, &g_app.ui_memory.widgets, APP_STATE_CAPACITY) || !app_init_documents() ||
+        !recent_init(&g_app.recent, &g_app.memory.permanent) ||
+        !win32_icons_init(&g_app.icons, &g_app.memory.permanent)) {
+        app_error(L"Unable to reserve the memory required to start.");
         return 0;
     }
     // Loading fans out over every core but one; the UI thread stays free.
     u32 cores = platform_logical_processor_count();
-    jobs_init(&g_gpu.memory.permanent, cores > 1 ? cores - 1 : 0);
+    jobs_init(&g_app.memory.permanent, cores > 1 ? cores - 1 : 0);
     SearchConfig search = search_default_config(cores);
-    g_gpu.search_ready = search_memory_required(search) <= arena_remaining(&g_gpu.memory.search) &&
-                         search_init(&g_gpu.search, &g_gpu.memory.search, search);
+    g_app.search_ready = search_memory_required(search) <= arena_remaining(&g_app.memory.search) &&
+                         search_init(&g_app.search, &g_app.memory.search, search);
     // Completion works on its own thread (without it nothing completes).
-    b32 completion = completion_worker_init(&g_gpu.completion_worker, &g_gpu.memory.permanent,
-                                            g_gpu.search_ready ? &g_gpu.search : 0, (u32)GPU_EDITOR_TEXT,
-                                            gpu_dotnet_colors_notify, 0);
-    ui_completion_init(&g_gpu.completion, completion ? &g_gpu.completion_worker : 0);
-    if (!workspace_init(&g_gpu.workspace, &g_gpu.memory, g_gpu.search_ready ? &g_gpu.search : 0,
-                        gpu_workspace_worker, gpu_workspace_notify, 0)) {
-        gpu_error(L"Unable to reserve the memory required to start.");
+    b32 completion = completion_worker_init(&g_app.completion_worker, &g_app.memory.permanent,
+                                            g_app.search_ready ? &g_app.search : 0, (u32)APP_EDITOR_TEXT,
+                                            app_dotnet_colors_notify, 0);
+    ui_completion_init(&g_app.completion, completion ? &g_app.completion_worker : 0);
+    if (!workspace_init(&g_app.workspace, &g_app.memory, g_app.search_ready ? &g_app.search : 0,
+                        app_workspace_worker, app_workspace_notify, 0)) {
+        app_error(L"Unable to reserve the memory required to start.");
         return 0;
     }
-    gpu_recent_load();
+    app_recent_load();
     // MSBuild is looked for now, on the build thread, and kept in the
     // toolchain file. JOOBALLIN_MSBUILD replaces it (a command line prefix).
     // Without the runner the toolbar stays disabled.
-    ArenaMark temp_mark = arena_mark(&g_gpu.ui_memory.temp);
+    ArenaMark temp_mark = arena_mark(&g_app.ui_memory.temp);
     String msbuild = str_make("", 0);
-    platform_environment(&g_gpu.ui_memory.temp, &g_gpu.ui_memory.scratch, "JOOBALLIN_MSBUILD", &msbuild);
-    String toolchain = g_gpu.toolchain_file && g_gpu.toolchain_file[0]
-                           ? gpu_to_utf8(&g_gpu.ui_memory.temp, g_gpu.toolchain_file) : str_make("", 0);
-    g_gpu.build_ready = build_runner_init(&g_gpu.build, &g_gpu.memory.permanent, msbuild, toolchain,
-                                          gpu_build_notify, 0);
+    platform_environment(&g_app.ui_memory.temp, &g_app.ui_memory.scratch, "JOOBALLIN_MSBUILD", &msbuild);
+    String toolchain = g_app.toolchain_file && g_app.toolchain_file[0]
+                           ? app_to_utf8(&g_app.ui_memory.temp, g_app.toolchain_file) : str_make("", 0);
+    g_app.build_ready = build_runner_init(&g_app.build, &g_app.memory.permanent, msbuild, toolchain,
+                                          app_build_notify, 0);
     arena_restore(temp_mark);
     // The terminal's threads; the shell starts when its panel first shows.
-    g_gpu.terminal_ready = terminal_runner_init(&g_gpu.terminal, &g_gpu.memory.permanent, gpu_terminal_notify, 0);
-    g_gpu.debugger_sync_ready = debugger_sync_init(&g_gpu.debugger_sync, DEBUGGER_IPC_PORT);
-    g_gpu.counterpart_ready = counterpart_finder_init(&g_gpu.counterpart, gpu_counterpart_notify, 0);
-    g_gpu.item_names_ready = item_name_finder_init(&g_gpu.item_names, gpu_item_names_notify, 0);
-    g_gpu.revealer_ready = revealer_init(&g_gpu.revealer, gpu_reveal_notify, 0);
-    g_gpu.watch_ready = watch_init(&g_gpu.watch, &g_gpu.memory.permanent, WATCH_INTERVAL_MS, gpu_watch_notify, 0);
-    gpu_debugger_find();
-    gpu_layout_load();
-    gpu_show_welcome();
+    g_app.terminal_ready = terminal_runner_init(&g_app.terminal, &g_app.memory.permanent, app_terminal_notify, 0);
+    g_app.debugger_sync_ready = debugger_sync_init(&g_app.debugger_sync, DEBUGGER_IPC_PORT);
+    g_app.counterpart_ready = counterpart_finder_init(&g_app.counterpart, app_counterpart_notify, 0);
+    g_app.item_names_ready = item_name_finder_init(&g_app.item_names, app_item_names_notify, 0);
+    g_app.revealer_ready = revealer_init(&g_app.revealer, app_reveal_notify, 0);
+    g_app.watch_ready = watch_init(&g_app.watch, &g_app.memory.permanent, WATCH_INTERVAL_MS, app_watch_notify, 0);
+    app_debugger_find();
+    app_layout_load();
+    app_show_welcome();
 
     static const char* const ui_fonts[] = { "segoeui.ttf", "tahoma.ttf", "arial.ttf" };
     static const char* const code_fonts[] = { "consola.ttf", "cour.ttf", "lucon.ttf" };
     static const char* const icon_fonts[] = { "SegoeIcons.ttf", "segmdl2.ttf" };
-    if (!gpu_load_font(UI_FONT_UI, ui_fonts, ARRAY_COUNT(ui_fonts)) ||
-        !gpu_load_font(UI_FONT_CODE, code_fonts, ARRAY_COUNT(code_fonts))) {
-        gpu_error(L"No usable TrueType font was found in the Windows font directory.");
+    if (!app_load_font(UI_FONT_UI, ui_fonts, ARRAY_COUNT(ui_fonts)) ||
+        !app_load_font(UI_FONT_CODE, code_fonts, ARRAY_COUNT(code_fonts))) {
+        app_error(L"No usable TrueType font was found in the Windows font directory.");
         return 0;
     }
     // The symbol font is optional: the UI draws simple shapes without it.
-    gpu_load_font(UI_FONT_ICON, icon_fonts, ARRAY_COUNT(icon_fonts));
-    ui_set_fonts(&g_gpu.ui, &g_gpu.fonts[UI_FONT_UI], 9.0f, &g_gpu.fonts[UI_FONT_CODE], g_gpu.code_points,
-                 g_gpu.font_loaded[UI_FONT_ICON] ? &g_gpu.fonts[UI_FONT_ICON] : 0);
-    ui_set_theme(&g_gpu.ui, 0);
+    app_load_font(UI_FONT_ICON, icon_fonts, ARRAY_COUNT(icon_fonts));
+    ui_set_fonts(&g_app.ui, &g_app.fonts[UI_FONT_UI], 9.0f, &g_app.fonts[UI_FONT_CODE], g_app.code_points,
+                 g_app.font_loaded[UI_FONT_ICON] ? &g_app.fonts[UI_FONT_ICON] : 0);
+    ui_set_theme(&g_app.ui, 0);
 
-    g_gpu.renderer = renderer_create(&g_gpu.ui_memory.render, force_software, GPU_QUAD_CAPACITY, GPU_ATLAS_SIZE,
-                                     GPU_ATLAS_SIZE, GPU_IMAGE_PAGE_SIZE, GPU_IMAGE_PAGE_SIZE);
-    if (!g_gpu.renderer) {
-        gpu_error(L"Direct3D 11 is not available on this computer.");
+    g_app.renderer = renderer_create(&g_app.ui_memory.render, force_software, APP_QUAD_CAPACITY, APP_ATLAS_SIZE,
+                                     APP_ATLAS_SIZE, APP_IMAGE_PAGE_SIZE, APP_IMAGE_PAGE_SIZE);
+    if (!g_app.renderer) {
+        app_error(L"Direct3D 11 is not available on this computer.");
         return 0;
     }
     // Every window's hit lists are carved now: floating windows come and go
     // without allocating.
-    b32 reserved = win32_window_reserve(&g_gpu.window, &g_gpu.ui_memory.widgets, GPU_MAIN_HITS);
+    b32 reserved = win32_window_reserve(&g_app.window, &g_app.ui_memory.widgets, APP_MAIN_HITS);
     for (u32 i = 1; reserved && i < DOCK_MAX_WINDOWS; ++i) {
-        reserved = win32_window_reserve(&g_gpu.floats[i], &g_gpu.ui_memory.widgets, GPU_FLOAT_HITS);
+        reserved = win32_window_reserve(&g_app.floats[i], &g_app.ui_memory.widgets, APP_FLOAT_HITS);
     }
     if (!reserved ||
-        !win32_window_create(&g_gpu.window, instance, g_gpu.renderer, 0, L"Jooballin IDE",
-                             CW_USEDEFAULT, CW_USEDEFAULT, 1280, 800, gpu_frame, gpu_hook, 0)) {
-        gpu_error(L"Unable to create the window.");
+        !win32_window_create(&g_app.window, instance, g_app.renderer, 0, L"Jooballin IDE",
+                             CW_USEDEFAULT, CW_USEDEFAULT, 1280, 800, app_frame, app_hook, 0)) {
+        app_error(L"Unable to create the window.");
         return 0;
     }
-    DragAcceptFiles(g_gpu.window.hwnd, TRUE);
+    DragAcceptFiles(g_app.window.hwnd, TRUE);
     // No solution has loaded yet, so the icon thread has not looked at these.
-    g_gpu.icons.window = g_gpu.window.hwnd;
-    g_gpu.icons.message = GPU_WM_ICONS;
+    g_app.icons.window = g_app.window.hwnd;
+    g_app.icons.message = APP_WM_ICONS;
     // The taskbar and Alt+Tab show the title bar's mark. Made once, here at
     // start-up (no GDI objects later): on a monitor of another DPI Windows
     // scales these.
-    win32_window_set_mark_icons(&g_gpu.window, g_gpu.window.dpi, &g_gpu.fonts[UI_FONT_UI], g_gpu.ui.colors.accent,
-                                g_gpu.ui.colors.accent_text, &g_gpu.ui_memory.temp);
-    g_gpu.ui.clipboard_get = win32_clipboard_get;
-    g_gpu.ui.clipboard_set = win32_clipboard_set;
-    g_gpu.ui.clipboard_user = &g_gpu.window;
+    win32_window_set_mark_icons(&g_app.window, g_app.window.dpi, &g_app.fonts[UI_FONT_UI], g_app.ui.colors.accent,
+                                g_app.ui.colors.accent_text, &g_app.ui_memory.temp);
+    g_app.ui.clipboard_get = win32_clipboard_get;
+    g_app.ui.clipboard_set = win32_clipboard_set;
+    g_app.ui.clipboard_user = &g_app.window;
     BOOL dark = TRUE;
     // Older Windows versions simply reject this optional attribute (it colors
     // the resize borders).
-    if (FAILED(DwmSetWindowAttribute(g_gpu.window.hwnd, 20, &dark, sizeof(dark)))) {
-        DwmSetWindowAttribute(g_gpu.window.hwnd, 19, &dark, sizeof(dark));
+    if (FAILED(DwmSetWindowAttribute(g_app.window.hwnd, 20, &dark, sizeof(dark)))) {
+        DwmSetWindowAttribute(g_app.window.hwnd, 19, &dark, sizeof(dark));
     }
-    if (path) gpu_open_path(path);
-    ShowWindow(g_gpu.window.hwnd, show);
-    gpu_sync_windows();
+    if (path) app_open_path(path);
+    ShowWindow(g_app.window.hwnd, show);
+    app_sync_windows();
     return 1;
 }
 
@@ -4989,8 +4988,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR command_line, int 
         if (lstrcmpiW(argv[i], L"--warp") == 0) force_software = 1;
         else path = argv[i];
     }
-    if (!gpu_init(instance, force_software, path, show == SW_SHOWDEFAULT ? SW_SHOWMAXIMIZED : show)) return 1;
+    if (!app_init(instance, force_software, path, show == SW_SHOWDEFAULT ? SW_SHOWMAXIMIZED : show)) return 1;
     Win32Window* windows[DOCK_MAX_WINDOWS];
-    for (u32 i = 0; i < DOCK_MAX_WINDOWS; ++i) windows[i] = gpu_window(i);
+    for (u32 i = 0; i < DOCK_MAX_WINDOWS; ++i) windows[i] = app_window(i);
     return win32_run(windows, DOCK_MAX_WINDOWS);
 }

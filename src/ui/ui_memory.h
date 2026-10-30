@@ -1,6 +1,6 @@
 // ui_memory.h - the partition of the UI arena used by the application.
 //
-// The GPU user interface draws from fixed sub-arenas carved once out of the
+// The user interface draws from fixed sub-arenas carved once out of the
 // application's `ui` arena (memory.h):
 //   frame[2] - per-frame data (draw lists, layout); frames alternate so the
 //              previous frame's results (for hit testing) stay readable

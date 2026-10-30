@@ -581,7 +581,7 @@ s32 completion_match(const char* prefix, const char* lower, u32 n, const char* n
         if (cpl_word_start(name, i)) return 600;
         if (anywhere == INVALID_INDEX) anywhere = i;
     }
-    // Initials: each character at the next word start ("gad" in gpu_active_document).
+    // Initials: each character at the next word start ("aad" in app_active_document).
     if (char_lower(name[0]) == lower[0]) {
         u32 at = 1;
         u32 q = 1;

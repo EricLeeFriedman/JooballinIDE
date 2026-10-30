@@ -1,7 +1,7 @@
 // render_tests.cpp - tests for fonts, the glyph atlas, draw lists and the
 // software reference renderer (every platform).
 //
-// They describe what the GPU user interface needs: correct and robust glyph
+// They describe what the user interface needs: correct and robust glyph
 // coverage from TrueType outlines, a glyph cache that never grows and never
 // drops glyphs of the frame being drawn, draw lists that batch by clip
 // rectangle and cull off-screen text, and pixel-exact rendering rules shared

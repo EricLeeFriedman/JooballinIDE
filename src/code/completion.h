@@ -304,7 +304,7 @@ void completion_signature_select(SearchIndex* index, const CompletionSource* sou
 
 // Ranks a candidate for a typed prefix: -1 when it does not match. Exact
 // and prefix matches (case-sensitive first) rank above matches at word
-// starts ("ad" in "gpu_active_document"), initials ("gad") and substrings.
+// starts ("ad" in "app_active_document"), initials ("aad") and substrings.
 s32  completion_match(const char* prefix, const char* lower, u32 prefix_len, const char* name, u32 name_len);
 const char* completion_kind_name(u32 kind);
 
