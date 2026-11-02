@@ -4799,7 +4799,7 @@ static void test_symbol_colors(void) {
         u8 wide_kinds[128];
         u8 kinds[128];
         syntax_classify_utf8(text, length, SYNTAX_LANG_C, wide, wide_kinds, kinds);
-        symbol_colors_apply(&s.index, text, length, kinds);
+        symbol_colors_apply(&s.index, text, length, kinds, 0);
         CHECK(kinds[0] == SYNTAX_TYPE && kinds[5] == SYNTAX_TYPE && kinds[7] == SYNTAX_TEXT);
         CHECK(kinds[12] == SYNTAX_FUNCTION);                        // update
         CHECK(kinds[23] == SYNTAX_TYPE && kinds[35] == SYNTAX_TYPE);  // WidgetManager
@@ -4814,7 +4814,7 @@ static void test_symbol_colors(void) {
         const char renamed[] = "WidgetHub h; WidgetManager m; Widget w; add_widget;";
         length = (u32)sizeof(renamed) - 1;
         syntax_classify_utf8(renamed, length, SYNTAX_LANG_C, wide, wide_kinds, kinds);
-        symbol_colors_apply(&s.index, renamed, length, kinds);
+        symbol_colors_apply(&s.index, renamed, length, kinds, 0);
         CHECK(kind_of(renamed, kinds, "WidgetHub") == SYNTAX_TYPE);
         CHECK(kind_of(renamed, kinds, "WidgetManager") == SYNTAX_TYPE);
         CHECK(kind_of(renamed, kinds, "Widget w") == SYNTAX_TYPE);
@@ -4858,14 +4858,14 @@ static void test_symbol_colors_large_solution(void) {
         u8 wide_kinds[128];
         u8 kinds[128];
         syntax_classify_utf8(text, length, SYNTAX_LANG_C, wide, wide_kinds, kinds);
-        symbol_colors_apply(&s.index, text, length, kinds);
+        symbol_colors_apply(&s.index, text, length, kinds, 0);
         u32 colored = 0;
         for (u32 i = 0; i < types; ++i) {
             char name[16];
             u32 n = (u32)snprintf(name, sizeof(name), "Type%05u", i);
             u8 name_kinds[16];
             memset(name_kinds, SYNTAX_TEXT, n);
-            symbol_colors_apply(&s.index, name, n, name_kinds);
+            symbol_colors_apply(&s.index, name, n, name_kinds, 0);
             if (name_kinds[0] == SYNTAX_TYPE) ++colored;
         }
         CHECK(colored == types);
@@ -4882,7 +4882,7 @@ static void test_symbol_colors_large_solution(void) {
         search_index_wait(&s.index);
         CHECK(s.index.cache_loaded);
         syntax_classify_utf8(text, length, SYNTAX_LANG_C, wide, wide_kinds, kinds);
-        symbol_colors_apply(&s.index, text, length, kinds);
+        symbol_colors_apply(&s.index, text, length, kinds, 0);
         CHECK(kind_of(text, kinds, "Type79999") == SYNTAX_TYPE && kind_of(text, kinds, "Gadget") == SYNTAX_TYPE);
         CHECK(kind_of(text, kinds, "MODE_SLOW") == SYNTAX_ENUMERATOR);
     }
@@ -8740,6 +8740,163 @@ static void test_dotnet_type_source_sdk(void) {
     memory_shutdown(&memory);
 }
 
+static b32 test_word_char(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+// The kind of the `nth` (0-based) whole-word occurrence of `word` in `text`.
+static u8 kind_of_nth(const char* text, const u8* kinds, const char* word, u32 nth) {
+    size_t n = strlen(word);
+    for (const char* at = strstr(text, word); at; at = strstr(at + 1, word)) {
+        b32 starts = at == text || !test_word_char(at[-1]);
+        b32 ends = !test_word_char(at[n]);
+        if (!starts || !ends) continue;
+        if (nth-- == 0) return kinds[at - text];
+    }
+    return 0xFF;
+}
+
+// Classifies C# `text` and colors its locals and parameters, as the editor
+// does after the type passes.
+static void color_csharp_locals(const char* text, u8* kinds) {
+    static wchar_t wide[4096];
+    static u8 wide_kinds[4096];
+    u32 length = (u32)strlen(text);
+    if (length > 4096) return;
+    syntax_classify_utf8(text, length, SYNTAX_LANG_CSHARP, wide, wide_kinds, kinds);
+    symbol_colors_apply_locals(text, length, kinds);
+}
+
+// C# colors its locals and parameters, where they are declared and where
+// they are used in their scope, as Visual Studio does; members, types and
+// names out of scope keep their colors.
+static void test_csharp_locals(void) {
+    static u8 kinds[4096];
+    // Top-level statements (the user's Program.cs).
+    const char* program =
+        "using Microsoft.Extensions.AI;\n"
+        "using OllamaSharp;\n"
+        "\n"
+        "IChatClient chatClient = new OllamaApiClient(uriString: \"http://localhost:11434\", defaultModel: \"x\");\n"
+        "\n"
+        "int count = 0;\n"
+        "List<ChatMessage> messages = [];\n"
+        "while (count < 10)\n"
+        "{\n"
+        "    Console.Write(\"\\n(\" + (count + 1) + \") User Input: \");\n"
+        "    string? userInput = Console.ReadLine();\n"
+        "    if (userInput == null) continue;\n"
+        "    messages.Add(new ChatMessage(Microsoft.Extensions.AI.ChatRole.User, userInput));\n"
+        "    ChatOptions options = new ChatOptions()\n"
+        "    {\n"
+        "        Temperature = 0.7f,\n"
+        "    };\n"
+        "    ChatResponse response = await chatClient.GetResponseAsync(messages);\n"
+        "    Console.WriteLine(\"Assistant: \" + response.Text);\n"
+        "    ++count;\n"
+        "}\n";
+    color_csharp_locals(program, kinds);
+    static const char* const locals[] = { "chatClient", "count", "messages", "userInput", "options", "response" };
+    for (u32 i = 0; i < ARRAY_COUNT(locals); ++i) {
+        for (u32 n = 0; kind_of_nth(program, kinds, locals[i], n) != 0xFF; ++n) {
+            CHECK(kind_of_nth(program, kinds, locals[i], n) == SYNTAX_VARIABLE);
+        }
+        CHECK(kind_of_nth(program, kinds, locals[i], 0) == SYNTAX_VARIABLE);
+    }
+    CHECK(kind_of(program, kinds, "IChatClient") == SYNTAX_TEXT && kind_of(program, kinds, "ChatOptions") == SYNTAX_TEXT);
+    CHECK(kind_of(program, kinds, "Temperature") == SYNTAX_TEXT);   // a member it initializes
+    CHECK(kind_of(program, kinds, "Text") == SYNTAX_TEXT);          // response.Text
+    CHECK(kind_of(program, kinds, "uriString") == SYNTAX_TEXT && kind_of(program, kinds, "User,") == SYNTAX_TEXT);
+    CHECK(kind_of(program, kinds, "GetResponseAsync") == SYNTAX_FUNCTION);
+    CHECK(kind_of(program, kinds, "Console") == SYNTAX_TEXT && kind_of(program, kinds, "int") == SYNTAX_TYPE);
+
+    // Members are not locals; parameters are, in their method only; a
+    // block's locals end with it.
+    const char* members =
+        "namespace N;\n"
+        "class C<T> where T : class {\n"
+        "    int field = 1;\n"
+        "    string Name => field.ToString();\n"
+        "    public C(int size, string[] args) { field = size; var copy = args; }\n"
+        "    void M(List<int> items, out int found, int start = 0) {\n"
+        "        found = 0;\n"
+        "        for (int i = start; i < items.Count; i++) { found += i; }\n"
+        "        i = 2; size = 3;\n"
+        "        foreach (var item in items) found += item;\n"
+        "        item = 1;\n"
+        "        if (int.TryParse(\"1\", out var parsed)) { }\n"
+        "        parsed = 2;\n"
+        "        if (o is string text && text.Length > 0) { }\n"
+        "        try { } catch (Exception e) { Log(e); }\n"
+        "        e = null;\n"
+        "        int a = 1, b = a;\n"
+        "        var squares = items.Select(x => x * x).Where((v, k) => v > k);\n"
+        "        var q = from row in items let half = row / 2 select half;\n"
+        "        var (lo, hi) = (1, 2); lo = hi;\n"
+        "        { int inner = 1; }\n"
+        "        inner = 2;\n"
+        "        this.found = a + b;\n"
+        "    }\n"
+        "    int Other() => size;\n"
+        "}\n";
+    color_csharp_locals(members, kinds);
+    CHECK(kind_of_nth(members, kinds, "field", 0) == SYNTAX_TEXT && kind_of_nth(members, kinds, "field", 1) == SYNTAX_TEXT &&
+          kind_of_nth(members, kinds, "field", 2) == SYNTAX_TEXT);
+    CHECK(kind_of(members, kinds, "Name") == SYNTAX_TEXT);
+    CHECK(kind_of_nth(members, kinds, "size", 0) == SYNTAX_VARIABLE && kind_of_nth(members, kinds, "size", 1) == SYNTAX_VARIABLE);
+    CHECK(kind_of_nth(members, kinds, "size", 2) == SYNTAX_TEXT && kind_of_nth(members, kinds, "size", 3) == SYNTAX_TEXT);
+    CHECK(kind_of_nth(members, kinds, "args", 0) == SYNTAX_VARIABLE && kind_of_nth(members, kinds, "copy", 0) == SYNTAX_VARIABLE);
+    CHECK(kind_of_nth(members, kinds, "items", 0) == SYNTAX_VARIABLE && kind_of_nth(members, kinds, "items", 3) == SYNTAX_VARIABLE);
+    CHECK(kind_of_nth(members, kinds, "start", 0) == SYNTAX_VARIABLE && kind_of_nth(members, kinds, "start", 1) == SYNTAX_VARIABLE);
+    CHECK(kind_of_nth(members, kinds, "found", 0) == SYNTAX_VARIABLE && kind_of_nth(members, kinds, "found", 3) == SYNTAX_VARIABLE);
+    CHECK(kind_of_nth(members, kinds, "found", 4) == SYNTAX_TEXT);    // this.found
+    CHECK(kind_of_nth(members, kinds, "i", 0) == SYNTAX_VARIABLE && kind_of_nth(members, kinds, "i", 3) == SYNTAX_VARIABLE);
+    CHECK(kind_of_nth(members, kinds, "i", 4) == SYNTAX_TEXT);        // after its loop
+    CHECK(kind_of_nth(members, kinds, "item", 1) == SYNTAX_VARIABLE && kind_of_nth(members, kinds, "item", 2) == SYNTAX_TEXT);
+    CHECK(kind_of_nth(members, kinds, "parsed", 0) == SYNTAX_VARIABLE && kind_of_nth(members, kinds, "parsed", 1) == SYNTAX_VARIABLE);
+    CHECK(kind_of_nth(members, kinds, "text", 0) == SYNTAX_VARIABLE && kind_of_nth(members, kinds, "text", 1) == SYNTAX_VARIABLE);
+    CHECK(kind_of_nth(members, kinds, "Length", 0) == SYNTAX_TEXT);
+    CHECK(kind_of_nth(members, kinds, "e", 0) == SYNTAX_VARIABLE && kind_of_nth(members, kinds, "e", 1) == SYNTAX_VARIABLE &&
+          kind_of_nth(members, kinds, "e", 2) == SYNTAX_TEXT);
+    CHECK(kind_of_nth(members, kinds, "a", 0) == SYNTAX_VARIABLE && kind_of_nth(members, kinds, "b", 0) == SYNTAX_VARIABLE &&
+          kind_of_nth(members, kinds, "a", 1) == SYNTAX_VARIABLE && kind_of_nth(members, kinds, "b", 1) == SYNTAX_VARIABLE);
+    CHECK(kind_of_nth(members, kinds, "x", 0) == SYNTAX_VARIABLE && kind_of_nth(members, kinds, "x", 2) == SYNTAX_VARIABLE);
+    CHECK(kind_of_nth(members, kinds, "v", 0) == SYNTAX_VARIABLE && kind_of_nth(members, kinds, "k", 1) == SYNTAX_VARIABLE);
+    CHECK(kind_of_nth(members, kinds, "row", 0) == SYNTAX_VARIABLE && kind_of_nth(members, kinds, "half", 1) == SYNTAX_VARIABLE);
+    CHECK(kind_of_nth(members, kinds, "lo", 1) == SYNTAX_VARIABLE && kind_of_nth(members, kinds, "hi", 1) == SYNTAX_VARIABLE);
+    CHECK(kind_of_nth(members, kinds, "inner", 0) == SYNTAX_VARIABLE && kind_of_nth(members, kinds, "inner", 1) == SYNTAX_TEXT);
+    CHECK(kind_of(members, kinds, "Select") == SYNTAX_FUNCTION && kind_of(members, kinds, "Count") == SYNTAX_TEXT);
+
+    // Every input is hostile: unbalanced and cut-off text colors what it
+    // can, and the same text colors the same way every time.
+    static const char* const broken[] = { "}}}} int a = 1; a", "void F(int a", "List<List<int x = 1;", "(((((x =>",
+                                          "int a = 1, ", "for (int i", "x => => =>", "" };
+    for (u32 i = 0; i < ARRAY_COUNT(broken); ++i) color_csharp_locals(broken[i], kinds);
+    color_csharp_locals(broken[0], kinds);
+    CHECK(kind_of_nth(broken[0], kinds, "a", 0) == SYNTAX_VARIABLE && kind_of_nth(broken[0], kinds, "a", 1) == SYNTAX_VARIABLE);
+    symbol_colors_apply_locals(0, 5, kinds);
+    symbol_colors_apply_locals(program, 5, 0);
+    static u8 again[4096];
+    color_csharp_locals(members, kinds);
+    color_csharp_locals(members, again);
+    CHECK(memcmp(kinds, again, strlen(members)) == 0);
+
+    // Full is not fatal: names beyond the capacity color where declared.
+    static char many[64 * 1024];
+    u32 n = 0;
+    for (u32 i = 0; i < 600 && n + 64 < sizeof(many); ++i) n += (u32)snprintf(many + n, sizeof(many) - n, "int v%u = 0;\n", i);
+    n += (u32)snprintf(many + n, sizeof(many) - n, "v0 = v599;\n");
+    static wchar_t wide[sizeof(many)];
+    static u8 wide_kinds[sizeof(many)];
+    static u8 many_kinds[sizeof(many)];
+    syntax_classify_utf8(many, n, SYNTAX_LANG_CSHARP, wide, wide_kinds, many_kinds);
+    symbol_colors_apply_locals(many, n, many_kinds);
+    const char* last = strstr(many, "v0 = v599");
+    CHECK(last && many_kinds[last - many] == SYNTAX_VARIABLE);
+    const char* decl = strstr(many, "int v599");
+    CHECK(decl && many_kinds[decl - many + 4] == SYNTAX_VARIABLE);
+}
+
 // Classifies C# `text` and colors it with the assemblies' types, as the
 // editor does.
 static void color_csharp(const DotnetColors* colors, const char* text, u8* kinds) {
@@ -8819,8 +8976,9 @@ static void test_dotnet_colors(void) {
     CHECK(kind_of(doc, kinds, "Gadget in") == SYNTAX_COMMENT && kind_of(doc, kinds, "\"Gadget") == SYNTAX_STRING);
     CHECK(kind_of(doc, kinds, "FancyGadget") == SYNTAX_TYPE && kind_of(doc, kinds, "Gadget g") == SYNTAX_TYPE);
     CHECK(kind_of(doc, kinds, "Gadget()") == SYNTAX_TYPE);           // constructed, not called
-    CHECK(kind_of(doc, kinds, "IThing t") == SYNTAX_TYPE && kind_of(doc, kinds, "Color c") == SYNTAX_TYPE);
-    CHECK(kind_of(doc, kinds, "Color.Red") == SYNTAX_TYPE && kind_of(doc, kinds, "Red") == SYNTAX_ENUMERATOR);
+    // Interfaces and enums in Visual Studio's color of theirs.
+    CHECK(kind_of(doc, kinds, "IThing t") == SYNTAX_INTERFACE && kind_of(doc, kinds, "Color c") == SYNTAX_INTERFACE);
+    CHECK(kind_of(doc, kinds, "Color.Red") == SYNTAX_INTERFACE && kind_of(doc, kinds, "Red") == SYNTAX_ENUMERATOR);
     CHECK(kind_of(doc, kinds, "Green") == SYNTAX_TEXT);              // not one of its values
     CHECK(kind_of(doc, kinds, "Gadget(); this") == SYNTAX_FUNCTION); // g.Gadget(): a member
     CHECK(kind_of(doc, kinds, "IThing =") == SYNTAX_TEXT);           // this.IThing
@@ -8833,10 +8991,10 @@ static void test_dotnet_colors(void) {
         "  object e = new Acme.Widgets.FancyGadget(); Acme.Widgets.Color f = Acme.Widgets.Color.Blue; }";
     color_csharp(&colors, qualified, kinds);
     CHECK(kind_of(qualified, kinds, "Gadget a") == SYNTAX_TEXT);
-    CHECK(kind_of(qualified, kinds, "Gadget b") == SYNTAX_TYPE && kind_of(qualified, kinds, "IThing") == SYNTAX_TYPE);
+    CHECK(kind_of(qualified, kinds, "Gadget b") == SYNTAX_TYPE && kind_of(qualified, kinds, "IThing") == SYNTAX_INTERFACE);
     CHECK(kind_of(qualified, kinds, "Acme") == SYNTAX_TEXT && kind_of(qualified, kinds, "Widgets") == SYNTAX_TEXT);
     CHECK(kind_of(qualified, kinds, "Gadget d") == SYNTAX_TEXT);     // not in Acme
-    CHECK(kind_of(qualified, kinds, "FancyGadget") == SYNTAX_TYPE && kind_of(qualified, kinds, "Color f") == SYNTAX_TYPE);
+    CHECK(kind_of(qualified, kinds, "FancyGadget") == SYNTAX_TYPE && kind_of(qualified, kinds, "Color f") == SYNTAX_INTERFACE);
     CHECK(kind_of(qualified, kinds, "Blue") == SYNTAX_ENUMERATOR);
 
     // A namespace the document declares sees its types and its parents';
@@ -8915,7 +9073,7 @@ static void test_dotnet_colors(void) {
     CHECK(colors.truncated && colors.value_count == DOTNET_COLOR_VALUES && colors.type_count == 1);
     const char* big = "using Big.Space; class C { Big a = Big.V00001; Big b = Big.V69999; }";
     color_csharp(&colors, big, kinds);
-    CHECK(kind_of(big, kinds, "Big a") == SYNTAX_TYPE && kind_of(big, kinds, "V00001") == SYNTAX_ENUMERATOR);
+    CHECK(kind_of(big, kinds, "Big a") == SYNTAX_INTERFACE && kind_of(big, kinds, "V00001") == SYNTAX_ENUMERATOR);
     CHECK(kind_of(big, kinds, "V69999") == SYNTAX_TEXT);
     // A damaged DotnetTypes (indices out of range) builds what is valid.
     types.type_member_count[0] = 0xFFFFFFFFu;
@@ -11744,6 +11902,7 @@ int main(int argc, char** argv) {
     test_dotnet_type_source();
     test_dotnet_type_source_sdk();
     test_dotnet_colors();
+    test_csharp_locals();
     test_dotnet_versions();
     test_dotnet_references();
     test_recent_list();
