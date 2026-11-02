@@ -95,7 +95,6 @@
 #define APP_BUILD_CONFIGS 1024                            // configuration names and platforms listed
 #define APP_TIMER_COMPLETION 5
 #define APP_COMPLETION_TIMER_MS 16                        // polls the completion worker while it works
-#define APP_TIMER_DEFINITION 6                            // polls for Go To Definition's answer
 #define APP_TERMINAL_COLUMNS 256                          // the widest terminal
 #define APP_TERMINAL_ROWS 200                             // the highest
 #define APP_TERMINAL_SCROLLBACK 5000                      // lines kept above the screen
@@ -116,6 +115,7 @@ enum AppMessage {
     APP_WM_REVEAL,                // the revealer could not open a folder in File Explorer or a terminal
     APP_WM_TERMINAL,              // the terminal's shell wrote output or changed state
     APP_WM_DOTNET_COLORS,         // the completion worker read a C# solution's assemblies: new colors
+    APP_WM_DEFINITION,            // the completion worker answered Go To Definition
     APP_WM_WATCH,                 // another program changed the solution's files
     APP_WM_GIT,                   // the Git worker has output, a new state, or a file read
 };
@@ -147,7 +147,7 @@ enum AppCommand {
     APP_CMD_FIND_IN_FILES,
     APP_CMD_FIND_REFERENCES,
     APP_CMD_FIND_REFERENCES_AT,   // the identifier at the active document's caret
-    APP_CMD_GO_TO_DEFINITION,     // where the identifier at the active document's caret is declared (Alt+G)
+    APP_CMD_GO_TO_DEFINITION,     // where the identifier at the active document's caret is declared (F12)
     APP_CMD_DEFENDER_EXCLUDE,
     APP_CMD_DEFENDER_RUN,
     APP_CMD_SAVE,
@@ -332,7 +332,6 @@ struct App {
     u32         definition_seq;
     AppDocument* definition_doc;
     u32         definition_version;
-    b32         definition_timer;
     // Find in the active document (Ctrl+F).
     b32         find_open;
     UiTextField find_field;
@@ -2771,8 +2770,6 @@ static b32 app_can_go_to_definition(const AppDocument* doc) {
 static void app_definition_stop(void) {
     g_app.definition_seq = 0;
     g_app.definition_doc = 0;
-    if (g_app.definition_timer && g_app.window.hwnd) KillTimer(g_app.window.hwnd, APP_TIMER_DEFINITION);
-    g_app.definition_timer = 0;
 }
 
 // Puts the caret on `name` at `line` (1-based) and byte `column` of a
@@ -2877,8 +2874,8 @@ static void app_go_to(const CompletionDefinition* d, AppDocument* asked) {
     MessageBeep(MB_OK);
 }
 
-// Takes the answer when it came. A newer request (typing on) or another
-// document made active drops it.
+// Takes the answer (APP_WM_DEFINITION says it came). A newer request
+// (typing on) or another document made active drops it.
 static void app_definition_poll(void) {
     u32 seq = g_app.definition_seq;
     if (!seq) return;
@@ -2898,8 +2895,16 @@ static void app_definition_poll(void) {
     app_go_to(&answer, asked);
 }
 
-// Alt+G: asks the completion worker where the identifier at the caret is
-// declared; the answer arrives on a timer (the UI never waits for it).
+// Runs on the completion worker's thread when it published a definition answer.
+static void app_definition_notify(void* user) {
+    (void)user;
+    HWND hwnd = g_app.window.hwnd;
+    if (hwnd) PostMessageW(hwnd, APP_WM_DEFINITION, 0, 0);
+}
+
+// F12: asks the completion worker where the identifier at the caret is
+// declared; the worker posts APP_WM_DEFINITION when the answer is there
+// (the UI never waits or polls for it).
 static void app_go_to_definition(void) {
     AppDocument* doc = app_active_document();
     char word[SEARCH_MAX_QUERY + 1];
@@ -2916,10 +2921,6 @@ static void app_go_to_definition(void) {
     g_app.definition_seq = seq;
     g_app.definition_doc = doc;
     g_app.definition_version = doc->editor.version;
-    HWND hwnd = g_app.window.hwnd;
-    if (hwnd && !g_app.definition_timer) {
-        g_app.definition_timer = SetTimer(hwnd, APP_TIMER_DEFINITION, APP_COMPLETION_TIMER_MS, 0) != 0;
-    }
     ui_set_focus(&g_app.ui, app_document_id(doc));
 }
 
@@ -3863,7 +3864,7 @@ static void app_stats_panel(Ui* ui, UiRect r) {
 }
 
 static const UiMenuItem g_document_context[] = {
-    { STR("&Go To Definition"), STR("Alt+G"), APP_CMD_GO_TO_DEFINITION, 0, 0, 0 },
+    { STR("&Go To Definition"), STR("F12"), APP_CMD_GO_TO_DEFINITION, 0, 0, 0 },
     { STR("Find All &References"), STR("Alt+Shift+F"), APP_CMD_FIND_REFERENCES_AT, 0, 0, 0 },
     { STR("Toggle &Header/Source File"), STR("Alt+O"), APP_CMD_TOGGLE_HEADER_SOURCE, 0, 0, 0 },
     { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
@@ -5014,7 +5015,7 @@ static u32 app_build_ui(Ui* ui, UiRect screen) {
         { STR("Find Pre&vious"), STR("Shift+F3"), APP_CMD_FIND_PREVIOUS, unless_tab, 0, 0 },
         { STR("Find in F&iles..."), STR("Ctrl+Shift+F"), APP_CMD_FIND_IN_FILES, unless_search, 0, 0 },
         { STR("Find All Re&ferences"), STR("Alt+Shift+F"), APP_CMD_FIND_REFERENCES_AT, unless_search, 0, 0 },
-        { STR("&Go To Definition"), STR("Alt+G"), APP_CMD_GO_TO_DEFINITION, unless_definition, 0, 0 },
+        { STR("&Go To Definition"), STR("F12"), APP_CMD_GO_TO_DEFINITION, unless_definition, 0, 0 },
         { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
         { STR("I&ntelliSense"), STR(""), 0, 0, intellisense_items, ARRAY_COUNT(intellisense_items) },
     };
@@ -5200,7 +5201,8 @@ static u32 app_shortcuts(Ui* ui) {
     if (ui_key(ui, 'S', UI_MOD_ALT | UI_MOD_SHIFT)) command = APP_CMD_GOTO_SYMBOL;
     if (ui_key(ui, 'F', UI_MOD_CTRL | UI_MOD_SHIFT)) command = APP_CMD_FIND_IN_FILES;
     if (ui_key(ui, 'F', UI_MOD_ALT | UI_MOD_SHIFT)) command = APP_CMD_FIND_REFERENCES_AT;
-    if (ui_key(ui, 'G', UI_MOD_ALT)) command = APP_CMD_GO_TO_DEFINITION;
+    // F12 as in Visual Studio (Alt+G opens the Git menu, as there).
+    if (ui_key(ui, UI_KEY_F1 + 11, 0)) command = APP_CMD_GO_TO_DEFINITION;
     if (ui_key(ui, 'S', UI_MOD_CTRL)) command = APP_CMD_SAVE;
     if (ui_key(ui, 'S', UI_MOD_CTRL | UI_MOD_SHIFT)) command = APP_CMD_SAVE_ALL;
     if (ui_key(ui, 'N', UI_MOD_CTRL | UI_MOD_SHIFT)) command = APP_CMD_NEW_SOLUTION;
@@ -5354,6 +5356,10 @@ static b32 app_hook(Win32Window* window, UINT message, WPARAM wparam, LPARAM lpa
         app_dotnet_colors_poll();
         *result = 0;
         return 1;
+    case APP_WM_DEFINITION:
+        app_definition_poll();
+        *result = 0;
+        return 1;
     case APP_WM_ICONS:
         app_dirty();
         *result = 0;
@@ -5394,11 +5400,6 @@ static b32 app_hook(Win32Window* window, UINT message, WPARAM wparam, LPARAM lpa
         if (wparam == APP_TIMER_COMPLETION) {
             // The frame takes the newest result and stops the timer when none are expected.
             app_dirty();
-            *result = 0;
-            return 1;
-        }
-        if (wparam == APP_TIMER_DEFINITION) {
-            app_definition_poll();
             *result = 0;
             return 1;
         }
@@ -5604,7 +5605,7 @@ static b32 app_init(HINSTANCE instance, b32 force_software, const wchar_t* path,
     // Completion works on its own thread (without it nothing completes).
     b32 completion = completion_worker_init(&g_app.completion_worker, &g_app.memory.permanent,
                                             g_app.search_ready ? &g_app.search : 0, (u32)APP_EDITOR_TEXT,
-                                            app_dotnet_colors_notify, 0);
+                                            app_dotnet_colors_notify, app_definition_notify, 0);
     ui_completion_init(&g_app.completion, completion ? &g_app.completion_worker : 0);
     if (!workspace_init(&g_app.workspace, &g_app.memory, g_app.search_ready ? &g_app.search : 0,
                         app_workspace_worker, app_workspace_notify, 0)) {

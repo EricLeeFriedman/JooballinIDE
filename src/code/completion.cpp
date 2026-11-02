@@ -4236,6 +4236,11 @@ static void cpw_publish(CompletionWorker* w) {
     memcpy(&w->results[w->result_back], w->current, sizeof(CompletionResult));
     w->result_back = cpw_swap_in(&w->result_middle, w->result_back);
     w->published_ticks = platform_ticks();
+    // Told only now, so the result holding the answer can be taken.
+    if (w->definition_answered) {
+        w->definition_answered = 0;
+        if (w->definition_notify) w->definition_notify(w->notify_user);
+    }
 }
 
 // What a using directive's list leaves out: the namespaces of references
@@ -4413,6 +4418,7 @@ static void cpw_definition(CompletionWorker* w, const CompletionRequest* r, Sear
     }
     w->definition_waiting = 0;
     out->definition_seq = r->seq;
+    w->definition_answered = 1;
 }
 
 // Looks again for a definition that waits: once the assemblies are read,
@@ -4748,10 +4754,11 @@ static b32 cpw_dotnet_init(CompletionWorker* w, Arena* arena) {
 }
 
 b32 completion_worker_init(CompletionWorker* w, Arena* arena, SearchIndex* index, u32 text_capacity,
-                           void (*notify)(void* user), void* user) {
+                           void (*notify)(void* user), void (*definition_notify)(void* user), void* user) {
     memset(w, 0, sizeof(*w));
     w->index = index && index->initialized ? index : 0;
     w->notify = notify;
+    w->definition_notify = definition_notify;
     w->notify_user = user;
     w->text_capacity = text_capacity;
     for (u32 i = 0; i < COMPLETION_BUFFERS; ++i) {
