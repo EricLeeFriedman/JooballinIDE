@@ -4715,7 +4715,7 @@ static void cpw_thread(void* data) {
 }
 
 #define CPW_DOTNET_PATHS KB(384)    // the assemblies' paths (and the roots)
-#define CPW_DOTNET_SCRATCH KB(192)  // directory listings and path conversion
+#define CPW_DOTNET_SCRATCH KB(320)  // directory listings, the package queue, a .nuspec, path conversion
 #define CPW_DOTNET_FILE (DOTNET_METADATA_BYTES + DOTNET_HEAD_BYTES + 256) // an assembly's headers and metadata
 
 static u64 cpw_dotnet_memory_required(void) {

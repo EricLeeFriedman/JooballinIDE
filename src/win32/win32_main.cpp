@@ -3902,13 +3902,15 @@ static const AppKinds* app_classify(AppDocument* doc) {
                          entry->kinds);
     b32 code = doc->language == SYNTAX_LANG_C || doc->language == SYNTAX_LANG_CSHARP;
     if (code && g_app.search_ready && workspace_ready(&g_app.workspace)) {
-        symbol_colors_apply(&g_app.search, text.data, text.len, entry->kinds);
+        symbol_colors_apply(&g_app.search, text.data, text.len, entry->kinds, doc->language == SYNTAX_LANG_CSHARP);
     }
     // C# colors the types of its assemblies once the worker read them.
     if (doc->language == SYNTAX_LANG_CSHARP && g_app.completion.worker) {
         completion_worker_want_dotnet(g_app.completion.worker);
         symbol_colors_apply_dotnet(g_app.dotnet_colors, text.data, text.len, entry->kinds);
     }
+    // ... and its locals and parameters, as Visual Studio does.
+    if (doc->language == SYNTAX_LANG_CSHARP) symbol_colors_apply_locals(text.data, text.len, entry->kinds);
     entry->document = doc;
     entry->version = doc->editor.version;
     entry->epoch = g_app.symbols_epoch;

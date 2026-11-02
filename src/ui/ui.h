@@ -156,7 +156,7 @@ enum UiFont {
 #define UI_ICON_PIN 0xE718      // docked: Auto Hide
 #define UI_ICON_UNPIN 0xE77A    // auto-hidden: dock again
 
-#define UI_CODE_COLORS 9         // one per SyntaxKind (syntax.h)
+#define UI_CODE_COLORS 12        // one per SyntaxKind (syntax.h)
 
 struct UiColors {
     u32 background;

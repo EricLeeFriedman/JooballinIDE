@@ -13,6 +13,10 @@ enum SyntaxKind {
     SYNTAX_TYPE,
     SYNTAX_FUNCTION,
     SYNTAX_ENUMERATOR, // only from symbol_colors.h: lexing alone never yields it
+    // C# only, from symbol_colors.h, as Visual Studio classifies them:
+    SYNTAX_INTERFACE,  // an interface or an enum type (one color in Visual Studio)
+    SYNTAX_STRUCT,     // a struct
+    SYNTAX_VARIABLE,   // a local or a parameter
     SYNTAX_KIND_COUNT,
 };
 
