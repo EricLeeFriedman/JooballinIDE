@@ -6,6 +6,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <wchar.h>
 #if defined(_WIN32)
 #include <direct.h>
 #include <sys/types.h>
@@ -11169,6 +11170,133 @@ static void test_git_command_lines(void) {
     CHECK(git_op_check(GIT_OP_STATUS, &s, STR("")) == 0);
 }
 
+static void test_git_diff(void) {
+    // Colors: added lines green (COMMENT), removed red (STRING), hunk
+    // headers PREPROCESSOR, file headers KEYWORD; "---"/"+++" inside a hunk
+    // are lines too.
+    const wchar_t* text = L"diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n same\n---- gone\n";
+    u32 length = (u32)wcslen(text);
+    u8 kinds[128];
+    syntax_classify(text, length, SYNTAX_LANG_DIFF, kinds);
+    CHECK(kinds[0] == SYNTAX_KEYWORD);
+    CHECK(kinds[20] == SYNTAX_KEYWORD && kinds[28] == SYNTAX_KEYWORD);   // --- and +++ headers
+    CHECK(kinds[36] == SYNTAX_PREPROCESSOR);
+    u32 old_at = (u32)(wcsstr(text, L"-old") - text);
+    u32 new_at = (u32)(wcsstr(text, L"+new") - text);
+    u32 same_at = (u32)(wcsstr(text, L" same") - text);
+    u32 gone_at = (u32)(wcsstr(text, L"---- gone") - text);
+    CHECK(kinds[old_at] == SYNTAX_STRING && kinds[old_at + 3] == SYNTAX_STRING);
+    CHECK(kinds[new_at] == SYNTAX_COMMENT && kinds[new_at + 3] == SYNTAX_COMMENT);
+    CHECK(kinds[same_at + 1] == SYNTAX_TEXT);
+    CHECK(kinds[gone_at] == SYNTAX_STRING);
+    CHECK(syntax_language_from_path(STR("C:\\x\\fix.patch")) == SYNTAX_LANG_DIFF);
+    CHECK(syntax_language_from_path(STR("a.DIFF")) == SYNTAX_LANG_DIFF);
+
+    static GitDiffList d;
+    memset(&d, 0, sizeof(d));
+    String diff = STR("warning: before any file\n"
+                      "diff --git a/src/main.cpp b/src/main.cpp\n"
+                      "index 1111111..2222222 100644\n"
+                      "--- a/src/main.cpp\n"
+                      "+++ b/src/main.cpp\n"
+                      "@@ -1,3 +1,3 @@\n"
+                      " int main() {\n"
+                      "-    return 0;\n"
+                      "+    return 1;\n"
+                      "+    // more\n"
+                      "--- not a header inside a hunk\n"
+                      "diff --git a/new file.txt b/new file.txt\r\n"
+                      "new file mode 100644\r\n"
+                      "--- /dev/null\r\n"
+                      "+++ b/new file.txt\r\n"
+                      "@@ -0,0 +1 @@\r\n"
+                      "+hello\r\n"
+                      "diff --git a/old.h b/old.h\n"
+                      "deleted file mode 100644\n"
+                      "--- a/old.h\n"
+                      "+++ /dev/null\n"
+                      "@@ -1,2 +0,0 @@\n"
+                      "-a\n"
+                      "-b\n"
+                      "diff --git a/a b/x b/a b/x\n"
+                      "similarity index 90%\n"
+                      "rename from a b/x\n"
+                      "rename to a b/x\n"
+                      "diff --git a/logo.png b/logo.png\n"
+                      "Binary files a/logo.png and b/logo.png differ\n");
+    git_diff_parse(diff, 0, &d);
+    CHECK(d.file_count == 5 && d.dropped == 0 && !d.truncated);
+    CHECK_STR(git_diff_path(&d, 0), "src/main.cpp");
+    CHECK(d.adds[0] == 2 && d.dels[0] == 2 && d.flags[0] == 0);   // "--- not a header" is a removed line
+    CHECK(str_starts_with(str_make(diff.data + d.text_start[0], d.text_len[0]), STR("diff --git a/src/main.cpp")));
+    CHECK(str_make(diff.data + d.text_start[0], d.text_len[0]).data[d.text_len[0] - 1] == '\n');
+    CHECK_STR(git_diff_path(&d, 1), "new file.txt");
+    CHECK(d.flags[1] == GIT_DIFF_ADDED && d.adds[1] == 1);
+    CHECK_STR(git_diff_path(&d, 2), "old.h");
+    CHECK(d.flags[2] == GIT_DIFF_DELETED && d.dels[2] == 2);
+    CHECK_STR(git_diff_path(&d, 3), "a b/x");   // " b/" in the path: "rename to" is exact
+    CHECK(d.flags[3] == GIT_DIFF_RENAMED);
+    CHECK_STR(git_diff_path(&d, 4), "logo.png");
+    CHECK(d.flags[4] == GIT_DIFF_BINARY);
+    CHECK(d.total_adds == 3 && d.total_dels == 4);
+    CHECK(git_diff_path(&d, 5).len == 0);
+    // The text cut short marks its last file.
+    git_diff_parse(str_prefix(diff, d.text_start[1] + 30), 1, &d);
+    CHECK(d.file_count == 2 && d.truncated && (d.flags[1] & GIT_DIFF_CUT) && !(d.flags[0] & GIT_DIFF_CUT));
+    // Garbage gives no files and no crash.
+    const char* garbage[] = { "", "diff --git", "diff --git \n", "@@\n+x\n", "\n\n\n", "diff --git a/\"\n" };
+    for (u32 i = 0; i < ARRAY_COUNT(garbage); ++i) {
+        git_diff_parse(str_cstr(garbage[i]), 0, &d);
+        CHECK(d.file_count <= 1 && d.total_adds == 0);
+    }
+    // More files than fit: what fits is listed and the rest counted.
+    static char many[(GIT_DIFF_MAX_FILES + 10) * 40];
+    u32 used = 0;
+    for (u32 i = 0; i < GIT_DIFF_MAX_FILES + 10; ++i) {
+        used += (u32)snprintf(many + used, sizeof(many) - used, "diff --git a/f%u b/f%u\n@@ @@\n+x\n", i, i);
+    }
+    git_diff_parse(str_make(many, used), 0, &d);
+    CHECK(d.file_count == GIT_DIFF_MAX_FILES && d.dropped == 10 && d.total_adds == GIT_DIFF_MAX_FILES);
+
+    // The remote branch compared with: the upstream, else the branch's name
+    // on the push remote; never a local branch.
+    static GitState s;
+    memset(&s, 0, sizeof(s));
+    s.found = 1;
+    const char* names[] = { "main", "topic", "origin/main", "origin/topic" };
+    u8 flags[] = { GIT_BRANCH_CURRENT, 0, GIT_BRANCH_REMOTE, GIT_BRANCH_REMOTE };
+    for (u32 i = 0; i < ARRAY_COUNT(names); ++i) {
+        u32 len = (u32)strlen(names[i]);
+        s.branch_start[i] = s.names_used;
+        s.branch_len[i] = (u16)len;
+        s.branch_flags[i] = flags[i];
+        memcpy(s.names + s.names_used, names[i], len);
+        s.names_used += len;
+        ++s.branch_count;
+    }
+    git_parse_head(STR("ref: refs/heads/main"), &s);
+    git_parse_config(STR("[remote \"origin\"]\nurl = x\n[branch \"main\"]\nremote = origin\nmerge = refs/heads/topic\n"), &s);
+    CHECK(git_diff_base(&s) == 3);   // origin/topic, the upstream
+    git_parse_config(STR("[remote \"origin\"]\nurl = x\n"), &s);
+    CHECK(git_diff_base(&s) == 2);   // origin/main, by name
+    git_parse_head(STR("ref: refs/heads/unpublished"), &s);
+    CHECK(git_diff_base(&s) == INVALID_INDEX);
+    CHECK(git_op_check(GIT_OP_DIFF, &s, STR("")) != 0);
+    git_parse_head(STR("ref: refs/heads/topic"), &s);
+    String args[GIT_MAX_ARGUMENTS];
+    u32 n = git_op_arguments(GIT_OP_DIFF, 0, &s, STR(""), args, ARRAY_COUNT(args));
+    CHECK(n == 11);
+    CHECK_STR(args[4], "diff");
+    CHECK(str_find(args[1], STR("quotepath"), 0) != INVALID_INDEX);
+    CHECK_STR(args[6], "--no-ext-diff");   // no program a repository names runs
+    CHECK_STR(args[7], "--no-textconv");
+    CHECK_STR(args[9], "origin/topic");
+    CHECK_STR(args[10], "--");
+    CHECK(git_op_arguments(GIT_OP_DIFF, 1, &s, STR(""), args, ARRAY_COUNT(args)) == 0);
+    s.found = 0;
+    CHECK(git_diff_base(&s) == INVALID_INDEX);
+}
+
 static volatile u32 g_git_notified = 0;
 
 static void test_git_notify(void* user) {
@@ -11216,6 +11344,17 @@ struct TestGitRead {
     b32  called;
 };
 
+struct TestGitText {
+    char text[256];
+    u32  length;
+};
+
+static void test_git_take_text(void* user, String text) {
+    TestGitText* t = (TestGitText*)user;
+    t->length = MIN(text.len, (u32)sizeof(t->text));
+    memcpy(t->text, text.data, t->length);
+}
+
 static void test_git_take_read(void* user, String text, b32 ok) {
     TestGitRead* r = (TestGitRead*)user;
     r->called = 1;
@@ -11225,7 +11364,7 @@ static void test_git_take_read(void* user, String text, b32 ok) {
 }
 
 static void test_git_worker(void) {
-    static u8 block[GIT_ARENA_SIZE + GIT_READ_MAX_BYTES + KB(64)];
+    static u8 block[GIT_ARENA_SIZE + GIT_READ_MAX_BYTES + GIT_DIFF_CAPACITY + KB(64)];
     Arena arena;
     arena_init(&arena, block, sizeof(block), "git worker");
     static u8 scratch_block[KB(256)];
@@ -11342,6 +11481,52 @@ static void test_git_worker(void) {
     for (u32 i = 0; i < 3000 && !git_worker_take_read(&w, request, test_git_take_read, &read); ++i) platform_sleep_ms(10);
     CHECK(read.called && !read.ok);
 
+    // Compare with Remote: nothing to compare with until the branch has a
+    // remote branch; then the working tree's changes against it.
+    CHECK(git_worker_post(&w, GIT_OP_DIFF, folder, STR("")));
+    CHECK(test_git_wait(&w));
+    CHECK(git_worker_take(&w, &version, &state, &report) && report.code == GIT_RESULT_REFUSED);
+    const char* add[] = { "add", "Game.sln", "Source/a.cpp" };
+    const char* commit_files[] = { "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c",
+                                   "commit.gpgsign=false", "commit", "-q", "-m", "files" };
+    const char* remote_ref[] = { "update-ref", "refs/remotes/origin/main", "HEAD" };
+    const char* upstream_remote[] = { "config", "branch.main.remote", "origin" };
+    const char* upstream_merge[] = { "config", "branch.main.merge", "refs/heads/main" };
+    CHECK(test_git_run(&scratch, root, add, ARRAY_COUNT(add)));
+    CHECK(test_git_run(&scratch, root, commit_files, ARRAY_COUNT(commit_files)));
+    CHECK(test_git_run(&scratch, root, remote_ref, ARRAY_COUNT(remote_ref)));
+    CHECK(test_git_run(&scratch, root, upstream_remote, ARRAY_COUNT(upstream_remote)));
+    CHECK(test_git_run(&scratch, root, upstream_merge, ARRAY_COUNT(upstream_merge)));
+    CHECK(test_git_write(&scratch, root, "Source/a.cpp", "int a;\nint b;\n"));
+    {
+        ArenaMark mark = arena_mark(&scratch);
+        platform_delete_file(&scratch, path_join_normalize(&scratch, root, STR("Game.sln"), PATH_SEP));
+        arena_restore(mark);
+    }
+    static GitDiffList diff;
+    u32 diff_version = 0;
+    CHECK(!git_worker_take_diff(&w, &diff_version, &diff));   // none yet
+    CHECK(git_worker_post(&w, GIT_OP_DIFF, folder, STR("")));
+    CHECK(test_git_wait(&w));
+    CHECK(git_worker_take(&w, &version, &state, &report) && report.op == GIT_OP_DIFF && report.code == GIT_RESULT_OK);
+    CHECK(git_worker_take_diff(&w, &diff_version, &diff) && diff_version != 0);
+    CHECK(!git_worker_take_diff(&w, &diff_version, &diff));   // once
+    CHECK_STR(str_make(diff.base, diff.base_len), "origin/main");
+    CHECK(diff.file_count == 2 && !diff.truncated && diff.dropped == 0);
+    CHECK_STR(git_diff_path(&diff, 0), "Game.sln");
+    CHECK(diff.flags[0] & GIT_DIFF_DELETED);
+    CHECK_STR(git_diff_path(&diff, 1), "Source/a.cpp");
+    CHECK(diff.adds[1] == 1 && diff.dels[1] == 0 && diff.flags[1] == 0);
+    TestGitText text;
+    memset(&text, 0, sizeof(text));
+    CHECK(git_worker_diff_text(&w, diff_version, 1, test_git_take_text, &text));
+    CHECK(str_find(str_make(text.text, text.length), STR("+int b;"), 0) != INVALID_INDEX);
+    CHECK(!git_worker_diff_text(&w, diff_version, 2, test_git_take_text, &text));   // no such file
+    CHECK(!git_worker_diff_text(&w, diff_version + 1, 0, test_git_take_text, &text));   // no such diff
+    // The diff shows nothing in the Output panel.
+    got = git_worker_take_output(&w, output, sizeof(output), &dropped);
+    CHECK(str_find(str_make(output, got), STR("> git diff"), 0) == INVALID_INDEX);
+
     git_worker_shutdown(&w);
 
     // A missing Git fails with a reason instead of waiting; the branches
@@ -11353,7 +11538,7 @@ static void test_git_worker(void) {
     CHECK(test_git_wait(&missing));
     u32 missing_version = 0;
     CHECK(git_worker_take(&missing, &missing_version, &state, &report));
-    CHECK(state.found && !state.status_known && state.branch_count == 2);
+    CHECK(state.found && !state.status_known && state.branch_count == 3);   // main, feature/login, origin/main
     CHECK(report.code == GIT_RESULT_NO_GIT || report.code == GIT_RESULT_FAILED);   // the shell starts on POSIX
     CHECK(report.message[0] != 0);
     CHECK_STR(str_make(state.head, state.head_len), "main");
@@ -11372,7 +11557,7 @@ static int fake_git(void) {
 // never starts); ops posted afterwards run.
 static void test_git_worker_cancel(void) {
     if (g_self.len == 0) return;
-    static u8 block[GIT_ARENA_SIZE + GIT_READ_MAX_BYTES + KB(64)];
+    static u8 block[GIT_ARENA_SIZE + GIT_READ_MAX_BYTES + GIT_DIFF_CAPACITY + KB(64)];
     Arena arena;
     arena_init(&arena, block, sizeof(block), "git cancel");
     char git[1024];
@@ -11533,6 +11718,7 @@ int main(int argc, char** argv) {
     test_git_parsers();
     test_git_reads_repository_files();
     test_git_command_lines();
+    test_git_diff();
     test_git_worker();
     {
         static u8 self[4096];
