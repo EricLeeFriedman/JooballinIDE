@@ -3,6 +3,7 @@
 #include "code/dotnet.h"
 #include "base/hash.h"
 #include "base/platform.h"
+#include "base/xml.h"
 #include "code/search.h"
 #include "solution/solution.h"
 #include "code/symbols.h"
@@ -2480,34 +2481,235 @@ static b32 dn_valid_name(String name) {
     return 1;
 }
 
-static void dn_add_package(DnResolve* r, String id, String version, DnFramework target) {
-    if (!r->roots->packages.len || !dn_valid_name(id)) return;
-    ArenaMark mark = arena_mark(r->scratch);
-    // The global packages folder names packages and versions in lower case.
-    char lower[129];
+// The packages to read: those the projects reference, in the spec's order,
+// then the packages they depend on, breadth first (as their .nuspec files
+// list them), each id once.
+#define DN_MAX_PACKAGES 512
+#define DN_PACKAGE_CHARS KB(32)
+// A .nuspec's dependencies come before its long texts (description, release
+// notes) are over; a larger file is read this far.
+#define DN_NUSPEC_BYTES KB(64)
+
+struct DnPackages {
+    u32  id_start[DN_MAX_PACKAGES];
+    u8   id_len[DN_MAX_PACKAGES];
+    u32  version_start[DN_MAX_PACKAGES];   // the version asked for: the project's, or
+    u8   version_len[DN_MAX_PACKAGES];     // the highest lower bound a dependency names
+    b32  direct[DN_MAX_PACKAGES];          // the project names it (its version is kept)
+    u32  count;
+    char chars[DN_PACKAGE_CHARS];
+    u32  used;
+};
+
+static String dn_package_id(const DnPackages* p, u32 i) {
+    return str_make(p->chars + p->id_start[i], p->id_len[i]);
+}
+
+static String dn_package_version(const DnPackages* p, u32 i) {
+    return str_make(p->chars + p->version_start[i], p->version_len[i]);
+}
+
+static b32 dn_package_chars(DnPackages* p, String s, u32* start) {
+    if (s.len > DN_PACKAGE_CHARS - p->used) return 0;
+    memcpy(p->chars + p->used, s.data, s.len);
+    *start = p->used;
+    p->used += s.len;
+    return 1;
+}
+
+// Queues package `id` (once; a dependency's higher version replaces the one
+// a dependency asked for before). What does not fit sets `truncated`.
+static void dn_queue_package(DnResolve* r, DnPackages* p, String id, String version, b32 direct) {
+    if (!dn_valid_name(id) || version.len > 255) return;
+    for (u32 i = 0; i < p->count; ++i) {
+        if (!str_eq_nocase(dn_package_id(p, i), id)) continue;
+        if (!direct && !p->direct[i] && version.len &&
+            dotnet_version_compare(version, dn_package_version(p, i)) > 0) {
+            u32 start = 0;
+            if (dn_package_chars(p, version, &start)) {
+                p->version_start[i] = start;
+                p->version_len[i] = (u8)version.len;
+            }
+        }
+        return;
+    }
+    u32 id_start = 0, version_start = 0;
+    if (p->count >= DN_MAX_PACKAGES || !dn_package_chars(p, id, &id_start) ||
+        !dn_package_chars(p, version, &version_start)) {
+        r->out->truncated = 1;
+        return;
+    }
+    u32 i = p->count++;
+    p->id_start[i] = id_start;
+    p->id_len[i] = (u8)id.len;
+    p->version_start[i] = version_start;
+    p->version_len[i] = (u8)version.len;
+    p->direct[i] = direct;
+}
+
+// The folder of the version of package `id` that would be read, in the
+// scratch arena: <packages>\<id>\<version>; "" when there is none. `lower`
+// gets the id in lower case, as the global packages folder names it.
+static String dn_package_root(DnResolve* r, String id, String version, char* lower) {
+    if (!r->roots->packages.len || !dn_valid_name(id)) return str_make("", 0);
     for (u32 i = 0; i < id.len; ++i) lower[i] = char_lower(id.data[i]);
     lower[id.len] = 0;
     String dir = dn_join(r, r->scratch, r->roots->packages, str_make(lower, id.len));
     char picked[128];
-    if (dir.len && dn_pick_version(r, dir, 0, version, picked, sizeof(picked))) {
-        String root = dn_join(r, r->scratch, dir, str_cstr(picked));
-        static const String kinds[] = { STR("ref"), STR("lib") };
-        for (u32 k = 0; k < ARRAY_COUNT(kinds); ++k) {
-            String assets = dn_join(r, r->scratch, root, kinds[k]);
-            u32 count = assets.len ? dn_list(r, assets, 1) : 0;
-            s32 best = -1, best_rank = -1;
-            for (u32 i = 0; i < count; ++i) {
-                s32 rank = dn_framework_rank(r->list->names[i], target);
-                if (rank > best_rank) {
-                    best = (s32)i;
-                    best_rank = rank;
-                }
-            }
-            if (best >= 0) {
-                dn_add_dlls(r, dn_join(r, r->scratch, assets, r->list->names[best]));
-                break;
+    if (!dir.len || !dn_pick_version(r, dir, 0, version, picked, sizeof(picked))) return str_make("", 0);
+    return dn_join(r, r->scratch, dir, str_cstr(picked));
+}
+
+static void dn_add_package(DnResolve* r, String id, String version, DnFramework target) {
+    ArenaMark mark = arena_mark(r->scratch);
+    char lower[129];
+    String root = dn_package_root(r, id, version, lower);
+    static const String kinds[] = { STR("ref"), STR("lib") };
+    for (u32 k = 0; root.len && k < ARRAY_COUNT(kinds); ++k) {
+        String assets = dn_join(r, r->scratch, root, kinds[k]);
+        u32 count = assets.len ? dn_list(r, assets, 1) : 0;
+        s32 best = -1, best_rank = -1;
+        for (u32 i = 0; i < count; ++i) {
+            s32 rank = dn_framework_rank(r->list->names[i], target);
+            if (rank > best_rank) {
+                best = (s32)i;
+                best_rank = rank;
             }
         }
+        if (best >= 0) {
+            dn_add_dlls(r, dn_join(r, r->scratch, assets, r->list->names[best]));
+            break;
+        }
+    }
+    arena_restore(mark);
+}
+
+// A .nuspec's framework (".NETStandard2.0", ".NETFramework4.6.2",
+// ".NETCoreApp3.1", "net8.0") as a folder name ("netstandard2.0", "net462",
+// "netcoreapp3.1", "net8.0").
+static String dn_nuspec_framework(String tfm, char* out, u32 capacity) {
+    tfm = str_trim(tfm);
+    if (tfm.len && tfm.data[0] == '.') tfm = str_skip(tfm, 1);
+    const char* prefix = "";
+    b32 drop_dots = 0;
+    if (str_starts_with_nocase(tfm, STR("NETFramework"))) {
+        prefix = "net";
+        tfm = str_skip(tfm, 12);
+        drop_dots = 1;
+    } else if (str_starts_with_nocase(tfm, STR("NETStandard"))) {
+        prefix = "netstandard";
+        tfm = str_skip(tfm, 11);
+    } else if (str_starts_with_nocase(tfm, STR("NETCoreApp"))) {
+        prefix = "netcoreapp";
+        tfm = str_skip(tfm, 10);
+    }
+    u32 n = 0;
+    for (const char* c = prefix; *c && n + 1 < capacity; ++c) out[n++] = *c;
+    for (u32 i = 0; i < tfm.len && n + 1 < capacity; ++i) {
+        if (drop_dots && tfm.data[i] == '.') continue;
+        out[n++] = char_lower(tfm.data[i]);
+    }
+    out[n] = 0;
+    return str_make(out, n);
+}
+
+// "[10.8.0, )", "10.8.0", "(1.0,2.0]": the version a range starts from.
+static String dn_lower_bound(String range) {
+    range = str_trim(range);
+    if (range.len && (range.data[0] == '[' || range.data[0] == '(')) range = str_skip(range, 1);
+    u32 end = 0;
+    while (end < range.len && range.data[end] != ',' && range.data[end] != ']' && range.data[end] != ')') ++end;
+    return str_trim(str_prefix(range, end));
+}
+
+// Whether a dependency's `exclude` ("Build,Analyzers") leaves out what it
+// compiles against.
+static b32 dn_excludes_compile(String exclude) {
+    String piece;
+    while (str_next_token(&exclude, ',', &piece)) {
+        piece = str_trim(piece);
+        if (str_eq_nocase(piece, STR("Compile")) || str_eq_nocase(piece, STR("All"))) return 1;
+    }
+    return 0;
+}
+
+// Queues the packages package `id` depends on for `target`: the dependencies
+// of its nearest framework group (else of the group for any framework, or of
+// an old .nuspec without groups), not those excluded from compiling.
+static void dn_queue_dependencies(DnResolve* r, DnPackages* p, String id, String version, DnFramework target) {
+    ArenaMark mark = arena_mark(r->scratch);
+    char lower[129];
+    String root = dn_package_root(r, id, version, lower);
+    String file = root.len ? str_concat(r->scratch, str_cstr(lower), STR(".nuspec")) : str_make("", 0);
+    String path = file.len ? dn_join(r, r->scratch, root, file) : str_make("", 0);
+    PlatformFile handle;
+    memset(&handle, 0, sizeof(handle));
+    PlatformFileInfo info;
+    memset(&info, 0, sizeof(info));
+    if (!path.len || !platform_file_open_read(r->scratch, path, &handle, &info)) {
+        arena_restore(mark);
+        return;
+    }
+    u32 size = (u32)MIN(info.size, (u64)DN_NUSPEC_BYTES);
+    char* text = (char*)arena_push(r->scratch, size + 1, 8);
+    b32 ok = text && platform_file_read(&handle, text, size);
+    platform_file_close(&handle);
+    if (!ok) {
+        if (!text) r->out->truncated = 1;
+        arena_restore(mark);
+        return;
+    }
+    // Two passes: the best group first, then its dependencies.
+    String xml = str_make(text, size);
+    s32 best_rank = -2;   // -1: the group for any framework (or no groups)
+    u32 best_group = 0;
+    for (u32 pass = 0; pass < 2; ++pass) {
+        XmlParser parser;
+        xml_init(&parser, xml);
+        XmlToken token;
+        memset(&token, 0, sizeof(token));
+        b32 in_dependencies = 0;
+        u32 group = 0;          // 1-based, the group being read; 0 outside one
+        u32 groups = 0;
+        while (xml_next(&parser, &token)) {
+            String name = xml_local_name(token.name);
+            if (token.kind == XML_TOKEN_CLOSE) {
+                if (name == STR("dependencies")) in_dependencies = 0;
+                else if (name == STR("group")) group = 0;
+                continue;
+            }
+            if (token.kind != XML_TOKEN_OPEN) continue;
+            if (name == STR("dependencies")) {
+                in_dependencies = 1;
+            } else if (in_dependencies && name == STR("group")) {
+                group = ++groups;
+                if (pass == 0) {
+                    String raw;
+                    s32 rank = -1;
+                    char folder[64];
+                    if (xml_attr(token.attrs, STR("targetFramework"), &raw) && str_trim(raw).len) {
+                        rank = dn_framework_rank(dn_nuspec_framework(raw, folder, sizeof(folder)), target);
+                        if (rank < 0) rank = -2;   // not for this framework
+                    }
+                    if (rank > best_rank) {
+                        best_rank = rank;
+                        best_group = group;
+                    }
+                }
+            } else if (in_dependencies && name == STR("dependency")) {
+                if (pass == 0) {
+                    if (!group && best_rank < -1) best_rank = -1;   // dependencies without groups
+                    continue;
+                }
+                if (group != best_group) continue;
+                String raw, dep_id = str_make("", 0), dep_version = str_make("", 0);
+                if (xml_attr(token.attrs, STR("exclude"), &raw) && dn_excludes_compile(raw)) continue;
+                if (xml_attr(token.attrs, STR("id"), &raw)) dep_id = str_trim(raw);
+                if (xml_attr(token.attrs, STR("version"), &raw)) dep_version = dn_lower_bound(raw);
+                dn_queue_package(r, p, dep_id, dep_version, 0);
+            }
+        }
+        if (best_rank < -1) break;   // nothing applies to this framework
     }
     arena_restore(mark);
 }
@@ -2535,7 +2737,12 @@ void dotnet_resolve(Arena* arena, Arena* scratch, String spec, const DotnetRoots
     r.roots = &moved;
     r.out = out;
     r.list = (DnList*)arena_push(scratch, sizeof(DnList), 8);
-    if (!r.list || !out->paths) {
+    DnPackages* packages = (DnPackages*)arena_push(scratch, sizeof(DnPackages), 8);
+    if (packages) {
+        packages->count = 0;
+        packages->used = 0;
+    }
+    if (!r.list || !packages || !out->paths) {
         out->truncated = 1;
         arena_restore(mark);
         return;
@@ -2574,6 +2781,7 @@ void dotnet_resolve(Arena* arena, Arena* scratch, String spec, const DotnetRoots
             String id = space == INVALID_INDEX ? rest : str_prefix(rest, space);
             String version = space == INVALID_INDEX ? str_make("", 0) : str_trim(str_skip(rest, space + 1));
             dn_add_package(&r, id, version, target);
+            dn_queue_package(&r, packages, id, version, 1);
             break;
         }
         case 'A': {
@@ -2589,6 +2797,16 @@ void dotnet_resolve(Arena* arena, Arena* scratch, String spec, const DotnetRoots
         }
         default: break;
         }
+    }
+    // The packages they depend on, and the packages those depend on: a
+    // package's types (Microsoft.Extensions.AI's IChatClient) are often in a
+    // package it depends on. The queue grows as it is walked; the versions
+    // are settled once every .nuspec is read.
+    for (u32 i = 0; i < packages->count; ++i) {
+        dn_queue_dependencies(&r, packages, dn_package_id(packages, i), dn_package_version(packages, i), target);
+    }
+    for (u32 i = 0; i < packages->count; ++i) {
+        if (!packages->direct[i]) dn_add_package(&r, dn_package_id(packages, i), dn_package_version(packages, i), target);
     }
     arena_restore(mark);
 }

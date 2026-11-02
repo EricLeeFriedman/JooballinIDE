@@ -9095,6 +9095,72 @@ static void test_dotnet_references(void) {
              PATH_SEP, (int)root.len, root.data, PATH_SEP);
     dotnet_resolve(&small_arena, &memory.scratch, str_cstr(text), &roots, &again);
     CHECK(again.truncated && again.count < 2 && memory.scratch.used == 0);
+
+    // The packages a package depends on come too, as its .nuspec lists them
+    // for the nearest framework: OllamaSharp brings Microsoft.Extensions.AI's
+    // IChatClient, which the project never names.
+    static const char* const deps[][2] = {
+        { "pkgs/ollamasharp/5.5.0/lib/net8.0/OllamaSharp.dll", "x" },
+        { "pkgs/ollamasharp/5.5.0/ollamasharp.nuspec",
+          "<?xml version=\"1.0\"?>\n<package xmlns=\"http://schemas.microsoft.com/packaging/2013/05/nuspec.xsd\">"
+          "<metadata><id>OllamaSharp</id><version>5.5.0</version><description>Long &amp; winding</description>"
+          "<dependencies>"
+          "<group targetFramework=\".NETStandard2.0\"><dependency id=\"Legacy.Only\" version=\"1.0.0\" /></group>"
+          "<group targetFramework=\"net8.0\">"
+          "<dependency id=\"Microsoft.Extensions.AI.Abstractions\" version=\"[10.8.0, )\" exclude=\"Build,Analyzers\" />"
+          "<dependency id=\"Compile.Excluded\" version=\"1.0.0\" exclude=\"Compile\" />"
+          "</group>"
+          "<group targetFramework=\"net11.0\"><dependency id=\"Future.Only\" version=\"1.0.0\" /></group>"
+          "</dependencies></metadata></package>" },
+        // Anthropic asks for an older Abstractions: the highest asked for wins.
+        { "pkgs/anthropic/1.2.0/anthropic.nuspec",
+          "<package><metadata><dependencies><group targetFramework=\"net8.0\">"
+          "<dependency id=\"microsoft.extensions.ai.abstractions\" version=\"10.5.1\" />"
+          "</group></dependencies></metadata></package>" },
+        { "pkgs/microsoft.extensions.ai.abstractions/10.5.1/lib/net8.0/Abstractions.Old.dll", "x" },
+        { "pkgs/microsoft.extensions.ai.abstractions/10.8.0/lib/net8.0/Microsoft.Extensions.AI.Abstractions.dll", "x" },
+        { "pkgs/microsoft.extensions.ai.abstractions/10.9.0/lib/net8.0/Abstractions.Newest.dll", "x" },
+        // An old .nuspec without groups, and a cycle back to OllamaSharp.
+        { "pkgs/microsoft.extensions.ai.abstractions/10.8.0/microsoft.extensions.ai.abstractions.nuspec",
+          "<package><metadata><dependencies>"
+          "<dependency id=\"Microsoft.Extensions.Primitives\" version=\"[10.0.10, )\" />"
+          "<dependency id=\"OllamaSharp\" version=\"5.5.0\" />"
+          "</dependencies></metadata></package>" },
+        // No version asked for is there: the newest stable one is read.
+        { "pkgs/microsoft.extensions.primitives/10.0.9/lib/netstandard2.0/Primitives.Old.dll", "x" },
+        { "pkgs/microsoft.extensions.primitives/10.0.11/lib/netstandard2.0/Microsoft.Extensions.Primitives.dll", "x" },
+        // A damaged .nuspec adds nothing more.
+        { "pkgs/microsoft.extensions.primitives/10.0.11/microsoft.extensions.primitives.nuspec",
+          "<package><metadata><dependencies><group targetFramework=\"net8.0\"><dependency id=\"..\\..\\outside\" "
+          "version=\"1.0.0\"/><dependency id=" },
+        { "pkgs/legacy.only/1.0.0/lib/netstandard2.0/Legacy.Only.dll", "x" },
+        { "pkgs/future.only/1.0.0/lib/net8.0/Future.Only.dll", "x" },
+        { "pkgs/compile.excluded/1.0.0/lib/net8.0/Compile.Excluded.dll", "x" },
+    };
+    for (u32 i = 0; i < ARRAY_COUNT(deps); ++i) {
+        CHECK(test_put_file(&memory, root, deps[i][0], deps[i][1], (u32)strlen(deps[i][1])).len);
+    }
+    snprintf(text, sizeof(text), "N %.*s%cpkgs\nF net10.0\nP Anthropic 1.2.0\nP OllamaSharp 5.5.0\n", (int)root.len,
+             root.data, PATH_SEP);
+    dotnet_resolve(&memory.permanent, &memory.scratch, str_cstr(text), &roots, &again);
+    CHECK(memory.scratch.used == 0 && !again.truncated);
+    static const char* const transitive[] = { "Anthropic.dll", "OllamaSharp.dll", "Microsoft.Extensions.AI.Abstractions.dll",
+                                              "Microsoft.Extensions.Primitives.dll" };
+    CHECK(again.count == ARRAY_COUNT(transitive));
+    for (u32 i = 0; i < ARRAY_COUNT(transitive) && i < again.count; ++i) {
+        CHECK(path_file_name(again.paths[i]) == str_cstr(transitive[i]));
+    }
+    // The packages they depend on change what is read: the hash says so.
+    DotnetAssemblies direct_only;
+    snprintf(text, sizeof(text), "N %.*s%cpkgs\nF net10.0\nP Anthropic 1.2.0\n", (int)root.len, root.data, PATH_SEP);
+    dotnet_resolve(&memory.permanent, &memory.scratch, str_cstr(text), &roots, &direct_only);
+    CHECK(direct_only.count == 2 && direct_only.hash != again.hash);
+    if (direct_only.count == 2) CHECK(path_file_name(direct_only.paths[1]) == STR("Abstractions.Old.dll"));
+    // A .NET Standard project reads the .NET Standard group.
+    snprintf(text, sizeof(text), "N %.*s%cpkgs\nF netstandard2.0\nP OllamaSharp 5.5.0\n", (int)root.len, root.data,
+             PATH_SEP);
+    dotnet_resolve(&memory.permanent, &memory.scratch, str_cstr(text), &roots, &again);
+    CHECK(again.count == 1 && again.count && path_file_name(again.paths[0]) == STR("Legacy.Only.dll"));
     arena_restore(mark);
     // The default roots name the usual folders.
     DotnetRoots defaults;

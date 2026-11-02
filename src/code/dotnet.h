@@ -13,8 +13,12 @@
 //     for WPF and Windows Forms);
 //   * the NuGet packages they reference, from the global packages folder
 //     once a restore put them there: the package's ref\<framework> folder,
-//     else its lib\<framework> folder, for the nearest framework it has (the
-//     packages a package depends on are not followed);
+//     else its lib\<framework> folder, for the nearest framework it has;
+//     and the packages those depend on, as their .nuspec files list them
+//     for the nearest framework, all the way down (Microsoft.Extensions.AI's
+//     IChatClient comes with OllamaSharp that way). A package depended on
+//     more than once is read once, at the highest version asked for (else
+//     the newest one there);
 //   * the assembly files they reference (Reference with a HintPath).
 //
 // Besides namespaces, an assembly's public types and their public members
@@ -22,7 +26,8 @@
 //
 // dotnet_solution_spec writes what the project files say (no disk work, so
 // the loader can do it with the solution in hand); dotnet_resolve turns that
-// into assembly files by listing a few folders; dotnet_read_assembly reads
+// into assembly files by listing a few folders (and reading the packages'
+// .nuspec files); dotnet_read_assembly reads
 // the namespaces of one assembly straight from its ECMA-335 metadata: its
 // TypeDef table (public types) and ExportedType table (forwarded types).
 // The namespaces of a solution are the union of those, with every parent of
@@ -271,7 +276,9 @@ struct DotnetAssemblies {
 // The assembly files a spec names, found under `roots` (folders that do not
 // exist add nothing). A spec's "S <folder>", "N <folder>" and "X <folder>"
 // lines replace the SDK, packages and framework roots. Reads directory
-// listings only.
+// listings and the packages' .nuspec files (their first 64 KB).
+// Packages beyond 512 are left out and `truncated` says so.
+// `scratch` lends about 192 KB while it runs.
 void dotnet_resolve(Arena* arena, Arena* scratch, String spec, const DotnetRoots* roots, DotnetAssemblies* out);
 
 // Orders NuGet versions ("10.0.2" > "9.0.11" > "9.0.11-rc.1"). Numeric parts
