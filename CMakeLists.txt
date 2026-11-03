@@ -114,6 +114,8 @@ set(JOOBALLIN_CORE_SOURCES
     src/ide/git.cpp
     src/ide/update.h
     src/ide/update.cpp
+    src/ide/session.h
+    src/ide/session.cpp
     # render/ - fonts, glyph atlas, draw lists and the reference renderer.
     src/render/font.h
     src/render/font.cpp

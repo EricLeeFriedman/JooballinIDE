@@ -348,6 +348,29 @@ static b32 shell_write_file(const wchar_t* dir, const wchar_t* name, const char*
 // Pumps messages until the solution load ends and its file icons are in place
 // (or 20 seconds pass). The icons come after the solution shows, from the
 // shell, which uses the heap: frames measured later must not see that.
+// Waits until the newest save of the open tabs is written (session.h).
+static b32 shell_wait_session_saved(void) {
+    for (u32 i = 0; i < 500; ++i) {
+        pump_messages();
+        if (!g_app.session_ready || session_worker_saved(&g_app.session, g_app.session_save)) return 1;
+        Sleep(10);
+    }
+    return 0;
+}
+
+// Waits until the tabs of the solution opened last came back.
+static b32 shell_wait_session_restored(void) {
+    for (u32 i = 0; i < 500; ++i) {
+        pump_messages();
+        if (!g_app.session_wanted && !g_app.session_request) {
+            settle_shell();
+            return 1;
+        }
+        Sleep(10);
+    }
+    return 0;
+}
+
 static b32 shell_wait_workspace(void) {
     for (u32 i = 0; i < 2000; ++i) {
         pump_messages();
@@ -967,6 +990,63 @@ static void test_shell_solution(void) {
     settle_shell();
     CHECK(app_document_count() == 0);
 
+    printf("shell: tabs kept with the solution\n");
+    // The open tabs are kept next to the solution: opening it again opens
+    // them again, in the same order, with the one that was active active
+    // (and the keyboard in it) and the caret where it was.
+    {
+        char widget_path[MAX_PATH * 3], notes_path[MAX_PATH * 3];
+        snprintf(widget_path, sizeof(widget_path), "%ls\\Widget.h", dir);
+        snprintf(notes_path, sizeof(notes_path), "%ls\\notes.txt", dir);
+        const char* error = 0;
+        CHECK(app_open_file(str_cstr(widget_path), INVALID_INDEX, &error));
+        AppDocument* widget = app_active_document();
+        require(widget && widget->editor.line_count > 2, "Widget.h tab to keep");
+        u32 caret = editor_line_start(&widget->editor, 2) + 3;
+        editor_set_caret(&widget->editor, caret, caret);
+        CHECK(app_open_file(str_cstr(notes_path), INVALID_INDEX, &error));
+        CHECK(app_document_count() == 2 && app_active_document() != widget);
+        app_activate_panel(widget->panel);
+        settle_shell();
+        CHECK(shell_wait_session_saved());
+        wchar_t list[MAX_PATH];
+        swprintf(list, MAX_PATH, L"%ls\\.jooballin\\Game.slnx.tabs", dir);
+        CHECK(GetFileAttributesW(list) != INVALID_FILE_ATTRIBUTES);
+        app_open_path(sln);
+        CHECK(app_document_count() == 0);
+        require(shell_wait_workspace(), "solution load with tabs");
+        CHECK(shell_wait_session_restored());
+        CHECK(app_document_count() == 2 && !g_app.error_open);
+        AppDocument* active = app_active_document();
+        CHECK(active && str_ends_with_nocase(str_cstr(active->path), STR("\\Widget.h")));
+        CHECK(active && active->editor.carets[active->editor.primary].head == caret);
+        CHECK(active && ui_has_focus(&g_app.ui, app_document_id(active)));
+        AppDocument* notes = 0;
+        for (u32 i = 0; i < APP_DOCUMENT_SLOTS; ++i) {
+            AppDocument* d = &g_app.documents[i];
+            if (d->used && d != active) notes = d;
+        }
+        CHECK(notes && str_ends_with_nocase(str_cstr(notes->path), STR("\\notes.txt")));
+        CHECK(active && notes && dock_tab_index(&g_app.dock, active->panel) < dock_tab_index(&g_app.dock, notes->panel));
+        // Reloading keeps the tabs as they are; nothing is opened twice.
+        app_execute(APP_CMD_RELOAD);
+        require(shell_wait_workspace(), "reload with kept tabs");
+        CHECK(app_document_count() == 2 && app_active_document() == active);
+        // Closing a tab is kept too, and closing every tab removes the list.
+        if (notes) app_request_close_panel(notes->panel);
+        settle_shell();
+        CHECK(shell_wait_session_saved());
+        app_open_path(sln);
+        require(shell_wait_workspace(), "solution load with one tab");
+        CHECK(shell_wait_session_restored());
+        CHECK(app_document_count() == 1);
+        active = app_active_document();
+        if (active) app_request_close_panel(active->panel);
+        settle_shell();
+        CHECK(app_document_count() == 0 && shell_wait_session_saved());
+        CHECK(GetFileAttributesW(list) == INVALID_FILE_ATTRIBUTES);
+    }
+
     printf("shell: failed load\n");
     // A solution that cannot be loaded says so in a dialog.
     app_open_path(L"C:\\definitely\\missing\\Nothing.slnx");
@@ -1018,6 +1098,10 @@ static void test_shell_solution(void) {
     // The symbol index cache lives in a hidden directory next to the solution.
     wchar_t cache[MAX_PATH];
     swprintf(cache, MAX_PATH, L"%ls\\.jooballin\\Game.slnx.index", dir);
+    DeleteFileW(cache);
+    // And the open tabs next to it, once their last save is written.
+    CHECK(shell_wait_session_saved());
+    swprintf(cache, MAX_PATH, L"%ls\\.jooballin\\Game.slnx.tabs", dir);
     DeleteFileW(cache);
     swprintf(cache, MAX_PATH, L"%ls\\.jooballin", dir);
     RemoveDirectoryW(cache);
@@ -1395,6 +1479,7 @@ static void test_shell_create(void) {
 
     app_execute(APP_CMD_CLOSE_SOLUTION);
     settle_shell();
+    CHECK(shell_wait_session_saved());
     shell_remove_tree(dir);
     DeleteFileW(g_app.recent_file);
 }
@@ -1675,8 +1760,9 @@ static void test_shell_build(void) {
     settle_shell();
     CHECK(!app_build_possible());
 
+    CHECK(shell_wait_session_saved());
     const wchar_t* files[] = { L"Game.vcxproj", L"Tool.vcxproj", L"Game.cpp", L"Game.sln", L".jooballin\\Game.sln.build",
-                               L".jooballin\\Game.sln.index" };
+                               L".jooballin\\Game.sln.index", L".jooballin\\Game.sln.tabs" };
     for (u32 i = 0; i < ARRAY_COUNT(files); ++i) {
         wchar_t path[MAX_PATH];
         swprintf(path, MAX_PATH, L"%ls\\%ls", dir, files[i]);
@@ -2209,7 +2295,9 @@ static void test_shell_window(void) {
 
     printf("shell: close button\n");
     // The close button closes the window through the app: the layout is
-    // saved and the process ends, with nothing torn down first.
+    // saved and the process ends once the open tabs are saved (on the
+    // session thread; the window keeps working meanwhile), with nothing torn
+    // down first.
     settle_shell();
     width = (s32)w->width;
     title_y = (s32)(g_app.ui.m.title_height * 0.5f);
@@ -2221,7 +2309,11 @@ static void test_shell_window(void) {
     settle_shell();
     pump_messages();
     CHECK(g_app.last_command == APP_CMD_CLOSE);
-    CHECK(g_terminations == 1);
+    for (u32 i = 0; i < 500 && g_terminations == 0; ++i) {
+        pump_messages();
+        Sleep(10);
+    }
+    CHECK(g_terminations == 1 && !g_app.exit_pending);
     CHECK(GetFileAttributesW(g_app.layout_file) != INVALID_FILE_ATTRIBUTES);
     DeleteFileW(g_app.layout_file);
     DeleteFileW(g_app.recent_file);

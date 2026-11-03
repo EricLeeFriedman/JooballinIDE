@@ -107,6 +107,16 @@ software rasterizer.
   why.
 * **File > Open Recent** lists the eight most recently opened solutions and
   persists them between runs in the user's local app-data directory.
+* **Open tabs are kept with the solution**, as Visual Studio keeps them in
+  its `.suo`: opening a solution again (in this run or the next) opens the
+  files it had open, in their order, with each caret and scroll position
+  where it was and the tab that was active active. The list is
+  `.jooballin\<solution file name>.tabs` next to the solution, written on a
+  background thread whenever a tab opens, closes, moves or is activated, and
+  with the carets when the solution closes or the IDE exits; files are
+  stored relative to the solution's folder when they are inside it. Tabs
+  stream in as a background thread reads them; files that can no longer be
+  opened are skipped, and a damaged list is ignored.
 * **File > Reload Solution** re-reads everything from disk. The open
   documents stay open, unsaved changes and all, and the reload stays on the
   one being edited: its node is selected in the Solution Explorer, whose
@@ -739,6 +749,7 @@ across `src/`.
 | `src/ide/scaffold.*` | new solutions, projects and items |
 | `src/ide/exclusions.*` | the folders to suggest for an antivirus exclusion |
 | `src/ide/reveal.*` | Open Containing Folder in File Explorer or a terminal |
+| `src/ide/session.*` | the open tabs kept with a solution: their list, and the thread that writes it and reads the tabs back |
 | `src/ide/terminal.*` | the terminal emulator (VT/xterm screen, scrollback, alternate screen), the default shell and the shell's runner threads |
 | `src/render/` | drawing; uses only `base/` |
 | `src/render/font.*`, `glyph_atlas.*` | TrueType parser and rasterizer, glyph cache and atlas |

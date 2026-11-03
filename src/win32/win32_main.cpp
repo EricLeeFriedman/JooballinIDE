@@ -48,6 +48,7 @@
 #include "base/platform.h"
 #include "render/render_d3d11.h"
 #include "ide/reveal.h"
+#include "ide/session.h"
 #include "code/symbol_colors.h"
 #include "code/syntax.h"
 #include "ide/terminal.h"
@@ -101,6 +102,8 @@
 #define APP_OUTPUT_CHUNK KB(64)                           // output moved into it per step
 #define APP_BUILD_CONFIGS 1024                            // configuration names and platforms listed
 #define APP_TIMER_COMPLETION 5
+#define APP_TIMER_EXIT 6
+#define APP_EXIT_TIMEOUT_MS 2000                          // closing waits this long at most for the tabs to be saved
 #define APP_COMPLETION_TIMER_MS 16                        // polls the completion worker while it works
 #define APP_TERMINAL_COLUMNS 256                          // the widest terminal
 #define APP_TERMINAL_ROWS 200                             // the highest
@@ -126,6 +129,7 @@ enum AppMessage {
     APP_WM_WATCH,                 // another program changed the solution's files
     APP_WM_GIT,                   // the Git worker has output, a new state, or a file read
     APP_WM_UPDATE,                // the updater has a new report
+    APP_WM_SESSION,               // the session thread has a restored tab ready or wrote the tabs
 };
 
 enum AppCommand {
@@ -314,6 +318,21 @@ struct App {
     b32         recent_error;
     wchar_t*    wide;            // WORKSPACE_PATH_CAPACITY wide characters for conversions
 
+    // The open tabs kept with the solution (session.h): the solution whose
+    // tabs are saved as they change (empty until its own came back), the
+    // restore in flight and what was saved last.
+    SessionWorker session;
+    b32         session_ready;
+    char*       session_solution;     // WORKSPACE_PATH_CAPACITY
+    char*       session_text;         // SESSION_TEXT_CAPACITY: the list being posted
+    b32         session_wanted;       // the next finished load restores its solution's tabs
+    u32         session_request;      // the restore in flight, 0 for none
+    u32         session_opened;       // tabs it opened so far
+    u32         session_active_panel; // the restored tab that was active, or INVALID_INDEX
+    u32         session_dock_version; // the layout's version when the tabs were compared last
+    u64         session_key;          // the files, order and active tab saved last
+    u32         session_save;         // the newest save posted
+
     // Docking: where every panel is.
     Dock        dock;
     UiDock      ui_dock;
@@ -396,6 +415,7 @@ struct App {
     u32         prompt_command;  // what runs once answered (0 for closing prompt_tab)
     b32         unsaved_answered;   // the next command may discard unsaved changes
     b32         exit_confirmed;
+    b32         exit_pending;    // closed: the process ends once the tabs are saved
     char        prompt_text[512];
     wchar_t*    pending_path;    // a dropped solution waiting for that answer
     char*       details;         // details of `details_node` (APP_DETAILS_BYTES)
@@ -1355,6 +1375,210 @@ static const char* app_create_failure(u32 kind) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Open tabs kept with the solution (session.h): opening a solution again
+// opens the files it had open, in their order, with the carets where they
+// were and the tab that was active active. The session thread does the
+// disk work; tabs stream in as it reads them.
+
+// The documents showing files, in tab order (group by group), with their
+// carets and the active one.
+static void app_session_collect(SessionTabs* out) {
+    Dock* d = &g_app.dock;
+    out->count = 0;
+    out->active = INVALID_INDEX;
+    u32 slots[APP_DOCUMENT_SLOTS] = {};
+    u64 keys[APP_DOCUMENT_SLOTS] = {};
+    u32 count = 0;
+    for (u32 i = 0; i < APP_DOCUMENT_SLOTS; ++i) {
+        AppDocument* doc = &g_app.documents[i];
+        if (!doc->used || !doc->path[0] || doc->metadata[0] || !dock_panel_used(d, doc->panel)) continue;
+        u64 key = ((u64)dock_panel_window(d, doc->panel) << 56) | ((u64)(d->panel_node[doc->panel] & 0xFFFFFFu) << 32) |
+                  (u64)dock_tab_index(d, doc->panel);
+        u32 at = count++;
+        while (at > 0 && keys[at - 1] > key) {
+            keys[at] = keys[at - 1];
+            slots[at] = slots[at - 1];
+            --at;
+        }
+        keys[at] = key;
+        slots[at] = i;
+    }
+    f32 line_h = MAX(ceilf(g_app.ui.font[UI_FONT_CODE].line_height), 1.0f);
+    for (u32 i = 0; i < count && out->count < SESSION_MAX_TABS; ++i) {
+        AppDocument* doc = &g_app.documents[slots[i]];
+        EditorBuffer* e = &doc->editor;
+        SessionTab* tab = &out->tabs[out->count];
+        tab->path = str_cstr(doc->path);
+        u32 head = e->caret_count && e->primary < e->caret_count ? e->carets[e->primary].head : 0;
+        tab->line = editor_line_of(e, head);
+        tab->column = head - editor_line_start(e, tab->line);
+        tab->top = doc->view.scroll_y > 0.0f ? (u32)(doc->view.scroll_y / line_h) : 0u;
+        if (doc->panel == d->active_document) out->active = out->count;
+        ++out->count;
+    }
+}
+
+// What a save depends on besides the carets: the files, their order and
+// the active one.
+static u64 app_session_key(const SessionTabs* tabs) {
+    u64 h = 1469598103934665603ull ^ tabs->count ^ ((u64)tabs->active << 32);
+    for (u32 i = 0; i < tabs->count; ++i) h = (h ^ str_hash_nocase(tabs->tabs[i].path)) * 1099511628211ull;
+    return h;
+}
+
+// Posts the tabs of the solution being tracked to be written; unless
+// `force`, only when the files, their order or the active one changed.
+static void app_session_save(b32 force) {
+    if (!g_app.session_ready || !g_app.session_solution[0]) return;
+    SessionTabs tabs;
+    memset(&tabs, 0, sizeof(tabs));
+    app_session_collect(&tabs);
+    u64 key = app_session_key(&tabs);
+    if (!force && key == g_app.session_key) return;
+    g_app.session_key = key;
+    String solution = str_cstr(g_app.session_solution);
+    // No tabs: the list goes.
+    u32 length = tabs.count ? session_format(solution, &tabs, g_app.session_text, SESSION_TEXT_CAPACITY) : 0;
+    if (tabs.count && !length) return;
+    u32 save = session_worker_save(&g_app.session, solution, str_make(g_app.session_text, length));
+    if (save) g_app.session_save = save;
+}
+
+// After frames: a change of the layout may have opened, closed, moved or
+// activated a tab.
+static void app_session_track(void) {
+    if (g_app.dock.version == g_app.session_dock_version) return;
+    g_app.session_dock_version = g_app.dock.version;
+    app_session_save(0);
+}
+
+// Starts tracking the tabs of the solution loaded, as they are now.
+static void app_session_follow(void) {
+    Workspace* ws = &g_app.workspace;
+    if (!g_app.session_ready || !workspace_ready(ws) || strlen(ws->path) >= SESSION_PATH_CAPACITY) return;
+    memcpy(g_app.session_solution, ws->path, strlen(ws->path) + 1);
+    SessionTabs tabs;
+    memset(&tabs, 0, sizeof(tabs));
+    app_session_collect(&tabs);
+    g_app.session_key = app_session_key(&tabs);
+    g_app.session_dock_version = g_app.dock.version;
+}
+
+// Before the documents of the solution close (another solution, Close
+// Solution, a new solution): its tabs are saved as they are, carets and
+// all, and a restore still in flight is dropped.
+static void app_session_leave(void) {
+    if (!g_app.session_ready) return;
+    app_session_save(1);
+    g_app.session_solution[0] = 0;
+    if (g_app.session_request) session_worker_cancel(&g_app.session);
+    g_app.session_request = 0;
+    g_app.session_wanted = 0;
+    g_app.session_active_panel = INVALID_INDEX;
+    g_app.session_opened = 0;
+}
+
+// A solution finished loading: one opened (not reloaded) gets its tabs back.
+static void app_session_loaded(void) {
+    Workspace* ws = &g_app.workspace;
+    if (!g_app.session_ready || !g_app.session_wanted || ws->state == WORKSPACE_LOADING) return;
+    g_app.session_wanted = 0;
+    if (!workspace_ready(ws)) return;
+    g_app.session_request = session_worker_restore(&g_app.session, str_cstr(ws->path));
+    g_app.session_active_panel = INVALID_INDEX;
+    g_app.session_opened = 0;
+    if (!g_app.session_request) app_session_follow();
+}
+
+// Opens a restored tab (unless the file is open already), with its caret
+// and the lines shown where they were.
+static void app_session_open(const SessionTab* tab, String text, b32 active) {
+    for (u32 i = 0; i < APP_DOCUMENT_SLOTS; ++i) {
+        AppDocument* doc = &g_app.documents[i];
+        if (doc->used && path_eq(str_cstr(doc->path), tab->path)) return;
+    }
+    const char* error = 0;
+    // A file that no longer fits (or every tab has unsaved changes) stays closed.
+    if (!app_open_text(tab->path, INVALID_INDEX, text, &error)) return;
+    AppDocument* doc = app_active_document();
+    if (!doc) return;
+    ++g_app.session_opened;
+    if (active) g_app.session_active_panel = doc->panel;
+    EditorBuffer* e = &doc->editor;
+    if (!e->line_count) return;
+    u32 line = MIN(tab->line, e->line_count - 1);
+    String chars = editor_line(e, line);
+    u32 column = MIN(tab->column, chars.len);
+    // Never inside a character.
+    while (column > 0 && column < chars.len && ((u8)chars.data[column] & 0xC0) == 0x80) --column;
+    u32 position = editor_line_start(e, line) + column;
+    editor_set_caret(e, position, position);
+    f32 line_h = MAX(ceilf(g_app.ui.font[UI_FONT_CODE].line_height), 1.0f);
+    doc->view.scroll_y = (f32)MIN(tab->top, e->line_count - 1) * line_h;
+}
+
+// Every tab is back: the one that was active is again (with the keyboard,
+// unless it went somewhere since the solution loaded), and its solution's
+// tabs are tracked from now on.
+static void app_session_restored(void) {
+    g_app.session_request = 0;
+    u32 panel = g_app.session_active_panel;
+    g_app.session_active_panel = INVALID_INDEX;
+    if (g_app.session_opened && app_file_panel_document(panel)) {
+        b32 focus = ui_has_focus(&g_app.ui, app_explorer_id(g_app.explorer_view));
+        app_activate_panel(panel);
+        if (focus) app_focus_panel(panel);
+    }
+    if (g_app.session_opened) app_dirty();
+    g_app.session_opened = 0;
+    app_session_follow();
+}
+
+// Ends the process now (the layout is saved).
+static void app_exit_now(void) {
+    if (g_app.exit_pending && g_app.window.hwnd) KillTimer(g_app.window.hwnd, APP_TIMER_EXIT);
+    g_app.exit_pending = 0;
+    TerminateProcess(GetCurrentProcess(), 0);
+}
+
+// Ends the process once the open tabs are on disk: the session thread says
+// when their last save is written, and a timer ends it anyway should the
+// disk never answer. The UI keeps running meanwhile.
+static void app_exit(void) {
+    app_session_save(1);
+    if (g_app.session_ready && !session_worker_saved(&g_app.session, g_app.session_save) && g_app.window.hwnd &&
+        SetTimer(g_app.window.hwnd, APP_TIMER_EXIT, APP_EXIT_TIMEOUT_MS, 0)) {
+        g_app.exit_pending = 1;
+        return;
+    }
+    app_exit_now();
+}
+
+// Runs on the session thread when a tab is ready or a save is written.
+static void app_session_notify(void* user) {
+    (void)user;
+    HWND hwnd = g_app.window.hwnd;
+    if (hwnd) PostMessageW(hwnd, APP_WM_SESSION, 0, 0);
+}
+
+static void app_session_poll(void) {
+    if (g_app.session_ready && g_app.session_request) {
+        SessionTab tab;
+        memset(&tab, 0, sizeof(tab));
+        String text = str_make("", 0);
+        b32 active = 0;
+        u32 taken = session_worker_take(&g_app.session, g_app.session_request, &tab, &text, &active);
+        if (taken == SESSION_TAB) {
+            app_session_open(&tab, text, active);
+            session_worker_next(&g_app.session);
+        } else if (taken == SESSION_DONE) {
+            app_session_restored();
+        }
+    }
+    if (g_app.exit_pending && session_worker_saved(&g_app.session, g_app.session_save)) app_exit_now();
+}
+
 static void app_git_follow_solution(void);
 
 static void app_workspace_loaded(void) {
@@ -1415,6 +1639,7 @@ static void app_workspace_loaded(void) {
         app_show_welcome();
     }
     if (creation && create_error) app_show_error(app_create_failure(created), str_cstr(create_error));
+    app_session_loaded();
     app_git_follow_solution();
     app_dirty();
 }
@@ -1474,6 +1699,8 @@ static void app_poll_workspace(void) {
 static void app_close_finder(void);
 
 static void app_open_solution(String path) {
+    app_session_leave();
+    g_app.session_wanted = 1;
     if (g_app.watch_ready) watch_clear(&g_app.watch);
     g_app.watch_pending = 0;
     app_close_finder();
@@ -1482,7 +1709,10 @@ static void app_open_solution(String path) {
     app_close_document(&g_app.welcome);
     app_reset_views();
     g_app.details_node = INVALID_INDEX;
-    if (!workspace_open(&g_app.workspace, path)) app_show_error("Unable to open solution:\n", path);
+    if (!workspace_open(&g_app.workspace, path)) {
+        g_app.session_wanted = 0;
+        app_show_error("Unable to open solution:\n", path);
+    }
     app_dirty();
 }
 
@@ -2622,7 +2852,7 @@ static void app_update_poll(void) {
     if (r->restarted) {
         // The new build runs: this one ends the way closing it does.
         app_layout_save();
-        TerminateProcess(GetCurrentProcess(), 0);
+        app_exit();
         return;
     }
     // Check for Updates says how it went (the automatic checks only show on
@@ -3590,6 +3820,8 @@ static void app_create_run(void) {
     // A project (or file) goes into the solution the dialog was shown for.
     if (kind != SCAFFOLD_SOLUTION && (!workspace_ready(ws) || strcmp(ws->path, g_app.create_solution) != 0)) return;
     if (kind == SCAFFOLD_SOLUTION) {
+        app_session_leave();
+        g_app.session_wanted = 1;
         if (g_app.watch_ready) watch_clear(&g_app.watch);
         g_app.watch_pending = 0;
         app_close_finder();
@@ -3773,8 +4005,12 @@ static void app_execute(u32 command) {
     case APP_CMD_UPDATE_SIGN_OUT: app_update_post(UPDATE_OP_SIGN_OUT, STR("")); break;
     case APP_CMD_UPDATE_RESTART:
         // Unsaved changes are asked about first; the answer restarts again.
-        // The new build opens the solution that is open now.
-        if (app_check_unsaved(command, -1)) app_update_post(UPDATE_OP_RESTART, str_cstr(ws->path));
+        // The new build opens the solution that is open now, and its tabs:
+        // they are saved first.
+        if (app_check_unsaved(command, -1)) {
+            app_session_save(1);
+            app_update_post(UPDATE_OP_RESTART, str_cstr(ws->path));
+        }
         break;
     case APP_CMD_UPDATE_INSTALL: app_update_post(UPDATE_OP_INSTALL, STR("")); break;
     case APP_CMD_UPDATE_SHOW_MESSAGE: app_show_error("", str_cstr(g_app.update_report.message)); break;
@@ -3795,6 +4031,7 @@ static void app_execute(u32 command) {
         break;
     case APP_CMD_CLOSE_SOLUTION:
         if (!app_check_unsaved(command, -1)) break;
+        app_session_leave();
         if (g_app.watch_ready) watch_clear(&g_app.watch);
         g_app.watch_pending = 0;
         app_close_finder();
@@ -5553,6 +5790,9 @@ static void app_frame(Win32Window* window, void* user) {
         update_worker_post(&g_app.update, UPDATE_OP_STARTED, STR(""));
     }
     app_post_command(command);
+    // Opening, closing, moving or activating a tab saves the tabs (on the
+    // session thread); an unchanged layout costs one comparison.
+    app_session_track();
     // The layout gained or lost a floating window.
     for (u32 i = 1; i < DOCK_MAX_WINDOWS; ++i) {
         if ((g_app.dock.window_used[i] != 0) != (g_app.floats[i].hwnd != 0)) app_post_sync();
@@ -5652,6 +5892,10 @@ static b32 app_hook(Win32Window* window, UINT message, WPARAM wparam, LPARAM lpa
         app_update_poll();
         *result = 0;
         return 1;
+    case APP_WM_SESSION:
+        app_session_poll();
+        *result = 0;
+        return 1;
     case WM_ACTIVATEAPP:
         // Files are checked while the IDE is the active application; coming
         // back checks at once. The window handles the message too. Git run
@@ -5662,6 +5906,12 @@ static b32 app_hook(Win32Window* window, UINT message, WPARAM wparam, LPARAM lpa
         }
         return 0;
     case WM_TIMER:
+        if (wparam == APP_TIMER_EXIT) {
+            // The tabs were not saved in time; the process ends anyway.
+            if (g_app.exit_pending) app_exit_now();
+            *result = 0;
+            return 1;
+        }
         if (wparam == APP_TIMER_BUILD) {
             app_build_poll();
             *result = 0;
@@ -5720,12 +5970,13 @@ static b32 app_hook(Win32Window* window, UINT message, WPARAM wparam, LPARAM lpa
     }
     case WM_CLOSE:
         // Unsaved changes are asked about first; the answer closes again.
-        // Then the layout is saved and the process ends at once: the OS
-        // reclaims memory, threads, handles and windows faster than tearing
-        // them down would, and the index cache is only ever replaced whole.
+        // Then the layout is saved and the process ends as soon as the open
+        // tabs are on disk: the OS reclaims memory, threads, handles and
+        // windows faster than tearing them down would, and the index cache
+        // is only ever replaced whole.
         if (g_app.exit_confirmed || app_check_unsaved(APP_CMD_CLOSE, -1)) {
             app_layout_save();
-            TerminateProcess(GetCurrentProcess(), 0);
+            app_exit();
         }
         *result = 0;
         return 1;
@@ -5867,7 +6118,9 @@ static b32 app_init(HINSTANCE instance, b32 force_software, const wchar_t* path,
     budget.permanent += app_document_memory() + win32_icons_memory_required() +
                         (u64)WORKSPACE_RECENT_CAPACITY * WORKSPACE_PATH_CAPACITY + 11 * WORKSPACE_PATH_CAPACITY +
                         2 * ((u64)SEARCH_MAX_RESULTS * sizeof(SearchResult) + (u64)SEARCH_MAX_REFERENCES * sizeof(u64)) +
-                        APP_DEFENDER_BYTES + completion_worker_memory_required((u32)APP_EDITOR_TEXT) + MB(1);
+                        APP_DEFENDER_BYTES + completion_worker_memory_required((u32)APP_EDITOR_TEXT) +
+                        session_worker_memory_required(APP_DOCUMENT_BYTES) + WORKSPACE_PATH_CAPACITY +
+                        SESSION_TEXT_CAPACITY + MB(1);
     if (!memory_init(&g_app.memory, budget) || !ui_memory_init(&g_app.ui_memory, &g_app.memory.ui, ui_budget) ||
         !glyph_atlas_init(&g_app.atlas, &g_app.ui_memory.glyphs, APP_ATLAS_SIZE, APP_ATLAS_SIZE, APP_GLYPH_SLOTS) ||
         !glyph_atlas_init_images(&g_app.atlas, &g_app.ui_memory.glyphs, APP_IMAGE_PAGE_SIZE, APP_IMAGE_PAGE_SIZE) ||
@@ -5894,6 +6147,14 @@ static b32 app_init(HINSTANCE instance, b32 force_software, const wchar_t* path,
         return 0;
     }
     app_recent_load();
+    // The open tabs of a solution come back when it is opened again; without
+    // the session thread they are not kept.
+    g_app.session_active_panel = INVALID_INDEX;
+    g_app.session_solution = (char*)arena_push_zero(&g_app.memory.permanent, WORKSPACE_PATH_CAPACITY, 1);
+    g_app.session_text = (char*)arena_push(&g_app.memory.permanent, SESSION_TEXT_CAPACITY, 1);
+    g_app.session_ready = g_app.session_solution && g_app.session_text &&
+                          session_worker_init(&g_app.session, &g_app.memory.permanent, APP_DOCUMENT_BYTES,
+                                              app_session_notify, 0);
     // MSBuild is looked for now, on the build thread, and kept in the
     // toolchain file. JOOBALLIN_MSBUILD replaces it (a command line prefix).
     // Without the runner the toolbar stays disabled.
