@@ -71,6 +71,16 @@ u32 session_format(String solution, const SessionTabs* tabs, char* out, u32 capa
 // a tab list at all.
 b32 session_parse(Arena* arena, String solution, String text, SessionTabs* out);
 
+// A save: the solution and its list (session_format), or no text to delete
+// the list.
+#define SESSION_SAVE_SLOTS 3
+struct SessionSave {
+    char* solution;          // SESSION_PATH_CAPACITY
+    u32   solution_len;
+    char* text;              // SESSION_TEXT_CAPACITY
+    u32   len;
+};
+
 enum SessionTake {
     SESSION_WAIT = 0,   // nothing yet (or the request was replaced)
     SESSION_TAB,        // a tab is in *out until session_worker_next
@@ -87,14 +97,15 @@ struct SessionWorker {
     u64               max_file_bytes;        // larger files are skipped
     b32               started;
 
-    // Under `lock`: the save waiting to be written.
-    char* save_solution;     // SESSION_PATH_CAPACITY
-    u32   save_solution_len;
-    char* save_text;         // SESSION_TEXT_CAPACITY
-    u32   save_len;
-    b32   save_pending;
-    u32   saves_posted;      // the newest save's number
-    u32   saves_written;     // the number of the newest save written (or failed)
+    // Saves go through three slots so that no text is copied under `lock`:
+    // the UI fills a free one while the thread writes another and a third
+    // waits. Only slot numbers change hands under `lock`.
+    SessionSave saves[SESSION_SAVE_SLOTS];
+    u32   save_pending;      // under `lock`: the slot waiting to be written, or INVALID_INDEX
+    u32   save_writing;      // under `lock`: the slot the thread writes, or INVALID_INDEX
+    u32   save_pending_number; // under `lock`: the pending save's number
+    u32   saves_posted;      // the newest save's number (the UI's)
+    u32   saves_written;     // under `lock`: the number of the newest save written (or failed)
 
     // Under `lock`: the newest restore and the tab it has ready.
     char* restore_solution;  // SESSION_PATH_CAPACITY
@@ -115,9 +126,8 @@ struct SessionWorker {
     b32   restore_ended;     // it gave the end of `restoring`
     u32   cursor;            // the next tab of `list` to read
     SessionTabs list;
-    char* thread_solution;   // SESSION_PATH_CAPACITY
+    char* thread_solution;   // SESSION_PATH_CAPACITY: the solution being restored
     u32   thread_solution_len;
-    char* thread_save_text;  // SESSION_TEXT_CAPACITY
     Arena list_arena;        // the list's text and paths
     Arena scratch;
 };

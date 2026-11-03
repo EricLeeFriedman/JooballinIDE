@@ -7234,6 +7234,18 @@ static void test_session_worker_saves_and_restores_tabs(void) {
     session_worker_next(&w);
     CHECK(test_session_take(&w, request, &tab, &text, &active) == SESSION_DONE);
 
+    // Many saves in a row, the UI filling slots while the thread writes:
+    // the newest is the one on disk.
+    for (u32 i = 0; i < 200; ++i) {
+        save = session_worker_save(&w, sln, i % 2 ? str_make(list, length) : STR("JooballinTabs 1\n"));
+        CHECK(save != 0);
+    }
+    CHECK(test_session_saved(&w, save));
+    request = session_worker_restore(&w, sln);
+    CHECK(test_session_take(&w, request, &tab, &text, &active) == SESSION_TAB && tab.path == tabs.tabs[0].path);
+    session_worker_next(&w);
+    CHECK(test_session_take(&w, request, &tab, &text, &active) == SESSION_DONE);
+
     // A save with no tabs deletes the list.
     save = session_worker_save(&w, sln, STR(""));
     CHECK(test_session_saved(&w, save));
