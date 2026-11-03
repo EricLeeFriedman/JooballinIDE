@@ -7,7 +7,7 @@
 
 static const char* const k_kind_names[NODE_KIND_COUNT] = {
     "Solution", "Solution Folder", "Solution Item", "Project", "Unavailable Project", "Folder",
-    "File", "Group", "Reference", "Target", "Configuration", "Property", "Diagnostic",
+    "File", "Group", "Reference", "Target", "Property", "Diagnostic",
 };
 
 const char* workspace_kind_name(u32 kind) {

@@ -621,8 +621,7 @@ static void check_sample_tree(Tree* tree, Solution* sol) {
     u32 root = 0;
     CHECK(tree->nodes[root].kind == NODE_SOLUTION);
     CHECK_STR(tree->nodes[root].label, "Solution 'Sample' (3 of 4 projects)");
-    CHECK_CHILDREN(tree, root, "Solution Configurations|Solution Items|src|Missing (unavailable)|Load Warnings (1)");
-    CHECK_CHILDREN(tree, child(tree, root, "Solution Configurations"), "Debug|x64|Release|x64");
+    CHECK_CHILDREN(tree, root, "Solution Items|src|Missing (unavailable)|Load Warnings (1)");
     CHECK_CHILDREN(tree, child(tree, root, "Solution Items"), ".editorconfig|README.md");
 
     u32 src = child(tree, root, "src");
@@ -632,8 +631,7 @@ static void check_sample_tree(Tree* tree, Solution* sol) {
     // Visual C++ project: virtual folders come from the .filters file.
     u32 engine = child(tree, child(tree, src, "Libraries"), "Engine");
     CHECK(engine != INVALID_INDEX && tree->nodes[engine].kind == NODE_PROJECT);
-    CHECK_CHILDREN(tree, engine, "Configurations|Project Properties|Targets|Header Files|Resource Files|Source Files|readme.txt");
-    CHECK_CHILDREN(tree, child(tree, engine, "Configurations"), "Debug|x64|Release|x64");
+    CHECK_CHILDREN(tree, engine, "Project Properties|Targets|Header Files|Resource Files|Source Files|readme.txt");
     CHECK_CHILDREN(tree, child(tree, engine, "Targets"), "GenerateVersion (before ClCompile)");
     CHECK_CHILDREN(tree, child(tree, engine, "Project Properties"),
                    "ProjectGuid = {AAAAAAAA-0000-0000-0000-000000000001}|RootNamespace = Engine|"
@@ -647,9 +645,8 @@ static void check_sample_tree(Tree* tree, Solution* sol) {
     // SDK-style C# project: implicit files from disk, minus bin/obj/hidden/removed.
     u32 app = child(tree, src, "App");
     CHECK(app != INVALID_INDEX);
-    CHECK_CHILDREN(tree, app, "References|Configurations|Project Properties|Targets|Empty|Linked|Models|appsettings.json|Program.cs");
+    CHECK_CHILDREN(tree, app, "References|Project Properties|Targets|Empty|Linked|Models|appsettings.json|Program.cs");
     CHECK_CHILDREN(tree, child(tree, app, "References"), "Legacy|Newtonsoft.Json (13.0.3)|Serilog (3.1.1)");
-    CHECK_CHILDREN(tree, child(tree, app, "Configurations"), "Debug|AnyCPU|Release|AnyCPU");
     CHECK_CHILDREN(tree, child(tree, app, "Project Properties"),
                    "Sdk = Microsoft.NET.Sdk|OutputType = Exe|TargetFramework = net8.0|Nullable = enable");
     CHECK_CHILDREN(tree, child(tree, app, "Targets"), "PrintMessage (after Build)");
@@ -665,9 +662,8 @@ static void check_sample_tree(Tree* tree, Solution* sol) {
 
     // Classic C# project: explicit items, wildcards, escaped names, conditions.
     u32 legacy = child(tree, src, "Legacy");
-    CHECK_CHILDREN(tree, legacy, "References|Configurations|Project Properties|Images|Properties|Class 10.cs|Class1.cs|Class2.cs");
+    CHECK_CHILDREN(tree, legacy, "References|Project Properties|Images|Properties|Class 10.cs|Class1.cs|Class2.cs");
     CHECK_CHILDREN(tree, child(tree, legacy, "References"), "System|System.Xml");
-    CHECK_CHILDREN(tree, child(tree, legacy, "Configurations"), "Debug|AnyCPU|Release|AnyCPU");
     CHECK_CHILDREN(tree, child(tree, legacy, "Images"), "a.png|b.png");
     CHECK_CHILDREN(tree, child(tree, legacy, "Properties"), "AssemblyInfo.cs");
 

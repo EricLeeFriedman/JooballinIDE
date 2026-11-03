@@ -132,11 +132,6 @@ static String label_with_detail(Arena* arena, String name, String detail) {
     return str_concat(arena, open, STR(")"));
 }
 
-static String config_label(Arena* arena, String configuration, String platform) {
-    if (platform.len == 0) return configuration;
-    return str_concat3(arena, configuration, STR("|"), platform);
-}
-
 static String u32_to_string(Arena* arena, u32 value) {
     char buffer[16];
     u32 len = 0;
@@ -177,14 +172,6 @@ static void build_project(TreeBuild* tb, u32 parent, u32 project_index) {
             ProjectReference* ref = &sol->references[r];
             String label = ref->kind == REFERENCE_PACKAGE ? label_with_detail(strings, ref->name, ref->detail) : ref->name;
             tree_add(tb, group, NODE_REFERENCE, label, r, SORT_LEAF, 0);
-        }
-    }
-    if (project->config_count) {
-        u32 group = tree_add(tb, node, NODE_GROUP, STR("Configurations"), INVALID_INDEX, SORT_GROUP, 0);
-        for (u32 i = 0; group != INVALID_INDEX && i < project->config_count; ++i) {
-            ProjectConfig* config = &sol->project_configs[project->first_config + i];
-            tree_add(tb, group, NODE_CONFIGURATION, config_label(strings, config->configuration, config->platform),
-                     project->first_config + i, SORT_LEAF, 0);
         }
     }
     if (project->property_count) {
@@ -298,14 +285,6 @@ b32 tree_build(Tree* tree, Solution* sol, Memory* memory) {
     label = str_concat3(strings, label, u32_to_string(strings, sol->project_count),
                         sol->project_count == 1 ? STR(" project)") : STR(" projects)"));
     u32 root = tree_add(&tb, INVALID_INDEX, NODE_SOLUTION, label, INVALID_INDEX, SORT_GROUP, NODE_FLAG_SORT_CHILDREN);
-
-    if (sol->config_count) {
-        u32 group = tree_add(&tb, root, NODE_GROUP, STR("Solution Configurations"), INVALID_INDEX, SORT_GROUP, 0);
-        for (u32 i = 0; group != INVALID_INDEX && i < sol->config_count; ++i) {
-            tree_add(&tb, group, NODE_CONFIGURATION, config_label(strings, sol->configs[i].configuration, sol->configs[i].platform),
-                     i, SORT_LEAF, 0);
-        }
-    }
 
     // Solution folders, created parents-first without recursion.
     u32* folder_nodes = ARENA_PUSH_ARRAY_NOZERO(scratch, u32, (u64)sol->folder_count + 1);
