@@ -66,6 +66,7 @@ static void watch_thread(void* data) {
             // What the files look like now is what the loaded solution saw.
             settling = 0;
             for (u32 i = 0; i < w->list.count; ++i) w->stamps[i] = watch_stamp(w, i);
+            atomic_store_u32(&w->recorded, taken);
             continue;
         }
         if (!atomic_load_u32(&w->active)) continue;
@@ -163,4 +164,9 @@ b32 watch_take_change(SolutionWatcher* w) {
     w->changed = 0;
     watch_unlock(w);
     return changed;
+}
+
+b32 watch_recorded(SolutionWatcher* w) {
+    if (!w->started) return 0;
+    return atomic_load_u32(&w->recorded) == atomic_load_u32(&w->posted);
 }

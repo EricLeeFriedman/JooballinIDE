@@ -47,6 +47,7 @@ struct SolutionWatcher {
     WatchList         request;
     volatile u32      posted;     // the newest list's number
     u32               changed;    // the number of the list whose files changed, until taken
+    volatile u32      recorded;   // the number of the newest list the thread has stamped
     // The thread's.
     WatchList         list;
     PlatformFileInfo* stamps;     // WATCH_MAX_FILES; size 0 and modified 0: missing
@@ -70,3 +71,6 @@ void watch_clear(SolutionWatcher* w);
 void watch_set_active(SolutionWatcher* w, b32 active);
 // 1 once after files of the newest list changed.
 b32  watch_take_change(SolutionWatcher* w);
+// 1 once the thread has recorded the newest list's files as they are: a
+// change made after that is noticed. Never waits.
+b32  watch_recorded(SolutionWatcher* w);
