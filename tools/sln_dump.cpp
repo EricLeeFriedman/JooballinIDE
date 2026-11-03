@@ -49,7 +49,7 @@
 #include "solution/tree.h"
 static const char* const kind_names[NODE_KIND_COUNT] = {
     "solution", "solution-folder", "solution-file", "project", "unavailable", "folder", "file",
-    "group", "reference", "target", "configuration", "property", "diagnostic",
+    "group", "reference", "target", "property", "diagnostic",
 };
 
 static f64 ms(u64 ticks) {

@@ -575,11 +575,14 @@ static void test_shell_solution(void) {
     }
 
     printf("shell: explorer keyboard\n");
-    // The explorer has the focus: Down selects the configurations group,
-    // End the project, Right expands it.
+    // The explorer has the focus: Down selects the project (the solution's
+    // only child), Up the solution again and shows its details, End the
+    // project, Right expands it.
     shell_key(VK_DOWN);
-    CHECK(view->tree.selected == 1 && ws->tree.nodes[g_app.selected_node].kind == NODE_GROUP);
-    CHECK(str_find(str_make(g_app.details, g_app.details_length), STR("Kind: Group"), 0) != INVALID_INDEX);
+    CHECK(view->tree.selected == 1 && ws->tree.nodes[g_app.selected_node].kind == NODE_PROJECT);
+    shell_key(VK_UP);
+    CHECK(view->tree.selected == 0 && ws->tree.nodes[g_app.selected_node].kind == NODE_SOLUTION);
+    CHECK(str_find(str_make(g_app.details, g_app.details_length), STR("Kind: Solution"), 0) != INVALID_INDEX);
     shell_key(VK_END);
     CHECK(view->tree.selected == ws->explorer.row_count - 1 && ws->tree.nodes[g_app.selected_node].kind == NODE_PROJECT);
     // A project opens its project file as text, like a file; the keys stay

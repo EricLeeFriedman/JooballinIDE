@@ -16,10 +16,9 @@ enum NodeKind {
     NODE_PROJECT_UNAVAILABLE, // ref = Solution::projects index
     NODE_FOLDER,              // virtual folder / filter / directory inside a project
     NODE_FILE,                // ref = Solution::items index
-    NODE_GROUP,               // "References", "Configurations", "Targets", ...
+    NODE_GROUP,               // "References", "Project Properties", "Targets", ...
     NODE_REFERENCE,           // ref = Solution::references index
     NODE_TARGET,              // ref = Solution::targets index
-    NODE_CONFIGURATION,
     NODE_PROPERTY,            // ref = Solution::properties index
     NODE_DIAGNOSTIC,
     NODE_KIND_COUNT,
