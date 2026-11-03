@@ -2207,6 +2207,32 @@ static void test_shell_window(void) {
     pump_messages();
     CHECK(!w->occluded);
 
+    printf("shell: maximize button\n");
+    // A press on a caption button takes the mouse, and Windows then reports
+    // that it left the caption. A frame drawn before the button goes up must
+    // still see the press on the button, wherever the window is.
+    SetWindowPos(hwnd, 0, 300, 200, 1000, 640, SWP_NOZORDER | SWP_NOACTIVATE);
+    pump_messages();
+    settle_shell();
+    CHECK(!IsZoomed(hwnd));
+    width = (s32)w->width;
+    title_y = (s32)(g_app.ui.m.title_height * 0.5f);
+    button_w = (s32)g_app.ui.m.caption_button_width;
+    s32 maximize_x = width - button_w - button_w / 2;
+    SendMessageW(hwnd, WM_NCMOUSEMOVE, HTMAXBUTTON, screen_lparam(maximize_x, title_y));
+    settle_shell();
+    SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTMAXBUTTON, screen_lparam(maximize_x, title_y));
+    SendMessageW(hwnd, WM_NCMOUSELEAVE, 0, 0);
+    settle_shell();
+    SendMessageW(hwnd, WM_LBUTTONUP, 0, client_lparam(maximize_x, title_y));
+    settle_shell();
+    pump_messages();
+    CHECK(g_app.last_command == APP_CMD_MAXIMIZE);
+    CHECK(IsZoomed(hwnd));
+    ShowWindow(hwnd, SW_RESTORE);
+    pump_messages();
+    CHECK(!IsZoomed(hwnd));
+
     printf("shell: close button\n");
     // The close button closes the window through the app: the layout is
     // saved and the process ends, with nothing torn down first.

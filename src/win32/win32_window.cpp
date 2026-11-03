@@ -367,12 +367,16 @@ LRESULT win32_window_message(Win32Window* window, UINT message, WPARAM wparam, L
     case WM_NCMOUSELEAVE:
     case WM_MOUSELEAVE: {
         window->tracking_mouse = 0;
-        POINT pt;
-        GetCursorPos(&pt);
+        // Taking capture for a press (a caption button's too) ends tracking,
+        // but the mouse is still ours until the button goes up.
+        if (GetCapture() == hwnd) return 0;
+        POINT screen;
+        GetCursorPos(&screen);
+        POINT pt = screen;
         ScreenToClient(hwnd, &pt);
         RECT client;
         GetClientRect(hwnd, &client);
-        if (!PtInRect(&client, pt) || WindowFromPoint(pt) != hwnd) ui_input_mouse_leave(input);
+        if (!PtInRect(&client, pt) || WindowFromPoint(screen) != hwnd) ui_input_mouse_leave(input);
         window->dirty = 1;
         return 0;
     }
