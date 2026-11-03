@@ -6382,6 +6382,25 @@ static b32 app_roll_back_if_needed(void) {
     return 1;
 }
 
+// How the main window first shows, from the show command Windows started the
+// process with. The IDE opens maximized, like Visual Studio, however it was
+// started: Visual Studio's debugger passes SW_SHOWDEFAULT, but the Start menu
+// shortcut, Explorer and the command line pass SW_SHOWNORMAL. Only a launcher
+// that asked for a minimized or hidden start (a shortcut set to "Run:
+// Minimized") gets what it asked for.
+static int app_start_show(int show) {
+    switch (show) {
+    case SW_HIDE:
+    case SW_SHOWMINIMIZED:
+    case SW_MINIMIZE:
+    case SW_SHOWMINNOACTIVE:
+    case SW_FORCEMINIMIZE:
+        return show;
+    default:
+        return SW_SHOWMAXIMIZED;
+    }
+}
+
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR command_line, int show) {
     (void)prev;
     (void)command_line;
@@ -6396,7 +6415,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR command_line, int 
         if (lstrcmpiW(argv[i], L"--warp") == 0) force_software = 1;
         else path = argv[i];
     }
-    if (!app_init(instance, force_software, path, show == SW_SHOWDEFAULT ? SW_SHOWMAXIMIZED : show)) return 1;
+    if (!app_init(instance, force_software, path, app_start_show(show))) return 1;
     app_start_updater();
     Win32Window* windows[DOCK_MAX_WINDOWS];
     for (u32 i = 0; i < DOCK_MAX_WINDOWS; ++i) windows[i] = app_window(i);
