@@ -723,7 +723,7 @@ b32 platform_process_start(PlatformProcess* p, Arena* scratch, String command_li
         SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
     }
 
-    HANDLE read_end = 0, write_end = 0, null_input = INVALID_HANDLE_VALUE;
+    HANDLE read_end = 0, write_end = 0, null_input = INVALID_HANDLE_VALUE, input_write = 0;
     b32 ok = 1;
     if (capture) {
         SECURITY_ATTRIBUTES sa;
@@ -731,7 +731,13 @@ b32 platform_process_start(PlatformProcess* p, Arena* scratch, String command_li
         sa.lpSecurityDescriptor = 0;
         sa.bInheritHandle = TRUE;
         ok = CreatePipe(&read_end, &write_end, &sa, 0) && SetHandleInformation(read_end, HANDLE_FLAG_INHERIT, 0);
-        if (ok) {
+        if (ok && (flags & PLATFORM_PROCESS_INPUT)) {
+            // The child reads the pipe's read end as its input; the write end
+            // stays here (not inherited).
+            ok = CreatePipe(&null_input, &input_write, &sa, 65536) &&
+                 SetHandleInformation(input_write, HANDLE_FLAG_INHERIT, 0);
+            if (!ok && null_input == 0) null_input = INVALID_HANDLE_VALUE;
+        } else if (ok) {
             null_input = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING,
                                      FILE_ATTRIBUTE_NORMAL, 0);
             ok = null_input != INVALID_HANDLE_VALUE;
@@ -781,6 +787,7 @@ b32 platform_process_start(PlatformProcess* p, Arena* scratch, String command_li
     arena_restore(mark);
     if (!ok) {
         if (read_end) CloseHandle(read_end);
+        if (input_write) CloseHandle(input_write);
         CloseHandle(job);
         return 0;
     }
@@ -793,9 +800,27 @@ b32 platform_process_start(PlatformProcess* p, Arena* scratch, String command_li
     CloseHandle(pi.hThread);
     p->process = (u64)(uintptr_t)pi.hProcess;
     p->output = (u64)(uintptr_t)read_end;
+    p->input = (u64)(uintptr_t)input_write;
     p->group = (u64)(uintptr_t)job;
     p->flags = flags;
     return 1;
+}
+
+b32 platform_process_write(PlatformProcess* p, const void* data, u32 size) {
+    if (!p->input) return 0;
+    const u8* at = (const u8*)data;
+    while (size) {
+        DWORD put = 0;
+        if (!WriteFile((HANDLE)(uintptr_t)p->input, at, size, &put, 0) || put == 0) return 0;
+        at += put;
+        size -= put;
+    }
+    return 1;
+}
+
+void platform_process_close_input(PlatformProcess* p) {
+    if (p->input) CloseHandle((HANDLE)(uintptr_t)p->input);
+    p->input = 0;
 }
 
 static void win32_process_reap(PlatformProcess* p, DWORD timeout_ms) {
@@ -850,6 +875,7 @@ void platform_process_kill(PlatformProcess* p) {
 }
 
 void platform_process_close(PlatformProcess* p) {
+    if (p->input) CloseHandle((HANDLE)(uintptr_t)p->input);
     if (p->output) CloseHandle((HANDLE)(uintptr_t)p->output);
     if (p->process) CloseHandle((HANDLE)(uintptr_t)p->process);
     if (p->group) CloseHandle((HANDLE)(uintptr_t)p->group);
@@ -1030,28 +1056,54 @@ void platform_terminal_close(PlatformTerminal* t) {
     memset(t, 0, sizeof(*t));
 }
 
-b32 platform_executable_directory(Arena* arena, Arena* scratch, String* out) {
-    ArenaMark mark = arena_mark(scratch);
+// The running executable's path as UTF-8 in `scratch` (released by the
+// caller's mark), without the \\?\ prefix.
+static String win32_executable_path(Arena* scratch) {
     const DWORD capacity = 32768;
     WCHAR* wide = ARENA_PUSH_ARRAY_NOZERO(scratch, WCHAR, capacity);
     DWORD got = wide ? GetModuleFileNameW(0, wide, capacity) : 0;
-    if (got && got < capacity) {
-        const WCHAR* w = wide;
-        if (got >= 4 && w[0] == L'\\' && w[1] == L'\\' && w[2] == L'?' && w[3] == L'\\') w += 4;
-        int len = WideCharToMultiByte(CP_UTF8, 0, w, -1, 0, 0, 0, 0);
-        char* utf8 = len > 0 ? (char*)arena_push(scratch, (u64)len, 1) : 0;
-        if (utf8 && WideCharToMultiByte(CP_UTF8, 0, w, -1, utf8, len, 0, 0) == len) {
-            String dir = path_directory(str_make(utf8, (u32)(len - 1)));
-            if (dir.len) {
-                String copy = str_copy(arena, dir);
-                arena_restore(mark);
-                *out = copy;
-                return copy.len == dir.len;
-            }
-        }
+    if (!got || got >= capacity) return str_make("", 0);
+    const WCHAR* w = wide;
+    if (got >= 4 && w[0] == L'\\' && w[1] == L'\\' && w[2] == L'?' && w[3] == L'\\') w += 4;
+    int len = WideCharToMultiByte(CP_UTF8, 0, w, -1, 0, 0, 0, 0);
+    char* utf8 = len > 1 ? (char*)arena_push(scratch, (u64)len, 1) : 0;
+    if (!utf8 || WideCharToMultiByte(CP_UTF8, 0, w, -1, utf8, len, 0, 0) != len) return str_make("", 0);
+    return str_make(utf8, (u32)(len - 1));
+}
+
+// Copies `part` of the path in scratch to `arena` (which may be `scratch`:
+// the copy is made through a buffer that outlives the mark).
+static b32 win32_executable_copy(Arena* arena, Arena* scratch, ArenaMark mark, String part, String* out) {
+    if (!part.len) {
+        arena_restore(mark);
+        return 0;
     }
+    if (arena != scratch) {
+        String copy = str_copy(arena, part);
+        arena_restore(mark);
+        *out = copy;
+        return copy.len == part.len;
+    }
+    // Same arena: move the text to where the mark was, then keep it.
     arena_restore(mark);
-    return 0;
+    char* dest = (char*)arena_push(arena, (u64)part.len + 1, 1);
+    if (!dest) return 0;
+    memmove(dest, part.data, part.len);
+    dest[part.len] = 0;
+    *out = str_make(dest, part.len);
+    return 1;
+}
+
+b32 platform_executable_directory(Arena* arena, Arena* scratch, String* out) {
+    ArenaMark mark = arena_mark(scratch);
+    String path = win32_executable_path(scratch);
+    return win32_executable_copy(arena, scratch, mark, path.len ? path_directory(path) : path, out);
+}
+
+b32 platform_executable_path(Arena* arena, Arena* scratch, String* out) {
+    ArenaMark mark = arena_mark(scratch);
+    String path = win32_executable_path(scratch);
+    return win32_executable_copy(arena, scratch, mark, path, out);
 }
 
 // Winsock is started per socket (WSAStartup counts), so sockets need no

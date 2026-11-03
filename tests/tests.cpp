@@ -9,6 +9,8 @@
 #include <wchar.h>
 #if defined(_WIN32)
 #include <direct.h>
+#include <fcntl.h>
+#include <io.h>
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <sys/utime.h>
@@ -48,6 +50,8 @@
 #include "ide/terminal.h"
 #include "ide/watch.h"
 #include "ide/git.h"
+#include "ide/update.h"
+#include "base/sha256.h"
 
 static int g_checks = 0;
 static int g_failures = 0;
@@ -11819,6 +11823,682 @@ static void test_git_worker_cancel(void) {
     git_worker_shutdown(&w);
 }
 
+// ---------------------------------------------------------------------------
+// Updates (update.h).
+
+static void test_sha256_hex_is(const void* data, u64 size, const char* expected) {
+    Sha256 s;
+    sha256_begin(&s);
+    sha256_feed(&s, data, size);
+    u8 digest[SHA256_DIGEST_SIZE];
+    sha256_end(&s, digest);
+    char hex[SHA256_HEX_SIZE];
+    sha256_hex(digest, hex);
+    CHECK(memcmp(hex, expected, SHA256_HEX_SIZE) == 0);
+}
+
+// FIPS 180-4's examples, and a hash fed in odd pieces equals one fed whole.
+static void test_sha256(void) {
+    test_sha256_hex_is("", 0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    test_sha256_hex_is("abc", 3, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    test_sha256_hex_is("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq", 56,
+                       "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+    static char million[1000000];
+    memset(million, 'a', sizeof(million));
+    test_sha256_hex_is(million, sizeof(million), "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+    Sha256 s;
+    sha256_begin(&s);
+    for (u64 at = 0, step = 1; at < sizeof(million); at += step, step = step * 3 % 1031 + 1) {
+        sha256_feed(&s, million + at, MIN(step, (u64)sizeof(million) - at));
+    }
+    u8 digest[SHA256_DIGEST_SIZE];
+    sha256_end(&s, digest);
+    char hex[SHA256_HEX_SIZE];
+    sha256_hex(digest, hex);
+    CHECK(memcmp(hex, "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0", SHA256_HEX_SIZE) == 0);
+}
+
+static void test_update_manifest(void) {
+    UpdateManifest m;
+    const char* good = "version 42\r\ncommit 0123abcd\r\nsize 1234\r\n"
+                       "sha256 BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD\r\nfuture-key yes\r\n";
+    CHECK(update_parse_manifest(str_cstr(good), &m));
+    CHECK(m.version == 42 && m.size == 1234 && m.sha256[0] == 0xBA && m.sha256[31] == 0xAD);
+    CHECK_STR(str_make(m.commit, m.commit_len), "0123abcd");
+    // Every field matters; nothing out of range is taken.
+    CHECK(!update_parse_manifest(STR("version 42\nsize 1234\n"), &m) && m.version == 0);
+    CHECK(!update_parse_manifest(STR("version 0\nsize 1\nsha256 "
+                                     "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n"), &m));
+    CHECK(!update_parse_manifest(STR("version 1\nsize 999999999999\nsha256 "
+                                     "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n"), &m));
+    CHECK(!update_parse_manifest(STR("version 1\nsize 5\nsha256 "
+                                     "zz7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n"), &m));
+    CHECK(!update_parse_manifest(STR("version 1\nsize 5\nsha256 ba78\n"), &m));
+    CHECK(!update_parse_manifest(STR("version -1\nsize 5\n"), &m));
+    CHECK(!update_parse_manifest(STR("version 99999999999\nsize 5\n"), &m));
+    CHECK(!update_parse_manifest(str_make("", 0), &m));
+}
+
+static const char g_test_release[] =
+    "{\"url\":\"https://api.github.com/x\",\"tag_name\":\"v57\",\"name\":\"Build 57\",\"draft\":false,"
+    "\"author\":{\"id\":7,\"login\":\"bot\"},"
+    "\"assets\":[{\"id\":1001,\"name\":\"JooballinIDE.exe\",\"size\":4096,\"uploader\":{\"id\":99,\"name\":\"latest.txt\"}},"
+    "{\"id\":1002,\"name\":\"latest.txt\",\"size\":150,\"uploader\":{\"id\":98}}],"
+    "\"body\":\"line \\\"quoted\\\" \\\\ \\u00e9 end\",\"count\":-1.5e3,\"list\":[1,[2,[3]],null,true]}";
+
+static void test_update_json(void) {
+    UpdateRelease r;
+    CHECK(update_parse_release(str_cstr(g_test_release), STR("JooballinIDE.exe"), &r));
+    CHECK(r.version == 57 && r.exe_asset == 1001 && r.exe_size == 4096 && r.manifest_asset == 1002);
+    // A nested object's members never pass for an asset's.
+    CHECK(update_parse_release(STR("{\"tag_name\":\"v3\",\"assets\":[{\"uploader\":{\"id\":5,\"name\":\"latest.txt\"}}]}"),
+                               STR("JooballinIDE.exe"), &r));
+    CHECK(r.version == 3 && r.manifest_asset == 0 && r.exe_asset == 0);
+    CHECK(!update_parse_release(STR("{\"tag_name\":\"nightly\"}"), STR("JooballinIDE.exe"), &r));
+    CHECK(!update_parse_release(STR("{\"tag_name\":\"v12\""), STR("JooballinIDE.exe"), &r));   // cut short
+    CHECK(!update_parse_release(STR("{\"tag_name\":\"v12\"} trailing"), STR("JooballinIDE.exe"), &r));
+    // Members of the root only; strings with escapes are not taken.
+    char text[64];
+    u32 length = 0;
+    u64 n = 0;
+    String token = STR("{\"x\":{\"access_token\":\"inner\"},\"access_token\":\"ghu_1\",\"interval\":5,\"esc\":\"a\\\"b\"}");
+    CHECK(update_json_string(token, STR("access_token"), text, sizeof(text), &length));
+    CHECK_STR(str_make(text, length), "ghu_1");
+    CHECK(update_json_number(token, STR("interval"), &n) && n == 5);
+    CHECK(!update_json_string(token, STR("esc"), text, sizeof(text), &length));
+    CHECK(!update_json_string(token, STR("missing"), text, sizeof(text), &length));
+    CHECK(!update_json_string(token, STR("access_token"), text, 4, &length));   // does not fit
+    // Too deep is refused (no unbounded recursion).
+    char deep[256];
+    u32 d = 0;
+    deep[d++] = '{';
+    deep[d++] = '"';
+    deep[d++] = 'a';
+    deep[d++] = '"';
+    deep[d++] = ':';
+    for (u32 i = 0; i < 40; ++i) deep[d++] = '[';
+    for (u32 i = 0; i < 40; ++i) deep[d++] = ']';
+    deep[d++] = '}';
+    CHECK(!update_json_string(str_make(deep, d), STR("a"), text, sizeof(text), &length));
+}
+
+static void test_update_http(void) {
+    UpdateHttp h;
+    CHECK(update_parse_http(STR("HTTP/2 200\r\netag: W/\"abc\"\r\ncontent-type: x\r\n\r\n{\"a\":1}"), &h));
+    CHECK(h.status == 200 && h.etag == STR("W/\"abc\"") && h.body == STR("{\"a\":1}"));
+    // A proxy's CONNECT answer and redirects come first; the last block counts.
+    CHECK(update_parse_http(STR("HTTP/1.1 200 Connection established\r\n\r\nHTTP/1.1 302 Found\r\nLocation: x\r\n"
+                                "ETag: \"old\"\r\n\r\nHTTP/2 200\r\n\r\nversion 1\n"), &h));
+    CHECK(h.status == 200 && h.etag.len == 0 && h.body == STR("version 1\n"));
+    CHECK(update_parse_http(STR("HTTP/1.1 304 Not Modified\r\n\r\n"), &h) && h.status == 304 && h.body.len == 0);
+    CHECK(!update_parse_http(STR("HTTP/1.1 200 OK\r\nno end of headers"), &h));
+    CHECK(!update_parse_http(STR("garbage"), &h));
+    CHECK(!update_parse_http(STR("HTTP/1.1 2\r\n\r\n"), &h));
+    CHECK(!update_parse_http(str_make("", 0), &h));
+}
+
+static void test_update_curl_config(void) {
+    char out[UPDATE_CONFIG_CAPACITY];
+    u32 length = 0;
+    UpdateRequest r;
+    memset(&r, 0, sizeof(r));
+    r.url = STR("https://api.github.com/repos/o/r/releases/latest");
+    r.token = STR("ghp_abc123");
+    r.github_api = 1;
+    r.etag = STR("W/\"tag\\x\"");
+    CHECK(update_curl_config(&r, out, sizeof(out), &length));
+    String config = str_make(out, length);
+    CHECK(str_find(config, STR("url = \"https://api.github.com/repos/o/r/releases/latest\"\n"), 0) != INVALID_INDEX);
+    CHECK(str_find(config, STR("header = \"Authorization: Bearer ghp_abc123\"\n"), 0) != INVALID_INDEX);
+    CHECK(str_find(config, STR("header = \"If-None-Match: W/\\\"tag\\\\x\\\"\"\n"), 0) != INVALID_INDEX);
+    CHECK(str_find(config, STR("proto = \"=https\""), 0) != INVALID_INDEX);
+    CHECK(str_find(config, STR("include\n"), 0) != INVALID_INDEX);
+    CHECK(str_find(config, STR("location-trusted"), 0) == INVALID_INDEX);
+    CHECK(str_find(config, STR("location\n"), 0) == INVALID_INDEX);   // only when asked
+    // Downloads follow redirects on https only and print just the status.
+    r.follow = 1;
+    r.output = STR("C:\\Users\\me\\JooballinIDE.exe.new");
+    r.max_size = 4096;
+    r.etag = str_make("", 0);
+    CHECK(update_curl_config(&r, out, sizeof(out), &length));
+    config = str_make(out, length);
+    CHECK(str_find(config, STR("output = \"C:\\\\Users\\\\me\\\\JooballinIDE.exe.new\"\n"), 0) != INVALID_INDEX);
+    CHECK(str_find(config, STR("proto-redir = \"=https\""), 0) != INVALID_INDEX);
+    CHECK(str_find(config, STR("max-filesize = \"4096\""), 0) != INVALID_INDEX);
+    CHECK(str_find(config, STR("write-out = \"%{http_code}\""), 0) != INVALID_INDEX);
+    CHECK(str_find(config, STR("include\n"), 0) == INVALID_INDEX);
+    // Nothing can add a line (a header or an option); refused requests
+    // leave nothing behind.
+    r.etag = STR("x\nheader = \"Evil: 1\"");
+    CHECK(!update_curl_config(&r, out, sizeof(out), &length) && length == 0 && out[0] == 0);
+    r.etag = str_make("", 0);
+    r.token = STR("ghp_abc\nurl");
+    CHECK(!update_curl_config(&r, out, sizeof(out), &length));
+    r.token = STR("ghp_abc");
+    r.url = STR("http://api.github.com/");
+    CHECK(!update_curl_config(&r, out, sizeof(out), &length));
+    r.url = STR("https://api.github.com/");
+    CHECK(!update_curl_config(&r, out, 64, &length) && length == 0);   // does not fit
+    CHECK(update_token_usable(STR("github_pat_11ABC_def")) && !update_token_usable(STR("a b")) &&
+          !update_token_usable(str_make("", 0)));
+    CHECK(update_repository_usable(STR("EricLeeFriedman/JooballinIDE")) && !update_repository_usable(STR("a/..")) &&
+          !update_repository_usable(STR("a/b/c")) && !update_repository_usable(STR("/b")));
+    CHECK(update_client_id_usable(STR("Iv23liAbC.def")) && !update_client_id_usable(STR("a&b")));
+}
+
+static void test_update_token_and_settings(void) {
+    UpdateToken t;
+    CHECK(update_token_parse(STR("token ghu_1\nrefresh ghr_2\nlogin octo-cat\njunk\n"), &t));
+    CHECK_STR(str_make(t.token, t.token_len), "ghu_1");
+    CHECK_STR(str_make(t.refresh, t.refresh_len), "ghr_2");
+    CHECK_STR(str_make(t.login, t.login_len), "octo-cat");
+    char text[1024];
+    u32 n = update_token_format(&t, text, sizeof(text));
+    UpdateToken back;
+    CHECK(n && update_token_parse(str_make(text, n), &back) && memcmp(&back, &t, sizeof(t)) == 0);
+    // A damaged token file is no token.
+    CHECK(!update_token_parse(STR("token bad token\nlogin x\n"), &t) && t.token_len == 0 && t.login_len == 0);
+    CHECK(!update_token_parse(STR("\x01\x02\xff"), &t));
+
+    UpdateSettings s;
+    update_settings_parse(str_make("", 0), &s);
+    CHECK(s.frequency == UPDATE_FREQUENCY_HOURLY && s.trial == 0 && s.bad == 0 && !s.install_declined);
+    update_settings_parse(STR("frequency minute\ntrial 7\nbad 6\ninstall-declined 1\n"), &s);
+    CHECK(s.frequency == UPDATE_FREQUENCY_MINUTE && s.trial == 7 && s.bad == 6 && s.install_declined);
+    n = update_settings_format(&s, text, sizeof(text));
+    UpdateSettings again;
+    update_settings_parse(str_make(text, n), &again);
+    CHECK(n && memcmp(&again, &s, sizeof(s)) == 0);
+    update_settings_parse(STR("frequency sometimes\ntrial x\n"), &s);
+    CHECK(s.frequency == UPDATE_FREQUENCY_HOURLY && s.trial == 0);
+    CHECK(update_frequency_interval_ms(UPDATE_FREQUENCY_MINUTE) == 60000 &&
+          update_frequency_interval_ms(UPDATE_FREQUENCY_LAUNCH) == 0 && !update_frequency_on_launch(UPDATE_FREQUENCY_MANUAL));
+
+    // The launch decision.
+    update_settings_default(&s);
+    CHECK(update_launch_action(5, &s, 0) == UPDATE_LAUNCH_NONE);
+    CHECK(update_launch_action(5, &s, 1) == UPDATE_LAUNCH_TRIAL);
+    s.trial = 5;
+    CHECK(update_launch_action(5, &s, 1) == UPDATE_LAUNCH_ROLL_BACK);
+    CHECK(update_launch_action(6, &s, 1) == UPDATE_LAUNCH_TRIAL);
+    CHECK(update_launch_action(0, &s, 1) == UPDATE_LAUNCH_NONE);   // local builds never roll back
+}
+
+// Garbage through every parser: no crash, no read outside the text (the
+// sanitizers check the second).
+static void test_update_parsers_survive_garbage(void) {
+    static char text[4096];
+    u32 seed = 12345;
+    static const char alphabet[] = "{}[]\":,\\ 0123456789-.eEtruefalsnHTP/\r\nvsizha256 abc";
+    for (u32 round = 0; round < 2000; ++round) {
+        u32 len = round % sizeof(text);
+        for (u32 i = 0; i < len; ++i) {
+            seed = seed * 1664525u + 1013904223u;
+            text[i] = (round & 1) ? (char)(seed >> 24) : alphabet[(seed >> 16) % (sizeof(alphabet) - 1)];
+        }
+        String s = str_make(text, len);
+        UpdateManifest m;
+        UpdateRelease r;
+        UpdateHttp h;
+        UpdateToken t;
+        UpdateSettings st;
+        char out[64];
+        u32 out_len = 0;
+        u64 n = 0;
+        update_parse_manifest(s, &m);
+        update_parse_release(s, STR("JooballinIDE.exe"), &r);
+        update_parse_http(s, &h);
+        update_token_parse(s, &t);
+        update_settings_parse(s, &st);
+        update_json_string(s, STR("a"), out, sizeof(out), &out_len);
+        update_json_number(s, STR("a"), &n);
+    }
+    CHECK(1);
+}
+
+// Stands in for curl: `--fake-curl DIR -q -K -` reads its configuration from
+// standard input, appends it to DIR/log.txt and answers from files named by
+// the url (without https://, every character but letters and digits as '_'):
+//   KEY.txt   the whole answer (headers, then body)
+//   KEY.304   with If-None-Match: "304 Not Modified" instead
+//   KEY.body  for an `output` request: copied there, "200" printed
+// A request whose bearer token is DIR/revoked's text gets a 401.
+static String fake_curl_value(String line, String key) {
+    if (!str_starts_with(line, key) || !str_starts_with(str_skip(line, key.len), STR(" = \""))) return str_make("", 0);
+    String rest = str_skip(line, key.len + 4);
+    return rest.len && rest.data[rest.len - 1] == '"' ? str_prefix(rest, rest.len - 1) : str_make("", 0);
+}
+
+static void fake_curl_unescape(String value, char* out, u32 capacity) {
+    u32 n = 0;
+    for (u32 i = 0; i < value.len && n + 1 < capacity; ++i) {
+        if (value.data[i] == '\\' && i + 1 < value.len) ++i;
+        out[n++] = value.data[i];
+    }
+    out[n] = 0;
+}
+
+static b32 fake_read_file(const char* path, char* out, u32 capacity, u32* length) {
+    FILE* f = fopen(path, "rb");
+    if (!f) return 0;
+    *length = (u32)fread(out, 1, capacity, f);
+    fclose(f);
+    return 1;
+}
+
+static void fake_binary_stdio(void) {
+#if defined(_WIN32)
+    _setmode(_fileno(stdin), _O_BINARY);
+    _setmode(_fileno(stdout), _O_BINARY);
+#endif
+}
+
+static int fake_curl(int argc, char** argv) {
+    if (argc < 6 || strcmp(argv[3], "-q") != 0 || strcmp(argv[4], "-K") != 0 || strcmp(argv[5], "-") != 0) return 2;
+    fake_binary_stdio();
+    static char config[65536];
+    u32 got = (u32)fread(config, 1, sizeof(config) - 1, stdin);
+    config[got] = 0;
+    char path[4096];
+    snprintf(path, sizeof(path), "%s/log.txt", argv[2]);
+    FILE* log = fopen(path, "ab");
+    if (log) {
+        fwrite(config, 1, got, log);
+        fputs("----\n", log);
+        fclose(log);
+    }
+    char url[2048] = "", output[4096] = "", bearer[512] = "";
+    b32 conditional = 0;
+    String rest = str_make(config, got), line;
+    while (str_next_token(&rest, '\n', &line)) {
+        String v = fake_curl_value(line, STR("url"));
+        if (v.len) fake_curl_unescape(v, url, sizeof(url));
+        v = fake_curl_value(line, STR("output"));
+        if (v.len) fake_curl_unescape(v, output, sizeof(output));
+        v = fake_curl_value(line, STR("header"));
+        if (str_starts_with(v, STR("If-None-Match:"))) conditional = 1;
+        if (str_starts_with(v, STR("Authorization: Bearer "))) fake_curl_unescape(str_skip(v, 22), bearer, sizeof(bearer));
+    }
+    if (strncmp(url, "https://", 8) != 0) return 3;
+    char key[2048];
+    u32 k = 0;
+    for (const char* c = url + 8; *c && k + 1 < sizeof(key); ++c) {
+        b32 keep = (*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9');
+        key[k++] = keep ? *c : '_';
+    }
+    key[k] = 0;
+    static char answer[MB(1)];
+    u32 length = 0;
+    snprintf(path, sizeof(path), "%s/revoked", argv[2]);
+    char revoked[512];
+    u32 revoked_len = 0;
+    if (bearer[0] && fake_read_file(path, revoked, sizeof(revoked), &revoked_len) &&
+        str_make(bearer, (u32)strlen(bearer)) == str_trim(str_make(revoked, revoked_len))) {
+        fputs(output[0] ? "401" : "HTTP/1.1 401 Unauthorized\r\n\r\n{}", stdout);
+        return 0;
+    }
+    if (output[0]) {
+        snprintf(path, sizeof(path), "%s/%s.body", argv[2], key);
+        if (!fake_read_file(path, answer, sizeof(answer), &length)) {
+            fputs("404", stdout);
+            return 0;
+        }
+        FILE* out = fopen(output, "wb");
+        if (!out) return 23;
+        fwrite(answer, 1, length, out);
+        fclose(out);
+        fputs("200", stdout);
+        return 0;
+    }
+    snprintf(path, sizeof(path), "%s/%s.304", argv[2], key);
+    if (conditional && fake_read_file(path, answer, sizeof(answer), &length)) {
+        fputs("HTTP/1.1 304 Not Modified\r\n\r\n", stdout);
+        return 0;
+    }
+    snprintf(path, sizeof(path), "%s/%s.txt", argv[2], key);
+    if (!fake_read_file(path, answer, sizeof(answer), &length)) {
+        fputs("HTTP/1.1 404 Not Found\r\n\r\n{\"message\":\"Not Found\"}", stdout);
+        return 0;
+    }
+    fwrite(answer, 1, length, stdout);
+    return 0;
+}
+
+// Stands in for the IDE's token and shortcut helper (no encryption):
+// `--fake-helper --token-read PATH`, `--token-write PATH` (the text on
+// standard input) and `--shortcut TARGET LINK`.
+static int fake_helper(int argc, char** argv) {
+    fake_binary_stdio();
+    static char text[65536];
+    u32 length = 0;
+    if (argc >= 4 && strcmp(argv[2], "--token-read") == 0) {
+        if (!fake_read_file(argv[3], text, sizeof(text), &length)) return 2;
+        if (length < 5 || memcmp(text, "FAKE\n", 5) != 0) return 1;
+        fwrite(text + 5, 1, length - 5, stdout);
+        return 0;
+    }
+    if (argc >= 4 && strcmp(argv[2], "--token-write") == 0) {
+        length = (u32)fread(text, 1, sizeof(text), stdin);
+        FILE* f = fopen(argv[3], "wb");
+        if (!f) return 1;
+        fputs("FAKE\n", f);
+        fwrite(text, 1, length, f);
+        fclose(f);
+        return 0;
+    }
+    if (argc >= 5 && strcmp(argv[2], "--shortcut") == 0) {
+        FILE* f = fopen(argv[4], "wb");
+        if (!f) return 1;
+        fputs(argv[3], f);
+        fclose(f);
+        return 0;
+    }
+    return 4;
+}
+
+struct TestUpdate {
+    char   root[1024];
+    char   responses[1024];
+    char   data[1024];
+    char   exe[1024];
+    char   install[1024];
+    char   shortcut[1024];
+    char   curl[4096];
+    char   helper[4096];
+    UpdateWorker worker;
+    UpdateReport report;
+    u32    version;
+};
+
+static void test_update_path(char* out, u32 capacity, const char* dir, const char* name) {
+    snprintf(out, capacity, "%s%c%s", dir, PATH_SEP, name);
+}
+
+static b32 test_update_write(const char* dir, const char* name, const char* text, u32 length) {
+    char path[2048];
+    test_update_path(path, sizeof(path), dir, name);
+    FILE* f = fopen(path, "wb");
+    if (!f) return 0;
+    fwrite(text, 1, length, f);
+    fclose(f);
+    return 1;
+}
+
+static String test_update_read(Arena* arena, const char* path) {
+    static char text[KB(64)];
+    u32 length = 0;
+    if (!fake_read_file(path, text, sizeof(text), &length)) return str_make("", 0);
+    return str_copy(arena, str_make(text, length));
+}
+
+// Starts a worker (its memory is reused by the next one).
+static b32 test_update_start(TestUpdate* t, Arena* arena, u32 version, const char* client_id) {
+    arena_reset(arena);
+    UpdateConfig c;
+    memset(&c, 0, sizeof(c));
+    c.version = version;
+    c.repository = STR("octo/ide");
+    c.client_id = str_cstr(client_id);
+    c.curl = str_cstr(t->curl);
+    c.helper = str_cstr(t->helper);
+    c.exe = str_cstr(t->exe);
+    c.exe_name = STR("JooballinIDE.exe");
+    c.data_dir = str_cstr(t->data);
+    c.install_dir = str_cstr(t->install);
+    c.shortcut = str_cstr(t->shortcut);
+    c.api = STR("https://api.test");
+    c.web = STR("https://web.test");
+    t->version = 0;
+    memset(&t->report, 0, sizeof(t->report));
+    if (!update_worker_init(&t->worker, arena, &c, 0, 0)) return 0;
+    // The settings and the token are read first.
+    for (u32 i = 0; i < 3000; ++i) {
+        update_worker_take(&t->worker, &t->version, &t->report);
+        if (t->report.status != UPDATE_STATUS_STARTING) return 1;
+        platform_sleep_ms(10);
+    }
+    return 0;
+}
+
+// Waits until `ops` ops have finished (and the report says so).
+static b32 test_update_ops(TestUpdate* t, u32 ops) {
+    for (u32 i = 0; i < 3000; ++i) {
+        update_worker_take(&t->worker, &t->version, &t->report);
+        if (t->report.op_count >= ops) return 1;
+        platform_sleep_ms(10);
+    }
+    return 0;
+}
+
+static String test_update_file(Arena* arena, const char* dir, const char* name) {
+    char path[2048];
+    test_update_path(path, sizeof(path), dir, name);
+    return test_update_read(arena, path);
+}
+
+static void test_update_worker(void) {
+    if (g_self.len == 0) return;
+    static u8 scratch_block[KB(256)];
+    Arena scratch;
+    arena_init(&scratch, scratch_block, sizeof(scratch_block), "scratch");
+    static u8 block[MB(2)];
+    Arena arena;
+    arena_init(&arena, block, sizeof(block), "update test");
+    static u8 worker_block[KB(512)];
+    Arena workers;
+    arena_init(&workers, worker_block, sizeof(worker_block), "update worker");
+    static TestUpdate t;
+    memset(&t, 0, sizeof(t));
+    char name[128];
+    snprintf(name, sizeof(name), "jooballin_update_%llu", (unsigned long long)platform_ticks());
+    CHECK(test_make_directory(name));
+    String root = platform_absolute_path(&arena, &scratch, str_cstr(name));
+    snprintf(t.root, sizeof(t.root), "%.*s", (int)root.len, root.data);
+    test_update_path(t.responses, sizeof(t.responses), t.root, "responses");
+    test_update_path(t.data, sizeof(t.data), t.root, "data");
+    char app[1024];
+    test_update_path(app, sizeof(app), t.root, "app");
+    test_update_path(t.exe, sizeof(t.exe), app, "JooballinIDE.exe");
+    char programs[1024];
+    test_update_path(programs, sizeof(programs), t.root, "Programs");
+    test_update_path(t.install, sizeof(t.install), programs, "JooballinIDE");
+    test_update_path(t.shortcut, sizeof(t.shortcut), t.root, "Jooballin IDE.lnk");
+    CHECK(test_make_directory(t.responses) && test_make_directory(t.data) && test_make_directory(app));
+    u32 length = 0;
+    CHECK(platform_append_argument(t.curl, &length, sizeof(t.curl), g_self));
+    CHECK(platform_append_argument(t.curl, &length, sizeof(t.curl), STR("--fake-curl")));
+    CHECK(platform_append_argument(t.curl, &length, sizeof(t.curl), str_cstr(t.responses)));
+    length = 0;
+    CHECK(platform_append_argument(t.helper, &length, sizeof(t.helper), g_self));
+    CHECK(platform_append_argument(t.helper, &length, sizeof(t.helper), STR("--fake-helper")));
+
+    // Release 5: the exe, its latest.txt (behind a redirect, as GitHub does).
+    const char* old_build = "old build 3\n";
+    const char* new_build = "new build 5: 0123456789abcdef\n";
+    CHECK(test_update_write(app, "JooballinIDE.exe", old_build, (u32)strlen(old_build)));
+    u8 digest[SHA256_DIGEST_SIZE];
+    Sha256 sha;
+    sha256_begin(&sha);
+    sha256_feed(&sha, new_build, strlen(new_build));
+    sha256_end(&sha, digest);
+    char hex[SHA256_HEX_SIZE + 1];
+    sha256_hex(digest, hex);
+    hex[SHA256_HEX_SIZE] = 0;
+    char text[4096];
+    int n = snprintf(text, sizeof(text), "HTTP/1.1 200 OK\r\nETag: W/\"r5\"\r\n\r\n{\"tag_name\":\"v5\",\"assets\":["
+                     "{\"id\":11,\"name\":\"JooballinIDE.exe\",\"size\":%u,\"uploader\":{\"id\":1}},"
+                     "{\"id\":12,\"name\":\"latest.txt\",\"size\":100}],\"body\":\"\"}",
+                     (unsigned)strlen(new_build));
+    CHECK(test_update_write(t.responses, "api_test_repos_octo_ide_releases_latest.txt", text, (u32)n));
+    n = snprintf(text, sizeof(text), "HTTP/1.1 302 Found\r\nLocation: https://objects.test/x\r\n\r\nHTTP/2 200\r\n\r\n"
+                 "version 5\ncommit abcdef\nsize %u\nsha256 %s\n", (unsigned)strlen(new_build), hex);
+    CHECK(test_update_write(t.responses, "api_test_repos_octo_ide_releases_assets_12.txt", text, (u32)n));
+    CHECK(test_update_write(t.responses, "api_test_repos_octo_ide_releases_assets_11.body", new_build,
+                            (u32)strlen(new_build)));
+    const char* user = "HTTP/2 200\r\n\r\n{\"login\":\"octo\",\"id\":1}";
+    CHECK(test_update_write(t.responses, "api_test_user.txt", user, (u32)strlen(user)));
+
+    // Signed out at first: nothing is checked.
+    CHECK(test_update_start(&t, &workers, 3, ""));
+    CHECK(t.report.status == UPDATE_STATUS_SIGNED_OUT && !t.report.signed_in && !t.report.device_flow);
+    CHECK(t.report.offer_install && !t.report.installed);
+    CHECK(update_worker_post(&t.worker, UPDATE_OP_SET_TOKEN, STR("not a token!")));
+    CHECK(test_update_ops(&t, 1) && !t.report.signed_in && t.report.message[0]);
+
+    // Signing in with a token checks it, keeps it (through the helper) and
+    // updates: the new build is in place, the old one is .old.
+    CHECK(update_worker_post(&t.worker, UPDATE_OP_SET_TOKEN, STR("ghp_TestToken123")));
+    CHECK(test_update_ops(&t, 2));
+    CHECK(t.report.signed_in && str_cstr(t.report.login) == STR("octo"));
+    CHECK(t.report.status == UPDATE_STATUS_READY && t.report.ready == 5 && t.report.latest == 5);
+    CHECK(test_update_file(&arena, app, "JooballinIDE.exe") == str_cstr(new_build));
+    CHECK(test_update_file(&arena, app, "JooballinIDE.exe.old") == str_cstr(old_build));
+    CHECK(test_update_file(&arena, app, "JooballinIDE.exe.new").len == 0);
+    String stored = test_update_file(&arena, t.data, "github-token.bin");
+    CHECK(str_starts_with(stored, STR("FAKE\ntoken ghp_TestToken123\n")));
+    CHECK(str_find(stored, STR("login octo"), 0) != INVALID_INDEX);
+    String log = test_update_file(&arena, t.responses, "log.txt");
+    CHECK(str_find(log, STR("header = \"Authorization: Bearer ghp_TestToken123\""), 0) != INVALID_INDEX);
+    CHECK(str_find(log, STR("max-filesize"), 0) != INVALID_INDEX);
+
+    // Checking again sends the ETag; "304 Not Modified" changes nothing.
+    CHECK(test_update_write(t.responses, "api_test_repos_octo_ide_releases_latest.304", "", 0));
+    CHECK(update_worker_post(&t.worker, UPDATE_OP_CHECK, str_make("", 0)));
+    CHECK(test_update_ops(&t, 3) && t.report.status == UPDATE_STATUS_READY && t.report.ready == 5);
+    log = test_update_file(&arena, t.responses, "log.txt");
+    CHECK(str_find(log, STR("header = \"If-None-Match: W/\\\"r5\\\"\""), 0) != INVALID_INDEX);
+    CHECK(update_worker_post(&t.worker, UPDATE_OP_FREQUENCY, STR("1")));
+    CHECK(test_update_ops(&t, 4) && t.report.frequency == UPDATE_FREQUENCY_LAUNCH);
+    CHECK(str_find(test_update_file(&arena, t.data, "update.txt"), STR("frequency launch"), 0) != INVALID_INDEX);
+    CHECK(!update_worker_post(&t.worker, UPDATE_OP_FREQUENCY, STR("9")));
+    update_worker_shutdown(&t.worker);
+
+    // Version 5's first launch is a trial. A launch that finds its own trial
+    // (it never drew a frame) puts version 3 back and never takes 5 again.
+    CHECK(update_launch(&scratch, str_cstr(t.exe), str_cstr(t.data), 5) == UPDATE_LAUNCH_TRIAL);
+    UpdateSettings settings;
+    update_settings_load(&scratch, str_cstr(t.data), &settings);
+    CHECK(settings.trial == 5);
+    CHECK(update_launch(&scratch, str_cstr(t.exe), str_cstr(t.data), 5) == UPDATE_LAUNCH_ROLL_BACK);
+    CHECK(test_update_file(&arena, app, "JooballinIDE.exe") == str_cstr(old_build));
+    CHECK(test_update_file(&arena, app, "JooballinIDE.exe.bad") == str_cstr(new_build));
+    CHECK(test_update_file(&arena, app, "JooballinIDE.exe.old").len == 0);
+    update_settings_load(&scratch, str_cstr(t.data), &settings);
+    CHECK(settings.trial == 0 && settings.bad == 5 && settings.frequency == UPDATE_FREQUENCY_LAUNCH);
+    CHECK(update_launch(&scratch, str_cstr(t.exe), str_cstr(t.data), 3) == UPDATE_LAUNCH_NONE);
+
+    // Back on 3: the token is read at start, the launch check finds 5,
+    // which did not start, and leaves it.
+    char not_modified[2048];
+    test_update_path(not_modified, sizeof(not_modified), t.responses, "api_test_repos_octo_ide_releases_latest.304");
+    platform_delete_file(&scratch, str_cstr(not_modified));
+    CHECK(test_update_start(&t, &workers, 3, ""));
+    CHECK(t.report.signed_in && str_cstr(t.report.login) == STR("octo"));
+    for (u32 i = 0; i < 3000 && t.report.latest != 5; ++i) {
+        platform_sleep_ms(10);
+        update_worker_take(&t.worker, &t.version, &t.report);
+    }
+    CHECK(t.report.latest == 5 && t.report.status == UPDATE_STATUS_IDLE && t.report.ready == 0);
+    CHECK(test_update_file(&arena, app, "JooballinIDE.exe") == str_cstr(old_build));
+
+    // A download that does not match latest.txt is deleted, never applied.
+    settings.bad = 0;
+    CHECK(update_settings_save(&scratch, str_cstr(t.data), &settings));
+    update_worker_shutdown(&t.worker);
+    const char* tampered = "new build 5: 0123456789abcdeX\n";
+    CHECK(test_update_write(t.responses, "api_test_repos_octo_ide_releases_assets_11.body", tampered,
+                            (u32)strlen(tampered)));
+    CHECK(test_update_start(&t, &workers, 3, ""));
+    for (u32 i = 0; i < 3000 && t.report.status != UPDATE_STATUS_FAILED; ++i) {
+        platform_sleep_ms(10);
+        update_worker_take(&t.worker, &t.version, &t.report);
+    }
+    CHECK(t.report.status == UPDATE_STATUS_FAILED && t.report.ready == 0);
+    CHECK(test_update_file(&arena, app, "JooballinIDE.exe") == str_cstr(old_build));
+    CHECK(test_update_file(&arena, app, "JooballinIDE.exe.new").len == 0);
+
+    // Installing copies the running exe to the install folder and makes
+    // the Start menu shortcut; restart then runs the installed copy.
+    CHECK(update_worker_post(&t.worker, UPDATE_OP_INSTALL, str_make("", 0)));
+    CHECK(test_update_ops(&t, 1));
+    CHECK(t.report.install_done && !t.report.offer_install);
+    CHECK(test_update_file(&arena, t.install, "JooballinIDE.exe") == str_cstr(old_build));
+    char installed[2048];
+    test_update_path(installed, sizeof(installed), t.install, "JooballinIDE.exe");
+    CHECK(test_update_read(&arena, t.shortcut) == str_cstr(installed));
+    CHECK(update_worker_post(&t.worker, UPDATE_OP_DECLINE_INSTALL, str_make("", 0)));
+    CHECK(test_update_ops(&t, 2));
+    CHECK(str_find(test_update_file(&arena, t.data, "update.txt"), STR("install-declined 1"), 0) != INVALID_INDEX);
+
+    // Signing out forgets the token and its file.
+    CHECK(update_worker_post(&t.worker, UPDATE_OP_SIGN_OUT, str_make("", 0)));
+    CHECK(test_update_ops(&t, 3) && !t.report.signed_in && t.report.status == UPDATE_STATUS_SIGNED_OUT);
+    CHECK(test_update_file(&arena, t.data, "github-token.bin").len == 0);
+    update_worker_shutdown(&t.worker);
+
+    // The device flow: the code to enter is shown, then the token GitHub
+    // grants (with its refresh token) is kept.
+    CHECK(test_update_write(t.responses, "api_test_repos_octo_ide_releases_assets_11.body", new_build,
+                            (u32)strlen(new_build)));
+    const char* device = "HTTP/2 200\r\n\r\n{\"device_code\":\"dc_123\",\"user_code\":\"ABCD-1234\","
+                         "\"verification_uri\":\"https://github.com/login/device\",\"expires_in\":900,\"interval\":1}";
+    CHECK(test_update_write(t.responses, "web_test_login_device_code.txt", device, (u32)strlen(device)));
+    const char* granted = "HTTP/2 200\r\n\r\n{\"access_token\":\"ghu_granted\",\"token_type\":\"bearer\","
+                          "\"refresh_token\":\"ghr_refresh\",\"expires_in\":28800}";
+    CHECK(test_update_write(t.responses, "web_test_login_oauth_access_token.txt", granted, (u32)strlen(granted)));
+    CHECK(test_update_start(&t, &workers, 0, "Iv1.test"));   // a local build: signs in, never downloads
+    CHECK(t.report.device_flow && !t.report.signed_in && !t.report.offer_install);
+    CHECK(update_worker_post(&t.worker, UPDATE_OP_DEVICE_START, str_make("", 0)));
+    CHECK(test_update_ops(&t, 1));
+    CHECK(t.report.status == UPDATE_STATUS_SIGNING_IN && str_cstr(t.report.user_code) == STR("ABCD-1234"));
+    for (u32 i = 0; i < 3000 && !t.report.signed_in; ++i) {
+        platform_sleep_ms(10);
+        update_worker_take(&t.worker, &t.version, &t.report);
+    }
+    CHECK(t.report.signed_in && !t.report.user_code[0]);
+    for (u32 i = 0; i < 3000 && t.report.latest != 5; ++i) {
+        platform_sleep_ms(10);
+        update_worker_take(&t.worker, &t.version, &t.report);
+    }
+    CHECK(t.report.latest == 5 && t.report.ready == 0 && t.report.status == UPDATE_STATUS_IDLE);
+    CHECK(test_update_file(&arena, app, "JooballinIDE.exe") == str_cstr(old_build));
+    stored = test_update_file(&arena, t.data, "github-token.bin");
+    CHECK(str_find(stored, STR("token ghu_granted\nrefresh ghr_refresh\n"), 0) != INVALID_INDEX);
+    log = test_update_file(&arena, t.responses, "log.txt");
+    CHECK(str_find(log, STR("data = \"client_id=Iv1.test&device_code=dc_123&grant_type="), 0) != INVALID_INDEX);
+
+    // An expired token is refreshed once on a 401, and the new one kept.
+    const char* refreshed = "HTTP/2 200\r\n\r\n{\"access_token\":\"ghu_fresh\",\"refresh_token\":\"ghr_fresh\"}";
+    CHECK(test_update_write(t.responses, "web_test_login_oauth_access_token.txt", refreshed, (u32)strlen(refreshed)));
+    CHECK(test_update_write(t.responses, "revoked", "ghu_granted", 11));
+    CHECK(update_worker_post(&t.worker, UPDATE_OP_CHECK, str_make("", 0)));
+    CHECK(test_update_ops(&t, 2) && t.report.signed_in && t.report.latest == 5);
+    stored = test_update_file(&arena, t.data, "github-token.bin");
+    CHECK(str_find(stored, STR("token ghu_fresh\nrefresh ghr_fresh\n"), 0) != INVALID_INDEX);
+    // When that fails too, the user is asked to sign in again.
+    CHECK(test_update_write(t.responses, "revoked", "ghu_fresh", 9));
+    const char* refused = "HTTP/2 200\r\n\r\n{\"error\":\"bad_refresh_token\"}";
+    CHECK(test_update_write(t.responses, "web_test_login_oauth_access_token.txt", refused, (u32)strlen(refused)));
+    CHECK(update_worker_post(&t.worker, UPDATE_OP_CHECK, str_make("", 0)));
+    CHECK(test_update_ops(&t, 3) && !t.report.signed_in && t.report.status == UPDATE_STATUS_SIGNED_OUT);
+    update_worker_shutdown(&t.worker);
+
+    // A build that started deletes what the previous update left.
+    CHECK(test_update_write(app, "JooballinIDE.exe.old", old_build, (u32)strlen(old_build)));
+    settings.trial = 7;
+    CHECK(update_settings_save(&scratch, str_cstr(t.data), &settings));
+    CHECK(test_update_start(&t, &workers, 7, ""));
+    CHECK(update_worker_post(&t.worker, UPDATE_OP_STARTED, str_make("", 0)));
+    CHECK(test_update_ops(&t, 1));
+    update_settings_load(&scratch, str_cstr(t.data), &settings);
+    CHECK(settings.trial == 0);
+    CHECK(test_update_file(&arena, app, "JooballinIDE.exe.old").len == 0);
+    CHECK(test_update_file(&arena, app, "JooballinIDE.exe.bad").len == 0);
+    update_worker_shutdown(&t.worker);
+
+    test_remove_tree(&scratch, root);
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && strcmp(argv[1], "--fake-msbuild") == 0) return fake_msbuild(argc, argv);
     if (argc > 1 && strcmp(argv[1], "--fake-program") == 0) return fake_program(argc, argv);
@@ -11827,6 +12507,8 @@ int main(int argc, char** argv) {
     if (argc > 1 && strcmp(argv[1], "--fake-nmake") == 0) return fake_nmake(argc, argv);
     if (argc > 1 && strcmp(argv[1], "--fake-shell") == 0) return fake_shell();
     if (argc > 1 && strcmp(argv[1], "--fake-git") == 0) return fake_git();
+    if (argc > 1 && strcmp(argv[1], "--fake-curl") == 0) return fake_curl(argc, argv);
+    if (argc > 1 && strcmp(argv[1], "--fake-helper") == 0) return fake_helper(argc, argv);
     test_syntax_large_identifier_buffer();
     test_syntax_editable_file_languages();
     test_syntax_json();
@@ -11944,6 +12626,13 @@ int main(int argc, char** argv) {
     test_git_reads_repository_files();
     test_git_command_lines();
     test_git_diff();
+    test_sha256();
+    test_update_manifest();
+    test_update_json();
+    test_update_http();
+    test_update_curl_config();
+    test_update_token_and_settings();
+    test_update_parsers_survive_garbage();
     test_git_worker();
     {
         static u8 self[4096];
@@ -11957,6 +12646,7 @@ int main(int argc, char** argv) {
     test_build_runner();
     test_build_runner_without_msbuild();
     test_git_worker_cancel();
+    test_update_worker();
     test_platform_environment_one_arena();
     test_find_msbuild_folders();
     test_build_runner_finds_msbuild();

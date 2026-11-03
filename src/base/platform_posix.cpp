@@ -428,17 +428,38 @@ b32 platform_process_start(PlatformProcess* p, Arena* scratch, String command_li
         return 0;
     }
     int pipe_fds[2] = { -1, -1 };
+    int input_fds[2] = { -1, -1 };
     b32 capture = (flags & PLATFORM_PROCESS_CAPTURE) != 0;
+    b32 input = capture && (flags & PLATFORM_PROCESS_INPUT) != 0;
     if (capture && pipe(pipe_fds) != 0) {
         arena_restore(mark);
         return 0;
+    }
+    if (input) {
+        if (pipe(input_fds) != 0) {
+            close(pipe_fds[0]);
+            close(pipe_fds[1]);
+            arena_restore(mark);
+            return 0;
+        }
+        // Children started later must not hold the write end (the program
+        // would never see the end of its input). A program that stops
+        // reading makes writes fail instead of raising SIGPIPE.
+        fcntl(input_fds[1], F_SETFD, FD_CLOEXEC);
+        signal(SIGPIPE, SIG_IGN);
     }
     pid_t pid = fork();
     if (pid == 0) {
         // Only async-signal-safe calls until exec.
         setpgid(0, 0);
         int null_fd = open("/dev/null", O_RDWR);
-        if (null_fd >= 0) dup2(null_fd, 0);
+        if (input) {
+            dup2(input_fds[0], 0);
+            close(input_fds[0]);
+            close(input_fds[1]);
+        } else if (null_fd >= 0) {
+            dup2(null_fd, 0);
+        }
         if (capture) {
             dup2(pipe_fds[1], 1);
             dup2(pipe_fds[1], 2);
@@ -451,16 +472,37 @@ b32 platform_process_start(PlatformProcess* p, Arena* scratch, String command_li
     }
     arena_restore(mark);
     if (capture) close(pipe_fds[1]);
+    if (input) close(input_fds[0]);
     if (pid < 0) {
         if (capture) close(pipe_fds[0]);
+        if (input) close(input_fds[1]);
         return 0;
     }
     setpgid(pid, pid);
     p->process = (u64)pid;
     p->group = (u64)pid;
     p->output = capture ? (u64)(pipe_fds[0] + 1) : 0;   // 0 means none
+    p->input = input ? (u64)(input_fds[1] + 1) : 0;
     p->flags = flags;
     return 1;
+}
+
+b32 platform_process_write(PlatformProcess* p, const void* data, u32 size) {
+    if (!p->input) return 0;
+    const u8* at = (const u8*)data;
+    while (size) {
+        ssize_t put = write((int)p->input - 1, at, size);
+        if (put < 0 && errno == EINTR) continue;
+        if (put <= 0) return 0;
+        at += put;
+        size -= (u32)put;
+    }
+    return 1;
+}
+
+void platform_process_close_input(PlatformProcess* p) {
+    if (p->input) close((int)p->input - 1);
+    p->input = 0;
 }
 
 u32 platform_process_read(PlatformProcess* p, void* buffer, u32 capacity, u32 timeout_ms, b32* finished) {
@@ -522,6 +564,7 @@ void platform_process_kill(PlatformProcess* p) {
 }
 
 void platform_process_close(PlatformProcess* p) {
+    platform_process_close_input(p);
     if (p->flags & PLATFORM_PROCESS_CAPTURE) platform_process_kill(p);
     if (p->output) close((int)p->output - 1);
     if (p->process && !p->exited && (p->flags & PLATFORM_PROCESS_CAPTURE)) posix_reap(p, 1);
@@ -646,6 +689,15 @@ void platform_terminal_hangup(PlatformTerminal* t) {
 void platform_terminal_close(PlatformTerminal* t) {
     if (t->input) close((int)t->input - 1);
     memset(t, 0, sizeof(*t));
+}
+
+b32 platform_executable_path(Arena* arena, Arena* scratch, String* out) {
+    (void)scratch;
+    char path[4096];
+    ssize_t n = readlink("/proc/self/exe", path, sizeof(path) - 1);
+    if (n <= 0) return 0;
+    *out = str_copy(arena, str_make(path, (u32)n));
+    return out->len == (u32)n;
 }
 
 b32 platform_executable_directory(Arena* arena, Arena* scratch, String* out) {

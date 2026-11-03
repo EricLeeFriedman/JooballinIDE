@@ -10,6 +10,12 @@ on:
 permissions:
   contents: read
 
+env:
+  # Pushes to main are released (the release job): their builds carry the run
+  # number as their version. Every other build is version 0, a local build that
+  # never updates or installs itself.
+  JOOBALLIN_VERSION: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_number || 0 }}
+
 jobs:
   windows:
     name: Windows (MSVC 2026, ${{ matrix.configuration }})
@@ -21,7 +27,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Configure
-        run: cmake -S . -B build -G "Visual Studio 18 2026" -A x64 -DBUILD_TESTING=ON
+        env:
+          # A GitHub App's client ID (a repository variable; it is public) turns
+          # on signing in with the browser. Without it the IDE takes tokens.
+          CLIENT_ID: ${{ vars.JOOBALLIN_GITHUB_CLIENT_ID }}
+        run: >-
+          cmake -S . -B build -G "Visual Studio 18 2026" -A x64 -DBUILD_TESTING=ON
+          "-DJOOBALLIN_VERSION=$env:JOOBALLIN_VERSION" "-DJOOBALLIN_COMMIT=$env:GITHUB_SHA"
+          "-DJOOBALLIN_UPDATE_REPOSITORY=$env:GITHUB_REPOSITORY" "-DJOOBALLIN_GITHUB_CLIENT_ID=$env:CLIENT_ID"
       - name: Build
         run: cmake --build build --config ${{ matrix.configuration }} --parallel
       - name: Test
@@ -84,3 +97,41 @@ jobs:
         run: |
           test "$WINDOWS_RESULT" = success
           test "$LINUX_RESULT" = success
+
+  # Every push to main that passes becomes a GitHub release: the IDE's updater
+  # (src/ide/update.h) downloads JooballinIDE.exe after checking it against
+  # latest.txt. Actions artifacts expire, so they cannot serve as releases.
+  release:
+    name: Release
+    needs: [verification]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.verification.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: JooballinIDE-windows-x64-vs2026
+          path: artifact
+      - name: Write latest.txt
+        run: |
+          exe=artifact/JooballinIDE.exe
+          test -s "$exe"
+          {
+            echo "version $GITHUB_RUN_NUMBER"
+            echo "commit $GITHUB_SHA"
+            echo "size $(stat -c %s "$exe")"
+            echo "sha256 $(sha256sum "$exe" | cut -d ' ' -f 1)"
+          } > artifact/latest.txt
+          cat artifact/latest.txt
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "v$GITHUB_RUN_NUMBER" artifact/JooballinIDE.exe artifact/latest.txt \
+            --target "$GITHUB_SHA" --title "Build $GITHUB_RUN_NUMBER" --latest \
+            --notes "Built from $GITHUB_SHA by run $GITHUB_RUN_ID."

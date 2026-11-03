@@ -23,12 +23,14 @@ Follow it for every task.
 - Code layout:
   - `src/` - every module, in one folder per layer. Each header opens with a
     comment that states its contract. In order:
-    - `base/` - types, arenas, hash map, text, XML, memory, jobs, OS layer.
+    - `base/` - types, arenas, hash map, text, XML, SHA-256, memory, jobs, OS
+      layer.
     - `solution/` - the solution model, its loaders and the explorer tree.
     - `code/` - indexing, search, syntax, completion, .NET metadata, finder
       and the editor's document model.
     - `ide/` - what the IDE does without UI: workspace, file watching,
-      build, debugger, new items, terminal, Open Containing Folder, Git.
+      build, debugger, new items, terminal, Open Containing Folder, Git,
+      updates.
     - `render/` - fonts, glyph atlas, draw lists, CPU and Direct3D
       renderers; `render/shaders/` holds the HLSL shaders, compiled at build
       time. Keep them in sync with `src/render/render_cpu.cpp`.
@@ -114,8 +116,10 @@ away for speed. Never crash, never read out of bounds, never corrupt state.
      - Window creation and the native Open dialogs.
      - Shell file icons (`SHGetImageList`, `SHGetFileInfoW`).
      - Starting processes (MSBuild, the program, raddbg, the Defender
-       exclusion prompt, Git and Git Credential Manager) and Winsock sockets
-       for raddbg.
+       exclusion prompt, Git and Git Credential Manager, and for updates
+       `curl.exe` and the IDE's own exe in its token and shortcut helper
+       modes, which keep DPAPI and the shell's COM objects out of the IDE's
+       process) and Winsock sockets for raddbg.
    - Shrinking this list is tracked in issue #36. Don't add to it; prefer
      replacing an OS component with our own code (as the renderer, fonts and
      UI already do).
