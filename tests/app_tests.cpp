@@ -2346,7 +2346,12 @@ static void test_shell_window(void) {
         CHECK(w->viewport.input.mouse_inside);
         SendMessageW(hwnd, WM_LBUTTONUP, 0, client_lparam(outside_client.x, outside_client.y));
         CHECK(GetCapture() != hwnd);
-        pump_messages();
+        // Windows works out which window the mouse is over on its own input
+        // thread, so the leave can come a little after the button goes up.
+        for (u32 i = 0; i < 200 && w->viewport.input.mouse_inside; ++i) {
+            pump_messages();
+            if (w->viewport.input.mouse_inside) Sleep(10);
+        }
         settle_shell();
         CHECK(!w->viewport.input.mouse_inside);
     } else {
