@@ -83,7 +83,8 @@ void ui_completion_init(UiCompletion* c, CompletionWorker* worker);
 // popup layer).
 void ui_completion_frame(UiCompletion* c, Ui* ui, EditorBuffer* e, const UiEditorResult* result);
 void ui_completion_close(UiCompletion* c);
-// Whether results are still expected (the caller polls again soon: a timer).
+// Whether results are still expected (the caller polls again soon: a timer),
+// including an answer the worker published that no frame has taken yet.
 b32  ui_completion_waiting(const UiCompletion* c);
 
 // The view hands keys to it first (1: used) and tells it what it edited:

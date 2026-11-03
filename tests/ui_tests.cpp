@@ -1959,8 +1959,15 @@ static void test_completion_view(void) {
     type_text(&rig, ";");
     rig_key(&rig, UI_KEY_ENTER, 0);
     type_text(&rig, "alpha_o");
+    // The worker can answer before anyone asks whether to keep polling (the
+    // IDE's timer stops once nothing is expected): an answer no frame has
+    // taken yet is still waited for, so the list shows.
+    build_frame(&rig, &view);
+    completion_worker_wait(&g_worker);
+    CHECK(ui_completion_waiting(&g_completion));
     build_completion(&rig, &view);
     CHECK(g_completion.open && g_completion.count == 1);
+    CHECK(!ui_completion_waiting(&g_completion));
     rig_key(&rig, UI_KEY_TAB, 0);
     build_completion(&rig, &view);
     CHECK(caret_line() == STR("    alpha_other") && !g_completion.open);
