@@ -164,16 +164,16 @@ static void session_unlock(SessionWorker* w) {
     atomic_store_u32(&w->lock, 0);
 }
 
-// Writes (or, for an empty list, deletes) the list of the solution in
-// thread_solution: to a temporary file first, which then replaces the list,
-// so a failure never leaves half a list.
-static void session_write(SessionWorker* w, u32 length) {
+// Writes (or, for an empty list, deletes) the list of a save's solution: to
+// a temporary file first, which then replaces the list, so a failure never
+// leaves half a list.
+static void session_write(SessionWorker* w, const SessionSave* save) {
     Arena* scratch = &w->scratch;
     ArenaMark mark = arena_mark(scratch);
-    String solution = str_make(w->thread_solution, w->thread_solution_len);
+    String solution = str_make(save->solution, save->solution_len);
     String path = session_file_path(scratch, solution);
     if (path.len) {
-        if (!length) {
+        if (!save->len) {
             platform_delete_file(scratch, path);
         } else {
             String saving = str_concat(scratch, path, STR(".jooballin-save"));
@@ -182,7 +182,7 @@ static void session_write(SessionWorker* w, u32 length) {
             b32 ok = saving.len && platform_create_directory(scratch, path_directory(path), 1) &&
                      platform_file_create(scratch, saving, &file);
             if (ok) {
-                ok = platform_file_write(&file, w->thread_save_text, length);
+                ok = platform_file_write(&file, save->text, save->len);
                 platform_file_close(&file);
                 ok = ok && platform_replace_file(scratch, saving, path);
                 if (!ok) platform_delete_file(scratch, saving);
@@ -250,14 +250,14 @@ static void session_thread(void* data) {
         // list saved before a restore of the same solution is the one read.
         while (!atomic_load_u32(&w->quit)) {
             session_lock(w);
-            b32 save = w->save_pending;
-            u32 save_number = w->saves_posted;
-            u32 save_len = w->save_len;
+            // The pending save's slot becomes the thread's until written; the
+            // UI fills the other slots meanwhile.
+            u32 slot = w->save_pending;
+            u32 save_number = w->save_pending_number;
+            b32 save = slot != INVALID_INDEX;
             if (save) {
-                memcpy(w->thread_solution, w->save_solution, w->save_solution_len);
-                w->thread_solution_len = w->save_solution_len;
-                memcpy(w->thread_save_text, w->save_text, save_len);
-                w->save_pending = 0;
+                w->save_writing = slot;
+                w->save_pending = INVALID_INDEX;
             }
             u32 request = w->posted;
             b32 fresh = request && request != w->restoring;
@@ -269,8 +269,9 @@ static void session_thread(void* data) {
             }
             session_unlock(w);
             if (save) {
-                session_write(w, save_len);
+                session_write(w, &w->saves[slot]);
                 session_lock(w);
+                w->save_writing = INVALID_INDEX;
                 w->saves_written = save_number;
                 session_unlock(w);
                 if (w->notify) w->notify(w->user);
@@ -311,9 +312,9 @@ static void session_thread(void* data) {
     ((u64)SESSION_TEXT_CAPACITY + (u64)SESSION_PATH_CAPACITY + 2ull * SESSION_MAX_TABS * (SESSION_PATH_CAPACITY + 2) + KB(1))
 
 u64 session_worker_memory_required(u64 max_file_bytes) {
-    // Each block is aligned to 16 bytes.
-    return 4ull * SESSION_PATH_CAPACITY + 2ull * SESSION_TEXT_CAPACITY + SESSION_LIST_BYTES + max_file_bytes + KB(64) +
-           SESSION_SCRATCH_BYTES + 16 * 16;
+    // Each block is aligned to 16 bytes at most.
+    return (3ull + SESSION_SAVE_SLOTS) * SESSION_PATH_CAPACITY + (u64)SESSION_SAVE_SLOTS * SESSION_TEXT_CAPACITY +
+           SESSION_LIST_BYTES + max_file_bytes + KB(64) + SESSION_SCRATCH_BYTES + 16 * 16;
 }
 
 b32 session_worker_init(SessionWorker* w, Arena* arena, u64 max_file_bytes, void (*notify)(void* user), void* user) {
@@ -321,19 +322,23 @@ b32 session_worker_init(SessionWorker* w, Arena* arena, u64 max_file_bytes, void
     w->notify = notify;
     w->user = user;
     w->max_file_bytes = max_file_bytes;
-    w->save_solution = (char*)arena_push(arena, SESSION_PATH_CAPACITY, 1);
-    w->save_text = (char*)arena_push(arena, SESSION_TEXT_CAPACITY, 1);
+    w->save_pending = INVALID_INDEX;
+    w->save_writing = INVALID_INDEX;
+    b32 saves = 1;
+    for (u32 i = 0; i < SESSION_SAVE_SLOTS; ++i) {
+        w->saves[i].solution = (char*)arena_push(arena, SESSION_PATH_CAPACITY, 1);
+        w->saves[i].text = (char*)arena_push(arena, SESSION_TEXT_CAPACITY, 1);
+        saves = saves && w->saves[i].solution && w->saves[i].text;
+    }
     w->restore_solution = (char*)arena_push(arena, SESSION_PATH_CAPACITY, 1);
     w->ready_path = (char*)arena_push(arena, SESSION_PATH_CAPACITY, 1);
     w->thread_solution = (char*)arena_push(arena, SESSION_PATH_CAPACITY, 1);
-    w->thread_save_text = (char*)arena_push(arena, SESSION_TEXT_CAPACITY, 1);
     u64 list_bytes = SESSION_LIST_BYTES;
     void* list = arena_push(arena, list_bytes, 16);
     u64 text_bytes = max_file_bytes + KB(64);
     void* text = arena_push(arena, text_bytes, 16);
     void* scratch = arena_push(arena, SESSION_SCRATCH_BYTES, 16);
-    if (!w->save_solution || !w->save_text || !w->restore_solution || !w->ready_path || !w->thread_solution ||
-        !w->thread_save_text || !list || !text || !scratch) {
+    if (!saves || !w->restore_solution || !w->ready_path || !w->thread_solution || !list || !text || !scratch) {
         return 0;
     }
     arena_init(&w->list_arena, list, list_bytes, "session list");
@@ -361,14 +366,25 @@ u32 session_worker_save(SessionWorker* w, String solution, String text) {
     if (!w->started || !solution.len || solution.len >= SESSION_PATH_CAPACITY || text.len > SESSION_TEXT_CAPACITY) {
         return 0;
     }
+    // A slot neither waiting nor being written is filled outside the lock:
+    // only this thread posts, and the session thread only ever moves the
+    // pending slot to writing, so the slot chosen stays free until posted.
     session_lock(w);
-    memcpy(w->save_solution, solution.data, solution.len);
-    w->save_solution_len = solution.len;
-    memcpy(w->save_text, text.data, text.len);
-    w->save_len = text.len;
-    w->save_pending = 1;
+    u32 pending = w->save_pending;
+    u32 writing = w->save_writing;
+    session_unlock(w);
+    u32 slot = 0;
+    while (slot == pending || slot == writing) ++slot;
+    SessionSave* s = &w->saves[slot];
+    memcpy(s->solution, solution.data, solution.len);
+    s->solution_len = solution.len;
+    memcpy(s->text, text.data, text.len);
+    s->len = text.len;
     u32 save = ++w->saves_posted;
     if (!save) save = ++w->saves_posted;   // 0 means "not posted"
+    session_lock(w);
+    w->save_pending = slot;   // replaces a save not yet taken
+    w->save_pending_number = save;
     session_unlock(w);
     platform_semaphore_signal(&w->wake, 1);
     return save;
@@ -379,7 +395,7 @@ b32 session_worker_saved(SessionWorker* w, u32 save) {
     session_lock(w);
     // A save replaced before it was written counts as dealt with once the
     // newer one is.
-    b32 done = !w->save_pending && (u32)(w->saves_written - save) < 0x80000000u;
+    b32 done = w->save_pending == INVALID_INDEX && (u32)(w->saves_written - save) < 0x80000000u;
     session_unlock(w);
     return done;
 }
