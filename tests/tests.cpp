@@ -47,6 +47,7 @@
 #include "code/dotnet.h"
 #include "render/draw.h"
 #include "ide/reveal.h"
+#include "ide/jumplist.h"
 #include "ide/terminal.h"
 #include "ide/watch.h"
 #include "ide/git.h"
@@ -11375,6 +11376,163 @@ static void test_reveal_commands(void) {
     revealer_shutdown(&revealer);
 }
 
+// The taskbar's Jump List: the helper is given the recent solutions, newest
+// first, one usable path per line, and what it says the user removed leaves
+// the recent list, except the solution open now.
+static void test_jump_list_protocol(void) {
+    CHECK(jump_list_path_usable(STR("C:\\Code\\Game\\Game.slnx")));
+    CHECK(jump_list_path_usable(STR("\\\\server\\share\\Game.sln")));
+    CHECK(jump_list_path_usable(STR("D:/Code/a b.sln")));
+    const char* bad[] = { "", "Game.sln", "Code\\Game.sln", "C:", "C:Game.sln", "C:\\x\" --warp \".sln",
+                          "C:\\a\nb.sln", "C:\\a\rb.sln", "C:\\a\tb.sln" };
+    for (u32 i = 0; i < ARRAY_COUNT(bad); ++i) CHECK(!jump_list_path_usable(str_cstr(bad[i])));
+    static char long_path[JUMP_LIST_PATH_MAX + 2];
+    memcpy(long_path, "C:\\", 3);
+    memset(long_path + 3, 'a', JUMP_LIST_PATH_MAX - 3);
+    CHECK(jump_list_path_usable(str_make(long_path, JUMP_LIST_PATH_MAX)));
+    long_path[JUMP_LIST_PATH_MAX] = 'a';
+    CHECK(!jump_list_path_usable(str_make(long_path, JUMP_LIST_PATH_MAX + 1)));
+
+    // Lines: '\r\n' or '\n', empty ones skipped, an unterminated tail ignored.
+    String text = STR("C:\\a.sln\r\n\nC:\\b.sln\nC:\\c.sln");
+    u32 offset = 0;
+    String line;
+    CHECK(jump_list_next_line(text, &offset, &line));
+    CHECK_STR(line, "C:\\a.sln");
+    CHECK(jump_list_next_line(text, &offset, &line));
+    CHECK_STR(line, "C:\\b.sln");
+    CHECK(!jump_list_next_line(text, &offset, &line) && line.len == 0);
+    CHECK(!jump_list_next_line(text, &offset, &line));
+    CHECK(jump_list_has_line(text, STR("C:\\b.sln")) && !jump_list_has_line(text, STR("C:\\c.sln")));
+    CHECK(!jump_list_has_line(text, STR("C:\\a")) && !jump_list_has_line(STR(""), STR("C:\\a.sln")));
+
+    // The helper's input: usable paths, newest first, each once.
+    String paths[] = { STR("C:\\Code\\New.slnx"), STR("relative.sln"), STR("C:\\Code\\Old.sln"),
+                       STR("C:\\x\"y.sln"), STR("C:\\Code\\New.slnx") };
+    char out[JUMP_LIST_TEXT_CAPACITY];
+    u32 length = jump_list_format(paths, ARRAY_COUNT(paths), out, sizeof(out));
+    CHECK_STR(str_make(out, length), "C:\\Code\\New.slnx\nC:\\Code\\Old.sln\n");
+    // What does not fit is left out whole; at most JUMP_LIST_MAX_ITEMS go.
+    length = jump_list_format(paths, ARRAY_COUNT(paths), out, 20);
+    CHECK_STR(str_make(out, length), "C:\\Code\\New.slnx\n");
+    CHECK(jump_list_format(paths, ARRAY_COUNT(paths), out, 0) == 0);
+    static char many_text[JUMP_LIST_MAX_ITEMS + 4][16];
+    String many[JUMP_LIST_MAX_ITEMS + 4];
+    for (u32 i = 0; i < ARRAY_COUNT(many); ++i) {
+        int n = snprintf(many_text[i], sizeof(many_text[i]), "C:\\%u.sln", i);
+        many[i] = str_make(many_text[i], (u32)n);
+    }
+    length = jump_list_format(many, ARRAY_COUNT(many), out, sizeof(out));
+    u32 lines = 0;
+    offset = 0;
+    while (jump_list_next_line(str_make(out, length), &offset, &line)) ++lines;
+    CHECK(lines == JUMP_LIST_MAX_ITEMS);
+
+    // Removed ones leave the recent list; others, unknown and hostile lines
+    // change nothing; the open solution stays.
+    static u8 block[(u64)WORKSPACE_RECENT_CAPACITY * WORKSPACE_PATH_CAPACITY + KB(4)];
+    Arena arena;
+    arena_init(&arena, block, sizeof(block), "recent");
+    RecentList recent;
+    CHECK(recent_init(&recent, &arena));
+    recent_add(&recent, STR("C:\\Code\\A.sln"));
+    recent_add(&recent, STR("C:\\Code\\B.sln"));
+    recent_add(&recent, STR("C:\\Code\\C.slnx"));
+    recent_add(&recent, STR("C:\\Code\\D.sln"));
+    b32 kept = 1;
+    CHECK(jump_list_apply_removed(&recent, STR("C:\\Code\\B.sln\r\nC:\\Code\\Missing.sln\nGame.sln\nC:\\Code\\A.sln"),
+                                  STR(""), &kept) == 1);
+    CHECK(!kept && recent.count == 3);
+    CHECK_STR(recent_get(&recent, 0), "C:\\Code\\D.sln");
+    CHECK_STR(recent_get(&recent, 1), "C:\\Code\\C.slnx");
+    CHECK_STR(recent_get(&recent, 2), "C:\\Code\\A.sln");
+    CHECK(jump_list_apply_removed(&recent, STR("c:\\code\\a.sln\nC:\\Code\\A.sln \n"), STR(""), &kept) == 0);
+    CHECK(recent.count == 3);
+    CHECK(jump_list_apply_removed(&recent, STR("C:\\Code\\D.sln\nC:\\Code\\A.sln\n"), STR("C:\\Code\\D.sln"), &kept) == 1);
+    CHECK(kept && recent.count == 2);
+    CHECK_STR(recent_get(&recent, 0), "C:\\Code\\D.sln");
+    CHECK_STR(recent_get(&recent, 1), "C:\\Code\\C.slnx");
+    CHECK(jump_list_apply_removed(&recent, STR("\x01\x02\n\n\n\xff\xfe"), STR(""), &kept) == 0 && !kept);
+    CHECK(recent.count == 2);
+}
+
+// Waits until the worker has finished `runs` helper runs.
+static b32 test_jump_list_wait(JumpListWorker* w, u32 runs) {
+    u64 start = platform_ticks();
+    while (jump_list_worker_runs(w) < runs) {
+        if (platform_ticks_to_ms(platform_ticks() - start) > 20000) return 0;
+        platform_sleep_ms(5);
+    }
+    return 1;
+}
+
+static volatile u32 g_jump_list_notified;
+
+static void test_jump_list_notify(void* user) {
+    (void)user;
+    atomic_add_u32(&g_jump_list_notified, 1);
+}
+
+static b32 fake_read_file(const char* path, char* out, u32 capacity, u32* length);
+
+// The fake helper's command line (see fake_helper).
+static u32 test_jump_list_command(char* command, u32 capacity, const char* log, const char* code,
+                                  const char* const* removed, u32 count) {
+    u32 length = 0;
+    command[0] = 0;
+    b32 ok = platform_append_argument(command, &length, capacity, g_self) &&
+             platform_append_argument(command, &length, capacity, STR("--fake-helper")) &&
+             platform_append_argument(command, &length, capacity, STR("--jump-list")) &&
+             platform_append_argument(command, &length, capacity, str_cstr(log)) &&
+             platform_append_argument(command, &length, capacity, str_cstr(code));
+    for (u32 i = 0; ok && i < count; ++i) ok = platform_append_argument(command, &length, capacity, str_cstr(removed[i]));
+    CHECK(ok);
+    return ok ? length : 0;
+}
+
+// The worker runs the helper off the caller's thread with the newest list
+// and keeps what it says was removed until it is taken.
+static void test_jump_list_worker(void) {
+    static JumpListWorker w;
+    CHECK(!jump_list_worker_post(&w, 0, 0));    // never started
+    CHECK(jump_list_worker_take_removed(&w, 0, 0) == 0);
+    CHECK(!jump_list_worker_init(&w, STR(""), 0, 0));
+    if (g_self.len == 0) return;
+    char log[256];
+    snprintf(log, sizeof(log), "jooballin_jump_list_%llu.txt", (unsigned long long)platform_ticks());
+    char command[4096];
+    const char* const reported[] = { "C:\\Code\\Old.sln", "not a path", "C:\\Code\\Old.sln" };
+    u32 length = test_jump_list_command(command, sizeof(command), log, "0", reported, ARRAY_COUNT(reported));
+    g_jump_list_notified = 0;
+    CHECK(jump_list_worker_init(&w, str_make(command, length), test_jump_list_notify, 0));
+    String paths[] = { STR("C:\\Code\\New.slnx"), STR("C:\\Code\\Old.sln") };
+    CHECK(jump_list_worker_post(&w, paths, ARRAY_COUNT(paths)));
+    CHECK(test_jump_list_wait(&w, 1));
+    static char text[JUMP_LIST_TEXT_CAPACITY];
+    u32 got = 0;
+    CHECK(fake_read_file(log, text, sizeof(text), &got));
+    CHECK_STR(str_make(text, got), "C:\\Code\\New.slnx\nC:\\Code\\Old.sln\n");
+    // Only usable paths, each once; an unfinished line is not one.
+    CHECK(atomic_load_u32(&g_jump_list_notified) == 1);
+    char removed[JUMP_LIST_TEXT_CAPACITY];
+    got = jump_list_worker_take_removed(&w, removed, sizeof(removed));
+    CHECK_STR(str_make(removed, got), "C:\\Code\\Old.sln\n");
+    CHECK(jump_list_worker_take_removed(&w, removed, sizeof(removed)) == 0);   // taken once
+    jump_list_worker_shutdown(&w);
+
+    // A helper that fails reports nothing, and an empty list is still written.
+    length = test_jump_list_command(command, sizeof(command), log, "1", reported, 1);
+    g_jump_list_notified = 0;
+    CHECK(jump_list_worker_init(&w, str_make(command, length), test_jump_list_notify, 0));
+    CHECK(jump_list_worker_post(&w, 0, 0));
+    CHECK(test_jump_list_wait(&w, 1));
+    CHECK(fake_read_file(log, text, sizeof(text), &got) && got == 0);
+    CHECK(jump_list_worker_take_removed(&w, removed, sizeof(removed)) == 0);
+    CHECK(atomic_load_u32(&g_jump_list_notified) == 0);
+    jump_list_worker_shutdown(&w);
+    remove(log);
+}
+
 // ---------------------------------------------------------------------------
 // Git
 
@@ -12492,6 +12650,20 @@ static int fake_helper(int argc, char** argv) {
         fclose(f);
         return 0;
     }
+    // The Jump List: `--jump-list LOG CODE REMOVED...` keeps its input in
+    // LOG, prints each REMOVED as a line and exits with CODE.
+    if (argc >= 5 && strcmp(argv[2], "--jump-list") == 0) {
+        length = (u32)fread(text, 1, sizeof(text), stdin);
+        FILE* f = fopen(argv[3], "wb");
+        if (!f) return 1;
+        fwrite(text, 1, length, f);
+        fclose(f);
+        for (int i = 5; i < argc; ++i) printf("%s\n", argv[i]);
+        // A line without its end is not one.
+        fputs("C:\\Unfinished.sln", stdout);
+        fflush(stdout);
+        return atoi(argv[4]);
+    }
     if (argc >= 5 && strcmp(argv[2], "--shortcut") == 0) {
         FILE* f = fopen(argv[4], "wb");
         if (!f) return 1;
@@ -12928,6 +13100,7 @@ int main(int argc, char** argv) {
     test_build_restores_nuget_projects();
     test_build_choose_launch();
     test_reveal_commands();
+    test_jump_list_protocol();
     test_git_parsers();
     test_git_reads_repository_files();
     test_git_command_lines();
@@ -12953,6 +13126,7 @@ int main(int argc, char** argv) {
     test_build_runner_without_msbuild();
     test_git_worker_cancel();
     test_update_worker();
+    test_jump_list_worker();
     test_platform_environment_one_arena();
     test_find_msbuild_folders();
     test_build_runner_finds_msbuild();

@@ -2494,6 +2494,66 @@ static void test_exe_icon(void) {
     FreeLibrary(exe);
 }
 
+// Runs the IDE's Jump List helper with `input`; returns its exit code (-1
+// when it did not run) and its output in `output`.
+static int test_jump_list_helper_run(const char* input, char* output, u32 capacity, u32* length) {
+    *length = 0;
+    char line[4096];
+    u32 n = 0;
+    line[0] = 0;
+    // An AppUserModelID of the tests' own: the list of the IDE the user runs
+    // is never written, and nobody can remove items from this one.
+    if (!platform_append_argument(line, &n, sizeof(line), STR(JOOBALLIN_IDE_EXE)) ||
+        !platform_append_argument(line, &n, sizeof(line), STR("--jump-list")) ||
+        !platform_append_argument(line, &n, sizeof(line), STR("Jooballin.Tests.JumpList"))) {
+        return -1;
+    }
+    static u8 scratch_block[KB(64)];
+    Arena scratch;
+    arena_init(&scratch, scratch_block, sizeof(scratch_block), "jump list");
+    PlatformProcess process;
+    memset(&process, 0, sizeof(process));
+    if (!platform_process_start(&process, &scratch, str_make(line, n), STR(""),
+                                PLATFORM_PROCESS_CAPTURE | PLATFORM_PROCESS_INPUT)) {
+        return -1;
+    }
+    u32 input_length = (u32)strlen(input);
+    if (input_length) platform_process_write(&process, input, input_length);
+    platform_process_close_input(&process);
+    u64 start = platform_ticks();
+    for (;;) {
+        b32 finished = 0;
+        char buffer[4096];
+        u32 got = platform_process_read(&process, buffer, sizeof(buffer), 100, &finished);
+        u32 room = capacity - *length;
+        u32 take = MIN(got, room);
+        memcpy(output + *length, buffer, take);
+        *length += take;
+        if (finished) break;
+        if (platform_ticks_to_ms(platform_ticks() - start) > 30000) platform_process_kill(&process);
+    }
+    s32 code = -1;
+    if (!platform_process_wait(&process, 0xFFFFFFFFu, &code)) code = -1;
+    platform_process_close(&process);
+    return code;
+}
+
+// The taskbar's Jump List: the IDE's exe writes it in its helper mode
+// (jumplist.h), here for an AppUserModelID no taskbar button has, so the
+// user's own list is left alone. Nothing was removed from it, so nothing is
+// reported; an empty list (what the IDE writes with no recent solutions) is
+// written too, which also leaves the test's list empty.
+static void test_jump_list_helper(void) {
+    printf("jump list helper\n");
+    char output[4096];
+    u32 length = 0;
+    CHECK(test_jump_list_helper_run("C:\\Code\\Game\\Game.slnx\nD:\\Old.sln\nrelative.sln\n", output,
+                                    sizeof(output), &length) == 0);
+    CHECK(length == 0);
+    CHECK(test_jump_list_helper_run("", output, sizeof(output), &length) == 0);
+    CHECK(length == 0);
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && strcmp(argv[1], "--fake-msbuild") == 0) return fake_msbuild(argc, argv);
     if (argc > 1 && strcmp(argv[1], "--fake-program") == 0) return fake_program(argc, argv);
@@ -2520,6 +2580,7 @@ int main(int argc, char** argv) {
     test_shell_window();
     test_exe_icon();
     test_start_maximized();
+    test_jump_list_helper();
 
     platform_free_block(block, size);
     CHECK(g_dialogs == 0);

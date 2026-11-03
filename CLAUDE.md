@@ -116,10 +116,10 @@ away for speed. Never crash, never read out of bounds, never corrupt state.
      - Window creation and the native Open dialogs.
      - Shell file icons (`SHGetImageList`, `SHGetFileInfoW`).
      - Starting processes (MSBuild, the program, raddbg, the Defender
-       exclusion prompt, Git and Git Credential Manager, and for updates
-       `curl.exe` and the IDE's own exe in its token and shortcut helper
-       modes, which keep DPAPI and the shell's COM objects out of the IDE's
-       process) and Winsock sockets for raddbg.
+       exclusion prompt, Git and Git Credential Manager, `curl.exe` for
+       updates, and the IDE's own exe in its token, shortcut and Jump List
+       helper modes, which keep DPAPI and the shell's COM objects out of the
+       IDE's process) and Winsock sockets for raddbg.
    - Shrinking this list is tracked in issue #36. Don't add to it; prefer
      replacing an OS component with our own code (as the renderer, fonts and
      UI already do).

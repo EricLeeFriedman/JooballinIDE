@@ -42,6 +42,7 @@
 #include "ide/exclusions.h"
 #include "code/finder.h"
 #include "ide/git.h"
+#include "ide/jumplist.h"
 #include "ide/update.h"
 #include "base/jobs.h"
 #include "base/memory.h"
@@ -130,6 +131,7 @@ enum AppMessage {
     APP_WM_GIT,                   // the Git worker has output, a new state, or a file read
     APP_WM_UPDATE,                // the updater has a new report
     APP_WM_SESSION,               // the session thread has a restored tab ready or wrote the tabs
+    APP_WM_JUMP_LIST,             // the user removed solutions from the taskbar's Jump List
 };
 
 enum AppCommand {
@@ -316,6 +318,13 @@ struct App {
     RecentList  recent;
     wchar_t*    recent_file;     // %LOCALAPPDATA%\JooballinIDE\recent.ini, or empty
     b32         recent_error;
+    // The taskbar's Jump List (jumplist.h): the worker (wWinMain starts it,
+    // so tests that build the application have none) and what the user
+    // removed from it, taken from the worker.
+    JumpListWorker jump_list;
+    b32         jump_list_ready;
+    b32         jump_list_kept;  // the open solution was put back once since the list last changed
+    char        jump_list_removed[JUMP_LIST_TEXT_CAPACITY];
     wchar_t*    wide;            // WORKSPACE_PATH_CAPACITY wide characters for conversions
 
     // The open tabs kept with the solution (session.h): the solution whose
@@ -701,6 +710,68 @@ static void app_recent_load(void) {
 }
 
 // ---------------------------------------------------------------------------
+// The taskbar's Jump List (jumplist.h): the recent solutions, written by
+// the helper on the worker's thread at start-up and whenever the list
+// changes.
+
+static void app_jump_list_sync(void) {
+    if (!g_app.jump_list_ready) return;
+    String paths[WORKSPACE_RECENT_CAPACITY];
+    u32 count = 0;
+    for (u32 i = 0; i < g_app.recent.count && count < WORKSPACE_RECENT_CAPACITY; ++i) {
+        paths[count++] = recent_get(&g_app.recent, i);
+    }
+    jump_list_worker_post(&g_app.jump_list, paths, count);
+}
+
+// Runs on the worker's thread when the user removed solutions.
+static void app_jump_list_notify(void* user) {
+    (void)user;
+    HWND hwnd = g_app.window.hwnd;
+    if (hwnd) PostMessageW(hwnd, APP_WM_JUMP_LIST, 0, 0);
+}
+
+// Solutions removed from the Jump List leave File > Open Recent too, except
+// the one open now: it goes back on the Jump List (once, so a shell that
+// keeps reporting it cannot make the helper run again and again).
+static void app_jump_list_poll(void) {
+    if (!g_app.jump_list_ready) return;
+    u32 length = jump_list_worker_take_removed(&g_app.jump_list, g_app.jump_list_removed,
+                                               sizeof(g_app.jump_list_removed));
+    if (!length) return;
+    Workspace* ws = &g_app.workspace;
+    String open = ws->state == WORKSPACE_READY && ws->path ? str_cstr(ws->path) : str_make("", 0);
+    b32 kept = 0;
+    u32 removed = jump_list_apply_removed(&g_app.recent, str_make(g_app.jump_list_removed, length), open, &kept);
+    if (removed) {
+        app_recent_save();
+        app_dirty();
+    }
+    if (kept && !g_app.jump_list_kept) {
+        g_app.jump_list_kept = 1;
+        app_jump_list_sync();
+    }
+}
+
+// Starts the Jump List's worker (at start-up, from wWinMain) and writes the
+// list once, which also learns what the user removed while the IDE was not
+// running.
+static void app_start_jump_list(void) {
+    Arena* temp = &g_app.ui_memory.temp;
+    ArenaMark mark = arena_mark(temp);
+    String exe = str_make("", 0);
+    char line[JUMP_LIST_COMMAND_CAPACITY];
+    u32 length = 0;
+    line[0] = 0;
+    if (platform_executable_path(temp, temp, &exe) && platform_append_argument(line, &length, sizeof(line), exe) &&
+        platform_append_argument(line, &length, sizeof(line), STR("--jump-list"))) {
+        g_app.jump_list_ready = jump_list_worker_init(&g_app.jump_list, str_make(line, length),
+                                                      app_jump_list_notify, 0);
+    }
+    arena_restore(mark);
+    app_jump_list_sync();
+}
+
 // The docking layout, saved next to the recent list.
 
 static void app_place_document_panels(void);
@@ -1597,8 +1668,15 @@ static void app_workspace_loaded(void) {
     if (ws->state == WORKSPACE_READY) {
         // Find Results finds its identifier in the solution loaded now.
         if (g_app.search_ready && g_app.refs_field.length) app_refs_post();
+        // A reload leaves the list as it was: the Jump List is written only
+        // when another solution comes to the front.
+        b32 front = g_app.recent.count && recent_get(&g_app.recent, 0) == str_cstr(ws->path);
         recent_add(&g_app.recent, str_cstr(ws->path));
         app_recent_save();
+        if (!front) {
+            g_app.jump_list_kept = 0;
+            app_jump_list_sync();
+        }
         ++g_app.symbols_epoch;
         // A reload with documents open stays on the one being edited: its
         // node is selected (and shown) in the Solution Explorer and the
@@ -5868,6 +5946,10 @@ static b32 app_hook(Win32Window* window, UINT message, WPARAM wparam, LPARAM lpa
         app_reveal_poll();
         *result = 0;
         return 1;
+    case APP_WM_JUMP_LIST:
+        app_jump_list_poll();
+        *result = 0;
+        return 1;
     case APP_WM_DOTNET_COLORS:
         app_dotnet_colors_poll();
         *result = 0;
@@ -6248,6 +6330,11 @@ static b32 app_init(HINSTANCE instance, b32 force_software, const wchar_t* path,
 //   JooballinIDE.exe --token-read PATH     prints the decrypted sign-in
 //   JooballinIDE.exe --token-write PATH    encrypts standard input into PATH
 //   JooballinIDE.exe --shortcut TARGET LINK   makes a Start menu shortcut
+// and the IDE runs it as
+//   JooballinIDE.exe --jump-list [APPID]   writes the taskbar's Jump List
+//                                          (jumplist.h); the tests name an
+//                                          AppUserModelID of their own so
+//                                          the user's list is never touched
 // in a process of its own, so the heap use of DPAPI and of the shell's COM
 // objects never happens in the IDE's process. The token is encrypted for
 // the Windows user (other accounts and copied files cannot read it) and
@@ -6341,8 +6428,165 @@ static int app_helper_shortcut(const wchar_t* target, const wchar_t* link) {
     return SUCCEEDED(hr) ? 0 : 1;
 }
 
+// PKEY_Title: the name a Jump List shows for a shortcut.
+static const PROPERTYKEY APP_PKEY_TITLE = { { 0xF29F85E0, 0x4FF9, 0x1068, { 0xAB, 0x91, 0x08, 0x00, 0x2B, 0x27, 0xB3, 0xD9 } }, 2 };
+
+// A Jump List item that starts `exe` with the solution `path` (usable, see
+// jumplist.h): named after the solution's file, its path as the tooltip.
+static IShellLinkW* app_jump_list_link(const wchar_t* exe, String path) {
+    static wchar_t arguments[JUMP_LIST_PATH_MAX + 8];
+    static wchar_t folder[JUMP_LIST_PATH_MAX + 8];
+    static wchar_t title[JUMP_LIST_PATH_MAX + 8];
+    static wchar_t tooltip[JUMP_LIST_PATH_MAX + 8];
+    arguments[0] = L'"';
+    u32 n = app_to_wide(path, arguments + 1, ARRAY_COUNT(arguments) - 2);
+    if (!n) return 0;
+    arguments[n + 1] = L'"';
+    arguments[n + 2] = 0;
+    app_to_wide(path, tooltip, ARRAY_COUNT(tooltip));
+    if (!app_to_wide(path_file_name(path), title, ARRAY_COUNT(title))) return 0;
+    // A solution at the root of a drive runs in the root, not the drive's
+    // current folder.
+    u32 folder_length = app_to_wide(path_directory(path), folder, ARRAY_COUNT(folder) - 1);
+    if (folder_length == 2 && folder[1] == L':') {
+        folder[2] = L'\\';
+        folder[3] = 0;
+    }
+    IShellLinkW* link = 0;
+    HRESULT hr = CoCreateInstance(CLSID_ShellLink, 0, CLSCTX_INPROC_SERVER, IID_IShellLinkW, (void**)&link);
+    if (FAILED(hr) || !link) return 0;
+    hr = link->SetPath(exe);
+    if (SUCCEEDED(hr)) hr = link->SetArguments(arguments);
+    if (SUCCEEDED(hr) && folder[0]) hr = link->SetWorkingDirectory(folder);
+    if (SUCCEEDED(hr)) hr = link->SetDescription(tooltip);
+    if (SUCCEEDED(hr)) hr = link->SetIconLocation(exe, 0);
+    IPropertyStore* store = 0;
+    if (SUCCEEDED(hr)) hr = link->QueryInterface(__uuidof(IPropertyStore), (void**)&store);
+    if (SUCCEEDED(hr) && store) {
+        // SetValue copies the text; nothing here is allocated for it.
+        PROPVARIANT value;
+        ZeroMemory(&value, sizeof(value));
+        value.vt = VT_LPWSTR;
+        value.pwszVal = title;
+        hr = store->SetValue(APP_PKEY_TITLE, value);
+        if (SUCCEEDED(hr)) hr = store->Commit();
+        store->Release();
+    }
+    if (FAILED(hr)) {
+        link->Release();
+        return 0;
+    }
+    return link;
+}
+
+// The solution a removed Jump List item opened (its arguments, out of their
+// quotes), appended to `text` as a line when it is usable and fits.
+static void app_jump_list_removed_path(IShellLinkW* link, char* text, u32* length, u32 capacity) {
+    static wchar_t arguments[JUMP_LIST_PATH_MAX + 64];
+    static char utf8[JUMP_LIST_PATH_MAX * 4 + 64];
+    arguments[0] = 0;
+    if (FAILED(link->GetArguments(arguments, ARRAY_COUNT(arguments)))) return;
+    arguments[ARRAY_COUNT(arguments) - 1] = 0;
+    int n = lstrlenW(arguments);
+    if (n < 3 || arguments[0] != L'"' || arguments[n - 1] != L'"') return;
+    arguments[n - 1] = 0;
+    int bytes = WideCharToMultiByte(CP_UTF8, 0, arguments + 1, -1, utf8, (int)sizeof(utf8), 0, 0);
+    if (bytes <= 1) return;
+    String path = str_make(utf8, (u32)bytes - 1);
+    if (!jump_list_path_usable(path) || jump_list_has_line(str_make(text, *length), path)) return;
+    if ((u64)*length + path.len + 1 > capacity) return;
+    memcpy(text + *length, path.data, path.len);
+    *length += path.len;
+    text[(*length)++] = '\n';
+}
+
+// Writes the Jump List from the recent solutions on standard input and
+// prints the ones the user removed from it (jumplist.h). Those are left
+// out: Windows refuses a list that puts a removed item back. `app_id`, when
+// given, names the AppUserModelID whose list is written instead of the
+// exe's own.
+static int app_helper_jump_list(const wchar_t* app_id) {
+    static char input[JUMP_LIST_TEXT_CAPACITY];
+    DWORD size = 0;
+    HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+    while (in && in != INVALID_HANDLE_VALUE && size < sizeof(input)) {
+        DWORD got = 0;
+        if (!ReadFile(in, input + size, (DWORD)sizeof(input) - size, &got, 0) || got == 0) break;
+        size += got;
+    }
+    static wchar_t exe[32768];
+    DWORD exe_length = GetModuleFileNameW(0, exe, ARRAY_COUNT(exe));
+    if (exe_length == 0 || exe_length >= ARRAY_COUNT(exe)) return 1;
+    if (FAILED(CoInitializeEx(0, COINIT_APARTMENTTHREADED))) return 1;
+    ICustomDestinationList* list = 0;
+    HRESULT hr = CoCreateInstance(__uuidof(DestinationList), 0, CLSCTX_INPROC_SERVER,
+                                  __uuidof(ICustomDestinationList), (void**)&list);
+    if (FAILED(hr) || !list) return 1;
+    // An AppUserModelID holds at most 128 characters.
+    if (app_id && (!app_id[0] || lstrlenW(app_id) > 128 || FAILED(list->SetAppID(app_id)))) {
+        list->Release();
+        return 1;
+    }
+    UINT slots = 0;
+    IObjectArray* removed = 0;
+    hr = list->BeginList(&slots, __uuidof(IObjectArray), (void**)&removed);
+    if (FAILED(hr)) {
+        list->Release();
+        return 1;
+    }
+    static char removed_text[JUMP_LIST_TEXT_CAPACITY];
+    u32 removed_length = 0;
+    UINT removed_count = 0;
+    if (removed && FAILED(removed->GetCount(&removed_count))) removed_count = 0;
+    for (UINT i = 0; i < removed_count; ++i) {
+        IShellLinkW* link = 0;
+        if (FAILED(removed->GetAt(i, IID_IShellLinkW, (void**)&link)) || !link) continue;
+        app_jump_list_removed_path(link, removed_text, &removed_length, sizeof(removed_text));
+        link->Release();
+    }
+    // The recent solutions, newest first, as many as the Jump List shows.
+    IObjectCollection* items = 0;
+    hr = CoCreateInstance(__uuidof(EnumerableObjectCollection), 0, CLSCTX_INPROC_SERVER,
+                          __uuidof(IObjectCollection), (void**)&items);
+    UINT added = 0;
+    if (SUCCEEDED(hr) && items) {
+        String text = str_make(input, size);
+        u32 offset = 0;
+        String path;
+        while (added < slots && jump_list_next_line(text, &offset, &path)) {
+            if (!jump_list_path_usable(path) || jump_list_has_line(str_make(removed_text, removed_length), path)) {
+                continue;
+            }
+            IShellLinkW* link = app_jump_list_link(exe, path);
+            if (!link) continue;
+            if (SUCCEEDED(items->AddObject(link))) ++added;
+            link->Release();
+        }
+        IObjectArray* array = 0;
+        if (added && SUCCEEDED(items->QueryInterface(__uuidof(IObjectArray), (void**)&array)) && array) {
+            // Refused when the user turned recent items off in Settings: the
+            // list is committed without them.
+            (void)list->AppendCategory(L"Recent", array);
+            array->Release();
+        }
+        items->Release();
+    }
+    (void)list->CommitList();
+    list->Release();
+    if (removed) removed->Release();
+    HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD put = 0;
+    if (!removed_length) return 0;
+    BOOL ok = output && output != INVALID_HANDLE_VALUE && WriteFile(output, removed_text, removed_length, &put, 0) &&
+              put == removed_length;
+    return ok ? 0 : 1;
+}
+
 // Runs a helper mode named by the command line; returns -1 when there is none.
 static int app_helper(int argc, LPWSTR* argv) {
+    if (argv && (argc == 2 || argc == 3) && lstrcmpW(argv[1], L"--jump-list") == 0) {
+        return app_helper_jump_list(argc == 3 ? argv[2] : 0);
+    }
     if (!argv || argc < 3) return -1;
     if (lstrcmpW(argv[1], L"--token-read") == 0) return app_helper_token_read(argv[2]);
     if (lstrcmpW(argv[1], L"--token-write") == 0) return app_helper_token_write(argv[2]);
@@ -6417,6 +6661,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR command_line, int 
     }
     if (!app_init(instance, force_software, path, app_start_show(show))) return 1;
     app_start_updater();
+    app_start_jump_list();
     Win32Window* windows[DOCK_MAX_WINDOWS];
     for (u32 i = 0; i < DOCK_MAX_WINDOWS; ++i) windows[i] = app_window(i);
     return win32_run(windows, DOCK_MAX_WINDOWS);
