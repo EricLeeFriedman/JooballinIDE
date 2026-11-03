@@ -51,6 +51,7 @@
 #include "ide/watch.h"
 #include "ide/git.h"
 #include "ide/update.h"
+#include "ide/session.h"
 #include "base/sha256.h"
 
 static int g_checks = 0;
@@ -6968,6 +6969,303 @@ static void test_toggle_header_source_on_disk(void) {
     test_remove_directory(root);
 }
 
+// ---------------------------------------------------------------------------
+// Open tabs kept with the solution (session.h).
+
+#if defined(_WIN32)
+#define TEST_SESSION_DIR "C:\\work\\Game"
+#define TEST_SESSION_SEP "\\"
+#define TEST_SESSION_OTHER "D:\\notes\\todo.txt"
+#else
+#define TEST_SESSION_DIR "/work/Game"
+#define TEST_SESSION_SEP "/"
+#define TEST_SESSION_OTHER "/notes/todo.txt"
+#endif
+
+// The list written for a solution reads back as the same tabs, with paths in
+// the solution's folder kept relative, and what cannot be written is left out.
+static void test_session_tabs_round_trip(void) {
+    static u8 block[KB(512)];
+    static char text[SESSION_TEXT_CAPACITY];
+    Arena arena;
+    arena_init(&arena, block, sizeof(block), "session");
+    String sln = STR(TEST_SESSION_DIR TEST_SESSION_SEP "Game.sln");
+    CHECK(session_file_path(&arena, sln) == STR(TEST_SESSION_DIR TEST_SESSION_SEP ".jooballin" TEST_SESSION_SEP "Game.sln.tabs"));
+    CHECK(session_file_path(&arena, STR("Game.sln")).len == 0);   // no folder to keep it in
+
+    static SessionTabs tabs, read;
+    memset(&tabs, 0, sizeof(tabs));
+    tabs.tabs[0].path = STR(TEST_SESSION_DIR TEST_SESSION_SEP "Game.cpp");
+    tabs.tabs[0].line = 120;
+    tabs.tabs[0].column = 4;
+    tabs.tabs[0].top = 100;
+    tabs.tabs[1].path = STR(TEST_SESSION_DIR TEST_SESSION_SEP "src" TEST_SESSION_SEP "Widget Parts.h");
+    tabs.tabs[1].line = 4000000000u;
+    tabs.tabs[2].path = STR(TEST_SESSION_OTHER);
+    tabs.count = 3;
+    tabs.active = 1;
+    u32 length = session_format(sln, &tabs, text, sizeof(text));
+    String written = str_make(text, length);
+    CHECK(length > 0);
+    CHECK(str_starts_with(written, STR("JooballinTabs 1\n")));
+    CHECK(str_find(written, STR("active 1\n"), 0) != INVALID_INDEX);
+    CHECK(str_find(written, STR("tab 120 4 100 Game.cpp\n"), 0) != INVALID_INDEX);
+    CHECK(str_find(written, STR("tab 4000000000 0 0 src" TEST_SESSION_SEP "Widget Parts.h\n"), 0) != INVALID_INDEX);
+    CHECK(str_find(written, STR("tab 0 0 0 " TEST_SESSION_OTHER "\n"), 0) != INVALID_INDEX);
+    CHECK(session_parse(&arena, sln, written, &read));
+    CHECK(read.count == 3 && read.active == 1);
+    for (u32 i = 0; i < 3 && read.count == 3; ++i) {
+        CHECK(read.tabs[i].path == tabs.tabs[i].path);
+        CHECK(read.tabs[i].line == tabs.tabs[i].line && read.tabs[i].column == tabs.tabs[i].column &&
+              read.tabs[i].top == tabs.tabs[i].top);
+    }
+    // The folder moved: the tabs in it move with it.
+    String moved = STR(TEST_SESSION_DIR "2" TEST_SESSION_SEP "Game.sln");
+    CHECK(session_parse(&arena, moved, written, &read) && read.count == 3);
+    CHECK(read.tabs[0].path == STR(TEST_SESSION_DIR "2" TEST_SESSION_SEP "Game.cpp"));
+    CHECK(read.tabs[2].path == STR(TEST_SESSION_OTHER));
+
+    // Paths that cannot be written on a line are left out; the active index
+    // follows the tabs written.
+    tabs.tabs[0].path = STR("bad\npath");
+    tabs.tabs[1].path = STR("");
+    tabs.active = 2;
+    length = session_format(sln, &tabs, text, sizeof(text));
+    CHECK(session_parse(&arena, sln, str_make(text, length), &read) && read.count == 1 && read.active == 0);
+    CHECK(read.count == 1 && read.tabs[0].path == STR(TEST_SESSION_OTHER));
+    // No active tab, no tabs.
+    tabs.active = INVALID_INDEX;
+    length = session_format(sln, &tabs, text, sizeof(text));
+    CHECK(session_parse(&arena, sln, str_make(text, length), &read) && read.count == 1 &&
+          read.active == INVALID_INDEX);
+    tabs.count = 0;
+    length = session_format(sln, &tabs, text, sizeof(text));
+    CHECK(str_make(text, length) == STR("JooballinTabs 1\n"));
+    CHECK(session_parse(&arena, sln, str_make(text, length), &read) && read.count == 0);
+    // What does not fit is not written.
+    tabs.tabs[0].path = STR(TEST_SESSION_OTHER);
+    tabs.count = 1;
+    CHECK(session_format(sln, &tabs, text, 20) == 0);
+}
+
+// The list may be damaged or hostile: what does not parse is skipped, never
+// read past, and never more than SESSION_MAX_TABS tabs come back.
+static void test_session_tabs_survive_damage(void) {
+    static u8 block[MB(1)];
+    static char text[SESSION_TEXT_CAPACITY];
+    Arena arena;
+    arena_init(&arena, block, sizeof(block), "session");
+    String sln = STR(TEST_SESSION_DIR TEST_SESSION_SEP "Game.sln");
+    static SessionTabs read;
+    CHECK(!session_parse(&arena, sln, STR(""), &read) && read.count == 0);
+    CHECK(!session_parse(&arena, sln, STR("JooballinTabs 2\ntab 0 0 0 a.cpp\n"), &read) && read.count == 0);
+    CHECK(!session_parse(&arena, sln, STR("not a list"), &read) && read.count == 0);
+    CHECK(!session_parse(&arena, sln, STR("JooballinTabs 1\ntab 0 0 0 \xff\xfe.cpp\n"), &read) && read.count == 0);
+    const char* damaged =
+        "JooballinTabs 1\r\n"
+        "active 9\r\n"
+        "tab 1 2\r\n"                       // no path
+        "tab 99999999999 0 0 big.cpp\r\n"   // overflows
+        "tab -1 0 0 minus.cpp\r\n"
+        "tab 1 2 3  space.cpp\r\n"          // a path never starts with a space
+        "tab 1x 2 3 x.cpp\r\n"
+        "tab 1 2 3 \r\n"
+        "tab\r\n"
+        "something else\r\n"
+        "tab 4 5 6 ok.cpp\r\n"
+        "tab 7 8 9 last.cpp";                // no line break at the end
+    CHECK(session_parse(&arena, sln, str_cstr(damaged), &read));
+    CHECK(read.count == 2 && read.active == INVALID_INDEX);
+    if (read.count == 2) {
+        CHECK(read.tabs[0].path == STR(TEST_SESSION_DIR TEST_SESSION_SEP "ok.cpp"));
+        CHECK(read.tabs[0].line == 4 && read.tabs[0].column == 5 && read.tabs[0].top == 6);
+        CHECK(read.tabs[1].path == STR(TEST_SESSION_DIR TEST_SESSION_SEP "last.cpp") && read.tabs[1].top == 9);
+    }
+    // A solution with no folder cannot make relative paths absolute.
+    CHECK(session_parse(&arena, STR("Game.sln"), STR("JooballinTabs 1\ntab 0 0 0 a.cpp\n"), &read) && read.count == 0);
+    // More tabs than fit: the first ones are kept.
+    u32 length = (u32)snprintf(text, sizeof(text), "JooballinTabs 1\nactive 70\n");
+    for (u32 i = 0; i < SESSION_MAX_TABS + 10; ++i) {
+        length += (u32)snprintf(text + length, sizeof(text) - length, "tab %u 0 0 f%u.cpp\n", i, i);
+    }
+    CHECK(session_parse(&arena, sln, str_make(text, length), &read));
+    CHECK(read.count == SESSION_MAX_TABS && read.active == INVALID_INDEX && read.tabs[SESSION_MAX_TABS - 1].line == SESSION_MAX_TABS - 1);
+    // Random damage after the header never reads out of bounds or makes an
+    // empty path.
+    u32 seed = 12345;
+    for (u32 round = 0; round < 200; ++round) {
+        arena_reset(&arena);
+        length = (u32)snprintf(text, sizeof(text), "JooballinTabs 1\n");
+        u32 extra = 1 + round * 7 % 900;
+        for (u32 i = 0; i < extra; ++i) {
+            seed = seed * 1664525u + 1013904223u;
+            static const char alphabet[] = "tab active 0123456789 \n\r./\\x\t";
+            text[length++] = (seed >> 24) % 5 == 0 ? (char)(seed >> 16) : alphabet[(seed >> 16) % (sizeof(alphabet) - 1)];
+        }
+        session_parse(&arena, sln, str_make(text, length), &read);
+        CHECK(read.count <= SESSION_MAX_TABS && (read.active == INVALID_INDEX || read.active < read.count));
+        for (u32 i = 0; i < read.count; ++i) CHECK(read.tabs[i].path.len > 0);
+    }
+}
+
+static u32 g_session_notified;
+
+static void test_session_notify(void* user) {
+    atomic_add_u32((volatile u32*)user, 1);
+}
+
+// Waits (up to 5 s) for the next answer to `request`.
+static u32 test_session_take(SessionWorker* w, u32 request, SessionTab* tab, String* text, b32* active) {
+    for (u32 i = 0; i < 5000; ++i) {
+        u32 result = session_worker_take(w, request, tab, text, active);
+        if (result != SESSION_WAIT) return result;
+        platform_sleep_ms(1);
+    }
+    return SESSION_WAIT;
+}
+
+static b32 test_session_saved(SessionWorker* w, u32 save) {
+    for (u32 i = 0; i < 5000; ++i) {
+        if (session_worker_saved(w, save)) return 1;
+        platform_sleep_ms(1);
+    }
+    return 0;
+}
+
+// The tabs of a solution are written next to it and read back by a thread
+// of their own, one tab at a time; files that can no longer be opened are
+// skipped, and a newer restore replaces the one in flight.
+static void test_session_worker_saves_and_restores_tabs(void) {
+    char root[160], path[260];
+    snprintf(root, sizeof(root), "jooballin_session_test_%llu", (unsigned long long)platform_ticks());
+    CHECK(test_make_directory(root));
+    static u8 block[MB(2)], scratch_block[KB(64)];
+    Arena arena, scratch;
+    arena_init(&arena, block, sizeof(block), "session");
+    arena_init(&scratch, scratch_block, sizeof(scratch_block), "scratch");
+    String dir = platform_absolute_path(&arena, &scratch, str_cstr(root));
+    CHECK(dir.len > 0);
+    String sln = str_concat(&arena, dir, STR(PATH_SEP_STR "Game.sln"));
+    const char* names[] = { "a.cpp", "b.h", "binary.dat", "big.txt" };
+    const char* texts[] = { "int a;\nint b;\n", "struct B;\n", "a\0b", "0123456789012345678901234567890123456789" };
+    for (u32 i = 0; i < ARRAY_COUNT(names); ++i) {
+        snprintf(path, sizeof(path), "%s/%s", root, names[i]);
+        FILE* f = fopen(path, "wb");
+        CHECK(f != 0);
+        if (f) {
+            fwrite(texts[i], 1, i == 2 ? 3 : strlen(texts[i]), f);
+            fclose(f);
+        }
+    }
+
+    SessionWorker w;
+    memset(&w, 0, sizeof(w));
+    CHECK(session_worker_save(&w, sln, STR("x")) == 0);   // not started
+    CHECK(session_worker_restore(&w, sln) == 0);
+    const u64 max_bytes = 32;   // big.txt is larger
+    CHECK(session_worker_memory_required(max_bytes) <= arena_remaining(&arena));
+    CHECK(session_worker_init(&w, &arena, max_bytes, test_session_notify, &g_session_notified));
+
+    // Nothing saved yet: no tabs.
+    SessionTab tab;
+    String text;
+    b32 active = 0;
+    u32 request = session_worker_restore(&w, sln);
+    CHECK(request != 0);
+    CHECK(test_session_take(&w, request, &tab, &text, &active) == SESSION_DONE);
+
+    // Save: a.cpp, a missing file, binary data, a file too large, b.h (the
+    // active one) and a.cpp again.
+    static SessionTabs tabs;
+    memset(&tabs, 0, sizeof(tabs));
+    const char* tab_names[] = { "a.cpp", "missing.cpp", "binary.dat", "big.txt", "b.h", "a.cpp" };
+    for (u32 i = 0; i < ARRAY_COUNT(tab_names); ++i) {
+        tabs.tabs[i].path = str_concat3(&arena, dir, STR(PATH_SEP_STR), str_cstr(tab_names[i]));
+        tabs.tabs[i].line = i;
+        tabs.tabs[i].column = 2 * i;
+        tabs.tabs[i].top = 3 * i;
+    }
+    tabs.count = ARRAY_COUNT(tab_names);
+    tabs.active = 4;
+    static char list[SESSION_TEXT_CAPACITY];
+    u32 length = session_format(sln, &tabs, list, sizeof(list));
+    u32 save = session_worker_save(&w, sln, str_make(list, length));
+    CHECK(save != 0 && test_session_saved(&w, save));
+    String file = session_file_path(&arena, sln);
+    CHECK(platform_file_exists(&scratch, file));
+    CHECK(atomic_load_u32(&g_session_notified) >= 1);
+
+    // Restore: the tabs that can be opened, in order, one at a time.
+    request = session_worker_restore(&w, sln);
+    CHECK(test_session_take(&w, request, &tab, &text, &active) == SESSION_TAB);
+    CHECK(tab.path == tabs.tabs[0].path && text == STR("int a;\nint b;\n") && !active);
+    CHECK(tab.line == 0 && tab.column == 0 && tab.top == 0);
+    // Taken again before asking for the next: the same tab.
+    CHECK(session_worker_take(&w, request, &tab, &text, &active) == SESSION_TAB && tab.path == tabs.tabs[0].path);
+    session_worker_next(&w);
+    CHECK(test_session_take(&w, request, &tab, &text, &active) == SESSION_TAB);
+    CHECK(tab.path == tabs.tabs[4].path && text == STR("struct B;\n") && active);
+    CHECK(tab.line == 4 && tab.column == 8 && tab.top == 12);
+    session_worker_next(&w);
+    CHECK(test_session_take(&w, request, &tab, &text, &active) == SESSION_DONE);
+    session_worker_next(&w);
+    CHECK(session_worker_take(&w, request, &tab, &text, &active) == SESSION_DONE);
+
+    // A newer restore replaces the one in flight: only its tabs are given.
+    u32 older = session_worker_restore(&w, sln);
+    request = session_worker_restore(&w, sln);
+    CHECK(older != request);
+    CHECK(test_session_take(&w, request, &tab, &text, &active) == SESSION_TAB && tab.path == tabs.tabs[0].path);
+    CHECK(session_worker_take(&w, older, &tab, &text, &active) == SESSION_WAIT);
+    // A cancel drops it.
+    session_worker_cancel(&w);
+    CHECK(session_worker_take(&w, request, &tab, &text, &active) == SESSION_WAIT);
+    platform_sleep_ms(20);
+    CHECK(session_worker_take(&w, request, &tab, &text, &active) == SESSION_WAIT);
+
+    // Saves made one after another: the newest is the one on disk.
+    tabs.count = 1;
+    length = session_format(sln, &tabs, list, sizeof(list));
+    session_worker_save(&w, sln, STR("JooballinTabs 1\n"));
+    save = session_worker_save(&w, sln, str_make(list, length));
+    CHECK(test_session_saved(&w, save));
+    request = session_worker_restore(&w, sln);
+    CHECK(test_session_take(&w, request, &tab, &text, &active) == SESSION_TAB && tab.path == tabs.tabs[0].path);
+    session_worker_next(&w);
+    CHECK(test_session_take(&w, request, &tab, &text, &active) == SESSION_DONE);
+
+    // A save with no tabs deletes the list.
+    save = session_worker_save(&w, sln, STR(""));
+    CHECK(test_session_saved(&w, save));
+    CHECK(!platform_file_exists(&scratch, file));
+    request = session_worker_restore(&w, sln);
+    CHECK(test_session_take(&w, request, &tab, &text, &active) == SESSION_DONE);
+
+    // A damaged list restores nothing, without failing.
+    snprintf(path, sizeof(path), "%s/.jooballin/Game.sln.tabs", root);
+    CHECK(test_write_file(path, "JooballinTabs 1\ntab 1 2 3 \n\n\ntab x\n"));
+    request = session_worker_restore(&w, sln);
+    CHECK(test_session_take(&w, request, &tab, &text, &active) == SESSION_DONE);
+
+    // Paths that cannot be posted.
+    static char long_path[SESSION_PATH_CAPACITY + 2];
+    memset(long_path, 'a', sizeof(long_path));
+    CHECK(session_worker_save(&w, str_make(long_path, sizeof(long_path)), STR("")) == 0);
+    CHECK(session_worker_restore(&w, str_make(long_path, sizeof(long_path))) == 0);
+    CHECK(session_worker_restore(&w, STR("")) == 0);
+    session_worker_shutdown(&w);
+    CHECK(session_worker_save(&w, sln, STR("")) == 0);
+
+    CHECK(remove(path) == 0);
+    snprintf(path, sizeof(path), "%s/.jooballin", root);
+    test_remove_directory(path);
+    for (u32 i = 0; i < ARRAY_COUNT(names); ++i) {
+        snprintf(path, sizeof(path), "%s/%s", root, names[i]);
+        CHECK(remove(path) == 0);
+    }
+    test_remove_directory(root);
+}
+
 // raddbg is looked for next to the IDE, then on PATH.
 static void test_debugger_find(void) {
     char root[160], a[200], b[200], exe_a[260], exe_b[260];
@@ -12649,6 +12947,9 @@ int main(int argc, char** argv) {
     test_debugger_packets();
     test_toggle_header_source_in_solution();
     test_toggle_header_source_on_disk();
+    test_session_tabs_round_trip();
+    test_session_tabs_survive_damage();
+    test_session_worker_saves_and_restores_tabs();
     test_debugger_find();
     test_debugger_sync();
     test_build_nmake_evaluation();
