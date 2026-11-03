@@ -59,8 +59,12 @@ void ui_completion_close(UiCompletion* c) {
 }
 
 b32 ui_completion_waiting(const UiCompletion* c) {
+    // An answer the worker published that no frame has taken yet is still
+    // waited for: the worker can finish between the frame that posted the
+    // request and this question, and nothing else would take it.
+    b32 untaken = c->posted && (!c->result || c->result->seq < c->posted);
     return c->worker && c->editor && (c->list_wanted || c->signature_wanted) &&
-           (c->pending || completion_worker_busy(c->worker) || (c->result && c->result->searching));
+           (c->pending || untaken || completion_worker_busy(c->worker) || (c->result && c->result->searching));
 }
 
 // Sends the document as it is now and what is wanted of it.
