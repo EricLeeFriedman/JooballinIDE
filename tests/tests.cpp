@@ -10029,6 +10029,22 @@ static b32 test_watch_wait(SolutionWatcher* w) {
     return 0;
 }
 
+// Waits (up to a few seconds) for the watcher to record the newest list, so
+// a change made after it counts. A fixed sleep is not enough: a busy machine
+// (or a virus scanner holding the new files) can delay the thread past it,
+// and a change made before the files are recorded is part of the list.
+static b32 test_watch_recorded(SolutionWatcher* w) {
+    for (u32 i = 0; i < 500 && !watch_recorded(w); ++i) platform_sleep_ms(10);
+    return watch_recorded(w);
+}
+
+// Waits (up to a few seconds) for `notify` to have run `count` times. The
+// thread calls it after the change can be taken, so it may run just after.
+static b32 test_watch_notified(volatile u32* notified, u32 count) {
+    for (u32 i = 0; i < 500 && atomic_load_u32(notified) < count; ++i) platform_sleep_ms(10);
+    return atomic_load_u32(notified) >= count;
+}
+
 // Another program changing the solution's files is noticed once they stop
 // changing; the IDE's own loads and the background are not.
 static void test_watch_notices_changed_project_files(void) {
@@ -10059,12 +10075,14 @@ static void test_watch_notices_changed_project_files(void) {
     // project's .filters (missing for now).
     CHECK(!watch_take_change(&w));
     CHECK(watch_solution(&w, &sol) == 4);
+    CHECK(test_watch_recorded(&w));
     platform_sleep_ms(60);
     CHECK(!watch_take_change(&w) && notified == 0);
     // A project file changes: reported once.
     const char* edited = "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup /></Project>";
     CHECK(test_put_file(&memory, root, "App/App.csproj", edited, (u32)strlen(edited)).len);
-    CHECK(test_watch_wait(&w) && notified >= 1);
+    CHECK(test_watch_wait(&w));
+    CHECK(test_watch_notified(&notified, 1));
     platform_sleep_ms(60);
     CHECK(!watch_take_change(&w));
     // A .filters file that appears counts too, and so does the solution.
@@ -10079,6 +10097,7 @@ static void test_watch_notices_changed_project_files(void) {
     CHECK(!watch_take_change(&w));
     // A new list starts from the files as they are now.
     CHECK(watch_solution(&w, &sol) == 4);
+    CHECK(test_watch_recorded(&w));
     platform_sleep_ms(60);
     CHECK(!watch_take_change(&w));
     // In the background nothing is checked; coming back checks at once.
@@ -10095,7 +10114,7 @@ static void test_watch_notices_changed_project_files(void) {
     watch_shutdown(&w);
     watch_shutdown(&w);
     // Without the thread nothing is watched or reported.
-    CHECK(watch_solution(&w, &sol) == 0 && !watch_take_change(&w));
+    CHECK(watch_solution(&w, &sol) == 0 && !watch_take_change(&w) && !watch_recorded(&w));
     free(block);
     test_remove_tree(&memory.scratch, root);
     memory_shutdown(&memory);
