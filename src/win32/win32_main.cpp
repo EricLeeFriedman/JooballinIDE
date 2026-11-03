@@ -6331,8 +6331,10 @@ static b32 app_init(HINSTANCE instance, b32 force_software, const wchar_t* path,
 //   JooballinIDE.exe --token-write PATH    encrypts standard input into PATH
 //   JooballinIDE.exe --shortcut TARGET LINK   makes a Start menu shortcut
 // and the IDE runs it as
-//   JooballinIDE.exe --jump-list           writes the taskbar's Jump List
-//                                          (jumplist.h)
+//   JooballinIDE.exe --jump-list [APPID]   writes the taskbar's Jump List
+//                                          (jumplist.h); the tests name an
+//                                          AppUserModelID of their own so
+//                                          the user's list is never touched
 // in a process of its own, so the heap use of DPAPI and of the shell's COM
 // objects never happens in the IDE's process. The token is encrypted for
 // the Windows user (other accounts and copied files cannot read it) and
@@ -6500,8 +6502,10 @@ static void app_jump_list_removed_path(IShellLinkW* link, char* text, u32* lengt
 
 // Writes the Jump List from the recent solutions on standard input and
 // prints the ones the user removed from it (jumplist.h). Those are left
-// out: Windows refuses a list that puts a removed item back.
-static int app_helper_jump_list(void) {
+// out: Windows refuses a list that puts a removed item back. `app_id`, when
+// given, names the AppUserModelID whose list is written instead of the
+// exe's own.
+static int app_helper_jump_list(const wchar_t* app_id) {
     static char input[JUMP_LIST_TEXT_CAPACITY];
     DWORD size = 0;
     HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
@@ -6518,6 +6522,11 @@ static int app_helper_jump_list(void) {
     HRESULT hr = CoCreateInstance(__uuidof(DestinationList), 0, CLSCTX_INPROC_SERVER,
                                   __uuidof(ICustomDestinationList), (void**)&list);
     if (FAILED(hr) || !list) return 1;
+    // An AppUserModelID holds at most 128 characters.
+    if (app_id && (!app_id[0] || lstrlenW(app_id) > 128 || FAILED(list->SetAppID(app_id)))) {
+        list->Release();
+        return 1;
+    }
     UINT slots = 0;
     IObjectArray* removed = 0;
     hr = list->BeginList(&slots, __uuidof(IObjectArray), (void**)&removed);
@@ -6575,7 +6584,9 @@ static int app_helper_jump_list(void) {
 
 // Runs a helper mode named by the command line; returns -1 when there is none.
 static int app_helper(int argc, LPWSTR* argv) {
-    if (argv && argc == 2 && lstrcmpW(argv[1], L"--jump-list") == 0) return app_helper_jump_list();
+    if (argv && (argc == 2 || argc == 3) && lstrcmpW(argv[1], L"--jump-list") == 0) {
+        return app_helper_jump_list(argc == 3 ? argv[2] : 0);
+    }
     if (!argv || argc < 3) return -1;
     if (lstrcmpW(argv[1], L"--token-read") == 0) return app_helper_token_read(argv[2]);
     if (lstrcmpW(argv[1], L"--token-write") == 0) return app_helper_token_write(argv[2]);

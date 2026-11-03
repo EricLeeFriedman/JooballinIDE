@@ -2501,8 +2501,11 @@ static int test_jump_list_helper_run(const char* input, char* output, u32 capaci
     char line[4096];
     u32 n = 0;
     line[0] = 0;
+    // An AppUserModelID of the tests' own: the list of the IDE the user runs
+    // is never written, and nobody can remove items from this one.
     if (!platform_append_argument(line, &n, sizeof(line), STR(JOOBALLIN_IDE_EXE)) ||
-        !platform_append_argument(line, &n, sizeof(line), STR("--jump-list"))) {
+        !platform_append_argument(line, &n, sizeof(line), STR("--jump-list")) ||
+        !platform_append_argument(line, &n, sizeof(line), STR("Jooballin.Tests.JumpList"))) {
         return -1;
     }
     static u8 scratch_block[KB(64)];
@@ -2536,8 +2539,10 @@ static int test_jump_list_helper_run(const char* input, char* output, u32 capaci
 }
 
 // The taskbar's Jump List: the IDE's exe writes it in its helper mode
-// (jumplist.h). Nothing was removed from it, so nothing is reported; an
-// empty list (what the IDE writes with no recent solutions) is written too.
+// (jumplist.h), here for an AppUserModelID no taskbar button has, so the
+// user's own list is left alone. Nothing was removed from it, so nothing is
+// reported; an empty list (what the IDE writes with no recent solutions) is
+// written too, which also leaves the test's list empty.
 static void test_jump_list_helper(void) {
     printf("jump list helper\n");
     char output[4096];
