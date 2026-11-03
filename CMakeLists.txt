@@ -108,6 +108,8 @@ set(JOOBALLIN_CORE_SOURCES
     src/ide/exclusions.cpp
     src/ide/reveal.h
     src/ide/reveal.cpp
+    src/ide/jumplist.h
+    src/ide/jumplist.cpp
     src/ide/terminal.h
     src/ide/terminal.cpp
     src/ide/git.h

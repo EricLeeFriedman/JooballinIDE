@@ -107,6 +107,15 @@ software rasterizer.
   why.
 * **File > Open Recent** lists the eight most recently opened solutions and
   persists them between runs in the user's local app-data directory.
+* **The taskbar's Jump List** shows the same recent solutions: right-click
+  the IDE's taskbar button (or its pinned shortcut) and pick one to start the
+  IDE with it, as in Visual Studio. Windows' own **Pin to this list**,
+  **Unpin from this list** and **Remove from this list** work on them; a
+  solution removed there leaves File > Open Recent too, the next time the
+  list is written (at start-up and whenever another solution is opened),
+  unless it is the solution open then. The list is written by the IDE's exe
+  in a helper mode (`JooballinIDE.exe --jump-list`), on a background thread,
+  so the shell's COM objects never run in the IDE's process.
 * **Open tabs are kept with the solution**, as Visual Studio keeps them in
   its `.suo`: opening a solution again (in this run or the next) opens the
   files it had open, in their order, with each caret and scroll position
@@ -749,6 +758,7 @@ across `src/`.
 | `src/ide/scaffold.*` | new solutions, projects and items |
 | `src/ide/exclusions.*` | the folders to suggest for an antivirus exclusion |
 | `src/ide/reveal.*` | Open Containing Folder in File Explorer or a terminal |
+| `src/ide/jumplist.*` | the recent solutions in the taskbar's Jump List: the helper's protocol and the thread that runs it |
 | `src/ide/session.*` | the open tabs kept with a solution: their list, and the thread that writes it and reads the tabs back |
 | `src/ide/terminal.*` | the terminal emulator (VT/xterm screen, scrollback, alternate screen), the default shell and the shell's runner threads |
 | `src/render/` | drawing; uses only `base/` |
