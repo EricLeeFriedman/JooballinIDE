@@ -125,6 +125,8 @@ set(JOOBALLIN_CORE_SOURCES
     src/render/draw.cpp
     src/render/render_cpu.h
     src/render/render_cpu.cpp
+    src/render/ico.h
+    src/render/ico.cpp
     # ui/ - the immediate-mode UI and the views drawn with it.
     src/ui/ui.h
     src/ui/ui.cpp
@@ -198,7 +200,20 @@ set(JOOBALLIN_GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
 if(WIN32)
     enable_language(RC)
     configure_file(src/win32/version.h.in "${JOOBALLIN_GENERATED_DIR}/win32/version.h" @ONLY)
+    # The exe's icon is the app mark, drawn at build time by the IDE's own
+    # renderer (tools/mark_icon.cpp) so it matches the window's icon.
+    set(JOOBALLIN_ICON "${JOOBALLIN_GENERATED_DIR}/app.ico")
     configure_file(src/win32/app.rc.in "${JOOBALLIN_GENERATED_DIR}/app.rc" @ONLY)
+    add_executable(jooballin_mark_icon tools/mark_icon.cpp)
+    target_link_libraries(jooballin_mark_icon PRIVATE jooballin_core)
+    add_custom_command(
+        OUTPUT "${JOOBALLIN_ICON}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${JOOBALLIN_GENERATED_DIR}"
+        COMMAND jooballin_mark_icon "${JOOBALLIN_ICON}"
+        DEPENDS jooballin_mark_icon
+        COMMENT "Drawing the app icon"
+        VERBATIM)
+    set_source_files_properties("${JOOBALLIN_GENERATED_DIR}/app.rc" PROPERTIES OBJECT_DEPENDS "${JOOBALLIN_ICON}")
     # HLSL shaders are compiled to bytecode headers at build time with the
     # Windows SDK's fxc; nothing is compiled at run time.
     set(JOOBALLIN_FXC_HINTS)
@@ -259,9 +274,10 @@ if(WIN32)
     target_link_libraries(jooballin_win32_ui PUBLIC jooballin_d3d11 user32 gdi32 comctl32 shell32 ole32)
 
     # The application: every window is drawn by the IDE's own renderer and UI.
-    # Its version comes from the generated version.h and app.rc.
+    # Its version comes from the generated version.h and app.rc, its icon
+    # from the generated app.ico.
     add_executable(JooballinIDE WIN32 src/win32/win32_main.cpp src/win32/app.manifest
-        "${JOOBALLIN_GENERATED_DIR}/app.rc")
+        "${JOOBALLIN_GENERATED_DIR}/app.rc" "${JOOBALLIN_ICON}")
     source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}/src" PREFIX src FILES
         src/render/render_d3d11.h src/render/render_d3d11.cpp
         src/win32/win32_window.h src/win32/win32_window.cpp
@@ -302,7 +318,10 @@ if(BUILD_TESTING)
         add_executable(jooballin_app_tests tests/app_tests.cpp src/win32/app.manifest)
         target_link_libraries(jooballin_app_tests PRIVATE jooballin_win32_ui comdlg32 shell32 ole32 dwmapi crypt32)
         target_include_directories(jooballin_app_tests PRIVATE tests "${JOOBALLIN_GENERATED_DIR}")
-        target_compile_definitions(jooballin_app_tests PRIVATE JOOBALLIN_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/golden")
+        target_compile_definitions(jooballin_app_tests PRIVATE JOOBALLIN_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/golden"
+            JOOBALLIN_IDE_EXE="$<TARGET_FILE:JooballinIDE>")
+        # It reads the IDE's exe (its icon resource).
+        add_dependencies(jooballin_app_tests JooballinIDE)
         add_test(NAME jooballin_app_tests COMMAND jooballin_app_tests)
         set_tests_properties(jooballin_app_tests PROPERTIES TIMEOUT 120)
     endif()

@@ -14,6 +14,7 @@
 #include "render/draw.h"
 #include "render/font.h"
 #include "render/glyph_atlas.h"
+#include "render/ico.h"
 #include "base/platform.h"
 #include "render/render_cpu.h"
 #include "ui/ui_memory.h"
@@ -845,6 +846,103 @@ static void test_png_round_trip(void) {
     arena_restore(mark);
 }
 
+static u32 le16_at(const u8* data, u32 offset) {
+    return (u32)data[offset] | ((u32)data[offset + 1] << 8);
+}
+
+static u32 le32_at(const u8* data, u32 offset) {
+    return le16_at(data, offset) | (le16_at(data, offset + 2) << 16);
+}
+
+// The exe's icon file: every image Windows may pick, each exactly the pixels
+// it was given (alpha included), in a layout any icon reader accepts.
+static void test_icon_file(void) {
+    ArenaMark mark = arena_mark(&g_arena);
+    const u32 sizes[] = { 16, 20, 256 };
+    IcoImage images[ARRAY_COUNT(sizes)] = {};
+    for (u32 i = 0; i < ARRAY_COUNT(sizes); ++i) {
+        u32 size = sizes[i];
+        u32* pixels = ARENA_PUSH_ARRAY(&g_arena, u32, (u64)size * size);
+        CHECK(pixels != 0);
+        if (!pixels) {
+            arena_restore(mark);
+            return;
+        }
+        for (u32 y = 0; y < size; ++y) {
+            for (u32 x = 0; x < size; ++x) pixels[y * size + x] = DRAW_RGBA(x, y, i * 50, (x + y) & 0xFF);
+        }
+        images[i].size = size;
+        images[i].pixels = pixels;
+    }
+    String file = str_make("", 0);
+    CHECK(ico_encode(images, ARRAY_COUNT(images), &g_arena, &file));
+    const u8* d = (const u8*)file.data;
+    CHECK(file.len > 6 + 16 * ARRAY_COUNT(sizes));
+    if (file.len <= 6 + 16 * ARRAY_COUNT(sizes)) {
+        arena_restore(mark);
+        return;
+    }
+    CHECK(le16_at(d, 0) == 0 && le16_at(d, 2) == 1 && le16_at(d, 4) == ARRAY_COUNT(sizes));
+    u32 expected_offset = 6 + 16 * ARRAY_COUNT(sizes);
+    for (u32 i = 0; i < ARRAY_COUNT(sizes); ++i) {
+        u32 size = sizes[i];
+        const u8* e = d + 6 + 16 * i;
+        CHECK((u32)e[0] == (size == 256 ? 0 : size) && e[1] == e[0] && e[2] == 0 && e[3] == 0);
+        CHECK(le16_at(e, 4) == 1 && le16_at(e, 6) == 32);
+        u32 bytes = le32_at(e, 8);
+        u32 offset = le32_at(e, 12);
+        u32 mask_stride = (size + 31) / 32 * 4;
+        CHECK(bytes == 40 + size * size * 4 + mask_stride * size);
+        CHECK(offset == expected_offset);
+        CHECK((u64)offset + bytes <= file.len);
+        if ((u64)offset + bytes > file.len) break;
+        expected_offset = offset + bytes;
+        const u8* bmp = d + offset;
+        CHECK(le32_at(bmp, 0) == 40 && le32_at(bmp, 4) == size && le32_at(bmp, 8) == size * 2);
+        CHECK(le16_at(bmp, 12) == 1 && le16_at(bmp, 14) == 32 && le32_at(bmp, 16) == 0);
+        // Bottom-up BGRA rows: the file's first row is the image's last.
+        u32 wrong = 0;
+        for (u32 y = 0; y < size; ++y) {
+            const u8* row = bmp + 40 + (u64)(size - 1 - y) * size * 4;
+            for (u32 x = 0; x < size; ++x) {
+                u32 p = images[i].pixels[y * size + x];
+                const u8* q = row + x * 4;
+                wrong += q[0] != (u8)(p >> 16) || q[1] != (u8)(p >> 8) || q[2] != (u8)p || q[3] != (u8)(p >> 24);
+            }
+        }
+        CHECK(wrong == 0);
+        // The AND mask marks every pixel opaque.
+        u32 masked = 0;
+        for (u32 b = 0; b < mask_stride * size; ++b) masked += bmp[40 + size * size * 4 + b] != 0;
+        CHECK(masked == 0);
+    }
+    CHECK(expected_offset == file.len);
+    arena_restore(mark);
+
+    // Bad input and a full arena keep nothing.
+    u32 pixel = DRAW_RGB(1, 2, 3);
+    IcoImage bad[2] = { { 1, &pixel }, { 257, &pixel } };
+    u64 before = g_arena.used;
+    CHECK(!ico_encode(bad, 2, &g_arena, &file) && file.len == 0);
+    bad[1].size = 0;
+    CHECK(!ico_encode(bad, 2, &g_arena, &file));
+    bad[1].size = 1;
+    bad[1].pixels = 0;
+    CHECK(!ico_encode(bad, 2, &g_arena, &file));
+    CHECK(!ico_encode(bad, 0, &g_arena, &file));
+    CHECK(!ico_encode(0, 1, &g_arena, &file));
+    IcoImage many[ICO_MAX_IMAGES + 1] = {};
+    for (u32 i = 0; i < ARRAY_COUNT(many); ++i) many[i] = bad[0];
+    CHECK(!ico_encode(many, ARRAY_COUNT(many), &g_arena, &file));
+    CHECK(g_arena.used == before);
+    CHECK(ico_encode(many, ICO_MAX_IMAGES, &g_arena, &file) && file.len > 0);
+    arena_restore(mark);
+    Arena tiny;
+    arena_init(&tiny, arena_push(&g_arena, 64, 64), 64, "tiny");
+    CHECK(!ico_encode(bad, 1, &tiny, &file) && file.len == 0 && tiny.used == 0);
+    arena_restore(mark);
+}
+
 // ---------------------------------------------------------------------------
 // Memory and speed
 
@@ -993,6 +1091,7 @@ int main(void) {
     test_draw_text_layout();
     test_reference_renderer_rules();
     test_png_round_trip();
+    test_icon_file();
     test_golden_basic_scene();
     test_image_page();
     test_golden_image_scene();

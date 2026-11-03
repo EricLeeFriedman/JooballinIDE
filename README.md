@@ -754,6 +754,7 @@ across `src/`.
 | `src/render/` | drawing; uses only `base/` |
 | `src/render/font.*`, `glyph_atlas.*` | TrueType parser and rasterizer, glyph cache and atlas |
 | `src/render/draw.*`, `render_cpu.*` | draw lists, text layout, software reference renderer |
+| `src/render/ico.*` | Windows icon (.ico) files |
 | `src/render/render_d3d11.*`, `shaders/ui.hlsl` | Direct3D 11 backend and its shaders (Windows only) |
 | `src/ui/` | the immediate-mode UI and the views drawn with it |
 | `src/ui/ui.*`, `ui_menu.cpp`, `ui_chrome.cpp` | immediate-mode UI: layout, input, hit testing, menus, dialogs, title bar |
@@ -770,6 +771,7 @@ across `src/`.
 | `src/win32/win32_icons.*` | shell file icons for the UI |
 | `src/win32/win32_main.cpp` | the Windows application |
 | `tools/sln_dump.cpp` | console tree dumper |
+| `tools/mark_icon.cpp` | build step that draws the app mark into the exe's icon (`app.ico`, embedded by `src/win32/app.rc.in`) |
 | `tests/` | unit and integration tests with a sample solution; golden images in `tests/golden` |
 
 ## Building
