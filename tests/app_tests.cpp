@@ -2354,6 +2354,24 @@ static void benchmark_solution(const char* path, u32 runs) {
     DeleteFileW(g_app.layout_file);
 }
 
+// The IDE opens maximized however it was started: from Visual Studio's
+// debugger (SW_SHOWDEFAULT), the Start menu shortcut or Explorer
+// (SW_SHOWNORMAL), or anything else asking for a normal window. A launcher
+// that asks for a minimized or hidden start gets it.
+static void test_start_maximized(void) {
+    CHECK(app_start_show(SW_SHOWDEFAULT) == SW_SHOWMAXIMIZED);
+    CHECK(app_start_show(SW_SHOWNORMAL) == SW_SHOWMAXIMIZED);
+    CHECK(app_start_show(SW_SHOW) == SW_SHOWMAXIMIZED);
+    CHECK(app_start_show(SW_SHOWNA) == SW_SHOWMAXIMIZED);
+    CHECK(app_start_show(SW_SHOWNOACTIVATE) == SW_SHOWMAXIMIZED);
+    CHECK(app_start_show(SW_RESTORE) == SW_SHOWMAXIMIZED);
+    CHECK(app_start_show(SW_SHOWMAXIMIZED) == SW_SHOWMAXIMIZED);
+    CHECK(app_start_show(SW_SHOWMINNOACTIVE) == SW_SHOWMINNOACTIVE);
+    CHECK(app_start_show(SW_SHOWMINIMIZED) == SW_SHOWMINIMIZED);
+    CHECK(app_start_show(SW_MINIMIZE) == SW_MINIMIZE);
+    CHECK(app_start_show(SW_HIDE) == SW_HIDE);
+}
+
 // The exe carries the app mark as its first icon, the one Explorer, the
 // Start menu shortcut and a taskbar button started from that shortcut show:
 // the accent square with the light initial, at the small, large and jumbo
@@ -2439,6 +2457,7 @@ int main(int argc, char** argv) {
     test_window_surfaces();
     test_shell_window();
     test_exe_icon();
+    test_start_maximized();
 
     platform_free_block(block, size);
     CHECK(g_dialogs == 0);
