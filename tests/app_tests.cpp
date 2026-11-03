@@ -998,7 +998,7 @@ static void test_shell_solution(void) {
         char widget_path[MAX_PATH * 3], notes_path[MAX_PATH * 3];
         snprintf(widget_path, sizeof(widget_path), "%ls\\Widget.h", dir);
         snprintf(notes_path, sizeof(notes_path), "%ls\\notes.txt", dir);
-        const char* error = 0;
+        error = 0;
         CHECK(app_open_file(str_cstr(widget_path), INVALID_INDEX, &error));
         AppDocument* widget = app_active_document();
         require(widget && widget->editor.line_count > 2, "Widget.h tab to keep");
