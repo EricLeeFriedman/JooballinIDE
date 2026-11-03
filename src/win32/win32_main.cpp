@@ -6064,6 +6064,9 @@ static int app_helper_shortcut(const wchar_t* target, const wchar_t* link) {
     hr = shell_link->SetPath(target);
     if (SUCCEEDED(hr)) hr = shell_link->SetWorkingDirectory(dir);
     if (SUCCEEDED(hr)) hr = shell_link->SetDescription(L"Jooballin IDE");
+    // The exe's own icon (the app mark, app.rc), named so the shortcut and a
+    // taskbar button started from it show it.
+    if (SUCCEEDED(hr)) hr = shell_link->SetIconLocation(target, 0);
     IPersistFile* file = 0;
     if (SUCCEEDED(hr)) hr = shell_link->QueryInterface(IID_IPersistFile, (void**)&file);
     if (SUCCEEDED(hr) && file) {
@@ -6071,6 +6074,9 @@ static int app_helper_shortcut(const wchar_t* target, const wchar_t* link) {
         file->Release();
     }
     shell_link->Release();
+    // A shortcut replaced in place may still show the icon the shell cached
+    // for the old one.
+    if (SUCCEEDED(hr)) SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSH, link, 0);
     return SUCCEEDED(hr) ? 0 : 1;
 }
 

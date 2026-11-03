@@ -2259,6 +2259,66 @@ static void benchmark_solution(const char* path, u32 runs) {
     DeleteFileW(g_app.layout_file);
 }
 
+// The exe carries the app mark as its first icon, the one Explorer, the
+// Start menu shortcut and a taskbar button started from that shortcut show:
+// the accent square with the light initial, at the small, large and jumbo
+// sizes, with an alpha channel.
+static void test_exe_icon(void) {
+    HMODULE exe = LoadLibraryExA(JOOBALLIN_IDE_EXE, 0, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
+    CHECK(exe != 0);
+    if (!exe) return;
+    HRSRC group_info = FindResourceW(exe, MAKEINTRESOURCEW(1), RT_GROUP_ICON);
+    HGLOBAL group_data = group_info ? LoadResource(exe, group_info) : 0;
+    const u8* group = group_data ? (const u8*)LockResource(group_data) : 0;
+    DWORD group_size = group_info ? SizeofResource(exe, group_info) : 0;
+    CHECK(group && group_size >= 6);
+    if (group && group_size >= 6) {
+        // GRPICONDIR: reserved, type 1, count; 14 byte entries follow.
+        u32 count = (u32)group[4] | ((u32)group[5] << 8);
+        CHECK(group[2] == 1 && group[3] == 0 && count > 0 && 6 + 14 * count <= group_size);
+        b32 sizes[3] = { 0, 0, 0 };   // 16, 32, 256
+        for (u32 i = 0; i < count && 6 + 14 * (i + 1) <= group_size; ++i) {
+            const u8* e = group + 6 + 14 * i;
+            u32 bits = (u32)e[6] | ((u32)e[7] << 8);
+            CHECK(bits == 32);
+            if (e[0] == 16) sizes[0] = 1;
+            if (e[0] == 32) sizes[1] = 1;
+            if (e[0] == 0) sizes[2] = 1;
+        }
+        CHECK(sizes[0] && sizes[1] && sizes[2]);
+        int id = LookupIconIdFromDirectoryEx((PBYTE)group, TRUE, 32, 32, LR_DEFAULTCOLOR);
+        HRSRC icon_info = id ? FindResourceW(exe, MAKEINTRESOURCEW(id), RT_ICON) : 0;
+        HGLOBAL icon_data = icon_info ? LoadResource(exe, icon_info) : 0;
+        const u8* icon = icon_data ? (const u8*)LockResource(icon_data) : 0;
+        DWORD icon_size = icon_info ? SizeofResource(exe, icon_info) : 0;
+        CHECK(icon && icon_size >= sizeof(BITMAPINFOHEADER) + 32 * 32 * 4);
+        if (icon && icon_size >= sizeof(BITMAPINFOHEADER) + 32 * 32 * 4) {
+            BITMAPINFOHEADER header;
+            memcpy(&header, icon, sizeof(header));
+            CHECK(header.biSize == sizeof(header) && header.biWidth == 32 && header.biHeight == 64 &&
+                  header.biBitCount == 32);
+            static Ui ui;
+            ui_set_theme(&ui, 0);
+            u32 accent = ui.colors.accent;
+            const u8* rows = icon + sizeof(header);
+            u32 initial = 0, opaque = 0;
+            for (u32 p = 0; p < 32 * 32; ++p) {
+                const u8* q = rows + p * 4;
+                b32 is_accent = (u32)q[0] == ((accent >> 16) & 0xFF) && (u32)q[1] == ((accent >> 8) & 0xFF) &&
+                                (u32)q[2] == (accent & 0xFF);
+                initial += !is_accent;
+                opaque += q[3] == 255;
+            }
+            // The square fills the icon edge to edge; the initial covers part of it.
+            CHECK((u32)rows[0] == ((accent >> 16) & 0xFF) && (u32)rows[1] == ((accent >> 8) & 0xFF) &&
+                  (u32)rows[2] == (accent & 0xFF));
+            CHECK(initial > 0 && initial < 32 * 32 / 2);
+            CHECK(opaque == 32 * 32);
+        }
+    }
+    FreeLibrary(exe);
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && strcmp(argv[1], "--fake-msbuild") == 0) return fake_msbuild(argc, argv);
     if (argc > 1 && strcmp(argv[1], "--fake-program") == 0) return fake_program(argc, argv);
@@ -2283,6 +2343,7 @@ int main(int argc, char** argv) {
     test_warp_matches_reference_renderer();
     test_window_surfaces();
     test_shell_window();
+    test_exe_icon();
 
     platform_free_block(block, size);
     CHECK(g_dialogs == 0);
