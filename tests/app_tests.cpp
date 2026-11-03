@@ -2233,6 +2233,37 @@ static void test_shell_window(void) {
     pump_messages();
     CHECK(!IsZoomed(hwnd));
 
+    printf("shell: release outside\n");
+    // A press dragged out of the window and released there leaves the
+    // window, though the leave that came while it held the mouse was ignored.
+    settle_shell();
+    RECT outside_rect;
+    GetWindowRect(hwnd, &outside_rect);
+    POINT outside = { outside_rect.left - 40, outside_rect.top + 100 };
+    POINT cursor = {};
+    SetCursorPos(outside.x, outside.y);
+    GetCursorPos(&cursor);
+    if (cursor.x == outside.x && cursor.y == outside.y && WindowFromPoint(cursor) != hwnd) {
+        s32 status_y = (s32)w->height - 3;
+        POINT outside_client = outside;
+        ScreenToClient(hwnd, &outside_client);
+        SendMessageW(hwnd, WM_MOUSEMOVE, 0, client_lparam((s32)w->width / 2, status_y));
+        SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, client_lparam((s32)w->width / 2, status_y));
+        settle_shell();
+        CHECK(GetCapture() == hwnd);
+        // Every leave that comes while the window holds the mouse is ignored.
+        SendMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON, client_lparam(outside_client.x, outside_client.y));
+        pump_messages();
+        CHECK(w->viewport.input.mouse_inside);
+        SendMessageW(hwnd, WM_LBUTTONUP, 0, client_lparam(outside_client.x, outside_client.y));
+        CHECK(GetCapture() != hwnd);
+        pump_messages();
+        settle_shell();
+        CHECK(!w->viewport.input.mouse_inside);
+    } else {
+        printf("shell: release outside skipped (the cursor cannot be moved off the window)\n");
+    }
+
     printf("shell: close button\n");
     // The close button closes the window through the app: the layout is
     // saved and the process ends, with nothing torn down first.
