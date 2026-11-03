@@ -17,7 +17,9 @@
 // panel. The Terminal panel, under the documents with the Output panel,
 // runs PowerShell in the solution's folder (terminal.h). The Git menu and
 // the branch on the status bar work on the Git repository holding the
-// solution (git.h); Git's output goes to the Output panel too.
+// solution (git.h); Git's output goes to the Output panel too. Released
+// builds update themselves from GitHub (update.h): the Help menu checks and
+// signs in, and the status bar says when an update is ready to apply.
 //
 // Frames are drawn only when something changed, right after the swap chain is
 // ready for a new one (win32_window.h), into one of two alternating frame
@@ -26,6 +28,8 @@
 #include <commdlg.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shlguid.h>
+#include <wincrypt.h>
 #include <dwmapi.h>
 #include <math.h>
 #include <stdio.h>
@@ -38,6 +42,7 @@
 #include "ide/exclusions.h"
 #include "code/finder.h"
 #include "ide/git.h"
+#include "ide/update.h"
 #include "base/jobs.h"
 #include "base/memory.h"
 #include "base/platform.h"
@@ -53,7 +58,9 @@
 #include "ui/ui_editor.h"
 #include "ui/ui_memory.h"
 #include "ui/ui_terminal.h"
+#include "ui/ui_update.h"
 #include "ide/watch.h"
+#include "win32/version.h"
 #include "win32/win32_icons.h"
 #include "win32/win32_window.h"
 #include "ide/workspace.h"
@@ -118,6 +125,7 @@ enum AppMessage {
     APP_WM_DEFINITION,            // the completion worker answered Go To Definition
     APP_WM_WATCH,                 // another program changed the solution's files
     APP_WM_GIT,                   // the Git worker has output, a new state, or a file read
+    APP_WM_UPDATE,                // the updater has a new report
 };
 
 enum AppCommand {
@@ -206,9 +214,16 @@ enum AppCommand {
     APP_CMD_GIT_CANCEL,           // end the Git command that runs
     APP_CMD_GIT_SIGN_IN,          // GitHub, through Git Credential Manager
     APP_CMD_GIT_COMPARE,          // Compare with Remote: show its panel and compare again
+    APP_CMD_UPDATE_CHECK,         // Help > Check for Updates
+    APP_CMD_UPDATE_SIGN_IN,       // Help > Sign In to GitHub for Updates (the dialog)
+    APP_CMD_UPDATE_SIGN_OUT,
+    APP_CMD_UPDATE_RESTART,       // restart on the new (or installed) build
+    APP_CMD_UPDATE_INSTALL,       // copy the IDE to the install folder for this user
+    APP_CMD_UPDATE_SHOW_MESSAGE,  // what the updater said last, in a message box
     APP_CMD_RECENT_BASE = 100,   // + index into the recent list
     APP_CMD_CLOSE_WINDOW_BASE = 200,   // + floating window: close it and its panels
     APP_CMD_GIT_SIGN_OUT_BASE = 300,   // + index into the GitHub accounts
+    APP_CMD_UPDATE_FREQUENCY_BASE = 400,   // + UpdateFrequency
     APP_CMD_GIT_BRANCH_BASE = 1000,    // + branch index: switch to it
 };
 
@@ -493,6 +508,17 @@ struct App {
     u32         git_diff_file;       // the file the document shows, INVALID_INDEX for none
     AppDocument git_diff_doc;
     b32         git_diff_asked;      // a diff was asked for since the IDE started
+
+    // Updates (update.h): the worker (wWinMain starts it, so tests that build
+    // the application have none), its newest report and the sign-in dialog.
+    UpdateWorker update;
+    b32         update_ready;
+    UpdateReport update_report;
+    u32         update_version;
+    b32         update_started;      // the first frame was reported (the build started)
+    b32         update_check_asked;  // Check for Updates was chosen: its answer is shown
+    u32         update_check_ops;    // ... and the updater's op count then
+    UiUpdateDialog update_dialog;
 
     // Microsoft Defender exclusion offer.
     char*       defender_text;   // APP_DEFENDER_BYTES
@@ -2567,6 +2593,102 @@ static void app_git_poll(void) {
 }
 
 // ---------------------------------------------------------------------------
+// Updates.
+
+// Runs on the updater's thread when its report changes.
+static void app_update_notify(void* user) {
+    (void)user;
+    HWND hwnd = g_app.window.hwnd;
+    if (hwnd) PostMessageW(hwnd, APP_WM_UPDATE, 0, 0);
+}
+
+static void app_update_post(u32 op, String arg) {
+    if (!g_app.update_ready) {
+        app_show_error("Updates are not available: the updater did not start.", STR(""));
+        return;
+    }
+    update_worker_post(&g_app.update, op, arg);
+    app_dirty();
+}
+
+static b32 app_update_busy(const UpdateReport* r) {
+    return r->status == UPDATE_STATUS_STARTING || r->status == UPDATE_STATUS_CHECKING ||
+           r->status == UPDATE_STATUS_DOWNLOADING || r->status == UPDATE_STATUS_INSTALLING;
+}
+
+static void app_update_poll(void) {
+    if (!g_app.update_ready || !update_worker_take(&g_app.update, &g_app.update_version, &g_app.update_report)) return;
+    const UpdateReport* r = &g_app.update_report;
+    if (r->restarted) {
+        // The new build runs: this one ends the way closing it does.
+        app_layout_save();
+        TerminateProcess(GetCurrentProcess(), 0);
+        return;
+    }
+    // Check for Updates says how it went (the automatic checks only show on
+    // the status bar).
+    if (g_app.update_check_asked && r->op_count != g_app.update_check_ops && !app_update_busy(r)) {
+        g_app.update_check_asked = 0;
+        if (!g_app.update_dialog.open && r->message[0]) app_show_error("", str_cstr(r->message));
+    }
+    app_dirty();
+}
+
+// %LOCALAPPDATA% (or another known folder) followed by `rest`, in `arena`.
+static b32 app_known_folder(int csidl, const char* rest, Arena* arena, String* out) {
+    wchar_t base[MAX_PATH];
+    if (FAILED(SHGetFolderPathW(0, csidl | CSIDL_FLAG_CREATE, 0, SHGFP_TYPE_CURRENT, base))) return 0;
+    String folder = app_to_utf8(arena, base);
+    *out = folder.len ? str_concat(arena, folder, str_cstr(rest)) : folder;
+    return out->len != 0;
+}
+
+// A command line prefix that runs `program` (quoted), in `arena`.
+static String app_command_prefix(Arena* arena, String program) {
+    char line[4096];
+    u32 length = 0;
+    line[0] = 0;
+    if (!platform_append_argument(line, &length, sizeof(line), program)) return str_make("", 0);
+    return str_copy(arena, str_make(line, length));
+}
+
+// Starts the updater (at start-up, from wWinMain). Network access runs
+// %SystemRoot%\System32\curl.exe (JOOBALLIN_CURL replaces it, a command
+// line prefix); the token and the shortcut are this exe's helper modes.
+static void app_start_updater(void) {
+    Arena* arena = &g_app.memory.permanent;
+    Arena* scratch = &g_app.ui_memory.scratch;
+    UpdateConfig c;
+    memset(&c, 0, sizeof(c));
+    c.version = JOOBALLIN_VERSION;
+    c.repository = STR(JOOBALLIN_UPDATE_REPOSITORY);
+    c.client_id = STR(JOOBALLIN_GITHUB_CLIENT_ID);
+    c.exe_name = STR("JooballinIDE.exe");
+    c.api = STR("https://api.github.com");
+    c.web = STR("https://github.com");
+    String exe = str_make("", 0);
+    if (!platform_executable_path(arena, scratch, &exe)) return;
+    c.exe = exe;
+    c.helper = app_command_prefix(arena, exe);
+    String curl = str_make("", 0);
+    platform_environment(arena, scratch, "JOOBALLIN_CURL", &curl);
+    wchar_t folder[MAX_PATH];
+    if (!curl.len) {
+        UINT n = GetSystemDirectoryW(folder, MAX_PATH);
+        String system = n && n < MAX_PATH ? app_to_utf8(arena, folder) : str_make("", 0);
+        if (system.len) curl = app_command_prefix(arena, str_concat(arena, system, STR("\\curl.exe")));
+    }
+    c.curl = curl;
+    UINT n = GetWindowsDirectoryW(folder, MAX_PATH);
+    String windows = n && n < MAX_PATH ? app_to_utf8(arena, folder) : str_make("", 0);
+    if (windows.len) c.browser = app_command_prefix(arena, str_concat(arena, windows, STR("\\explorer.exe")));
+    app_known_folder(CSIDL_LOCAL_APPDATA, "\\JooballinIDE", arena, &c.data_dir);
+    app_known_folder(CSIDL_LOCAL_APPDATA, "\\Programs\\JooballinIDE", arena, &c.install_dir);
+    app_known_folder(CSIDL_PROGRAMS, "\\Jooballin IDE.lnk", arena, &c.shortcut);
+    g_app.update_ready = update_worker_init(&g_app.update, arena, &c, app_update_notify, 0);
+}
+
+// ---------------------------------------------------------------------------
 // The terminal.
 
 // Runs on a terminal thread when output arrives or the shell's state changes.
@@ -3591,6 +3713,11 @@ static void app_execute(u32 command) {
         }
         return;
     }
+    if (command >= APP_CMD_UPDATE_FREQUENCY_BASE && command < APP_CMD_UPDATE_FREQUENCY_BASE + UPDATE_FREQUENCY_COUNT) {
+        char digit = (char)('0' + (command - APP_CMD_UPDATE_FREQUENCY_BASE));
+        app_update_post(UPDATE_OP_FREQUENCY, str_make(&digit, 1));
+        return;
+    }
     if (command >= APP_CMD_RECENT_BASE && command < APP_CMD_RECENT_BASE + WORKSPACE_RECENT_CAPACITY) {
         u32 index = command - APP_CMD_RECENT_BASE;
         if (index < g_app.recent.count && app_check_unsaved(command, -1)) {
@@ -3634,6 +3761,23 @@ static void app_execute(u32 command) {
     case APP_CMD_GIT_SYNC: app_git_command(GIT_OP_SYNC, STR("")); break;
     case APP_CMD_GIT_REFRESH: app_git_command(GIT_OP_STATUS, STR("")); break;
     case APP_CMD_GIT_SIGN_IN: app_git_command(GIT_OP_SIGN_IN, STR("")); break;
+    case APP_CMD_UPDATE_CHECK:
+        g_app.update_check_asked = g_app.update_ready;
+        g_app.update_check_ops = g_app.update_report.op_count;
+        app_update_post(UPDATE_OP_CHECK, STR(""));
+        break;
+    case APP_CMD_UPDATE_SIGN_IN:
+        if (!g_app.update_dialog.open) ui_update_dialog_open(&g_app.update_dialog);
+        app_dirty();
+        break;
+    case APP_CMD_UPDATE_SIGN_OUT: app_update_post(UPDATE_OP_SIGN_OUT, STR("")); break;
+    case APP_CMD_UPDATE_RESTART:
+        // Unsaved changes are asked about first; the answer restarts again.
+        // The new build opens the solution that is open now.
+        if (app_check_unsaved(command, -1)) app_update_post(UPDATE_OP_RESTART, str_cstr(ws->path));
+        break;
+    case APP_CMD_UPDATE_INSTALL: app_update_post(UPDATE_OP_INSTALL, STR("")); break;
+    case APP_CMD_UPDATE_SHOW_MESSAGE: app_show_error("", str_cstr(g_app.update_report.message)); break;
     case APP_CMD_GIT_COMPARE: app_git_compare(); break;
     case APP_CMD_GIT_CANCEL:
         if (g_app.git_ready) git_worker_cancel(&g_app.git);
@@ -4906,6 +5050,62 @@ static u32 app_status(Ui* ui, UiRect r) {
     u32 chosen = ui_context_menu(ui, branch_id, g_app.git_branch_items, g_app.git_branch_item_count);
     if (chosen) command = chosen;
 
+    // Updates, left of the branch: what can be done about them now. Only
+    // released builds nag about signing in or failures.
+    const UpdateReport* up = &g_app.update_report;
+    char update_text[UPDATE_USER_CODE_CAPACITY + 96];
+    int update_n = 0;
+    u32 update_command = 0;
+    b32 update_ready = 0;
+    b32 released = JOOBALLIN_VERSION != 0;
+    if (g_app.update_ready) {
+        if (up->status == UPDATE_STATUS_READY) {
+            update_n = snprintf(update_text, sizeof(update_text), "Update ready: restart to apply");
+            update_command = APP_CMD_UPDATE_RESTART;
+            update_ready = 1;
+        } else if (up->install_done) {
+            update_n = snprintf(update_text, sizeof(update_text), "Installed: restart to run it");
+            update_command = APP_CMD_UPDATE_RESTART;
+            update_ready = 1;
+        } else if (up->status == UPDATE_STATUS_SIGNING_IN && up->user_code[0]) {
+            update_n = snprintf(update_text, sizeof(update_text), "Sign in: enter %s at github.com/login/device",
+                                up->user_code);
+            update_command = APP_CMD_UPDATE_SIGN_IN;
+        } else if (up->status == UPDATE_STATUS_CHECKING) {
+            update_n = snprintf(update_text, sizeof(update_text), "Checking for updates...");
+        } else if (up->status == UPDATE_STATUS_DOWNLOADING) {
+            update_n = snprintf(update_text, sizeof(update_text), "Downloading update...");
+        } else if (up->status == UPDATE_STATUS_INSTALLING) {
+            update_n = snprintf(update_text, sizeof(update_text), "Installing...");
+        } else if (up->offer_install) {
+            update_n = snprintf(update_text, sizeof(update_text), "Install Jooballin IDE");
+            update_command = APP_CMD_UPDATE_INSTALL;
+        } else if (released && up->status == UPDATE_STATUS_SIGNED_OUT) {
+            update_n = snprintf(update_text, sizeof(update_text), "Sign in to get updates");
+            update_command = APP_CMD_UPDATE_SIGN_IN;
+        } else if (released && up->status == UPDATE_STATUS_FAILED) {
+            update_n = snprintf(update_text, sizeof(update_text), "Update failed");
+            update_command = APP_CMD_UPDATE_SHOW_MESSAGE;
+        }
+    }
+    if (update_n > 0) {
+        const UiMetrics* m = &ui->m;
+        const UiColors* c = &ui->colors;
+        String label = str_make(update_text, (u32)MIN(update_n, (int)sizeof(update_text) - 1));
+        f32 width = MIN(ui_text_width(ui, UI_FONT_UI, label) + 4.0f * m->padding, ui_width(r) * 0.4f);
+        UiRect segment = ui_cut_right(&r, width);
+        UiResponse resp;
+        memset(&resp, 0, sizeof(resp));
+        if (update_command) resp = ui_interact(ui, ui_id(ui, STR("update status")), segment, 0);
+        u32 fill = resp.hovered ? c->hover : update_ready ? c->accent : c->status_bar;
+        u32 color = resp.hovered ? c->text : update_ready ? c->accent_text : c->status_text;
+        ui_fill(ui, segment, fill);
+        ui_set_clip(ui, segment);
+        ui_text(ui, UI_FONT_UI, segment, label, color, UI_ALIGN_CENTER);
+        ui_reset_clip(ui);
+        if (resp.clicked) command = update_command;
+    }
+
     char left[APP_STATUS_BYTES];
     u32 left_length = workspace_status(&g_app.workspace, left, sizeof(left));
     char right[160];
@@ -5109,16 +5309,52 @@ static u32 app_build_ui(Ui* ui, UiRect screen) {
     }
     app_menu_item(&git_items[git_count++], STR(""), 0, UI_MENU_SEPARATOR);
     app_menu_item(&git_items[git_count++], STR("Git &Output"), APP_CMD_SHOW_OUTPUT, 0);
-    static const UiMenuItem help_items[] = {
-        { STR("&About Jooballin IDE"), STR(""), APP_CMD_ABOUT, 0, 0, 0 },
+    // Help: updates, then About.
+    const UpdateReport* up = &g_app.update_report;
+    u32 unless_update = g_app.update_ready ? 0u : (u32)UI_MENU_DISABLED;
+    static const String frequency_labels[UPDATE_FREQUENCY_COUNT] = {
+        STR("&Only When Asked"), STR("On &Launch"), STR("On Launch and &Hourly"), STR("On Launch and Every &Minute"),
     };
+    UiMenuItem frequency_items[UPDATE_FREQUENCY_COUNT];
+    for (u32 i = 0; i < UPDATE_FREQUENCY_COUNT; ++i) {
+        app_menu_item(&frequency_items[i], frequency_labels[i], APP_CMD_UPDATE_FREQUENCY_BASE + i,
+                      unless_update | (up->frequency == i ? (u32)UI_MENU_CHECKED : 0u));
+    }
+    char update_account[UPDATE_LOGIN_CAPACITY + 48];
+    int update_account_n = snprintf(update_account, sizeof(update_account), "Signed In to GitHub%s%s",
+                                    up->login[0] ? " as " : "", up->login);
+    UiMenuItem help_items[10];
+    u32 help_count = 0;
+    app_menu_item(&help_items[help_count++], STR("Check for &Updates"), APP_CMD_UPDATE_CHECK,
+                  g_app.update_ready && !app_update_busy(up) ? 0u : (u32)UI_MENU_DISABLED);
+    if (g_app.update_ready && (up->status == UPDATE_STATUS_READY || up->install_done)) {
+        app_menu_item(&help_items[help_count++], STR("&Restart to Update"), APP_CMD_UPDATE_RESTART, 0);
+    }
+    app_menu_item(&help_items[help_count], STR("Check &Automatically"), 0, unless_update);
+    help_items[help_count].children = frequency_items;
+    help_items[help_count++].child_count = UPDATE_FREQUENCY_COUNT;
+    if (up->signed_in) {
+        app_menu_item(&help_items[help_count++],
+                      str_make(update_account, (u32)MIN(MAX(update_account_n, 0), (int)sizeof(update_account) - 1)), 0,
+                      UI_MENU_DISABLED | UI_MENU_CHECKED);
+        app_menu_item(&help_items[help_count++], STR("Sign &Out of Updates"), APP_CMD_UPDATE_SIGN_OUT, unless_update);
+    } else {
+        app_menu_item(&help_items[help_count++], STR("&Sign In to GitHub for Updates..."), APP_CMD_UPDATE_SIGN_IN,
+                      unless_update);
+    }
+    if (g_app.update_ready && up->offer_install) {
+        app_menu_item(&help_items[help_count++], STR("&Install for This User"), APP_CMD_UPDATE_INSTALL,
+                      app_update_busy(up) ? (u32)UI_MENU_DISABLED : 0u);
+    }
+    app_menu_item(&help_items[help_count++], STR(""), 0, UI_MENU_SEPARATOR);
+    app_menu_item(&help_items[help_count++], STR("&About Jooballin IDE"), APP_CMD_ABOUT, 0);
     const UiMenu menus[] = {
         { STR("&File"), file_items, ARRAY_COUNT(file_items) },
         { STR("&Edit"), edit_items, ARRAY_COUNT(edit_items) },
         { STR("&View"), view_items, ARRAY_COUNT(view_items) },
         { STR("&Git"), git_items, git_count },
         { STR("&Build"), build_items, ARRAY_COUNT(build_items) },
-        { STR("&Help"), help_items, ARRAY_COUNT(help_items) },
+        { STR("&Help"), help_items, help_count },
     };
 
     // The finder floats over everything (except menus) and takes the keys first.
@@ -5156,11 +5392,44 @@ static u32 app_build_ui(Ui* ui, UiRect screen) {
                              : g_app.create_kind == SCAFFOLD_PACKAGE_REFERENCE ? app_add_reference_frame(ui)
                                                                                : app_create_frame(ui);
         if (create_command) command = create_command;
+    } else if (g_app.update_dialog.open) {
+        const UpdateReport* report = &g_app.update_report;
+        char status[UPDATE_LOGIN_CAPACITY + 64];
+        int status_n = !report->signed_in ? snprintf(status, sizeof(status), "Not signed in.")
+                       : report->login[0] ? snprintf(status, sizeof(status), "Signed in to GitHub as %s.", report->login)
+                                          : snprintf(status, sizeof(status), "Signed in to GitHub.");
+        UiUpdateText text;
+        memset(&text, 0, sizeof(text));
+        text.repository = STR(JOOBALLIN_UPDATE_REPOSITORY);
+        text.status = str_make(status, (u32)MIN(MAX(status_n, 0), (int)sizeof(status) - 1));
+        text.message = str_cstr(report->message);
+        text.code = str_cstr(report->user_code);
+        text.browser = report->device_flow;
+        text.signed_in = report->signed_in;
+        text.busy = !g_app.update_ready || app_update_busy(report);
+        u32 chosen = ui_update_dialog(ui, ui_id(ui, STR("update sign in")), &g_app.update_dialog, &text);
+        if (chosen == UI_UPDATE_BROWSER) app_update_post(UPDATE_OP_DEVICE_START, STR(""));
+        if (chosen == UI_UPDATE_OPEN_PAGE) app_update_post(UPDATE_OP_OPEN_PAGE, STR(""));
+        if (chosen == UI_UPDATE_SIGN_OUT) app_update_post(UPDATE_OP_SIGN_OUT, STR(""));
+        if (chosen == UI_UPDATE_COPY_CODE && ui->clipboard_set) ui->clipboard_set(ui->clipboard_user, text.code);
+        if (chosen == UI_UPDATE_USE_TOKEN) {
+            // The token goes to the updater's thread and leaves the dialog.
+            app_update_post(UPDATE_OP_SET_TOKEN, str_trim(ui_text_field_string(&g_app.update_dialog.token)));
+            ui_update_dialog_clear_token(&g_app.update_dialog);
+        }
     } else if (g_app.about_open) {
+        char about[256];
+        u32 build = JOOBALLIN_VERSION;
+        int about_n = build ? snprintf(about, sizeof(about), "Jooballin IDE\nVersion %u (%.7s)\n\n", build,
+                                       JOOBALLIN_COMMIT)
+                            : snprintf(about, sizeof(about), "Jooballin IDE\nLocal build (it never updates itself)\n\n");
+        if (about_n > 0 && about_n < (int)sizeof(about)) {
+            about_n += snprintf(about + about_n, sizeof(about) - (u32)about_n,
+                                "Everything here is drawn by the IDE's own renderer, font rasterizer and user "
+                                "interface.");
+        }
         u32 chosen = ui_message_box(ui, ui_id(ui, STR("about")), STR("About Jooballin IDE"),
-                                    STR("Jooballin IDE\n\nEverything here is drawn by the IDE's "
-                                        "own renderer, font rasterizer and user interface."),
-                                    ok, 1, 0);
+                                    str_make(about, (u32)MIN(MAX(about_n, 0), (int)sizeof(about) - 1)), ok, 1, 0);
         if (chosen) g_app.about_open = 0;
     } else if (g_app.prompt_open) {
         static const String answers[] = { STR("Save"), STR("Don't Save"), STR("Cancel") };
@@ -5278,6 +5547,11 @@ static void app_frame(Win32Window* window, void* user) {
     } else if (result == RENDER_FAILED) {
         window->render_failed = 1;
     }
+    // This build started: an update's trial is over (update.h).
+    if (index == 0 && result == RENDER_OK && g_app.update_ready && !g_app.update_started) {
+        g_app.update_started = 1;
+        update_worker_post(&g_app.update, UPDATE_OP_STARTED, STR(""));
+    }
     app_post_command(command);
     // The layout gained or lost a floating window.
     for (u32 i = 1; i < DOCK_MAX_WINDOWS; ++i) {
@@ -5372,6 +5646,10 @@ static b32 app_hook(Win32Window* window, UINT message, WPARAM wparam, LPARAM lpa
         return 1;
     case APP_WM_GIT:
         app_git_poll();
+        *result = 0;
+        return 1;
+    case APP_WM_UPDATE:
+        app_update_poll();
         *result = 0;
         return 1;
     case WM_ACTIVATEAPP:
@@ -5477,7 +5755,8 @@ static u64 app_document_memory(void) {
     u64 terminal = terminal_runner_memory_required() +
                    terminal_screen_memory_required(APP_TERMINAL_COLUMNS, APP_TERMINAL_ROWS, APP_TERMINAL_SCROLLBACK) +
                    APP_TERMINAL_CHUNK + APP_TERMINAL_INPUT + APP_DOCUMENT_PATH + 4 * 64;
-    return editors + welcome + kinds + build + diff + terminal + git_worker_memory_required() + 64;
+    return editors + welcome + kinds + build + diff + terminal + git_worker_memory_required() +
+           update_worker_memory_required() + KB(64);
 }
 
 static b32 app_init_documents(void) {
@@ -5703,6 +5982,139 @@ static b32 app_init(HINSTANCE instance, b32 force_software, const wchar_t* path,
     return 1;
 }
 
+// ---------------------------------------------------------------------------
+// Helper modes. The updater (update.h) runs this exe as
+//   JooballinIDE.exe --token-read PATH     prints the decrypted sign-in
+//   JooballinIDE.exe --token-write PATH    encrypts standard input into PATH
+//   JooballinIDE.exe --shortcut TARGET LINK   makes a Start menu shortcut
+// in a process of its own, so the heap use of DPAPI and of the shell's COM
+// objects never happens in the IDE's process. The token is encrypted for
+// the Windows user (other accounts and copied files cannot read it) and
+// never written anywhere unencrypted.
+
+static int app_helper_token_read(const wchar_t* path) {
+    HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
+    if (file == INVALID_HANDLE_VALUE) return 2;
+    static BYTE data[KB(16)];
+    DWORD size = 0;
+    BOOL ok = ReadFile(file, data, sizeof(data), &size, 0);
+    CloseHandle(file);
+    // Anything empty or larger than a sign-in is damaged: signed out.
+    if (!ok || size == 0 || size == sizeof(data)) return 1;
+    DATA_BLOB in;
+    in.cbData = size;
+    in.pbData = data;
+    DATA_BLOB out;
+    ZeroMemory(&out, sizeof(out));
+    if (!CryptUnprotectData(&in, 0, 0, 0, 0, CRYPTPROTECT_UI_FORBIDDEN, &out)) return 1;
+    HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD put = 0;
+    ok = output && output != INVALID_HANDLE_VALUE && WriteFile(output, out.pbData, out.cbData, &put, 0) &&
+         put == out.cbData;
+    SecureZeroMemory(out.pbData, out.cbData);
+    LocalFree(out.pbData);
+    return ok ? 0 : 1;
+}
+
+static int app_helper_token_write(const wchar_t* path) {
+    static BYTE text[KB(8)];
+    DWORD size = 0;
+    HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+    for (;;) {
+        DWORD got = 0;
+        if (size == sizeof(text)) return 1;
+        if (!ReadFile(input, text + size, sizeof(text) - size, &got, 0) || got == 0) break;
+        size += got;
+    }
+    if (!size) return 1;
+    DATA_BLOB in;
+    in.cbData = size;
+    in.pbData = text;
+    DATA_BLOB out;
+    ZeroMemory(&out, sizeof(out));
+    BOOL ok = CryptProtectData(&in, L"Jooballin IDE GitHub sign-in", 0, 0, 0, CRYPTPROTECT_UI_FORBIDDEN, &out);
+    SecureZeroMemory(text, sizeof(text));
+    if (!ok) return 1;
+    // Written whole: a temporary file, then a rename over the old one.
+    static wchar_t temp[32768];
+    ok = swprintf(temp, ARRAY_COUNT(temp), L"%ls.tmp", path) > 0;
+    HANDLE file = ok ? CreateFileW(temp, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0)
+                     : INVALID_HANDLE_VALUE;
+    ok = file != INVALID_HANDLE_VALUE;
+    DWORD put = 0;
+    if (ok) {
+        ok = WriteFile(file, out.pbData, out.cbData, &put, 0) && put == out.cbData;
+        CloseHandle(file);
+        ok = ok && MoveFileExW(temp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+        if (!ok) DeleteFileW(temp);
+    }
+    LocalFree(out.pbData);
+    return ok ? 0 : 1;
+}
+
+static int app_helper_shortcut(const wchar_t* target, const wchar_t* link) {
+    if (FAILED(CoInitializeEx(0, COINIT_APARTMENTTHREADED))) return 1;
+    static wchar_t dir[32768];
+    lstrcpynW(dir, target, ARRAY_COUNT(dir));
+    wchar_t* slash = wcsrchr(dir, L'\\');
+    if (slash) *slash = 0;
+    IShellLinkW* shell_link = 0;
+    HRESULT hr = CoCreateInstance(CLSID_ShellLink, 0, CLSCTX_INPROC_SERVER, IID_IShellLinkW, (void**)&shell_link);
+    if (FAILED(hr) || !shell_link) return 1;
+    hr = shell_link->SetPath(target);
+    if (SUCCEEDED(hr)) hr = shell_link->SetWorkingDirectory(dir);
+    if (SUCCEEDED(hr)) hr = shell_link->SetDescription(L"Jooballin IDE");
+    IPersistFile* file = 0;
+    if (SUCCEEDED(hr)) hr = shell_link->QueryInterface(IID_IPersistFile, (void**)&file);
+    if (SUCCEEDED(hr) && file) {
+        hr = file->Save(link, TRUE);
+        file->Release();
+    }
+    shell_link->Release();
+    return SUCCEEDED(hr) ? 0 : 1;
+}
+
+// Runs a helper mode named by the command line; returns -1 when there is none.
+static int app_helper(int argc, LPWSTR* argv) {
+    if (!argv || argc < 3) return -1;
+    if (lstrcmpW(argv[1], L"--token-read") == 0) return app_helper_token_read(argv[2]);
+    if (lstrcmpW(argv[1], L"--token-write") == 0) return app_helper_token_write(argv[2]);
+    if (argc >= 4 && lstrcmpW(argv[1], L"--shortcut") == 0) return app_helper_shortcut(argv[2], argv[3]);
+    return -1;
+}
+
+// A released build's first step (update.h): a new build's first launch is
+// recorded as its trial; a build whose trial is still recorded never drew a
+// frame, so the previous build is put back and started instead, with the
+// same command line. Returns 1 when this process should end.
+static b32 app_roll_back_if_needed(void) {
+    u32 version = JOOBALLIN_VERSION;   // a variable: no constant condition
+    if (!version) return 0;
+    static u8 block[KB(256)];
+    Arena arena;
+    arena_init(&arena, block, sizeof(block), "launch");
+    String exe = str_make("", 0), data_dir = str_make("", 0);
+    if (!platform_executable_path(&arena, &arena, &exe) ||
+        !app_known_folder(CSIDL_LOCAL_APPDATA, "\\JooballinIDE", &arena, &data_dir)) {
+        return 0;
+    }
+    if (update_launch(&arena, exe, data_dir, version) != UPDATE_LAUNCH_ROLL_BACK) return 0;
+    static wchar_t program[32768];
+    static wchar_t line[32768];
+    app_to_wide(exe, program, ARRAY_COUNT(program));
+    lstrcpynW(line, GetCommandLineW(), ARRAY_COUNT(line));
+    STARTUPINFOW startup;
+    ZeroMemory(&startup, sizeof(startup));
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof(pi));
+    if (CreateProcessW(program, line, 0, 0, FALSE, 0, 0, 0, &startup, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    return 1;
+}
+
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR command_line, int show) {
     (void)prev;
     (void)command_line;
@@ -5710,11 +6122,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR command_line, int 
     const wchar_t* path = 0;
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    int helper = app_helper(argc, argv);
+    if (helper >= 0) return helper;
+    if (app_roll_back_if_needed()) return 0;
     for (int i = 1; argv && i < argc; ++i) {
         if (lstrcmpiW(argv[i], L"--warp") == 0) force_software = 1;
         else path = argv[i];
     }
     if (!app_init(instance, force_software, path, show == SW_SHOWDEFAULT ? SW_SHOWMAXIMIZED : show)) return 1;
+    app_start_updater();
     Win32Window* windows[DOCK_MAX_WINDOWS];
     for (u32 i = 0; i < DOCK_MAX_WINDOWS; ++i) windows[i] = app_window(i);
     return win32_run(windows, DOCK_MAX_WINDOWS);

@@ -62,6 +62,8 @@ set(JOOBALLIN_CORE_SOURCES
     src/base/jobs.cpp
     src/base/xml.h
     src/base/xml.cpp
+    src/base/sha256.h
+    src/base/sha256.cpp
     src/base/platform.h
     # solution/ - the solution model, its loaders and the Solution Explorer tree.
     src/solution/solution.h
@@ -88,7 +90,7 @@ set(JOOBALLIN_CORE_SOURCES
     src/code/finder.cpp
     src/code/editor.h
     src/code/editor.cpp
-    # ide/ - what the IDE does, without UI: workspace, build, debug, create, terminal, Git.
+    # ide/ - what the IDE does, without UI: workspace, build, debug, create, terminal, Git, updates.
     src/ide/workspace.h
     src/ide/workspace.cpp
     src/ide/explorer.h
@@ -110,6 +112,8 @@ set(JOOBALLIN_CORE_SOURCES
     src/ide/terminal.cpp
     src/ide/git.h
     src/ide/git.cpp
+    src/ide/update.h
+    src/ide/update.cpp
     # render/ - fonts, glyph atlas, draw lists and the reference renderer.
     src/render/font.h
     src/render/font.cpp
@@ -139,6 +143,8 @@ set(JOOBALLIN_CORE_SOURCES
     src/ui/ui_create.cpp
     src/ui/ui_terminal.h
     src/ui/ui_terminal.cpp
+    src/ui/ui_update.h
+    src/ui/ui_update.cpp
 )
 if(WIN32)
     list(APPEND JOOBALLIN_CORE_SOURCES src/base/platform_win32.cpp)
@@ -157,8 +163,40 @@ else()
     target_link_libraries(jooballin_core PUBLIC Threads::Threads)
 endif()
 
+# The build's version. CI stamps the builds it releases (pushes to main) with
+# its run number; a local build is version 0, which never updates or
+# installs itself (so it never replaces a debug build).
+set(JOOBALLIN_VERSION "0" CACHE STRING "Build number stamped into the IDE (0: a local build)")
+set(JOOBALLIN_COMMIT "" CACHE STRING "The commit built (hex)")
+set(JOOBALLIN_UPDATE_REPOSITORY "EricLeeFriedman/JooballinIDE" CACHE STRING "The GitHub repository whose releases update the IDE")
+set(JOOBALLIN_GITHUB_CLIENT_ID "" CACHE STRING "A GitHub App's client ID for signing in with the browser (empty: tokens only)")
+if(NOT JOOBALLIN_VERSION MATCHES "^[0-9]+$" OR JOOBALLIN_VERSION GREATER 4294967295)
+    message(FATAL_ERROR "JOOBALLIN_VERSION must be a number below 2^32.")
+endif()
+if(NOT JOOBALLIN_COMMIT MATCHES "^[0-9a-fA-F]*$")
+    message(FATAL_ERROR "JOOBALLIN_COMMIT must be a hex commit hash.")
+endif()
+if(NOT JOOBALLIN_UPDATE_REPOSITORY MATCHES "^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")
+    message(FATAL_ERROR "JOOBALLIN_UPDATE_REPOSITORY must be owner/name.")
+endif()
+if(NOT JOOBALLIN_GITHUB_CLIENT_ID MATCHES "^[A-Za-z0-9._-]*$")
+    message(FATAL_ERROR "JOOBALLIN_GITHUB_CLIENT_ID must be a GitHub App client ID.")
+endif()
+math(EXPR JOOBALLIN_VERSION_HIGH "${JOOBALLIN_VERSION} / 65536")
+math(EXPR JOOBALLIN_VERSION_LOW "${JOOBALLIN_VERSION} % 65536")
+if(JOOBALLIN_VERSION EQUAL 0)
+    set(JOOBALLIN_VERSION_TEXT "dev")
+else()
+    string(SUBSTRING "${JOOBALLIN_COMMIT}" 0 7 JOOBALLIN_COMMIT_SHORT)
+    set(JOOBALLIN_VERSION_TEXT "${JOOBALLIN_VERSION} (${JOOBALLIN_COMMIT_SHORT})")
+endif()
+set(JOOBALLIN_GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+
 # The IDE itself (Windows only).
 if(WIN32)
+    enable_language(RC)
+    configure_file(src/win32/version.h.in "${JOOBALLIN_GENERATED_DIR}/win32/version.h" @ONLY)
+    configure_file(src/win32/app.rc.in "${JOOBALLIN_GENERATED_DIR}/app.rc" @ONLY)
     # HLSL shaders are compiled to bytecode headers at build time with the
     # Windows SDK's fxc; nothing is compiled at run time.
     set(JOOBALLIN_FXC_HINTS)
@@ -219,13 +257,17 @@ if(WIN32)
     target_link_libraries(jooballin_win32_ui PUBLIC jooballin_d3d11 user32 gdi32 comctl32 shell32 ole32)
 
     # The application: every window is drawn by the IDE's own renderer and UI.
-    add_executable(JooballinIDE WIN32 src/win32/win32_main.cpp src/win32/app.manifest)
+    # Its version comes from the generated version.h and app.rc.
+    add_executable(JooballinIDE WIN32 src/win32/win32_main.cpp src/win32/app.manifest
+        "${JOOBALLIN_GENERATED_DIR}/app.rc")
     source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}/src" PREFIX src FILES
         src/render/render_d3d11.h src/render/render_d3d11.cpp
         src/win32/win32_window.h src/win32/win32_window.cpp
         src/win32/win32_icons.h src/win32/win32_icons.cpp
         src/win32/win32_main.cpp src/win32/app.manifest)
-    target_link_libraries(JooballinIDE PRIVATE jooballin_win32_ui comdlg32 shell32 ole32 dwmapi)
+    target_include_directories(JooballinIDE PRIVATE "${JOOBALLIN_GENERATED_DIR}")
+    # crypt32: DPAPI, used only by the token helper mode (its own process).
+    target_link_libraries(JooballinIDE PRIVATE jooballin_win32_ui comdlg32 shell32 ole32 dwmapi crypt32)
 endif()
 
 # Console tool that prints the explorer tree (all platforms).
@@ -256,8 +298,8 @@ if(BUILD_TESTING)
     if(WIN32)
         # The Direct3D renderer on WARP and the application's windows.
         add_executable(jooballin_app_tests tests/app_tests.cpp src/win32/app.manifest)
-        target_link_libraries(jooballin_app_tests PRIVATE jooballin_win32_ui comdlg32 shell32 ole32 dwmapi)
-        target_include_directories(jooballin_app_tests PRIVATE tests)
+        target_link_libraries(jooballin_app_tests PRIVATE jooballin_win32_ui comdlg32 shell32 ole32 dwmapi crypt32)
+        target_include_directories(jooballin_app_tests PRIVATE tests "${JOOBALLIN_GENERATED_DIR}")
         target_compile_definitions(jooballin_app_tests PRIVATE JOOBALLIN_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/golden")
         add_test(NAME jooballin_app_tests COMMAND jooballin_app_tests)
         set_tests_properties(jooballin_app_tests PROPERTIES TIMEOUT 120)

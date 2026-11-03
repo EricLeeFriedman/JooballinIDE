@@ -131,10 +131,17 @@ enum PlatformProcessFlags {
     // A windowed program (File Explorer, Windows Terminal): no console window
     // is made for it (Windows).
     PLATFORM_PROCESS_GUI = 4,
+    // With CAPTURE: standard input is a pipe the IDE writes with
+    // platform_process_write (secrets go this way, never on the command
+    // line, where other processes can read them). The program sees the end
+    // of its input after platform_process_close_input. Without it the
+    // input is empty.
+    PLATFORM_PROCESS_INPUT = 8,
 };
 struct PlatformProcess {
     u64 process;
     u64 output;   // read end of the output pipe
+    u64 input;    // write end of the input pipe (PLATFORM_PROCESS_INPUT)
     u64 group;    // Windows job object; process group on POSIX
     u32 flags;
     b32 exited;
@@ -151,6 +158,12 @@ u32  platform_process_read(PlatformProcess* p, void* buffer, u32 capacity, u32 t
 // Returns 1 when the process has exited (waiting up to `timeout_ms`), with
 // its exit code.
 b32  platform_process_wait(PlatformProcess* p, u32 timeout_ms, s32* exit_code);
+// Sends all of `data` to the input of a PLATFORM_PROCESS_INPUT process.
+// Returns 0 when it cannot (the program closed its input or exited). A
+// write larger than the pipe (64 KiB) waits for the program to read.
+b32  platform_process_write(PlatformProcess* p, const void* data, u32 size);
+// Closes the input pipe: the program reads the end of its input.
+void platform_process_close_input(PlatformProcess* p);
 // Ends the process and every process it started. Safe to call from another
 // thread while one reads its output.
 void platform_process_kill(PlatformProcess* p);
@@ -194,6 +207,8 @@ void platform_terminal_close(PlatformTerminal* t);
 
 // The directory holding the running executable (copied into `arena`).
 b32 platform_executable_directory(Arena* arena, Arena* scratch, String* out);
+// The running executable's full path (copied into `arena`).
+b32 platform_executable_path(Arena* arena, Arena* scratch, String* out);
 
 // TCP sockets on the loopback interface (127.0.0.1), used to drive another
 // program (the RAD Debugger's IPC port). Calls block for at most their

@@ -452,6 +452,41 @@ software rasterizer.
     signing in or out) and **Sign Out of GitHub**.
   * Git is `git` on `PATH`; set `JOOBALLIN_GIT` to use another command.
     Without Git the branch still shows; the commands say Git was not found.
+* **Installing and updates.** Every push to `main` that passes CI becomes a
+  GitHub release (`v<run number>`) holding `JooballinIDE.exe` and
+  `latest.txt` (its version, commit, size and SHA-256). The repository is
+  private, so the first copy is downloaded from the Releases page in a
+  browser signed in to GitHub; after that the IDE updates itself.
+  * **Installing.** A released build running from anywhere other than
+    `%LOCALAPPDATA%\Programs\JooballinIDE` offers **Install Jooballin IDE**
+    on the status bar (and **Help > Install for This User**): it copies itself
+    there and adds a Start menu shortcut. It is per user, so there is no
+    administrator prompt.
+  * **Signing in.** **Help > Sign In to GitHub for Updates...** takes a
+    fine-grained personal access token limited to the repository with only
+    **Contents: Read**, or, in builds made with a GitHub App's client ID
+    (the repository variable `JOOBALLIN_GITHUB_CLIENT_ID`), signs in with the
+    browser: the IDE shows a code to enter at github.com/login/device. The
+    sign-in is kept in `%LOCALAPPDATA%\JooballinIDE\github-token.bin`,
+    encrypted for the Windows user (DPAPI); **Help > Sign Out of Updates**
+    deletes it. Everyone who should get updates needs read access to the
+    repository and signs in as themselves.
+  * **Updating.** The IDE checks on launch and then hourly (**Help > Check
+    Automatically** chooses: only when asked, on launch, hourly or every
+    minute; **Help > Check for Updates** checks now). A newer release is
+    downloaded next to the running exe, checked against the size and SHA-256
+    in `latest.txt` (a bad download is deleted and tried again later), and
+    put in place of the running exe, which becomes `JooballinIDE.exe.old`.
+    The status bar then says **Update ready: restart to apply**; clicking it
+    asks about unsaved changes, starts the new build on the open solution
+    and closes this one. If a new build fails before it draws its first
+    frame, its next launch puts the previous build back and that version is
+    never downloaded again.
+  * Everything runs on a background thread; the network is reached through
+    Windows' own `curl.exe` (Windows 10 1803 and later; set `JOOBALLIN_CURL`
+    to use another command), which reads its settings, the token included,
+    from a pipe, never from its command line. Builds made outside CI are
+    version 0: they never update or install themselves.
 * **Docking.** Every panel (documents, the Solution Explorers, Details,
   Renderer Statistics, the Output, Find Results and Terminal panels, the
   welcome page) lives in a docking layout like
@@ -758,6 +793,12 @@ on an explicitly matched Windows runner. See [CLAUDE.md](CLAUDE.md) for the
 verification commands and contributor rules. CI's `Build verification` check
 only passes after all platform jobs succeed; make it a required status check
 where branch protection is available.
+
+A build's version comes from `-DJOOBALLIN_VERSION=N` (with
+`JOOBALLIN_COMMIT`, `JOOBALLIN_UPDATE_REPOSITORY` and
+`JOOBALLIN_GITHUB_CLIENT_ID`); CI sets them for pushes to `main`, which its
+`Release` job publishes. Without them a build is version 0 ("dev"), shown in
+**Help > About** and Explorer's file details, and never replaces itself.
 
 Linux (core library, dump tool and tests only):
 
