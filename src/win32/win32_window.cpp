@@ -451,7 +451,8 @@ LRESULT win32_window_message(Win32Window* window, UINT message, WPARAM wparam, L
             window->dirty = 1;
         }
         // Leaves were ignored while the window held the mouse. Tracking again
-        // posts one at once if the button went up outside the window.
+        // makes Windows post one if the button went up outside the window:
+        // at once, or when its input thread next sees where the mouse is.
         if ((HWND)lparam != hwnd) win32_track_mouse(window, 0);
         return 0;
     case WM_KEYDOWN:
