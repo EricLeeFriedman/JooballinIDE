@@ -2867,6 +2867,12 @@ static void test_terminal_view(void) {
     ui_input_wheel(&rig.vp.input, -0.25f, 0.0f);
     build_terminal(&rig, &view);
     CHECK(TERMINAL_SENT("\x1bOB"));
+    // Lines that do not all fit the input are not sent at all.
+    g_terminal_length = sizeof(g_terminal_out) - 4;
+    ui_input_wheel(&rig.vp.input, 1.0f, 0.0f);
+    build_terminal(&rig, &view);
+    CHECK(g_terminal_length == sizeof(g_terminal_out) - 4);
+    g_terminal_length = 0;
     // Ctrl + wheel is left to the application (zoom).
     rig.vp.input.modifiers = UI_MOD_CTRL;
     ui_input_wheel(&rig.vp.input, 1.0f, 0.0f);

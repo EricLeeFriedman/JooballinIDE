@@ -355,13 +355,18 @@ void ui_terminal(Ui* ui, UiId id, UiRect r, TerminalScreen* s, UiTerminalView* v
         if (lines == 0.0f) lines = input->wheel > 0.0f ? 1.0f : -1.0f;
         if (s->alternate) {
             // A full-screen program (a pager, an editor) has no scrollback:
-            // like Windows Terminal, the wheel sends it Up or Down per line.
+            // like Windows Terminal, the wheel sends it Up or Down per line,
+            // all of them or (when the input is full) none.
             char bytes[16];
+            char keys[64 * sizeof(bytes)];
             u32 n = ui_terminal_key_bytes(lines > 0.0f ? UI_KEY_UP : UI_KEY_DOWN, 0, s->modes, bytes, sizeof(bytes));
             u32 count = (u32)MIN(fabsf(lines), 64.0f);
+            u32 total = 0;
             for (u32 i = 0; i < count && n; ++i) {
-                if (ut_append(out, length, capacity, bytes, n)) result->typed = 1;
+                memcpy(keys + total, bytes, n);
+                total += n;
             }
+            if (total && ut_append(out, length, capacity, keys, total)) result->typed = 1;
         } else {
             s32 back = (s32)view->scroll_back + (s32)lines;
             u32 before = view->scroll_back;
