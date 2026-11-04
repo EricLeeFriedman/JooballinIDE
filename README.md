@@ -155,6 +155,11 @@ software rasterizer.
   project file opens as text; other nodes show their details (full path,
   item type, project properties, ...). **View > New Solution Explorer View**
   adds up to three more Solution Explorers that expand independently.
+  **Track Active Item**, the button on each Solution Explorer's toolbar (and
+  in its context menu), is on by default: when a file of the solution
+  becomes the active tab (a tab clicked, a file opened), the view expands
+  its folders, selects it and scrolls to it, like Visual Studio's option of
+  that name. Each view has its own, kept between runs.
   Right-clicking a file, project or solution (or a document's tab) offers
   **Open Containing Folder in File Explorer** (the file selected) and **Open
   Containing Folder in Terminal** (Windows Terminal, else `cmd.exe`); a

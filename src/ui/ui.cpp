@@ -771,6 +771,20 @@ void ui_icon(Ui* ui, UiRect r, u32 icon, u32 color) {
         ui_fill(ui, ui_rect(x, mid - t * 0.5f, x + size * 0.5f, mid + t * 0.5f), color);
         break;
     }
+    case UI_ICON_SWITCH: {
+        // An arrow pointing right above one pointing left.
+        f32 head = ui_round(size * 0.3f);
+        f32 top = y + head;
+        f32 bottom = y + size - head - t;
+        f32 tip = x + size - t;
+        ui_fill(ui, ui_rect(x, top, x + size, top + t), color);
+        ui_dots(ui, tip - head, top - head, 1.0f, 1.0f, (u32)head + 1, t, color);
+        ui_dots(ui, tip - head, top + head, 1.0f, -1.0f, (u32)head + 1, t, color);
+        ui_fill(ui, ui_rect(x, bottom, x + size, bottom + t), color);
+        ui_dots(ui, x + head, bottom - head, -1.0f, 1.0f, (u32)head + 1, t, color);
+        ui_dots(ui, x + head, bottom + head, -1.0f, -1.0f, (u32)head + 1, t, color);
+        break;
+    }
     case UI_ICON_CHECK: {
         f32 third = ui_round(size / 3.0f);
         ui_dots(ui, x, y + size * 0.5f, 1.0f, 1.0f, (u32)third + 1, t, color);
