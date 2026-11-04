@@ -4,6 +4,7 @@
 #include "ide/build.h"
 #include "ide/debugger.h"
 #include "base/hash.h"
+#include "base/json.h"
 #include "solution/tree.h"
 
 #include <stdio.h>
@@ -21,6 +22,7 @@ b32 build_project_buildable(const Solution* sol, u32 project) {
     case PROJECT_KIND_VB:
     case PROJECT_KIND_FSHARP:
     case PROJECT_KIND_OTHER_MSBUILD:
+    case PROJECT_KIND_CMAKE:
         return 1;
     default:
         return 0;
@@ -213,14 +215,26 @@ u32 build_projects(const Solution* sol, u32* out, u32 capacity) {
 void build_selection_default(const Solution* sol, BuildSelection* out) {
     out->project = INVALID_INDEX;
     out->config = INVALID_INDEX;
+    // Of a folder's CMake targets a program comes first, as Visual Studio's
+    // startup item: the first the top CMakeLists.txt declares, else the
+    // first declared anywhere.
+    u32 program = INVALID_INDEX, top_program = INVALID_INDEX;
     for (u32 i = 0; i < sol->project_count; ++i) {
         if (!build_project_buildable(sol, i)) continue;
         if (out->project == INVALID_INDEX) out->project = i;
-        if (str_eq_nocase(sol->projects[i].name, sol->name)) {
+        const Project* p = &sol->projects[i];
+        if (p->flags & PROJECT_FLAG_PROGRAM) {
+            if (program == INVALID_INDEX) program = i;
+            if (top_program == INVALID_INDEX && path_eq(p->dir, sol->dir)) top_program = i;
+        }
+        if (str_eq_nocase(p->name, sol->name)) {
             out->project = i;
+            program = top_program = INVALID_INDEX;
             break;
         }
     }
+    if (top_program != INVALID_INDEX) out->project = top_program;
+    else if (program != INVALID_INDEX) out->project = program;
     if (sol->config_count == 0) return;
     static const char* const names[] = { "Development Editor", "Debug" };
     static const char* const platforms[] = { "x64", "Win64", "Any CPU", "AnyCPU" };
@@ -329,6 +343,16 @@ b32 build_request_init(BuildRequest* request, const Solution* sol, u32 project, 
     build_project_config(sol, project, config, &pc);
     request->action = action;
     request->kind = p->kind;
+    if (p->kind == PROJECT_KIND_CMAKE) {
+        char buffer[BUILD_PATH_CAPACITY * 2];
+        Arena arena;
+        arena_init(&arena, buffer, sizeof(buffer), "build dir");
+        String build_dir = build_cmake_build_dir(&arena, sol->dir, pc.configuration, pc.platform);
+        if (!build_dir.len || !build_copy(request->build_dir, sizeof(request->build_dir), build_dir) ||
+            !build_copy(request->source_dir, sizeof(request->source_dir), sol->dir)) {
+            return 0;
+        }
+    }
     request->restore = (p->flags & PROJECT_FLAG_SDK_STYLE) != 0;
     for (u32 i = 0; !request->restore && i < p->reference_count; ++i) {
         u32 r = p->first_reference + i;
@@ -424,87 +448,6 @@ b32 build_msbuild_arguments(const BuildRequest* request, b32 query, char* line, 
 // ---------------------------------------------------------------------------
 // -getProperty output.
 
-static void json_skip_space(String text, u32* at) {
-    while (*at < text.len && char_is_space(text.data[*at])) ++*at;
-}
-
-static u32 json_hex4(String text, u32 at, b32* ok) {
-    u32 value = 0;
-    for (u32 i = 0; i < 4; ++i) {
-        char c = at + i < text.len ? text.data[at + i] : 0;
-        u32 digit = c >= '0' && c <= '9' ? (u32)(c - '0')
-                  : c >= 'a' && c <= 'f' ? (u32)(c - 'a' + 10)
-                  : c >= 'A' && c <= 'F' ? (u32)(c - 'A' + 10) : 16u;
-        if (digit == 16) *ok = 0;
-        value = value * 16 + (digit & 15);
-    }
-    return value;
-}
-
-static u32 json_utf8(u32 cp, char* out) {
-    if (cp < 0x80) { out[0] = (char)cp; return 1; }
-    if (cp < 0x800) { out[0] = (char)(0xC0 | (cp >> 6)); out[1] = (char)(0x80 | (cp & 0x3F)); return 2; }
-    if (cp < 0x10000) {
-        out[0] = (char)(0xE0 | (cp >> 12));
-        out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
-        out[2] = (char)(0x80 | (cp & 0x3F));
-        return 3;
-    }
-    out[0] = (char)(0xF0 | (cp >> 18));
-    out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
-    out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
-    out[3] = (char)(0x80 | (cp & 0x3F));
-    return 4;
-}
-
-// A string starting at text[*at] == '"', decoded into `arena` (null
-// terminated). Leaves *at after the closing quote.
-static b32 json_string(Arena* arena, String text, u32* at, String* out) {
-    if (*at >= text.len || text.data[*at] != '"') return 0;
-    u32 start = *at + 1;
-    u32 end = start;
-    while (end < text.len && text.data[end] != '"') end += text.data[end] == '\\' ? 2 : 1;
-    if (end >= text.len) return 0;
-    char* buffer = (char*)arena_push(arena, (u64)(end - start) + 1, 1);
-    if (!buffer) return 0;
-    u32 len = 0;
-    b32 ok = 1;
-    for (u32 i = start; i < end; ++i) {
-        char c = text.data[i];
-        if (c != '\\') {
-            buffer[len++] = c;
-            continue;
-        }
-        char e = text.data[++i];
-        switch (e) {
-        case 'n': buffer[len++] = '\n'; break;
-        case 't': buffer[len++] = '\t'; break;
-        case 'r': buffer[len++] = '\r'; break;
-        case 'b': buffer[len++] = '\b'; break;
-        case 'f': buffer[len++] = '\f'; break;
-        case 'u': {
-            u32 cp = json_hex4(text, i + 1, &ok);
-            i += 4;
-            if (cp >= 0xD800 && cp < 0xDC00 && i + 6 < end && text.data[i + 1] == '\\' && text.data[i + 2] == 'u') {
-                u32 low = json_hex4(text, i + 3, &ok);
-                if (low >= 0xDC00 && low < 0xE000) {
-                    cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
-                    i += 6;
-                }
-            }
-            // Escapes never grow the text: \uXXXX is six bytes, UTF-8 at most four.
-            len += json_utf8(cp, buffer + len);
-            break;
-        }
-        default: buffer[len++] = e; break;   // \" \\ \/
-        }
-    }
-    buffer[len] = 0;
-    *out = str_make(buffer, len);
-    *at = end + 1;
-    return ok;
-}
-
 b32 build_parse_properties(Arena* arena, String output, BuildRunProperties* out) {
     for (u32 i = 0; i < BUILD_PROP_COUNT; ++i) out->values[i] = str_make("", 0);
     u32 key = str_find(output, STR("\"Properties\""), 0);
@@ -521,13 +464,13 @@ b32 build_parse_properties(Arena* arena, String output, BuildRunProperties* out)
         if (at >= output.len) return 0;
         if (output.data[at] == '}') return 1;
         String name, value = str_make("", 0);
-        if (!json_string(arena, output, &at, &name)) return 0;
+        if (!json_decode_string(arena, output, &at, &name)) return 0;
         json_skip_space(output, &at);
         if (at >= output.len || output.data[at] != ':') return 0;
         ++at;
         json_skip_space(output, &at);
         if (at < output.len && output.data[at] == '"') {
-            if (!json_string(arena, output, &at, &value)) return 0;
+            if (!json_decode_string(arena, output, &at, &value)) return 0;
         } else {
             while (at < output.len && output.data[at] != ',' && output.data[at] != '}') ++at;
         }
@@ -641,6 +584,15 @@ b32 build_is_console_program(String header) {
 }
 
 void build_count_line(String line, u32* errors, u32* warnings) {
+    // CMake's own ("CMake Error at CMakeLists.txt:3 (add_executable):").
+    if (str_starts_with(line, STR("CMake Error"))) {
+        ++*errors;
+        return;
+    }
+    if (str_starts_with(line, STR("CMake Warning"))) {
+        ++*warnings;
+        return;
+    }
     if (str_find(line, STR(": error "), 0) != INVALID_INDEX || str_find(line, STR(": fatal error "), 0) != INVALID_INDEX) {
         ++*errors;
     } else if (str_find(line, STR(": warning "), 0) != INVALID_INDEX) {
@@ -864,6 +816,10 @@ static String runner_first_line(String text) {
 static b32 runner_set_msbuild(BuildRunner* r, String path) {
     u32 length = 0;
     if (!platform_append_argument(r->msbuild, &length, sizeof(r->msbuild), path)) return 0;
+    if (path.len < sizeof(r->msbuild_path)) {
+        memcpy(r->msbuild_path, path.data, path.len);
+        r->msbuild_path[path.len] = 0;
+    }
     r->msbuild_found = 1;
     return 1;
 }
@@ -974,6 +930,88 @@ static b32 runner_query(BuildRunner* r, const BuildRequest* q, BuildRunPropertie
     return 1;
 }
 
+// ---------------------------------------------------------------------------
+// CMake targets.
+
+// Finds CMake once: the override, else the one that comes with Visual
+// Studio (next to the MSBuild found), else "cmake" on PATH.
+static void runner_find_cmake(BuildRunner* r) {
+    if (r->cmake_found) return;
+    Arena* scratch = &r->scratch;
+    ArenaMark mark = arena_mark(scratch);
+    runner_find_msbuild(r);
+    String bundled = r->msbuild_path[0] ? build_cmake_bundled(scratch, str_cstr(r->msbuild_path)) : str_make("", 0);
+    String path = bundled.len && platform_file_exists(scratch, bundled) ? bundled : STR("cmake");
+    u32 length = 0;
+    r->cmake_found = platform_append_argument(r->cmake, &length, sizeof(r->cmake), path);
+    arena_restore(mark);
+}
+
+// Creates `path` and the folders above it that are missing.
+static b32 runner_make_directories(Arena* scratch, String path) {
+    for (u32 i = 1; i < path.len; ++i) {
+        if (!char_is_sep(path.data[i]) || char_is_sep(path.data[i - 1]) || path.data[i - 1] == ':') continue;
+        platform_create_directory(scratch, str_prefix(path, i), 0);
+    }
+    return platform_create_directory(scratch, path, 0);
+}
+
+// Runs one CMake step of the request, shown in the output.
+static b32 runner_cmake_step(BuildRunner* r, const BuildRequest* q, u32 step, b32 platform, s32* code) {
+    u32 length = 0;
+    String cmake = str_cstr(r->cmake);
+    if (cmake.len >= BUILD_COMMAND_CAPACITY) return 0;
+    memcpy(r->command, cmake.data, cmake.len);
+    length = cmake.len;
+    r->command[length] = 0;
+    if (!build_cmake_arguments(q, step, platform, r->command, &length, BUILD_COMMAND_CAPACITY)) return 0;
+    runner_print(r, str_concat(&r->scratch, str_make(r->command, length), STR("\n")));
+    return runner_run(r, str_make(r->command, length), str_cstr(q->source_dir), 1, 0, code);
+}
+
+// Configures the build tree when it has not been (or CMake has not
+// described it yet), then builds, rebuilds or cleans the target. Returns 0
+// when CMake could not be run, else 1 with the exit code of the last step.
+static b32 runner_cmake(BuildRunner* r, const BuildRequest* q, s32* code) {
+    Arena* scratch = &r->scratch;
+    ArenaMark mark = arena_mark(scratch);
+    *code = 0;
+    String build_dir = str_cstr(q->build_dir);
+    String cache = path_join_normalize(scratch, build_dir, STR("CMakeCache.txt"), PATH_SEP);
+    String reply = path_join_normalize(scratch, build_dir, STR(".cmake/api/v1/reply"), PATH_SEP);
+    b32 configured = platform_file_exists(scratch, cache);
+    if (q->action == BUILD_ACTION_CLEAN && !configured) {
+        runner_print(r, str_concat3(scratch, STR("Nothing to clean: "), build_dir, STR(" was never configured.\n")));
+        arena_restore(mark);
+        return 1;
+    }
+    // The query makes every configure (also the one a build reruns after a
+    // CMakeLists.txt changed) describe the targets.
+    String query = build_cmake_query_path(scratch, build_dir);
+    PlatformFile file;
+    memset(&file, 0, sizeof(file));
+    if (query.len && runner_make_directories(scratch, path_directory(query)) &&
+        !platform_file_exists(scratch, query) && platform_file_create(scratch, query, &file)) {
+        platform_file_close(&file);
+    }
+    b32 ok = 1;
+    if (!configured || !platform_directory_exists(scratch, reply)) {
+        // A new build tree gets CMake's default generator (Visual Studio's
+        // on Windows, which needs no developer prompt) for the platform,
+        // unless CMAKE_GENERATOR chooses another.
+        String generator = str_make("", 0);
+        b32 platform = 0;
+#if defined(_WIN32)
+        platform = !configured && !platform_environment(scratch, scratch, "CMAKE_GENERATOR", &generator);
+#endif
+        (void)generator;
+        ok = runner_cmake_step(r, q, BUILD_CMAKE_CONFIGURE, platform, code);
+    }
+    if (ok && *code == 0 && !atomic_load_u32(&r->cancel)) ok = runner_cmake_step(r, q, BUILD_CMAKE_BUILD, 0, code);
+    arena_restore(mark);
+    return ok;
+}
+
 // Starts the program a successful build made.
 static b32 runner_launch(BuildRunner* r, const BuildRequest* q) {
     Arena* scratch = &r->scratch;
@@ -987,8 +1025,17 @@ static b32 runner_launch(BuildRunner* r, const BuildRequest* q) {
     memset(&launch, 0, sizeof(launch));
     // NMake projects say what to start in the properties already evaluated.
     String unresolved = str_make("", 0);
-    b32 ok = r->nmake && build_evaluation_run_properties(&r->evaluation, &properties, &unresolved);
-    if (!ok) {
+    b32 cmake = q->kind == PROJECT_KIND_CMAKE;
+    b32 ok = !cmake && r->nmake && build_evaluation_run_properties(&r->evaluation, &properties, &unresolved);
+    if (cmake) {
+        // What CMake's file API says the target builds, in its folder.
+        ok = build_cmake_program(&r->project, scratch, str_cstr(q->build_dir), str_cstr(q->configuration),
+                                 str_cstr(q->project_name), &launch.program, &error);
+        if (ok) {
+            launch.arguments = str_make("", 0);
+            launch.working_dir = path_directory(launch.program);
+        }
+    } else if (!ok) {
         if (unresolved.len) {
             String text = str_concat3(scratch, STR("The debugger settings refer to "), unresolved,
                                       STR(", which only MSBuild can evaluate; asking MSBuild what to start.\n"));
@@ -997,7 +1044,7 @@ static b32 runner_launch(BuildRunner* r, const BuildRequest* q) {
         memset(&properties, 0, sizeof(properties));
         ok = runner_query(r, q, &properties, &error);
     }
-    if (ok) ok = build_choose_launch(scratch, q, &properties, &launch, &error);
+    if (ok && !cmake) ok = build_choose_launch(scratch, q, &properties, &launch, &error);
     if (ok && path_is_absolute(launch.program) && !platform_file_exists(scratch, launch.program)) {
         error = str_concat(scratch, STR("The program does not exist: "), launch.program);
         ok = 0;
@@ -1133,7 +1180,13 @@ static void runner_execute(BuildRunner* r) {
     }
     b32 ok = 0;
     s32 code = 1;
-    if (r->nmake) {
+    b32 cmake = q->kind == PROJECT_KIND_CMAKE;
+    if (cmake) {
+        runner_set_phase(r, BUILD_PHASE_LOCATING);
+        runner_find_cmake(r);
+        runner_set_phase(r, BUILD_PHASE_BUILDING);
+        ok = r->cmake_found && runner_cmake(r, q, &code);
+    } else if (r->nmake) {
         runner_set_phase(r, BUILD_PHASE_BUILDING);
         ok = runner_nmake(r, q, &nmake, &code);
     } else {
@@ -1163,6 +1216,10 @@ static void runner_execute(BuildRunner* r) {
     if (cancelled) {
         result = BUILD_RESULT_CANCELLED;
         n = snprintf(text, sizeof(text), "%s cancelled", verb);
+    } else if (!ok && cmake) {
+        result = BUILD_RESULT_ERROR;
+        n = snprintf(text, sizeof(text), "Unable to start CMake: %s. Install Visual Studio's C++ CMake tools or CMake, "
+                     "or set JOOBALLIN_CMAKE to the CMake command.", r->cmake);
     } else if (!ok && r->nmake) {
         result = BUILD_RESULT_ERROR;
         n = snprintf(text, sizeof(text), "Unable to run the NMake command line of %s", q->project_name);
@@ -1242,6 +1299,13 @@ b32 build_runner_init(BuildRunner* r, Arena* arena, String msbuild_override, Str
     }
     r->started = 1;
     return 1;
+}
+
+void build_runner_set_cmake(BuildRunner* r, String command) {
+    if (command.len == 0 || command.len >= sizeof(r->cmake)) return;
+    memcpy(r->cmake, command.data, command.len);
+    r->cmake[command.len] = 0;
+    r->cmake_found = 1;
 }
 
 void build_runner_shutdown(BuildRunner* r) {

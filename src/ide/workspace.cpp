@@ -368,6 +368,13 @@ b32 workspace_poll(Workspace* ws) {
         if (ws->search) search_index_cancel(ws->search);
     }
     ws->state = ws->load_ok ? WORKSPACE_READY : nothing ? WORKSPACE_EMPTY : WORKSPACE_FAILED;
+    if (ws->load_ok && ws->sol.format == SOLUTION_FORMAT_FOLDER && ws->sol.path.len < WORKSPACE_PATH_CAPACITY &&
+        !solution_path_is_folder(str_cstr(ws->path))) {
+        // A folder named without its trailing separator is kept by the path
+        // that says it is one (recent list, open tabs).
+        memcpy(ws->path, ws->sol.path.data, ws->sol.path.len);
+        ws->path[ws->sol.path.len] = 0;
+    }
     ws->index_watch = ws->load_ok && ws->search && ws->index_cpu_ok;
     ws->ready_ms = platform_ticks_to_ms(platform_ticks() - ws->request_start);
     if (!ws->load_ok) {
@@ -428,6 +435,17 @@ u32 workspace_status(Workspace* ws, char* out, u32 capacity) {
     switch (ws->state) {
     case WORKSPACE_READY: {
         u64 used = m->files.used + m->strings.used + m->model.used + m->tree.used + m->scratch.used;
+        if (ws->sol.format == SOLUTION_FORMAT_FOLDER) {
+            u32 targets = ws->sol.cmake_target_count;
+            n = snprintf(out, capacity,
+                         "%u CMake target%s | %u files | %u nodes | ready %.1f ms (load %.1f, tree %.1f) | "
+                         "%.1f MB of %.0f MB%s",
+                         targets, targets == 1 ? "" : "s", ws->tree.file_count, ws->tree.count, ws->ready_ms,
+                         ws->sol.load_ms, ws->tree_ms, (f64)used / (1024.0 * 1024.0),
+                         (f64)m->block_size / (1024.0 * 1024.0),
+                         (ws->sol.truncated || ws->tree.truncated) ? " | TRUNCATED: capacity exhausted" : "");
+            break;
+        }
         n = snprintf(out, capacity,
                      "%u of %u projects loaded | %u files | %u nodes | ready %.1f ms (load %.1f, tree %.1f) | "
                      "%.1f MB of %.0f MB%s",
@@ -447,13 +465,16 @@ u32 workspace_status(Workspace* ws, char* out, u32 capacity) {
                          ? "Adding the reference..."
                      : ws->worker_create == SCAFFOLD_REMOVE_REFERENCE ? "Removing the reference..."
                      : ws->worker_create != SCAFFOLD_NONE ? "Creating the project..."
+                                                          : ws->path && solution_path_is_folder(str_cstr(ws->path))
+                                                          ? "Loading folder in background..."
                                                           : "Loading solution in background...");
         break;
     case WORKSPACE_FAILED:
         n = snprintf(out, capacity, "Unable to open %s", ws->path);
         break;
     default:
-        n = snprintf(out, capacity, "Ready - open a .sln or .slnx file (Ctrl+O) or drop one on the window");
+        n = snprintf(out, capacity, "Ready - open a .sln or .slnx file (Ctrl+O) or drop one on the window, or open a "
+                                    "folder (Ctrl+Shift+Alt+O)");
         break;
     }
     if (n < 0) n = 0;
@@ -506,6 +527,13 @@ String workspace_details(Workspace* ws, Arena* arena, u32 node_index) {
     } else if (node->kind == NODE_TARGET && node->ref < sol->target_count) {
         ProjectTarget* t = &sol->targets[node->ref];
         if (t->depends_on.len) workspace_line(arena, STR("Ordering"), t->depends_on);
+    } else if (node->kind == NODE_SOLUTION && sol->format == SOLUTION_FORMAT_FOLDER) {
+        u32 targets = sol->cmake_target_count;
+        snprintf(number, sizeof(number), "%u", ws->tree.file_count);
+        workspace_line(arena, STR("Files"), str_cstr(number));
+        snprintf(number, sizeof(number), "%u", targets);
+        workspace_line(arena, STR("CMake Targets"), str_cstr(number));
+        workspace_line(arena, STR("Format"), sol->config_count ? STR("Folder (CMakeLists.txt)") : STR("Folder"));
     } else if (node->kind == NODE_SOLUTION) {
         snprintf(number, sizeof(number), "%u", sol->project_count);
         workspace_line(arena, STR("Projects"), str_cstr(number));

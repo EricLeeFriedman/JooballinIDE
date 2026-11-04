@@ -13,6 +13,12 @@
 // they name, like Visual Studio's Start Without Debugging; Start Debugging
 // starts it under raddbg instead (debugger.h).
 //
+// The targets of an opened folder's CMake files build with CMake instead,
+// like Visual Studio's Open Folder: the IDE configures each configuration
+// in a build tree of its own when it needs to, builds the target with
+// `cmake --build` and finds the program it starts in the replies of CMake's
+// file API.
+//
 // NMake projects (ConfigurationType Makefile, as Unreal Engine generates)
 // do not need MSBuild: the IDE evaluates their properties itself and runs
 // the NMake command line of the action, as Visual Studio's makefile targets
@@ -98,6 +104,9 @@ struct BuildRequest {
     char solution_configuration[BUILD_NAME_CAPACITY];
     char solution_platform[BUILD_NAME_CAPACITY];
     char debugger[BUILD_PATH_CAPACITY];         // BUILD_ACTION_DEBUG: the debugger's command line prefix
+    // CMake targets (kind PROJECT_KIND_CMAKE): project_name is the target.
+    char source_dir[BUILD_PATH_CAPACITY];       // the opened folder (the top CMakeLists.txt's)
+    char build_dir[BUILD_PATH_CAPACITY];        // the configuration's build tree (build_cmake_build_dir)
 };
 
 // Returns 0 when the project cannot be built or a name does not fit.
@@ -166,6 +175,44 @@ b32 build_is_console_program(String header);
 // Counts MSBuild's canonical error and warning lines
 // ("file(12,5): error C2065: ...", "MSBUILD : error MSB1009: ...").
 void build_count_line(String line, u32* errors, u32* warnings);
+
+// ---------------------------------------------------------------------------
+// CMake.
+
+// The build tree of a configuration: <folder>/out/build/jooballin-<platform>-<configuration>
+// ("out\build\jooballin-x64-Debug"), next to the ones Visual Studio's Open
+// Folder makes (out\build\x64-Debug, configured for Ninja in a developer
+// prompt, which the IDE does not have) without sharing them.
+String build_cmake_build_dir(Arena* arena, String folder, String configuration, String platform);
+
+enum BuildCmakeStep {
+    BUILD_CMAKE_CONFIGURE = 0,   // cmake -S <folder> -B <build tree> -DCMAKE_BUILD_TYPE=<configuration> [-A <platform>]
+    BUILD_CMAKE_BUILD,           // cmake --build <build tree> --config <configuration> ...
+};
+
+// Appends the arguments of a step (after the CMake command). Configuring
+// names the platform (-A, for Visual Studio's generators) only with
+// `platform` (a new build tree whose generator is CMake's default). Build
+// builds the target, Rebuild cleans it first (--clean-first) and Clean runs
+// the clean target. Returns 0 when they do not fit.
+b32 build_cmake_arguments(const BuildRequest* request, u32 step, b32 platform, char* line, u32* length, u32 capacity);
+
+// The file API query that has CMake describe its build tree (the code
+// model) whenever it configures: <build tree>/.cmake/api/v1/query/codemodel-v2.
+String build_cmake_query_path(Arena* arena, String build_dir);
+
+// The program `target` builds in `configuration`, from the newest reply of
+// the file API in `build_dir` (absolute, in `arena`; `scratch` holds the
+// listing). Returns 0 with a sentence in *error when there is no reply,
+// CMake does not know the target or it does not build a program.
+b32 build_cmake_program(Arena* arena, Arena* scratch, String build_dir, String configuration, String target,
+                        String* program, String* error);
+
+// The CMake that comes with the Visual Studio whose MSBuild is at
+// `msbuild` (<install>\MSBuild\Current\Bin[\amd64]\MSBuild.exe):
+// <install>\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe.
+// "" when `msbuild` is not in a Visual Studio install.
+String build_cmake_bundled(Arena* arena, String msbuild);
 
 // ---------------------------------------------------------------------------
 // NMake projects.
@@ -295,6 +342,11 @@ struct BuildRunner {
     // quoted path found once.
     char  msbuild[BUILD_PATH_CAPACITY];
     b32   msbuild_found;
+    char  msbuild_path[BUILD_PATH_CAPACITY];   // the MSBuild found ("" for the override)
+    // CMake: the override command line prefix (build_runner_set_cmake), or
+    // the quoted path found once (Visual Studio's, else "cmake" on PATH).
+    char  cmake[BUILD_PATH_CAPACITY];
+    b32   cmake_found;
     // Where the MSBuild found is kept ("" for nowhere): later starts use it
     // while it exists, and editing it chooses another one.
     char  toolchain_file[BUILD_PATH_CAPACITY];
@@ -338,6 +390,9 @@ u64  build_runner_memory_required(void);
 b32  build_runner_init(BuildRunner* r, Arena* arena, String msbuild_override, String toolchain_file,
                        BuildNotifyFn notify, void* user);
 void build_runner_shutdown(BuildRunner* r);
+// Uses `command` (a command line prefix; the JOOBALLIN_CMAKE environment
+// variable) for CMake instead of finding it. Call it right after init.
+void build_runner_set_cmake(BuildRunner* r, String command);
 // Starts a request; returns 0 while another runs.
 b32  build_runner_start(BuildRunner* r, const BuildRequest* request);
 inline b32 build_runner_busy(BuildRunner* r) {

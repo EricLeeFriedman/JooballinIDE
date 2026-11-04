@@ -354,6 +354,7 @@ struct ScanDir {
     u32          count;
     u32          depth;   // 0 = walk root
     ScanRequest* request;
+    b32          hidden;  // a folder view leaves it out (a CMake build tree)
 };
 
 struct ScanRequest {
@@ -361,6 +362,7 @@ struct ScanRequest {
     JobCounter   counter;
     u32          max_depth;
     b32          default_excludes;
+    b32          folder_view;   // an opened folder: hidden entries and CMake build trees are left out
     // Glob pattern split at separators. Directories that cannot lead to a
     // match are not listed (unless a "**" segment came before them).
     b32          prune;
@@ -400,6 +402,7 @@ static void scan_visit(void* user, String name, b32 is_dir) {
     ScanCollect* c = (ScanCollect*)user;
     ScanRequest* req = c->dir->request;
     if (req->default_excludes && default_item_excluded(c->dir->depth == 0, name, is_dir)) return;
+    if (req->folder_view && name.len && name.data[0] == '.') return;
     if (c->count == c->capacity) {
         // Rare: more entries than the temporary buffer holds.
         u32 capacity = c->capacity;
@@ -449,6 +452,16 @@ static void scan_dir_job(void* data, u32 worker) {
     atomic_add_u32(&req->dirs, 1);
     atomic_add_u32(&req->entries, c.count);
 
+    if (req->folder_view && dir->depth > 0) {
+        // A CMake build tree (out\build\x64-Debug) is generated, not source.
+        for (u32 i = 0; i < dir->count; ++i) {
+            if (!dir->entries[i].is_dir && str_eq_nocase(dir->entries[i].name, STR("CMakeCache.txt"))) {
+                dir->hidden = 1;
+                dir->count = 0;
+                return;
+            }
+        }
+    }
     if (dir->depth + 1 >= req->max_depth) return;
     for (u32 i = 0; i < dir->count; ++i) {
         ScanEntry* entry = &dir->entries[i];
@@ -1144,6 +1157,15 @@ void project_load_staged(LoadContext* ctx, u32 project_index, u32 worker) {
     stats->start_ticks = start - ctx->start_ticks;
     stats->worker = worker;
 
+    if (project->kind == PROJECT_KIND_FOLDER) {
+        project_scan_folder_staged(ctx, project_index, worker);
+        return;
+    }
+    if (project->kind == PROJECT_KIND_CMAKE) {
+        // Read with the CMake files (solution_parse_cmake): nothing to load.
+        stats->end_ticks = platform_ticks() - ctx->start_ticks;
+        return;
+    }
     if (project->kind == PROJECT_KIND_WEBSITE || project->kind == PROJECT_KIND_UNKNOWN) {
         project->load_error = STR("This project type is not supported by JooballinIDE.");
         stats->end_ticks = platform_ticks() - ctx->start_ticks;
@@ -1269,6 +1291,127 @@ void project_parse_staged(LoadContext* ctx, u32 project_index, u32 worker, Strin
     arena_restore(filters_mark);
     // Filter time is the parallel job's own time plus applying it here.
     pp.stats->filters_ticks += platform_ticks() - filters_start + (filters ? filters->ticks : 0);
+}
+
+// ---------------------------------------------------------------------------
+// An opened folder: every file and directory below it, in listing order (the
+// tree sorts them).
+
+static String folder_item_type(String name) {
+    String ext = path_extension(name);
+    static const char* const sources[] = { ".c", ".cc", ".cpp", ".cxx", ".c++", ".ixx", ".cppm" };
+    static const char* const headers[] = { ".h", ".hh", ".hpp", ".hxx", ".h++", ".inl", ".ipp", ".tpp" };
+    for (u32 i = 0; i < ARRAY_COUNT(sources); ++i) {
+        if (str_eq_nocase(ext, str_cstr(sources[i]))) return STR("ClCompile");
+    }
+    for (u32 i = 0; i < ARRAY_COUNT(headers); ++i) {
+        if (str_eq_nocase(ext, str_cstr(headers[i]))) return STR("ClInclude");
+    }
+    return STR("None");
+}
+
+// Appends one entry of the folder (`rel` separated by '\\').
+static void folder_add_item(ProjectParse* pp, String rel, b32 is_dir) {
+    ProjectOutput* out = pp->out;
+    if (out->item_count >= pp->sol->capacity.items) {
+        out->truncated = 1;
+        return;
+    }
+    String include = str_copy(pp->strings, rel);
+    String dir = pp->project->dir;
+    b32 separator = dir.len && !char_is_sep(dir.data[dir.len - 1]);
+    u64 len = (u64)dir.len + separator + rel.len;
+    char* abs = len < 0xFFFFFFFFull ? (char*)arena_push(pp->strings, len + 1, 1) : 0;
+    ProjectItem* item = include.len == rel.len && abs ? STAGE_PUSH(pp, items, item_count, item_capacity, ProjectItem, 256) : 0;
+    if (!item) {
+        out->truncated = 1;
+        return;
+    }
+    memcpy(abs, dir.data, dir.len);
+    u32 at = dir.len;
+    if (separator) abs[at++] = PATH_SEP;
+    for (u32 i = 0; i < rel.len; ++i) abs[at++] = char_is_sep(rel.data[i]) ? PATH_SEP : rel.data[i];
+    abs[at] = 0;
+    item->item_type = is_dir ? STR("Folder") : folder_item_type(include);
+    item->include = include;
+    item->abs_path = str_make(abs, at);
+    item->flags = is_dir ? (u32)ITEM_FLAG_FOLDER : 0u;
+    item->virtual_dir = is_dir ? include : path_directory(include);
+}
+
+void project_scan_folder_staged(LoadContext* ctx, u32 project_index, u32 worker) {
+    Solution* sol = ctx->sol;
+    Project* project = &sol->projects[project_index];
+    LoadWorker* w = &ctx->workers[worker];
+    ProjectLoadStats fallback;
+    memset(&fallback, 0, sizeof(fallback));
+    ProjectParse pp;
+    memset(&pp, 0, sizeof(pp));
+    pp.sol = sol;
+    pp.ctx = ctx;
+    pp.worker = worker;
+    pp.files = w->files;
+    pp.strings = w->strings;
+    pp.scratch = w->scratch;
+    pp.stage = w->stage;
+    pp.project = project;
+    pp.out = &ctx->outputs[project_index];
+    pp.stats = project_stats(ctx, project_index, &fallback);
+    pp.project_index = project_index;
+    u64 start = platform_ticks();
+    pp.stats->start_ticks = start - ctx->start_ticks;
+    pp.stats->worker = worker;
+    project->flags |= PROJECT_FLAG_LOADED;
+
+    ScanRequest req;
+    memset(&req, 0, sizeof(req));
+    req.max_depth = MAX_WALK_DEPTH;
+    req.folder_view = 1;
+    ScanDir* root = scan_tree(&pp, &req, project->dir);
+    if (!root) {
+        pp.out->truncated = 1;
+    } else {
+        // Depth first, like walk_snapshot, with the directories too.
+        struct Frame {
+            ScanDir* dir;
+            u32      next;
+            u32      rel_len;
+        };
+        Frame stack[MAX_WALK_DEPTH + 1];
+        char rel[4096];
+        u32 top = 0;
+        stack[0].dir = root;
+        stack[0].next = 0;
+        stack[0].rel_len = 0;
+        for (;;) {
+            Frame* frame = &stack[top];
+            if (frame->next >= frame->dir->count) {
+                if (top == 0) break;
+                --top;
+                continue;
+            }
+            if (pp.out->truncated) break;
+            ScanEntry* entry = &frame->dir->entries[frame->next++];
+            if (entry->is_dir && entry->child && entry->child->hidden) continue;
+            u32 len = frame->rel_len;
+            if ((u64)len + 1 + entry->name.len > sizeof(rel)) continue;
+            if (len) rel[len++] = '\\';
+            memcpy(rel + len, entry->name.data, entry->name.len);
+            len += entry->name.len;
+            folder_add_item(&pp, str_make(rel, len), entry->is_dir);
+            if (entry->is_dir && entry->child && top + 1 < ARRAY_COUNT(stack)) {
+                ++top;
+                stack[top].dir = entry->child;
+                stack[top].next = 0;
+                stack[top].rel_len = len;
+            }
+        }
+    }
+    if (pp.out->truncated) {
+        project_diagnostic(&pp, STR("The folder has more files than fit; "), STR("the explorer shows a partial view."),
+                           STR(""));
+    }
+    pp.stats->end_ticks = platform_ticks() - ctx->start_ticks;
 }
 
 static u32 merge_copy(Solution* sol, void* dst, u32* dst_count, u32 capacity, const void* src, u32 count, u64 size) {

@@ -23,7 +23,7 @@ Follow it for every task.
 - Code layout:
   - `src/` - every module, in one folder per layer. Each header opens with a
     comment that states its contract. In order:
-    - `base/` - types, arenas, hash map, text, XML, SHA-256, memory, jobs, OS
+    - `base/` - types, arenas, hash map, text, XML, JSON, SHA-256, memory, jobs, OS
       layer.
     - `solution/` - the solution model, its loaders and the explorer tree.
     - `code/` - indexing, search, syntax, completion, .NET metadata, finder
