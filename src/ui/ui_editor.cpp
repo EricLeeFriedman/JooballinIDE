@@ -291,7 +291,7 @@ void ui_editor(Ui* ui, UiId id, UiRect r, EditorBuffer* e, UiEditorView* view, c
     g.area = r;
     UiRect vbar = ui_rect(0.0f, 0.0f, 0.0f, 0.0f);
     UiRect hbar = ui_rect(0.0f, 0.0f, 0.0f, 0.0f);
-    if (content_h > ui_height(r)) vbar = ui_cut_right(&g.area, m->scrollbar_width);
+    if (content_h > ui_height(r) || view->vertical_bar) vbar = ui_cut_right(&g.area, m->scrollbar_width);
     if (view->content_width > ui_width(g.area) - gutter_w - pad) hbar = ui_cut_bottom(&g.area, m->scrollbar_width);
     if (vbar.x1 > vbar.x0) vbar.y1 = g.area.y1;
     g.text_left = g.area.x0 + gutter_w;
@@ -422,11 +422,18 @@ void ui_editor(Ui* ui, UiId id, UiRect r, EditorBuffer* e, UiEditorView* view, c
         }
     }
     ui_wheel_scroll(ui, g.area, 3.0f * g.line_h, content_h - view_h, &view->scroll_y);
-    if (vbar.x1 > vbar.x0) ui_scrollbar(ui, ui_id_int(ui, id ^ 1), vbar, 0, content_h, view_h, &view->scroll_y);
+    if (vbar.x1 > vbar.x0) {
+        // A bar shown while everything fits is an empty track.
+        if (content_h <= view_h) ui_fill(ui, vbar, c->scrollbar);
+        ui_scrollbar(ui, ui_id_int(ui, id ^ 1), vbar, 0, content_h, view_h, &view->scroll_y);
+    }
     f32 text_w = MAX(g.area.x1 - g.text_left - pad, 1.0f);
     if (hbar.x1 > hbar.x0) ui_scrollbar(ui, ui_id_int(ui, id ^ 2), hbar, 1, view->content_width, text_w, &view->scroll_x);
     view->scroll_y = MAX(MIN(view->scroll_y, content_h - view_h), 0.0f);
     view->scroll_x = MAX(MIN(view->scroll_x, MAX(view->content_width - text_w, 0.0f)), 0.0f);
+    // The end is shown when the last line is (revealing it leaves the
+    // bottom padding below).
+    view->scrolled_up = view->scroll_y + view_h < (f32)e->line_count * g.line_h - 0.5f;
     if (vbar.x1 > vbar.x0 && hbar.x1 > hbar.x0) {
         ui_fill(ui, ui_rect(vbar.x0, hbar.y0, vbar.x1, hbar.y1), c->scrollbar);
     }

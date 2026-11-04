@@ -12,7 +12,9 @@
 //   Ctrl+Alt+Up/Down (a caret above or below), Escape (one caret).
 // The mouse places carets, drags selections (Alt drags a column), selects
 // words on double click and adds carets with Ctrl+Alt+click. The wheel
-// scrolls (Shift+wheel sideways). Ctrl+Space never types a space.
+// scrolls (Shift+wheel sideways). Ctrl+Space never types a space. The
+// vertical scroll bar shows when the text is taller than the view, or always
+// with `vertical_bar` (an empty track while everything fits).
 //
 // With code completion attached (ui_completion.h) the view hands it the keys
 // first and tells it what was typed, in typing order.
@@ -41,6 +43,8 @@ struct UiEditorView {
     u32 visible_lines;     // from the last frame
     String find;           // matches of this text are highlighted
     b32 read_only;         // carets move and copy, nothing edits
+    b32 vertical_bar;      // always show the vertical scroll bar
+    b32 scrolled_up;       // the last frame did not show the end of the text
     UiCompletion* completion; // optional (null after ui_editor_view_init)
 };
 

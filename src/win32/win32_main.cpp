@@ -2613,14 +2613,34 @@ static void app_show_output(b32 focus) {
     if (panel != INVALID_INDEX && focus) app_focus_panel(panel);
 }
 
-// Moves the build's output into the Output panel (which follows the end
-// while its caret is there) and keeps the timer going while there is
-// something to watch.
+// Appends to the Output panel. Like Visual Studio's, it follows the end
+// while its caret is there and it shows the end: scrolling up (the wheel,
+// the scroll bar) keeps what is shown in place while output streams in, and
+// scrolling back to the end follows again. While the panel is not shown
+// (closed, or another tab of its group) where it was scrolled to is not
+// current, so it follows and shows the end when it comes back.
+static void app_output_append(String text) {
+    AppDocument* doc = &g_app.output;
+    EditorBuffer* out = &doc->editor;
+    u32 length = editor_length(out);
+    u32 panel = dock_find(&g_app.dock, APP_PANEL_OUTPUT, 0);
+    b32 shown = panel != INVALID_INDEX && dock_panel_shown(&g_app.dock, panel);
+    b32 follow = out->caret_count == 1 && out->carets[0].head == length && out->carets[0].anchor == length &&
+                 (!shown || !doc->view.scrolled_up);
+    editor_append(out, text);
+    if (follow) {
+        u32 end = editor_length(out);
+        editor_set_caret(out, end, end);
+        doc->view.reveal = 1;
+    }
+    app_dirty();
+}
+
+// Moves the build's output into the Output panel (app_output_append) and
+// keeps the timer going while there is something to watch.
 static void app_build_poll(void) {
     if (!g_app.build_ready) return;
     BuildRunner* r = &g_app.build;
-    AppDocument* out = &g_app.output;
-    EditorBuffer* e = &out->editor;
     char* chunk = g_app.output_chunk;
     b32 changed = 0;
     for (u32 step = 0; step < 64; ++step) {
@@ -2636,14 +2656,7 @@ static void app_build_poll(void) {
             if (!skip) chunk[kept++] = cr ? '\n' : ch;
         }
         g_app.output_cr = cr;
-        u32 length = editor_length(e);
-        b32 follow = e->caret_count == 1 && e->carets[0].head == length && e->carets[0].anchor == length;
-        editor_append(e, str_make(chunk, kept));
-        if (follow) {
-            u32 end = editor_length(e);
-            editor_set_caret(e, end, end);
-            out->view.reveal = 1;
-        }
+        app_output_append(str_make(chunk, kept));
         changed = 1;
     }
     b32 busy = build_runner_busy(r);
@@ -2780,16 +2793,7 @@ static void app_toggle_breakpoint(void) {
                      path.data, line);
     }
     if (n <= 0) return;
-    EditorBuffer* out = &g_app.output.editor;
-    u32 length = editor_length(out);
-    b32 follow = out->caret_count == 1 && out->carets[0].head == length && out->carets[0].anchor == length;
-    editor_append(out, str_make(text, MIN((u32)n, (u32)sizeof(text) - 1)));
-    if (follow) {
-        u32 end = editor_length(out);
-        editor_set_caret(out, end, end);
-        g_app.output.view.reveal = 1;
-    }
-    app_dirty();
+    app_output_append(str_make(text, MIN((u32)n, (u32)sizeof(text) - 1)));
 }
 
 // Cancels the build, or else stops the program Start ran.
@@ -2810,20 +2814,6 @@ static void app_git_notify(void* user) {
     (void)user;
     HWND hwnd = g_app.window.hwnd;
     if (hwnd) PostMessageW(hwnd, APP_WM_GIT, 0, 0);
-}
-
-// Appends to the Output panel, which follows the end while its caret is there.
-static void app_output_append(String text) {
-    EditorBuffer* out = &g_app.output.editor;
-    u32 length = editor_length(out);
-    b32 follow = out->caret_count == 1 && out->carets[0].head == length && out->carets[0].anchor == length;
-    editor_append(out, text);
-    if (follow) {
-        u32 end = editor_length(out);
-        editor_set_caret(out, end, end);
-        g_app.output.view.reveal = 1;
-    }
-    app_dirty();
 }
 
 // Posts a Git op on the repository holding the solution. What changes the
@@ -4755,6 +4745,8 @@ static u32 app_document_view(Ui* ui, UiRect r, AppDocument* doc) {
     const AppKinds* kinds = doc == &g_app.output ? 0 : app_classify(doc);
     doc->view.find = find ? ui_text_field_string(&g_app.find_field) : str_make("", 0);
     doc->view.read_only = read_only;
+    // The Output panel always shows its scroll bar, as Visual Studio's does.
+    doc->view.vertical_bar = doc == &g_app.output;
     app_completion_configure(doc);
     UiEditorResult result;
     ui_editor(ui, id, r, &doc->editor, &doc->view, kinds ? kinds->kinds : 0, kinds ? kinds->length : 0, &result);
