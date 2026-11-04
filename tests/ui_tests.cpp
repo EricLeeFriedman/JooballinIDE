@@ -78,6 +78,21 @@ static void rig_end(Rig* rig) {
     rig->lists = ui_end_frame(&rig->ui);
 }
 
+// Whether the last frame filled exactly `r` (to within half a pixel) with
+// `color` on the base layer.
+static b32 rig_filled(const Rig* rig, UiRect r, u32 color) {
+    const DrawList* list = &rig->ui.layers[UI_LAYER_BASE];
+    for (u32 i = 0; i < list->quad_count; ++i) {
+        const DrawQuad* q = &list->quads[i];
+        if (q->color != color) continue;
+        if (fabsf(q->x0 - r.x0) <= 0.5f && fabsf(q->x1 - r.x1) <= 0.5f && fabsf(q->y0 - r.y0) <= 0.5f &&
+            fabsf(q->y1 - r.y1) <= 0.5f) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static void rig_move(Rig* rig, f32 x, f32 y) {
     ui_input_mouse_move(&rig->vp.input, x, y);
 }
@@ -1630,6 +1645,40 @@ static void test_editor_view(void) {
     rig_key(&rig, UI_KEY_PAGE_UP, 0);
     build_editor(&rig, &view, 0, 0);
     CHECK(editor_line_of(&g_editor, g_editor.carets[0].head) == 2000 - (view.visible_lines - 1));
+
+    // The view says whether it shows the end: revealing the last line does,
+    // the wheel up leaves it, the wheel back down returns to it.
+    rig_key(&rig, UI_KEY_END, UI_MOD_CTRL);
+    build_editor(&rig, &view, 0, 0);
+    CHECK(!view.scrolled_up);
+    ui_input_wheel(&rig.vp.input, 1.0f, 0.0f);
+    build_editor(&rig, &view, 0, 0);
+    CHECK(view.scrolled_up);
+    ui_input_wheel(&rig.vp.input, -1.0f, 0.0f);
+    build_editor(&rig, &view, 0, 0);
+    CHECK(!view.scrolled_up);
+    // Dragging the scroll bar's thumb to the top scrolls up as well.
+    f32 bar_x = rig.vp.width - rig.ui.m.scrollbar_width * 0.5f;
+    rig_move(&rig, bar_x, rig.vp.height - 2.0f);
+    build_editor(&rig, &view, 0, 0);
+    rig_press(&rig, UI_BUTTON_LEFT);
+    build_editor(&rig, &view, 0, 0);
+    rig_move(&rig, bar_x, -200.0f);
+    build_editor(&rig, &view, 0, 0);
+    rig_release(&rig, UI_BUTTON_LEFT);
+    build_editor(&rig, &view, 0, 0);
+    CHECK(view.scroll_y == 0.0f && view.scrolled_up);
+
+    // Short text: no scroll bar unless the view asks for one, then an empty
+    // track; the end is shown.
+    UiRect bar = ui_rect(rig.vp.width - rig.ui.m.scrollbar_width, 0.0f, rig.vp.width, rig.vp.height);
+    CHECK(editor_set_text(&g_editor, STR("short\n")));
+    ui_editor_view_init(&view);
+    build_editor(&rig, &view, 0, 0);
+    CHECK(!view.scrolled_up && !rig_filled(&rig, bar, rig.ui.colors.scrollbar));
+    view.vertical_bar = 1;
+    build_editor(&rig, &view, 0, 0);
+    CHECK(!view.scrolled_up && view.scroll_y == 0.0f && rig_filled(&rig, bar, rig.ui.colors.scrollbar));
     arena_restore(mark);
 }
 
@@ -2802,6 +2851,31 @@ static void test_terminal_view(void) {
     ui_input_char(&rig.vp.input, 'x');
     build_terminal(&rig, &view);
     CHECK(view.scroll_back == 0 && TERMINAL_SENT("x"));
+
+    // The scroll bar is always there: an empty track without scrollback.
+    UiRect bar = ui_rect(410.0f - rig.ui.m.scrollbar_width, 10.0f, 410.0f, 210.0f);
+    test_feed_terminal("\x1b[?1049h");
+    build_terminal(&rig, &view);
+    CHECK(terminal_scrollback_count(&g_terminal) == 0 && rig_filled(&rig, bar, rig.ui.colors.scrollbar));
+    // On the alternate screen (a pager, an editor) the wheel sends Up and
+    // Down, one per line, in the program's cursor key mode.
+    rig_move(&rig, 200.0f, 100.0f);
+    ui_input_wheel(&rig.vp.input, 1.0f, 0.0f);
+    build_terminal(&rig, &view);
+    CHECK(view.scroll_back == 0 && TERMINAL_SENT("\x1b[A\x1b[A\x1b[A"));
+    test_feed_terminal("\x1b[?1h");
+    ui_input_wheel(&rig.vp.input, -0.25f, 0.0f);
+    build_terminal(&rig, &view);
+    CHECK(TERMINAL_SENT("\x1bOB"));
+    // Ctrl + wheel is left to the application (zoom).
+    rig.vp.input.modifiers = UI_MOD_CTRL;
+    ui_input_wheel(&rig.vp.input, 1.0f, 0.0f);
+    build_terminal(&rig, &view);
+    rig.vp.input.modifiers = 0;
+    CHECK(g_terminal_length == 0);
+    test_feed_terminal("\x1b[?1l\x1b[?1049l");
+    build_terminal(&rig, &view);
+    CHECK(terminal_scrollback_count(&g_terminal) > 40 && g_terminal_length == 0);
 
     // Steady frames use the same memory and no heap.
     build_terminal(&rig, &view);

@@ -376,7 +376,10 @@ software rasterizer.
     restores NuGet packages first (`-restore`) for SDK-style projects and
     projects with `PackageReference` items; other projects skip it. Its
     output streams into the **Output** panel (**View > Output**,
-    `Ctrl+Alt+O`) with the errors and warnings counted.
+    `Ctrl+Alt+O`) with the errors and warnings counted. The panel has a
+    scroll bar and the wheel scrolls it; it follows the end while it shows
+    the end, so scrolling up keeps the view still while output streams in,
+    and scrolling back to the end follows again.
   * MSBuild is looked for when the IDE starts (the toolbar says "Finding
     MSBuild..." meanwhile): with `vswhere`, else in Visual Studio's default
     folders under Program Files and Program Files (x86) (Visual Studio 2026,
@@ -448,7 +451,9 @@ software rasterizer.
   on Windows' pseudo console (ConPTY), so colors, PSReadLine's line editing
   and history, and full-screen programs work; it keeps 5000 lines of
   scrollback (the wheel, the scroll bar or `Shift+Page Up`/`Down`; typing
-  returns to the prompt). Keys go to the shell, `Ctrl` and `Alt` with letters
+  returns to the prompt). Full-screen programs on the alternate screen (a
+  pager, an editor) have no scrollback, so there the wheel sends them `Up`
+  and `Down`, as in Windows Terminal. Keys go to the shell, `Ctrl` and `Alt` with letters
   included, except the IDE's `Ctrl+Shift`, `Alt+Shift` and `Ctrl+Alt`
   shortcuts, `F5`, `F9` and ``Ctrl+` ``. As in Windows Terminal, dragging
   selects (a double click selects a word), `Ctrl+C` copies a selection and

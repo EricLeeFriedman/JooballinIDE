@@ -3,7 +3,10 @@
 //
 // Only the visible rows are drawn, with the code font, one cell per column.
 // The view follows the screen until the wheel, the scroll bar or Shift+Page
-// Up/Down scroll into the scrollback; typing returns to the screen. With the
+// Up/Down scroll into the scrollback; typing returns to the screen. The
+// scroll bar is always there (an empty track while there is no scrollback).
+// Full-screen programs on the alternate screen have no scrollback: there the
+// wheel sends them Up and Down, as Windows Terminal does. With the
 // focus the view takes typed text and the keys a terminal sends (xterm's
 // encoding, as Windows Terminal sends them through ConPTY), including Ctrl
 // and Alt with letters, and leaves the application the keys it needs: Ctrl+
@@ -42,9 +45,10 @@ void ui_terminal_view_init(UiTerminalView* view);
 u32  ui_terminal_key_bytes(u32 key, u32 modifiers, u32 screen_modes, char* out, u32 capacity);
 // Columns and rows of the code font that fit `r`.
 void ui_terminal_fit(Ui* ui, UiRect r, u32* columns, u32* rows);
-// Draws the screen in `r` (resizing it to what fits) and, with the focus,
-// appends input for the program to out[*length], up to `capacity` bytes. A
-// paste that does not fit is refused whole.
+// Draws the screen in `r` (resizing it to what fits) and appends input for
+// the program to out[*length], up to `capacity` bytes: what is typed with the
+// focus, and the wheel's Up and Down on the alternate screen. A paste that
+// does not fit is refused whole.
 void ui_terminal(Ui* ui, UiId id, UiRect r, TerminalScreen* s, UiTerminalView* view, char* out, u32* length,
                  u32 capacity, UiTerminalResult* result);
 // The selected text (lines end with "\r\n", except wrapped ones), copied
