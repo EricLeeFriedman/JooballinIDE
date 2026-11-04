@@ -1294,6 +1294,102 @@ static void test_shell_solution(void) {
 }
 
 // ---------------------------------------------------------------------------
+// Open Folder
+
+// A folder opens in the Folder Explorer: its files in a tree, the targets of
+// its CMakeLists.txt on the toolbar, and Track Active Item follows the
+// active file as it does in the Solution Explorer.
+static void test_shell_folder(void) {
+    wchar_t dir[MAX_PATH], path[MAX_PATH];
+    GetTempPathW(MAX_PATH, dir);
+    wchar_t name[64];
+    swprintf(name, 64, L"jooballin_folder_%llu", (unsigned long long)platform_ticks());
+    wcscat_s(dir, MAX_PATH, name);
+    require(CreateDirectoryW(dir, 0) != 0, "folder");
+    swprintf(path, MAX_PATH, L"%ls\\src", dir);
+    CHECK(CreateDirectoryW(path, 0) != 0);
+    swprintf(path, MAX_PATH, L"%ls\\src\\util", dir);
+    CHECK(CreateDirectoryW(path, 0) != 0);
+    CHECK(shell_write_file(dir, L"CMakeLists.txt",
+                           "cmake_minimum_required(VERSION 3.20)\nproject(Game)\n"
+                           "add_library(util STATIC src/util/helper.cpp)\nadd_executable(Game src/main.cpp)\n"));
+    CHECK(shell_write_file(dir, L"src\\main.cpp", "int main() { return 0; }\n"));
+    CHECK(shell_write_file(dir, L"src\\util\\helper.h", "int helper();\n"));
+    CHECK(shell_write_file(dir, L"src\\util\\helper.cpp", "int helper() { return 1; }\n"));
+    CHECK(shell_write_file(dir, L"notes.txt", "notes\n"));
+
+    printf("shell: open a folder\n");
+    // File > Open Folder gives the folder with a trailing separator.
+    swprintf(path, MAX_PATH, L"%ls\\", dir);
+    app_open_path(path);
+    CHECK(g_app.workspace.state == WORKSPACE_LOADING && app_folder_open());
+    settle_shell();
+    require(shell_wait_workspace(), "folder load");
+    Workspace* ws = &g_app.workspace;
+    CHECK(workspace_ready(ws) && ws->sol.format == SOLUTION_FORMAT_FOLDER && !g_app.error_open);
+    CHECK(app_folder_open() && solution_path_is_folder(str_cstr(ws->path)));
+    // The explorer's tab is the Folder Explorer.
+    u32 explorer = dock_find(&g_app.dock, APP_PANEL_EXPLORER, 0);
+    require(explorer != INVALID_INDEX, "explorer panel");
+    UiDockPanel info;
+    memset(&info, 0, sizeof(info));
+    app_dock_panel_info(0, explorer, &info);
+    CHECK(info.label == STR("Folder Explorer"));
+    // The toolbar builds the CMake targets: the program first, Debug.
+    CHECK(g_app.build_project_count == 2 && g_app.build_name_count == 4 && g_app.build_platform_count == 1);
+    u32 startup = g_app.build_selection.project;
+    CHECK(startup < ws->sol.project_count && ws->sol.projects[startup].name == STR("Game"));
+    CHECK(g_app.build_selection.config < ws->sol.config_count &&
+          ws->sol.configs[g_app.build_selection.config].configuration == STR("Debug"));
+    char status[512];
+    workspace_status(ws, status, sizeof(status));
+    CHECK(strncmp(status, "2 CMake targets | 5 files", 25) == 0);
+
+    printf("shell: folder explorer tracks the active item\n");
+    AppExplorerView* view = &g_app.explorers[0];
+    CHECK(view->track);
+    u32 helper = shell_find_node("helper.h");
+    u32 notes = shell_find_node("notes.txt");
+    require(helper != INVALID_INDEX && notes != INVALID_INDEX, "folder files");
+    u32 util = ws->tree.nodes[helper].parent;
+    u32 src = util < ws->tree.count ? ws->tree.nodes[util].parent : INVALID_INDEX;
+    require(src < ws->tree.count && ws->tree.nodes[src].label == STR("src"), "src folder");
+    app_select_node(helper);
+    settle_shell();
+    AppDocument* helper_doc = app_active_document();
+    require(helper_doc && helper_doc->node == helper, "helper.h tab");
+    CHECK(explorer_is_expanded(&ws->explorer, util) && explorer_is_expanded(&ws->explorer, src));
+    CHECK(view->selected_node == helper && view->tree.selected == explorer_row(&ws->explorer, helper));
+    app_select_node(notes);
+    settle_shell();
+    AppDocument* notes_doc = app_active_document();
+    require(notes_doc && notes_doc->node == notes && notes_doc != helper_doc, "notes.txt tab");
+    // Collapsed, then the other file's tab: its folders open and it is selected.
+    app_execute(APP_CMD_COLLAPSE_ALL);
+    settle_shell();
+    CHECK(explorer_row(&ws->explorer, helper) == INVALID_INDEX);
+    shell_click(shell_tab_x(helper_doc->panel, dock_tab_index(&g_app.dock, helper_doc->panel)),
+                shell_tab_y(helper_doc->panel));
+    CHECK(app_active_document() == helper_doc);
+    u32 row = explorer_row(&ws->explorer, helper);
+    CHECK(row != INVALID_INDEX && view->tree.selected == row && view->selected_node == helper);
+    CHECK(explorer_is_expanded(&ws->explorer, util) && explorer_is_expanded(&ws->explorer, src));
+    app_close_document(notes_doc);
+    app_close_document(helper_doc);
+    settle_shell();
+
+    app_execute(APP_CMD_CLOSE_SOLUTION);
+    settle_shell();
+    CHECK(ws->state == WORKSPACE_EMPTY && !app_folder_open());
+    memset(&info, 0, sizeof(info));
+    app_dock_panel_info(0, explorer, &info);
+    CHECK(info.label == STR("Solution Explorer"));
+    CHECK(shell_wait_session_saved());
+    shell_remove_tree(dir);
+    DeleteFileW(g_app.recent_file);
+}
+
+// ---------------------------------------------------------------------------
 // New Blank Solution, Add New Project and Add New Item
 
 // Deletes a directory and everything in it.
@@ -2397,6 +2493,7 @@ static void test_shell_window(void) {
     DeleteFileW(g_app.layout_file);
 
     test_shell_solution();
+    test_shell_folder();
     test_shell_build();
     test_shell_create();
     test_shell_git();

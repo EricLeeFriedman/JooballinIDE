@@ -22,6 +22,10 @@ SolutionCapacity solution_default_capacity(void) {
     return c;
 }
 
+b32 solution_path_is_folder(String path) {
+    return path.len && char_is_sep(path.data[path.len - 1]);
+}
+
 b32 solution_init(Solution* sol, Arena* model, SolutionCapacity capacity) {
     memset(sol, 0, sizeof(*sol));
     sol->capacity = capacity;
@@ -208,28 +212,66 @@ b32 solution_load(Memory* memory, String path, SolutionCapacity capacity, Soluti
     out->dir = path_directory(out->path);
     out->name = path_stem(out->path);
 
-    String raw;
-    if (!platform_read_file(&memory->files, &memory->scratch, out->path, &raw)) {
-        solution_add_diagnostic(out, memory, STR("Unable to read solution file: "), out->path, STR(""));
-        out->load_ms = platform_ticks_to_ms(platform_ticks() - start);
-        out->stats = stats;
-        return 0;
-    }
-    String text = text_decode_to_utf8(&memory->files, raw);
-    stats.files_read = 1;
-    stats.bytes_read = raw.len;
-    now = platform_ticks();
-    stats.phase_ticks[LOAD_PHASE_READ_SOLUTION] = now - phase_start;
-    phase_start = now;
-
-    b32 slnx = str_ends_with_nocase(out->path, STR(".slnx")) ||
-               (!str_ends_with_nocase(out->path, STR(".sln")) && looks_like_xml(text));
-    if (slnx) {
-        out->format = SOLUTION_FORMAT_SLNX;
-        solution_parse_slnx(out, memory, text);
+    String raw = str_make("", 0);
+    b32 folder = solution_path_is_folder(path) || solution_path_is_folder(out->path);
+    b32 read = !folder && out->path.len && platform_read_file(&memory->files, &memory->scratch, out->path, &raw);
+    if (!folder && !read) folder = out->path.len && platform_directory_exists(&memory->scratch, out->path);
+    if (folder) {
+        // The folder's path keeps one trailing separator; `dir` has none
+        // (but a root keeps its own, as in C:\ or /).
+        String dir = out->path;
+        while (dir.len > 1 && char_is_sep(dir.data[dir.len - 1]) && !(dir.len == 3 && dir.data[1] == ':')) --dir.len;
+        b32 exists = dir.len && platform_directory_exists(&memory->scratch, dir);
+        if (exists) {
+            out->dir = dir;
+            out->path = char_is_sep(dir.data[dir.len - 1]) ? dir : str_concat(&memory->strings, dir, STR(PATH_SEP_STR));
+            out->name = path_file_name(dir);
+            if (out->name.len == 0) out->name = dir;
+            exists = out->path.len != 0;
+        }
+        if (!exists) {
+            solution_add_diagnostic(out, memory, STR("Unable to open the folder: "), out->path, STR(""));
+            out->load_ms = platform_ticks_to_ms(platform_ticks() - start);
+            out->stats = stats;
+            return 0;
+        }
+        out->format = SOLUTION_FORMAT_FOLDER;
+        now = platform_ticks();
+        stats.phase_ticks[LOAD_PHASE_READ_SOLUTION] = now - phase_start;
+        phase_start = now;
+        // The folder's own project lists its files; the CMake targets come
+        // after it.
+        u32 index = solution_add_project(out, memory, out->name, STR(""), STR(""), STR(""), INVALID_INDEX);
+        if (index != INVALID_INDEX) {
+            Project* project = &out->projects[index];
+            project->kind = PROJECT_KIND_FOLDER;
+            project->abs_path = out->dir;
+            project->dir = out->dir;
+        }
+        solution_parse_cmake(out, memory, out->dir);
     } else {
-        out->format = SOLUTION_FORMAT_SLN;
-        solution_parse_sln(out, memory, text);
+        if (!read) {
+            solution_add_diagnostic(out, memory, STR("Unable to read solution file: "), out->path, STR(""));
+            out->load_ms = platform_ticks_to_ms(platform_ticks() - start);
+            out->stats = stats;
+            return 0;
+        }
+        String text = text_decode_to_utf8(&memory->files, raw);
+        stats.files_read = 1;
+        stats.bytes_read = raw.len;
+        now = platform_ticks();
+        stats.phase_ticks[LOAD_PHASE_READ_SOLUTION] = now - phase_start;
+        phase_start = now;
+
+        b32 slnx = str_ends_with_nocase(out->path, STR(".slnx")) ||
+                   (!str_ends_with_nocase(out->path, STR(".sln")) && looks_like_xml(text));
+        if (slnx) {
+            out->format = SOLUTION_FORMAT_SLNX;
+            solution_parse_slnx(out, memory, text);
+        } else {
+            out->format = SOLUTION_FORMAT_SLN;
+            solution_parse_sln(out, memory, text);
+        }
     }
     now = platform_ticks();
     stats.phase_ticks[LOAD_PHASE_PARSE_SOLUTION] = now - phase_start;

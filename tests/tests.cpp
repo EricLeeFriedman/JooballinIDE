@@ -54,6 +54,7 @@
 #include "ide/update.h"
 #include "ide/session.h"
 #include "base/sha256.h"
+#include "base/json.h"
 
 static int g_checks = 0;
 static int g_failures = 0;
@@ -12996,8 +12997,659 @@ static void test_update_worker(void) {
     test_remove_tree(&scratch, root);
 }
 
+// ---------------------------------------------------------------------------
+// Opened folders (Visual Studio's Open Folder) and their CMake targets.
+
+// Makes `dir`/`rel` and the folders above it inside `dir`.
+static void folder_test_dirs(const char* dir, const char* rel) {
+    char path[512];
+    test_make_directory(dir);
+    int n = snprintf(path, sizeof(path), "%s/%s", dir, rel);
+    if (n <= 0 || (u32)n >= sizeof(path)) return;
+    for (u32 i = (u32)strlen(dir) + 1; i <= (u32)n; ++i) {
+        if (path[i] != '/' && path[i] != 0) continue;
+        char keep = path[i];
+        path[i] = 0;
+        test_make_directory(path);
+        path[i] = keep;
+    }
+}
+
+static u32 folder_test_child(Tree* tree, u32 parent, const char* label) {
+    return tree_find_child(tree, parent, str_cstr(label));
+}
+
+// A folder opens like a solution: its directories and files make the tree,
+// hidden entries and CMake build trees are left out, and its path keeps a
+// trailing separator so everything kept by path knows it is a folder.
+static void test_folder_view(void) {
+    char dir[160];
+    snprintf(dir, sizeof(dir), "jooballin folder test %llu", (unsigned long long)platform_ticks());
+    CHECK(test_make_directory(dir));
+    folder_test_dirs(dir, "src/core");
+    folder_test_dirs(dir, "docs");
+    folder_test_dirs(dir, "empty");
+    folder_test_dirs(dir, ".git");
+    folder_test_dirs(dir, "out/build/x64-Debug/CMakeFiles");
+    CHECK(write_test_file(dir, "README.md", "# Game\n"));
+    CHECK(write_test_file(dir, "file10.txt", "x"));
+    CHECK(write_test_file(dir, "file2.txt", "x"));
+    CHECK(write_test_file(dir, ".clang-format", "x"));
+    CHECK(write_test_file(dir, ".git/HEAD", "ref: refs/heads/main\n"));
+    CHECK(write_test_file(dir, "src/main.cpp", "int main() { return 0; }\n"));
+    CHECK(write_test_file(dir, "src/core/widget.h", "struct Widget {};\n"));
+    CHECK(write_test_file(dir, "docs/guide.md", "guide\n"));
+    CHECK(write_test_file(dir, "out/build/x64-Debug/CMakeCache.txt", "CMAKE_BUILD_TYPE:STRING=Debug\n"));
+    CHECK(write_test_file(dir, "out/build/x64-Debug/build.ninja", "rule cc\n"));
+
+    Memory memory;
+    CHECK(memory_init(&memory, test_budget()));
+    char path[256];
+    for (u32 pass = 0; pass < 2; ++pass) {
+        // With and without the trailing separator.
+        snprintf(path, sizeof(path), pass == 0 ? "%s" PATH_SEP_STR : "%s", dir);
+        memory_reset_solution(&memory);
+        static Solution sol;
+        CHECK(solution_load(&memory, str_cstr(path), test_capacity(), &sol));
+        CHECK(sol.format == SOLUTION_FORMAT_FOLDER);
+        CHECK(solution_path_is_folder(sol.path));
+        CHECK(sol.name == str_cstr(dir));
+        CHECK(!solution_path_is_folder(sol.dir) && path_file_name(sol.dir) == str_cstr(dir));
+        CHECK(sol.project_count == 1 && sol.projects[0].kind == PROJECT_KIND_FOLDER);
+        CHECK(sol.config_count == 0 && !sol.truncated);
+        // No CMakeLists.txt: nothing to build.
+        BuildSelection selection = {};
+        build_selection_default(&sol, &selection);
+        CHECK(selection.project == INVALID_INDEX && !build_project_buildable(&sol, 0));
+
+        static Tree tree;
+        CHECK(tree_build(&tree, &sol, &memory));
+        CHECK(tree.count > 0 && tree.nodes[0].kind == NODE_SOLUTION && tree.nodes[0].label == str_cstr(dir));
+        // The root stands for the folder itself, not a file.
+        CHECK(tree_node_path(&tree, &sol, 0) == sol.dir);
+        u32 src = folder_test_child(&tree, 0, "src");
+        u32 core = src != INVALID_INDEX ? folder_test_child(&tree, src, "core") : INVALID_INDEX;
+        u32 widget = core != INVALID_INDEX ? folder_test_child(&tree, core, "widget.h") : INVALID_INDEX;
+        CHECK(src != INVALID_INDEX && tree.nodes[src].kind == NODE_FOLDER);
+        CHECK(widget != INVALID_INDEX && tree.nodes[widget].kind == NODE_FILE);
+        if (widget != INVALID_INDEX) {
+            String file = tree_node_path(&tree, &sol, widget);
+            CHECK(path_is_absolute(file) && str_ends_with_nocase(file, STR("core" PATH_SEP_STR "widget.h")));
+            PlatformFileInfo info;
+            memset(&info, 0, sizeof(info));
+            CHECK(platform_file_info(&memory.scratch, file, &info) && info.size == 18);
+            CHECK(sol.items[tree.nodes[widget].ref].item_type == STR("ClInclude"));
+        }
+        u32 main_cpp = src != INVALID_INDEX ? folder_test_child(&tree, src, "main.cpp") : INVALID_INDEX;
+        CHECK(main_cpp != INVALID_INDEX && sol.items[tree.nodes[main_cpp].ref].item_type == STR("ClCompile"));
+        // Empty folders show too.
+        u32 empty = folder_test_child(&tree, 0, "empty");
+        CHECK(empty != INVALID_INDEX && tree.nodes[empty].child_count == 0);
+        // Hidden entries and CMake build trees are not listed.
+        CHECK(folder_test_child(&tree, 0, ".git") == INVALID_INDEX);
+        CHECK(folder_test_child(&tree, 0, ".clang-format") == INVALID_INDEX);
+        u32 out = folder_test_child(&tree, 0, "out");
+        u32 build = out != INVALID_INDEX ? folder_test_child(&tree, out, "build") : INVALID_INDEX;
+        CHECK(build != INVALID_INDEX && tree.nodes[build].child_count == 0);
+        // Sorted like the Solution Explorer: folders first, then files in
+        // natural order.
+        u32 first = tree.nodes[0].first_child;
+        CHECK(first != INVALID_INDEX && tree.nodes[first].kind == NODE_FOLDER);
+        u32 f2 = folder_test_child(&tree, 0, "file2.txt"), f10 = folder_test_child(&tree, 0, "file10.txt");
+        CHECK(f2 != INVALID_INDEX && f10 != INVALID_INDEX && tree.nodes[f2].next_sibling == f10);
+        CHECK(tree.file_count == 6);
+
+        // Its own files live in the folder's .jooballin.
+        String settings = build_settings_path(&memory.scratch, &sol);
+        String expected = str_concat3(&memory.scratch, sol.dir, STR(PATH_SEP_STR ".jooballin" PATH_SEP_STR),
+                                      str_cstr(dir));
+        CHECK(settings == str_concat(&memory.scratch, expected, STR(".build")));
+        CHECK(session_file_path(&memory.scratch, sol.path) == str_concat(&memory.scratch, expected, STR(".tabs")));
+    }
+
+    // A folder that does not exist does not load.
+    snprintf(path, sizeof(path), "%s" PATH_SEP_STR "missing" PATH_SEP_STR, dir);
+    memory_reset_solution(&memory);
+    static Solution missing;
+    CHECK(!solution_load(&memory, str_cstr(path), test_capacity(), &missing));
+
+    // A folder with more files than fit shows what fit and says so.
+    memory_reset_solution(&memory);
+    SolutionCapacity small = test_capacity();
+    small.items = 3;
+    static Solution partial;
+    CHECK(solution_load(&memory, str_cstr(dir), small, &partial));
+    CHECK(partial.truncated && partial.item_count == 3 && partial.diagnostic_count > 0);
+
+    test_remove_tree(&memory.scratch, str_cstr(dir));
+    memory_shutdown(&memory);
+}
+
+static u32 cmake_test_target(const Solution* sol, const char* name) {
+    for (u32 i = 0; i < sol->project_count; ++i) {
+        if (sol->projects[i].kind == PROJECT_KIND_CMAKE && sol->projects[i].name == str_cstr(name)) return i;
+    }
+    return INVALID_INDEX;
+}
+
+// A CMakeLists.txt in the folder gives the toolbar its targets and CMake's
+// configurations; Build runs CMake on them.
+static void test_folder_cmake_targets(void) {
+    char dir[160];
+    snprintf(dir, sizeof(dir), "jooballin cmake test %llu", (unsigned long long)platform_ticks());
+    CHECK(test_make_directory(dir));
+    folder_test_dirs(dir, "engine");
+    folder_test_dirs(dir, "tools/packer");
+    CHECK(write_test_file(dir, "CMakeLists.txt",
+                          "cmake_minimum_required(VERSION 3.20)\n"
+                          "#[[ a bracket comment: add_executable(not_a_target x.c) ]]\n"
+                          "project(Game LANGUAGES CXX)  # the game\n"
+                          "set(ENGINE engine_core)\n"
+                          "set(SUFFIX \"_tests\")\n"
+                          "add_subdirectory(engine)\n"
+                          "add_subdirectory(tools/packer)\n"
+                          "add_subdirectory(missing)\n"
+                          "function(add_tool name)\n"
+                          "  add_executable(${name} tool.cpp)\n"
+                          "endfunction()\n"
+                          "if(WIN32)\n"
+                          "  add_executable(${PROJECT_NAME} WIN32 main.cpp)\n"
+                          "else()\n"
+                          "  add_executable(${PROJECT_NAME} main.cpp)\n"
+                          "endif()\n"
+                          "add_executable(${PROJECT_NAME}${SUFFIX} tests.cpp)\n"
+                          "add_executable(${UNKNOWN_NAME} x.cpp)\n"
+                          "add_executable(Game::alias ALIAS ${PROJECT_NAME})\n"
+                          "add_library(imported SHARED IMPORTED)\n"
+                          "add_library(headers INTERFACE)\n"
+                          "add_custom_target(shaders COMMAND echo \"(not a target)\")\n"
+                          "add_executable([[bracketed]] b.cpp)\n"));
+    CHECK(write_test_file(dir, "engine/CMakeLists.txt",
+                          "add_library(${ENGINE} STATIC\n    renderer.cpp\n    audio.cpp)\n"
+                          "set(ENGINE changed_in_engine)\n"));
+    CHECK(write_test_file(dir, "tools/packer/CMakeLists.txt",
+                          "project(Packer)\nadd_executable(${PROJECT_NAME} packer.cpp)\n"
+                          "add_library(${ENGINE}_extra ${CMAKE_CURRENT_SOURCE_DIR}/extra.cpp)\n"));
+
+    Memory memory;
+    CHECK(memory_init(&memory, test_budget()));
+    static Solution sol;
+    CHECK(solution_load(&memory, str_cstr(dir), test_capacity(), &sol));
+    CHECK(sol.format == SOLUTION_FORMAT_FOLDER && sol.projects[0].kind == PROJECT_KIND_FOLDER);
+    u32 game = cmake_test_target(&sol, "Game");
+    u32 tests = cmake_test_target(&sol, "Game_tests");
+    u32 engine = cmake_test_target(&sol, "engine_core");
+    u32 packer = cmake_test_target(&sol, "Packer");
+    u32 extra = cmake_test_target(&sol, "engine_core_extra");   // the parent's ENGINE, not the sibling's
+    u32 shaders = cmake_test_target(&sol, "shaders");
+    u32 bracketed = cmake_test_target(&sol, "bracketed");
+    CHECK(game != INVALID_INDEX && tests != INVALID_INDEX && engine != INVALID_INDEX && packer != INVALID_INDEX &&
+          extra != INVALID_INDEX && shaders != INVALID_INDEX && bracketed != INVALID_INDEX);
+    // Declared in both branches of an if: one target. Functions, unknown
+    // names, aliases, imported and interface libraries are not targets.
+    u32 cmake_targets = 0;
+    for (u32 i = 0; i < sol.project_count; ++i) cmake_targets += sol.projects[i].kind == PROJECT_KIND_CMAKE ? 1 : 0;
+    CHECK(cmake_targets == 7);
+    CHECK(cmake_test_target(&sol, "not_a_target") == INVALID_INDEX);
+    CHECK(cmake_test_target(&sol, "changed_in_engine") == INVALID_INDEX);
+    if (game != INVALID_INDEX && engine != INVALID_INDEX && packer != INVALID_INDEX) {
+        CHECK((sol.projects[game].flags & PROJECT_FLAG_PROGRAM) && !(sol.projects[engine].flags & PROJECT_FLAG_PROGRAM));
+        CHECK(build_project_buildable(&sol, game) && build_project_buildable(&sol, engine));
+        CHECK(path_file_name(sol.projects[packer].abs_path) == STR("CMakeLists.txt"));
+        CHECK(path_file_name(sol.projects[packer].dir) == STR("packer"));
+    }
+    CHECK(!build_project_buildable(&sol, 0));   // the folder itself
+    // The missing subdirectory is a warning, not a failure.
+    CHECK(sol.diagnostic_count >= 1);
+    // CMake's configurations, on x64.
+    CHECK(sol.config_count == 4 && sol.configs[0].configuration == STR("Debug") &&
+          sol.configs[1].configuration == STR("Release") && sol.configs[0].platform == STR("x64"));
+
+    // The startup item: the target named like the folder, else the first
+    // program the top CMakeLists.txt declares (not Packer, in a
+    // subdirectory, declared before it); Debug.
+    BuildSelection selection = {};
+    build_selection_default(&sol, &selection);
+    CHECK(selection.project == game);
+    CHECK(selection.config == build_find_config(&sol, STR("Debug"), STR("x64")));
+    // The toolbar lists every target by name.
+    u32 list[32];
+    CHECK(build_projects(&sol, list, ARRAY_COUNT(list)) == 7);
+
+    // Build: the target in its configuration's own build tree.
+    static BuildRequest request;
+    u32 release = build_find_config(&sol, STR("Release"), STR("x64"));
+    CHECK(build_request_init(&request, &sol, packer, release, BUILD_ACTION_BUILD));
+    CHECK(request.kind == PROJECT_KIND_CMAKE && str_cstr(request.project_name) == STR("Packer"));
+    CHECK(str_cstr(request.source_dir) == sol.dir);
+    String expected_tree = str_concat(&memory.scratch, sol.dir,
+                                      STR(PATH_SEP_STR "out" PATH_SEP_STR "build" PATH_SEP_STR "jooballin-x64-Release"));
+    CHECK(str_cstr(request.build_dir) == expected_tree);
+    char line[4096];
+    u32 length = 0;
+    CHECK(build_cmake_arguments(&request, BUILD_CMAKE_BUILD, 0, line, &length, sizeof(line)));
+    char expected[4096];
+    u32 expected_length = 0;
+    const char* build_args[] = { "--build", request.build_dir, "--config", "Release", "--target", "Packer", "--parallel" };
+    for (u32 i = 0; i < ARRAY_COUNT(build_args); ++i) {
+        CHECK(platform_append_argument(expected, &expected_length, sizeof(expected), str_cstr(build_args[i])));
+    }
+    CHECK(str_make(line, length) == str_make(expected, expected_length));
+    length = 0;
+    CHECK(build_cmake_arguments(&request, BUILD_CMAKE_CONFIGURE, 1, line, &length, sizeof(line)));
+    expected_length = 0;
+    const char* configure_args[] = { "-S", request.source_dir, "-B", request.build_dir, "-DCMAKE_BUILD_TYPE=Release",
+                                     "-A", "x64" };
+    for (u32 i = 0; i < ARRAY_COUNT(configure_args); ++i) {
+        CHECK(platform_append_argument(expected, &expected_length, sizeof(expected), str_cstr(configure_args[i])));
+    }
+    CHECK(str_make(line, length) == str_make(expected, expected_length));
+    // Without the platform switch (an existing build tree, CMAKE_GENERATOR).
+    length = 0;
+    CHECK(build_cmake_arguments(&request, BUILD_CMAKE_CONFIGURE, 0, line, &length, sizeof(line)));
+    CHECK(str_find(str_make(line, length), STR("-A"), 0) == INVALID_INDEX);
+    // Rebuild cleans first; Clean runs the clean target.
+    request.action = BUILD_ACTION_REBUILD;
+    length = 0;
+    CHECK(build_cmake_arguments(&request, BUILD_CMAKE_BUILD, 0, line, &length, sizeof(line)));
+    CHECK(str_find(str_make(line, length), STR("--clean-first"), 0) != INVALID_INDEX);
+    request.action = BUILD_ACTION_CLEAN;
+    length = 0;
+    CHECK(build_cmake_arguments(&request, BUILD_CMAKE_BUILD, 0, line, &length, sizeof(line)));
+    expected_length = 0;
+    const char* clean_args[] = { "--build", request.build_dir, "--config", "Release", "--target", "clean" };
+    for (u32 i = 0; i < ARRAY_COUNT(clean_args); ++i) {
+        CHECK(platform_append_argument(expected, &expected_length, sizeof(expected), str_cstr(clean_args[i])));
+    }
+    CHECK(str_make(line, length) == str_make(expected, expected_length));
+    length = 0;
+    CHECK(!build_cmake_arguments(&request, BUILD_CMAKE_BUILD, 0, line, &length, 8));   // does not fit
+    CHECK(length == 0);
+
+    // The toolbar's choices are kept per folder.
+    selection.project = packer;
+    selection.config = release;
+    CHECK(build_selection_save(&sol, &memory.scratch, &selection));
+    BuildSelection loaded = {};
+    build_selection_load(&sol, &memory.scratch, &loaded);
+    CHECK(loaded.project == packer && loaded.config == release);
+
+    // The tree is the folder view: the targets are the toolbar's.
+    static Tree tree;
+    CHECK(tree_build(&tree, &sol, &memory));
+    CHECK(folder_test_child(&tree, 0, "CMakeLists.txt") != INVALID_INDEX);
+    for (u32 i = 0; i < tree.count; ++i) CHECK(tree.nodes[i].kind != NODE_PROJECT);
+
+    test_remove_tree(&memory.scratch, str_cstr(dir));
+    memory_shutdown(&memory);
+}
+
+// Damaged or hostile CMake files never crash the load or read out of bounds.
+static void test_folder_cmake_hostile(void) {
+    char dir[160];
+    snprintf(dir, sizeof(dir), "jooballin cmake hostile %llu", (unsigned long long)platform_ticks());
+    CHECK(test_make_directory(dir));
+    static const char* const texts[] = {
+        "add_executable(",
+        "add_executable(\"unterminated",
+        "add_executable([==[ never closed",
+        "#[[ never closed",
+        "add_executable(${a${b${c${d${e${f${g${h${i${j}}}}}}}}}} x.c)",
+        "set(a ${a}${a}${a}${a})\nset(a ${a}${a}${a}${a})\nadd_executable(${a} x.c)",
+        "add_executable(${ x.c)",
+        "add_executable(\\",
+        "))))(((( add_library x",
+        "add_subdirectory(.)\nadd_executable(loop x.c)",
+        "function(f)\nfunction(g)\nendfunction()\nadd_executable(inside x.c)\nendfunction()\nadd_executable(after x.c)",
+        ("\xEF\xBB\xBF" "add_executable(bom x.c)"),
+        "add_executable(a;b x.c)",
+    };
+    Memory memory;
+    CHECK(memory_init(&memory, test_budget()));
+    for (u32 t = 0; t < ARRAY_COUNT(texts); ++t) {
+        CHECK(write_test_file(dir, "CMakeLists.txt", texts[t]));
+        memory_reset_solution(&memory);
+        static Solution sol;
+        CHECK(solution_load(&memory, str_cstr(dir), test_capacity(), &sol));
+        CHECK(sol.format == SOLUTION_FORMAT_FOLDER);
+        static Tree tree;
+        CHECK(tree_build(&tree, &sol, &memory));
+        if (t == 9) CHECK(cmake_test_target(&sol, "loop") != INVALID_INDEX);   // the nesting limit ends the loop
+        if (t == 10) {
+            CHECK(cmake_test_target(&sol, "inside") == INVALID_INDEX);
+            CHECK(cmake_test_target(&sol, "after") != INVALID_INDEX);
+        }
+        if (t == 11) CHECK(cmake_test_target(&sol, "bom") != INVALID_INDEX);
+        if (t == 12) CHECK(cmake_test_target(&sol, "a") != INVALID_INDEX);
+    }
+    // Random bytes.
+    u64 seed = 0x9E3779B97F4A7C15ull;
+    static char noise[4096];
+    static const char alphabet[] = "add_executable(${}) \"#[=]\\;\n\tset project add_subdirectory(.)";
+    for (u32 round = 0; round < 40; ++round) {
+        u32 n = 0;
+        for (; n + 1 < sizeof(noise); ++n) {
+            seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+            noise[n] = (round & 1) ? (char)(seed >> 56) : alphabet[(seed >> 33) % (sizeof(alphabet) - 1)];
+            if (noise[n] == 0) noise[n] = ' ';
+        }
+        noise[n] = 0;
+        CHECK(write_test_file(dir, "CMakeLists.txt", noise));
+        memory_reset_solution(&memory);
+        static Solution sol;
+        CHECK(solution_load(&memory, str_cstr(dir), test_capacity(), &sol));
+    }
+    test_remove_tree(&memory.scratch, str_cstr(dir));
+    memory_shutdown(&memory);
+}
+
+// Reading JSON in place, including text that is cut off or malformed.
+static void test_json_reader(void) {
+    static u8 block[KB(16)];
+    Arena arena;
+    arena_init(&arena, block, sizeof(block), "json");
+    JsonValue root = {}, value = {}, element = {};
+    String text = STR(" { \"name\": \"a\\\"b\\u00e9\", \"list\": [1, \"two\", {\"x\": [ ]}, true, null], "
+                      "\"empty\": [], \"nested\": {\"name\": \"inner\"}, \"n\": -1.5e3 } ");
+    CHECK(json_parse(text, &root) && root.kind == JSON_OBJECT);
+    String s = str_make("", 0);
+    CHECK(json_member(root, STR("name"), &value) && json_string(&arena, value, &s) && s == STR("a\"b\xC3\xA9"));
+    CHECK(json_member(root, STR("nested"), &value) && json_member(value, STR("name"), &value) &&
+          json_string(&arena, value, &s) && s == STR("inner"));
+    CHECK(json_member(root, STR("n"), &value) && value.kind == JSON_NUMBER && value.text == STR("-1.5e3"));
+    CHECK(!json_member(root, STR("missing"), &value) && value.kind == JSON_NONE);
+    CHECK(json_member(root, STR("list"), &value) && value.kind == JSON_ARRAY);
+    u32 cursor = 0, kinds[8], count = 0;
+    while (count < 8 && json_next(value, &cursor, &element)) kinds[count++] = element.kind;
+    CHECK(count == 5 && kinds[0] == JSON_NUMBER && kinds[1] == JSON_STRING && kinds[2] == JSON_OBJECT &&
+          kinds[3] == JSON_TRUE && kinds[4] == JSON_NULL);
+    CHECK(json_member(root, STR("empty"), &value));
+    cursor = 0;
+    CHECK(!json_next(value, &cursor, &element));
+    CHECK(!json_string(&arena, root, &s));   // not a string
+    // Cut off, unbalanced or not JSON at all: no value.
+    static const char* const bad[] = { "", "{", "{\"a\": [1, 2}", "[\"unterminated]", "}", "nope", "\"" };
+    for (u32 i = 0; i < ARRAY_COUNT(bad); ++i) CHECK(!json_parse(str_cstr(bad[i]), &root) && root.kind == JSON_NONE);
+    CHECK(json_parse(STR("{\"a\" 1}"), &root) && !json_member(root, STR("a"), &value));
+    // Deep nesting is skipped without recursion.
+    static char deep[200001];
+    for (u32 i = 0; i < 100000; ++i) {
+        deep[i] = '[';
+        deep[200000 - 1 - i] = ']';
+    }
+    deep[200000] = 0;
+    CHECK(json_parse(str_make(deep, 200000), &root) && root.kind == JSON_ARRAY && root.text.len == 200000);
+    CHECK(!json_parse(str_make(deep, 199999), &root));
+}
+
+// Writes a file API reply the way CMake does: an index, the code model and
+// one file per target.
+static void cmake_test_reply(const char* build, const char* configuration, const char* program_path) {
+    char reply[512];
+    snprintf(reply, sizeof(reply), "%s/.cmake/api/v1/reply", build);
+    folder_test_dirs(build, ".cmake/api/v1/reply");
+    // An older index first: the newest (largest name) is read.
+    CHECK(write_test_file(reply, "index-2020-01-01T00-00-00-0000.json", "{ \"reply\": {} }"));
+    CHECK(write_test_file(reply, "index-2026-11-04T10-00-00-0000.json",
+                          "{ \"cmake\": {}, \"reply\": { \"codemodel-v2\": { \"kind\": \"codemodel\", "
+                          "\"jsonFile\": \"codemodel-v2-1.json\" } } }"));
+    char codemodel[1024];
+    snprintf(codemodel, sizeof(codemodel),
+             "{ \"configurations\": [ { \"name\": \"Other\", \"targets\": [] }, { \"name\": \"%s\", \"targets\": [ "
+             "{ \"name\": \"greet\", \"jsonFile\": \"target-greet.json\" }, "
+             "{ \"name\": \"hello\", \"jsonFile\": \"target-hello.json\" }, "
+             "{ \"name\": \"escape\", \"jsonFile\": \"../../../../escape.json\" } ] } ] }",
+             configuration);
+    CHECK(write_test_file(reply, "codemodel-v2-1.json", codemodel));
+    CHECK(write_test_file(reply, "target-greet.json",
+                          "{ \"name\": \"greet\", \"type\": \"STATIC_LIBRARY\", \"artifacts\": [ { \"path\": "
+                          "\"greet.lib\" } ] }"));
+    FILE* file = 0;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/target-hello.json", reply);
+    file = fopen(path, "wb");
+    CHECK(file != 0);
+    if (file) {
+        fputs("{ \"name\": \"hello\", \"type\": \"EXECUTABLE\", \"nameOnDisk\": ", file);
+        fake_json_string(file, path_file_name(str_cstr(program_path)).data);
+        fputs(", \"artifacts\": [ { \"path\": \"bin/hello.pdb\" }, { \"path\": ", file);
+        fake_json_string(file, program_path);
+        fputs(" } ] }", file);
+        fclose(file);
+    }
+}
+
+// What a CMake target builds comes from CMake's file API replies.
+static void test_cmake_file_api(void) {
+    char dir[160];
+    snprintf(dir, sizeof(dir), "jooballin cmake reply %llu", (unsigned long long)platform_ticks());
+    CHECK(test_make_directory(dir));
+    static u8 block[MB(2)], scratch_block[KB(256)];
+    Arena arena, scratch;
+    arena_init(&arena, block, sizeof(block), "reply");
+    arena_init(&scratch, scratch_block, sizeof(scratch_block), "scratch");
+    String build = platform_absolute_path(&arena, &scratch, str_cstr(dir));
+    String program = str_make("", 0), error = str_make("", 0);
+    // No reply yet.
+    CHECK(!build_cmake_program(&arena, &scratch, build, STR("Debug"), STR("hello"), &program, &error));
+    CHECK(error.len && str_find(error, STR("file API"), 0) != INVALID_INDEX);
+
+    cmake_test_reply(dir, "Debug", "bin/hello.exe");
+    CHECK(build_cmake_program(&arena, &scratch, build, STR("debug"), STR("hello"), &program, &error));
+    CHECK(program == path_join_normalize(&arena, build, STR("bin/hello.exe"), PATH_SEP));
+    // A library is not a program; an unknown target is not known.
+    CHECK(!build_cmake_program(&arena, &scratch, build, STR("Debug"), STR("greet"), &program, &error));
+    CHECK(str_find(error, STR("static library"), 0) != INVALID_INDEX);
+    CHECK(!build_cmake_program(&arena, &scratch, build, STR("Debug"), STR("nope"), &program, &error));
+    CHECK(str_find(error, STR("nope"), 0) != INVALID_INDEX);
+    // A reply never names a file outside the reply folder.
+    CHECK(!build_cmake_program(&arena, &scratch, build, STR("Debug"), STR("escape"), &program, &error));
+    // Another configuration than the build tree's (two in the reply): not described.
+    CHECK(!build_cmake_program(&arena, &scratch, build, STR("Release"), STR("hello"), &program, &error));
+
+    // An absolute artifact stays as it is.
+    char absolute[512];
+    snprintf(absolute, sizeof(absolute), "%.*s" PATH_SEP_STR "elsewhere" PATH_SEP_STR "hello", (int)build.len, build.data);
+    cmake_test_reply(dir, "Debug", absolute);
+    CHECK(build_cmake_program(&arena, &scratch, build, STR("Debug"), STR("hello"), &program, &error));
+    CHECK(program == str_cstr(absolute));
+
+    // Garbage replies are ignored.
+    char reply[512];
+    snprintf(reply, sizeof(reply), "%s/.cmake/api/v1/reply", dir);
+    CHECK(write_test_file(reply, "codemodel-v2-1.json", "{ \"configurations\": [ { \"name\": \"Debug\", \"targets\": [ {"));
+    CHECK(!build_cmake_program(&arena, &scratch, build, STR("Debug"), STR("hello"), &program, &error));
+
+    // Visual Studio's own CMake, found next to its MSBuild.
+    CHECK(build_cmake_bundled(&arena, STR("C:\\Program Files\\Microsoft Visual Studio\\18\\Community\\MSBuild\\Current"
+                                          "\\Bin\\amd64\\MSBuild.exe")) ==
+          STR("C:\\Program Files\\Microsoft Visual Studio\\18\\Community\\Common7\\IDE\\CommonExtensions\\Microsoft"
+              "\\CMake\\CMake\\bin\\cmake.exe"));
+    CHECK(build_cmake_bundled(&arena, STR("C:\\tools\\msbuild.exe")).len == 0);
+    CHECK(build_cmake_bundled(&arena, STR("")).len == 0);
+
+    test_remove_tree(&scratch, str_cstr(dir));
+}
+
+// Stands in for CMake: configuring writes a cache and, when the file API
+// query is there, a reply naming this executable as the program `hello`
+// builds; building prints its arguments (the target "broken" fails).
+static int fake_cmake(int argc, char** argv) {
+    const char* build = 0;
+    const char* configuration = "";
+    const char* target = "";
+    b32 configure = 0;
+    for (int i = 2; i < argc; ++i) {
+        printf("arg: %s\n", argv[i]);
+        if (strcmp(argv[i], "-S") == 0) configure = 1;
+        if ((strcmp(argv[i], "-B") == 0 || strcmp(argv[i], "--build") == 0) && i + 1 < argc) build = argv[i + 1];
+        if (strncmp(argv[i], "-DCMAKE_BUILD_TYPE=", 19) == 0) configuration = argv[i] + 19;
+        if (strcmp(argv[i], "--target") == 0 && i + 1 < argc) target = argv[i + 1];
+    }
+    fflush(stdout);
+    if (!build) return 2;
+    if (configure) {
+        printf("-- Configuring done\n");
+        if (!write_test_file(build, "CMakeCache.txt", "CMAKE_BUILD_TYPE:STRING=Debug\n")) return 3;
+        char query[1024];
+        snprintf(query, sizeof(query), "%s/.cmake/api/v1/query/codemodel-v2", build);
+        FILE* f = fopen(query, "rb");
+        if (f) {
+            fclose(f);
+            char reply[1024];
+            snprintf(reply, sizeof(reply), "%s/.cmake/api/v1/reply", build);
+            test_make_directory(reply);
+            cmake_test_reply(build, configuration, argv[0]);
+        }
+        return 0;
+    }
+    if (strcmp(target, "broken") == 0) {
+        printf("C:\\src\\broken.cpp(3): error C2065: 'y': undeclared identifier\n");
+        printf("CMake Error at CMakeLists.txt:3 (add_executable):\n");
+        return 1;
+    }
+    printf("  %s.vcxproj -> built\n", target);
+    return 0;
+}
+
+// The program a CMake target builds, standing in: writes the marker file
+// JOOBALLIN_FAKE_CMAKE_PROGRAM names (in its working directory) when it is
+// started without arguments.
+static int fake_cmake_program(const char* marker) {
+    FILE* file = fopen(marker, "wb");
+    if (!file) return 3;
+    fputs("ran", file);
+    fclose(file);
+    return 0;
+}
+
+// Build, Rebuild, Clean and Start of a folder's CMake target, with the test
+// executable standing in for CMake and for the program.
+static void test_build_runner_cmake(void) {
+    if (g_self.len == 0) return;
+    char dir[160];
+    snprintf(dir, sizeof(dir), "jooballin cmake runner %llu", (unsigned long long)platform_ticks());
+    CHECK(test_make_directory(dir));
+    CHECK(write_test_file(dir, "CMakeLists.txt", "project(hello)\nadd_executable(hello main.cpp)\n"
+                                                 "add_executable(broken broken.cpp)\n"));
+    Memory memory;
+    CHECK(memory_init(&memory, test_budget()));
+    static Solution sol;
+    CHECK(solution_load(&memory, str_cstr(dir), test_capacity(), &sol));
+    u32 hello = cmake_test_target(&sol, "hello");
+    u32 broken = cmake_test_target(&sol, "broken");
+    u32 debug = build_find_config(&sol, STR("Debug"), STR("x64"));
+    CHECK(hello != INVALID_INDEX && broken != INVALID_INDEX && debug != INVALID_INDEX);
+
+    static BuildRunner runner;
+    static u8 block[MB(36)];
+    Arena arena;
+    arena_init(&arena, block, sizeof(block), "runner");
+    char cmake[1024];
+    u32 length = 0;
+    CHECK(platform_append_argument(cmake, &length, sizeof(cmake), g_self));
+    CHECK(platform_append_argument(cmake, &length, sizeof(cmake), STR("--fake-cmake")));
+    // MSBuild is not needed (nor looked for) by CMake targets.
+    if (!build_runner_init(&runner, &arena, STR("unused-msbuild"), STR(""), 0, 0) || hello == INVALID_INDEX) {
+        CHECK(!"runner init");
+        test_remove_tree(&memory.scratch, str_cstr(dir));
+        memory_shutdown(&memory);
+        return;
+    }
+    build_runner_set_cmake(&runner, str_make(cmake, length));
+    static BuildRequest request;
+    static RunnerOutput out;
+
+    // The first build configures the build tree (with the file API query),
+    // then builds the target.
+    CHECK(build_request_init(&request, &sol, hello, debug, BUILD_ACTION_BUILD));
+    out.length = 0;
+    CHECK(build_runner_start(&runner, &request));
+    CHECK(runner_wait(&runner, &out));
+    String text = str_make(out.text, out.length);
+    CHECK(runner.result == BUILD_RESULT_SUCCEEDED);
+    if (runner.result != BUILD_RESULT_SUCCEEDED) printf("%s\n", out.text);
+    CHECK(str_starts_with(text, STR("------ Build started: Project: hello, Configuration: Debug x64 ------")));
+    CHECK(str_find(text, STR("-- Configuring done"), 0) != INVALID_INDEX);
+    CHECK(str_find(text, STR("arg: -DCMAKE_BUILD_TYPE=Debug"), 0) != INVALID_INDEX);
+    CHECK(str_find(text, STR("arg: --target\narg: hello"), 0) != INVALID_INDEX);
+    CHECK(str_find(text, STR("hello.vcxproj -> built"), 0) != INVALID_INDEX);
+    String query = build_cmake_query_path(&memory.scratch, str_cstr(request.build_dir));
+    CHECK(platform_file_exists(&memory.scratch, query));
+
+    // Configured once: the next build only builds.
+    out.length = 0;
+    CHECK(build_runner_start(&runner, &request));
+    CHECK(runner_wait(&runner, &out));
+    CHECK(runner.result == BUILD_RESULT_SUCCEEDED);
+    CHECK(str_find(str_make(out.text, out.length), STR("Configuring"), 0) == INVALID_INDEX);
+
+    // A failing target counts the compiler's and CMake's errors.
+    CHECK(build_request_init(&request, &sol, broken, debug, BUILD_ACTION_REBUILD));
+    out.length = 0;
+    CHECK(build_runner_start(&runner, &request));
+    CHECK(runner_wait(&runner, &out));
+    CHECK(runner.result == BUILD_RESULT_FAILED && runner.errors == 2);
+    CHECK(str_find(str_make(out.text, out.length), STR("arg: --clean-first"), 0) != INVALID_INDEX);
+    CHECK(str_starts_with(str_cstr(runner.message), STR("Rebuild failed: 2 errors")));
+
+    // Clean of a configuration never configured has nothing to do.
+    u32 release = build_find_config(&sol, STR("Release"), STR("x64"));
+    CHECK(build_request_init(&request, &sol, hello, release, BUILD_ACTION_CLEAN));
+    out.length = 0;
+    CHECK(build_runner_start(&runner, &request));
+    CHECK(runner_wait(&runner, &out));
+    CHECK(runner.result == BUILD_RESULT_SUCCEEDED);
+    CHECK(str_find(str_make(out.text, out.length), STR("Nothing to clean"), 0) != INVALID_INDEX);
+    CHECK(str_find(str_make(out.text, out.length), STR("arg:"), 0) == INVALID_INDEX);
+
+    // Start: build, then run the program the file API names, in its folder.
+    char marker[64];
+    snprintf(marker, sizeof(marker), "cmake-ran-%llu.txt", (unsigned long long)platform_ticks());
+    test_set_environment("JOOBALLIN_FAKE_CMAKE_PROGRAM", marker);
+    CHECK(build_request_init(&request, &sol, hello, debug, BUILD_ACTION_RUN));
+    out.length = 0;
+    CHECK(build_runner_start(&runner, &request));
+    CHECK(runner_wait(&runner, &out));
+    CHECK(runner.result == BUILD_RESULT_SUCCEEDED);
+    if (runner.result != BUILD_RESULT_SUCCEEDED) printf("%s\n", out.text);
+    CHECK(str_starts_with(str_cstr(runner.message), STR("Started ")));
+    String marker_path = str_concat3(&memory.scratch, path_directory(g_self), STR(PATH_SEP_STR), str_cstr(marker));
+    b32 ran = 0;
+    for (u32 i = 0; i < 1000 && !ran; ++i) {
+        ran = platform_file_exists(&memory.scratch, marker_path);
+        if (!ran) platform_sleep_ms(10);
+    }
+    CHECK(ran);
+    build_runner_stop_program(&runner);
+    for (u32 i = 0; i < 500 && build_runner_program_running(&runner); ++i) platform_sleep_ms(10);
+    platform_delete_file(&memory.scratch, marker_path);
+    test_set_environment("JOOBALLIN_FAKE_CMAKE_PROGRAM", 0);
+
+    // Start of a target that is not a program says so.
+    CHECK(build_request_init(&request, &sol, broken, debug, BUILD_ACTION_RUN));
+    out.length = 0;
+    CHECK(build_runner_start(&runner, &request));
+    CHECK(runner_wait(&runner, &out));
+    CHECK(runner.result == BUILD_RESULT_FAILED);
+
+    // A CMake that cannot be started is an error that says what to install.
+    build_runner_set_cmake(&runner, STR("jooballin-no-such-cmake-command"));
+    CHECK(build_request_init(&request, &sol, hello, debug, BUILD_ACTION_BUILD));
+    out.length = 0;
+    CHECK(build_runner_start(&runner, &request));
+    CHECK(runner_wait(&runner, &out));
+    CHECK(runner.result == BUILD_RESULT_ERROR || runner.result == BUILD_RESULT_FAILED);
+
+    build_runner_shutdown(&runner);
+    test_remove_tree(&memory.scratch, str_cstr(dir));
+    memory_shutdown(&memory);
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && strcmp(argv[1], "--fake-msbuild") == 0) return fake_msbuild(argc, argv);
+    if (argc > 1 && strcmp(argv[1], "--fake-cmake") == 0) return fake_cmake(argc, argv);
+    if (argc == 1 && getenv("JOOBALLIN_FAKE_CMAKE_PROGRAM")) return fake_cmake_program(getenv("JOOBALLIN_FAKE_CMAKE_PROGRAM"));
     if (argc > 1 && strcmp(argv[1], "--fake-program") == 0) return fake_program(argc, argv);
     if (argc > 1 && strcmp(argv[1], "--fake-raddbg") == 0) return fake_raddbg(argc, argv);
     if (argc > 1 && strcmp(argv[1], "--fake-raddbg-sender") == 0) return fake_raddbg_sender(argc, argv);
@@ -13118,6 +13770,11 @@ int main(int argc, char** argv) {
     test_build_command_lines();
     test_build_restores_nuget_projects();
     test_build_choose_launch();
+    test_folder_view();
+    test_folder_cmake_targets();
+    test_folder_cmake_hostile();
+    test_json_reader();
+    test_cmake_file_api();
     test_reveal_commands();
     test_jump_list_protocol();
     test_git_parsers();
@@ -13142,6 +13799,7 @@ int main(int argc, char** argv) {
         g_self = argc > 0 ? platform_absolute_path(&arena, &scratch, str_cstr(argv[0])) : str_make("", 0);
     }
     test_build_runner();
+    test_build_runner_cmake();
     test_build_runner_without_msbuild();
     test_git_worker_cancel();
     test_update_worker();

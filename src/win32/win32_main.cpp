@@ -28,6 +28,7 @@
 #include <commdlg.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shobjidl.h>
 #include <shlguid.h>
 #include <wincrypt.h>
 #include <dwmapi.h>
@@ -122,6 +123,7 @@ enum AppMessage {
     APP_WM_BUILD,                 // the build changed phase
     APP_WM_COUNTERPART,           // the counterpart finder answered a Toggle Header/Source request
     APP_WM_ITEM_NAMES,            // the item name finder answered an Add New Item request
+    APP_WM_FOLDER_PICKED,         // the folder picker's thread has the folder Open Folder chose
     APP_WM_ICONS,                 // the icon thread put the file icons of a solution in place
     APP_WM_REVEAL,                // the revealer could not open a folder in File Explorer or a terminal
     APP_WM_TERMINAL,              // the terminal's shell wrote output or changed state
@@ -137,6 +139,7 @@ enum AppMessage {
 enum AppCommand {
     APP_CMD_NONE = 0,
     APP_CMD_OPEN_SOLUTION,
+    APP_CMD_OPEN_FOLDER,          // File > Open > Folder (Ctrl+Shift+Alt+O): a folder, with its CMake targets
     APP_CMD_OPEN_FILE,
     APP_CMD_RELOAD,
     APP_CMD_REBUILD_INDEX,
@@ -410,6 +413,14 @@ struct App {
     char        item_defaults[ITEM_NAME_MAX_TEMPLATES][ITEM_NAME_CAPACITY];
     ItemNameFinder item_names;
     b32         item_names_ready;
+    // File > Open Folder's picker runs on a thread of its own (made at
+    // start-up), so the UI thread keeps drawing while it is open.
+    PlatformThread    folder_picker;
+    PlatformSemaphore folder_picker_wake;
+    volatile u32      folder_picker_busy;   // shown, until the thread hands the answer back
+    volatile u32      folder_picked;        // the thread's answer: a folder is in folder_picker_path
+    wchar_t*          folder_picker_path;   // WORKSPACE_PATH_CAPACITY
+    b32               folder_picker_ready;
     Revealer    revealer;        // Open Containing Folder
     b32         revealer_ready;
     u32         item_request;
@@ -580,6 +591,7 @@ static const char g_welcome_text[] =
     "TrueType rasterizer, glyph atlas and immediate-mode UI.\n"
     "\n"
     "  File > Open Solution (Ctrl+O), or drop a .sln/.slnx on the window\n"
+    "  File > Open Folder (Ctrl+Shift+Alt+O)          a folder, with the targets of its CMakeLists.txt\n"
     "  File > New > Blank Solution (Ctrl+Shift+N), File > Add > New Project\n"
     "  Alt+Shift+O, Alt+Shift+S, Ctrl+Shift+F         open any file, go to symbol, find in files\n"
     "  Alt+O                                          toggle between a C/C++ header and its source file\n"
@@ -594,6 +606,12 @@ static const char g_welcome_text[] =
     "\n"
     "The quick brown fox jumps over the lazy dog. 0123456789\n"
     "Non-ASCII: caf\xC3\xA9, na\xC3\xAFve, \xC3\x85ngstr\xC3\xB6m, \xE2\x82\xAC 42, \xCE\xB1\xCE\xB2\xCE\xB3\n";
+
+// Whether the workspace shows (or loads) a folder rather than a solution.
+static b32 app_folder_open(void) {
+    const Workspace* ws = &g_app.workspace;
+    return ws->state != WORKSPACE_EMPTY && ws->path && solution_path_is_folder(str_cstr(ws->path));
+}
 
 // ---------------------------------------------------------------------------
 // Strings and fonts.
@@ -1517,7 +1535,9 @@ static u32 app_node_icon(u32 node, b32 expanded) {
     const TreeNode* n = &ws->tree.nodes[node];
     const u32* stock = g_app.icons.stock;
     switch (n->kind) {
-    case NODE_SOLUTION: return stock[WIN32_ICON_SOLUTION];
+    case NODE_SOLUTION:
+        if (ws->sol.format == SOLUTION_FORMAT_FOLDER) return stock[expanded ? WIN32_ICON_FOLDER_OPEN : WIN32_ICON_FOLDER];
+        return stock[WIN32_ICON_SOLUTION];
     case NODE_SOLUTION_FOLDER:
     case NODE_FOLDER:
     case NODE_GROUP: return stock[expanded ? WIN32_ICON_FOLDER_OPEN : WIN32_ICON_FOLDER];
@@ -1844,7 +1864,9 @@ static void app_workspace_loaded(void) {
         if (creation && created_node != INVALID_INDEX) app_reveal_created(created_node);
         app_terminal_follow_solution();
     } else if (ws->state == WORKSPACE_FAILED && !(creation && create_error)) {
-        app_show_error("Unable to open solution:\n", str_cstr(ws->path));
+        app_show_error(solution_path_is_folder(str_cstr(ws->path)) ? "Unable to open folder:\n"
+                                                                   : "Unable to open solution:\n",
+                       str_cstr(ws->path));
     } else if (ws->state == WORKSPACE_EMPTY && creation) {
         app_show_welcome();
     }
@@ -1921,12 +1943,15 @@ static void app_open_solution(String path) {
     g_app.details_node = INVALID_INDEX;
     if (!workspace_open(&g_app.workspace, path)) {
         g_app.session_wanted = 0;
-        app_show_error("Unable to open solution:\n", path);
+        app_show_error(solution_path_is_folder(path) ? "Unable to open folder:\n" : "Unable to open solution:\n", path);
     }
     app_dirty();
 }
 
+// Solutions, and folders (given with a trailing separator), open in the
+// Solution Explorer; other paths are files.
 static b32 app_is_solution_path(String path) {
+    if (solution_path_is_folder(path)) return 1;
     String ext = path_extension(path);
     return str_eq_nocase(ext, STR(".sln")) || str_eq_nocase(ext, STR(".slnx"));
 }
@@ -2674,7 +2699,10 @@ static void app_build_run(u32 action) {
     if (!sol || build_runner_busy(r)) return;
     BuildSelection* selection = &g_app.build_selection;
     if (selection->project >= sol->project_count) {
-        app_show_error("No project of this solution can be built with MSBuild.", STR(""));
+        app_show_error(sol->format == SOLUTION_FORMAT_FOLDER
+                           ? "The folder has no CMake target to build (no CMakeLists.txt declares one)."
+                           : "No project of this solution can be built with MSBuild.",
+                       STR(""));
         return;
     }
     if (selection->config >= sol->config_count) {
@@ -3588,6 +3616,90 @@ static void app_show_explorer(b32 another) {
     app_focus_panel(panel);
 }
 
+// File > Open Folder: the shell's folder picker (a native Open dialog, like
+// Open Solution's), run on the folder picker's thread. The folder comes back
+// with a trailing separator, which is how a folder is opened (solution.h).
+static b32 app_folder_dialog(wchar_t* path) {
+    path[0] = 0;
+    IFileOpenDialog* dialog = 0;
+    HRESULT hr = CoCreateInstance(__uuidof(FileOpenDialog), 0, CLSCTX_INPROC_SERVER, __uuidof(IFileOpenDialog),
+                                  (void**)&dialog);
+    if (FAILED(hr) || !dialog) return 0;
+    DWORD options = 0;
+    if (SUCCEEDED(dialog->GetOptions(&options))) {
+        dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+    }
+    dialog->SetTitle(L"Open Folder");
+    b32 ok = 0;
+    if (SUCCEEDED(dialog->Show(g_app.window.hwnd))) {
+        IShellItem* item = 0;
+        if (SUCCEEDED(dialog->GetResult(&item)) && item) {
+            PWSTR name = 0;
+            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &name)) && name) {
+                size_t n = wcslen(name);
+                if (n && n + 2 < WORKSPACE_PATH_CAPACITY) {
+                    memcpy(path, name, n * sizeof(wchar_t));
+                    if (path[n - 1] != L'\\') path[n++] = L'\\';
+                    path[n] = 0;
+                    ok = 1;
+                }
+                CoTaskMemFree(name);
+            }
+            item->Release();
+        }
+    }
+    dialog->Release();
+    return ok;
+}
+
+// The folder picker's thread: shows the dialog (owned by the main window,
+// which it disables meanwhile, so it behaves as Visual Studio's) and posts
+// the answer. The UI thread never waits for it.
+static void app_folder_picker_thread(void* data) {
+    (void)data;
+    b32 com = 0;
+    for (;;) {
+        platform_semaphore_wait(&g_app.folder_picker_wake);
+        // COM starts with the first dialog (it uses the heap), not with the IDE.
+        if (!com) com = SUCCEEDED(CoInitializeEx(0, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE));
+        b32 ok = app_folder_dialog(g_app.folder_picker_path);
+        atomic_store_u32(&g_app.folder_picked, ok ? 1u : 0u);
+        atomic_store_u32(&g_app.folder_picker_busy, 0);
+        HWND hwnd = g_app.window.hwnd;
+        if (hwnd) PostMessageW(hwnd, APP_WM_FOLDER_PICKED, 0, 0);
+    }
+}
+
+// Shows the folder picker unless it is shown already.
+static void app_folder_picker_show(void) {
+    if (!g_app.folder_picker_ready || atomic_load_u32(&g_app.folder_picker_busy)) return;
+    atomic_store_u32(&g_app.folder_picked, 0);
+    atomic_store_u32(&g_app.folder_picker_busy, 1);
+    platform_semaphore_signal(&g_app.folder_picker_wake, 1);
+}
+
+static void app_open_path(const wchar_t* path);
+
+// The folder picker's answer: the folder chosen opens.
+static void app_folder_picker_poll(void) {
+    if (atomic_load_u32(&g_app.folder_picker_busy) || !atomic_load_u32(&g_app.folder_picked)) return;
+    atomic_store_u32(&g_app.folder_picked, 0);
+    u32 n = 0;
+    while (g_app.folder_picker_path[n] && n + 1 < WORKSPACE_PATH_CAPACITY) {
+        g_app.wide[n] = g_app.folder_picker_path[n];
+        ++n;
+    }
+    g_app.wide[n] = 0;
+    if (n) app_open_path(g_app.wide);
+    app_dirty();
+}
+
+static void app_folder_picker_init(void) {
+    g_app.folder_picker_path = ARENA_PUSH_ARRAY(&g_app.memory.permanent, wchar_t, WORKSPACE_PATH_CAPACITY);
+    if (!g_app.folder_picker_path || !platform_semaphore_init(&g_app.folder_picker_wake)) return;
+    g_app.folder_picker_ready = platform_thread_start(&g_app.folder_picker, app_folder_picker_thread, 0);
+}
+
 static b32 app_file_dialog(const wchar_t* title, const wchar_t* filter, wchar_t* path) {
     path[0] = 0;
     OPENFILENAMEW ofn;
@@ -4179,6 +4291,10 @@ static void app_execute(u32 command) {
         return;
     }
     switch (command) {
+    case APP_CMD_OPEN_FOLDER:
+        // Opening the folder chosen asks about unsaved changes first.
+        app_folder_picker_show();
+        break;
     case APP_CMD_OPEN_SOLUTION:
         if (!app_check_unsaved(command, -1)) break;
         if (app_file_dialog(L"Open Solution", L"Solution Files (*.sln;*.slnx)\0*.sln;*.slnx\0All Files (*.*)\0*.*\0",
@@ -4997,11 +5113,18 @@ static void app_dock_panel_info(void* user, u32 panel, UiDockPanel* out) {
     case APP_PANEL_TERMINAL: out->label = STR("Terminal"); break;
     case APP_PANEL_GIT_DIFF: out->label = STR("Compare with Remote"); break;
     case APP_PANEL_EXPLORER: {
+        // An opened folder shows in the Folder Explorer (Visual Studio's
+        // Folder View); its views are the Solution Explorer's.
         static const String names[APP_EXPLORER_VIEWS] = {
             STR("Solution Explorer"), STR("Solution Explorer (2)"), STR("Solution Explorer (3)"),
             STR("Solution Explorer (4)"),
         };
-        out->label = names[MIN(d->panel_instance[panel], (u32)APP_EXPLORER_VIEWS - 1)];
+        static const String folder_names[APP_EXPLORER_VIEWS] = {
+            STR("Folder Explorer"), STR("Folder Explorer (2)"), STR("Folder Explorer (3)"),
+            STR("Folder Explorer (4)"),
+        };
+        b32 folder = app_folder_open();
+        out->label = (folder ? folder_names : names)[MIN(d->panel_instance[panel], (u32)APP_EXPLORER_VIEWS - 1)];
         break;
     }
     default: out->label = STR("Renderer Statistics"); break;
@@ -5675,17 +5798,20 @@ static u32 app_build_ui(Ui* ui, UiRect screen) {
         { STR("New &Item..."), STR("Ctrl+Shift+A"), APP_CMD_ADD_ITEM, unless_loaded, 0, 0 },
         { STR("&Reference..."), STR(""), APP_CMD_ADD_REFERENCE, unless_loaded, 0, 0 },
     };
+    b32 folder = app_folder_open();
     const UiMenuItem file_items[] = {
         { STR("&New"), STR(""), 0, 0, new_items, ARRAY_COUNT(new_items) },
         { STR("A&dd"), STR(""), 0, 0, add_items, ARRAY_COUNT(add_items) },
         { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
         { STR("&Open Solution..."), STR("Ctrl+O"), APP_CMD_OPEN_SOLUTION, 0, 0, 0 },
+        { STR("Open F&older..."), STR("Ctrl+Shift+Alt+O"), APP_CMD_OPEN_FOLDER, 0, 0, 0 },
         { STR("Open &File..."), STR(""), APP_CMD_OPEN_FILE, 0, 0, 0 },
         { STR("Open &Recent"), STR(""), 0, 0, recent_items, recent_count },
         { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
-        { STR("&Reload Solution"), STR(""), APP_CMD_RELOAD, unless_solution, 0, 0 },
+        { folder ? STR("&Reload Folder") : STR("&Reload Solution"), STR(""), APP_CMD_RELOAD, unless_solution, 0, 0 },
         { STR("Re&build Symbol Index"), STR(""), APP_CMD_REBUILD_INDEX, unless_solution, 0, 0 },
-        { STR("&Close Solution"), STR(""), APP_CMD_CLOSE_SOLUTION, unless_solution, 0, 0 },
+        { folder ? STR("&Close Folder") : STR("&Close Solution"), STR(""), APP_CMD_CLOSE_SOLUTION, unless_solution, 0,
+          0 },
         { STR("&Save"), STR("Ctrl+S"), APP_CMD_SAVE, unless_tab, 0, 0 },
         { STR("Save A&ll"), STR("Ctrl+Shift+S"), APP_CMD_SAVE_ALL, app_document_count() ? 0u : (u32)UI_MENU_DISABLED,
           0, 0 },
@@ -5968,6 +6094,7 @@ static u32 app_build_ui(Ui* ui, UiRect screen) {
 static u32 app_shortcuts(Ui* ui) {
     u32 command = 0;
     if (ui_key(ui, 'O', UI_MOD_CTRL)) command = APP_CMD_OPEN_SOLUTION;
+    if (ui_key(ui, 'O', UI_MOD_CTRL | UI_MOD_SHIFT | UI_MOD_ALT)) command = APP_CMD_OPEN_FOLDER;
     if (ui_key(ui, 'W', UI_MOD_CTRL)) command = APP_CMD_CLOSE_TAB;
     if (ui_key(ui, 'O', UI_MOD_ALT | UI_MOD_SHIFT)) command = APP_CMD_OPEN_ANY_FILE;
     if (ui_key(ui, 'O', UI_MOD_ALT)) command = APP_CMD_TOGGLE_HEADER_SOURCE;
@@ -6127,6 +6254,10 @@ static b32 app_hook(Win32Window* window, UINT message, WPARAM wparam, LPARAM lpa
         return 1;
     case APP_WM_ITEM_NAMES:
         app_item_names_poll();
+        *result = 0;
+        return 1;
+    case APP_WM_FOLDER_PICKED:
+        app_folder_picker_poll();
         *result = 0;
         return 1;
     case APP_WM_REVEAL:
@@ -6440,6 +6571,7 @@ static b32 app_init(HINSTANCE instance, b32 force_software, const wchar_t* path,
     g_app.debugger_sync_ready = debugger_sync_init(&g_app.debugger_sync, DEBUGGER_IPC_PORT);
     g_app.counterpart_ready = counterpart_finder_init(&g_app.counterpart, app_counterpart_notify, 0);
     g_app.item_names_ready = item_name_finder_init(&g_app.item_names, app_item_names_notify, 0);
+    app_folder_picker_init();
     g_app.revealer_ready = revealer_init(&g_app.revealer, app_reveal_notify, 0);
     g_app.watch_ready = watch_init(&g_app.watch, &g_app.memory.permanent, WATCH_INTERVAL_MS, app_watch_notify, 0);
     // Git: `git` on PATH, or the command in JOOBALLIN_GIT.
@@ -6627,8 +6759,11 @@ static IShellLinkW* app_jump_list_link(const wchar_t* exe, String path) {
     static wchar_t title[JUMP_LIST_PATH_MAX + 8];
     static wchar_t tooltip[JUMP_LIST_PATH_MAX + 8];
     arguments[0] = L'"';
-    u32 n = app_to_wide(path, arguments + 1, ARRAY_COUNT(arguments) - 2);
+    u32 n = app_to_wide(path, arguments + 1, ARRAY_COUNT(arguments) - 3);
     if (!n) return 0;
+    // A folder ends with a backslash, which must be doubled before the
+    // closing quote ("C:\Game\\" is the argument C:\Game\).
+    if (arguments[n] == L'\\') arguments[++n] = L'\\';
     arguments[n + 1] = L'"';
     arguments[n + 2] = 0;
     app_to_wide(path, tooltip, ARRAY_COUNT(tooltip));
@@ -6678,6 +6813,8 @@ static void app_jump_list_removed_path(IShellLinkW* link, char* text, u32* lengt
     int n = lstrlenW(arguments);
     if (n < 3 || arguments[0] != L'"' || arguments[n - 1] != L'"') return;
     arguments[n - 1] = 0;
+    // A folder's trailing backslash was doubled before the quote.
+    if (n >= 5 && arguments[n - 2] == L'\\' && arguments[n - 3] == L'\\') arguments[n - 2] = 0;
     int bytes = WideCharToMultiByte(CP_UTF8, 0, arguments + 1, -1, utf8, (int)sizeof(utf8), 0, 0);
     if (bytes <= 1) return;
     String path = str_make(utf8, (u32)bytes - 1);

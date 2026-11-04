@@ -23,6 +23,35 @@ software rasterizer.
 * **File > Open Solution...** (`Ctrl+O`), drag and drop a solution on the
   window, or pass the path on the command line. Other files open in a tab
   (**File > Open File...**).
+* **File > Open Folder...** (`Ctrl+Shift+Alt+O`) opens a folder, like Visual
+  Studio's Open Folder. The **Folder Explorer** (the Solution Explorer's
+  panel, named for what it shows) lists every directory and file below it
+  in the same tree, sorted the same way, with the same Track Active Item,
+  views, search and context menus. Hidden entries (`.git`, `.vs`,
+  `.jooballin`, names starting with `.`) and CMake build trees (directories
+  holding a `CMakeCache.txt`) are not listed. The folder picker runs on a
+  thread of its own, so the window keeps drawing while it is open. Recent
+  folders show in **File > Open Recent** and the Jump List next to
+  solutions, and the open tabs and toolbar choices are kept in the
+  folder's `.jooballin`.
+  * With a `CMakeLists.txt` in the folder, the toolbar builds its targets:
+    the configurations are CMake's (Debug, Release, RelWithDebInfo,
+    MinSizeRel, on x64) and the startup projects are the targets the CMake
+    files declare (`add_executable`, `add_library` and `add_custom_target`,
+    following `add_subdirectory` and expanding the variables `set()` and
+    `project()` make; the first program the top `CMakeLists.txt` declares
+    starts out chosen). Build, Rebuild, Clean, Start and Debug work as they
+    do for a solution, with CMake instead of MSBuild: each configuration
+    builds in its own tree, `out\build\jooballin-x64-<Configuration>`, which
+    the first build configures (`cmake -S <folder> -B <tree>
+    -DCMAKE_BUILD_TYPE=<Configuration> -A x64`, with CMake's default
+    generator, Visual Studio's, which needs no developer prompt; set
+    `CMAKE_GENERATOR` to choose another); then `cmake --build <tree> --config
+    <Configuration> --target <target>` (`--clean-first` to rebuild, the
+    `clean` target to clean). Start and Debug run the program CMake's file
+    API says the target builds, in its folder. The CMake that comes with
+    Visual Studio (its C++ CMake tools) is used, else `cmake` on `PATH`; set
+    `JOOBALLIN_CMAKE` to use another command.
 * **File > New > Blank Solution...** (`Ctrl+Shift+N`) creates an empty
   solution and opens it, and **File > Add > New Project...** (also in the
   Solution Explorer's context menu) adds an empty project to the open one,
@@ -159,7 +188,8 @@ software rasterizer.
   in its context menu), is on by default: when a file of the solution
   becomes the active tab (a tab clicked, a file opened), the view expands
   its folders, selects it and scrolls to it, like Visual Studio's option of
-  that name. Each view has its own, kept between runs.
+  that name. Each view has its own, kept between runs. The Folder Explorer
+  of an opened folder tracks the active file the same way.
   Right-clicking a file, project or solution (or a document's tab) offers
   **Open Containing Folder in File Explorer** (the file selected) and **Open
   Containing Folder in Terminal** (Windows Terminal, else `cmd.exe`); a
@@ -958,6 +988,14 @@ new parallel implementation configured with one worker.
 This is a viewer, not a build system: MSBuild conditions are not evaluated
 (all items are shown), imported `.props`/`.targets` files are not followed
 and only common properties are expanded in paths.
+
+An opened folder's CMake files are read, not run: conditions are ignored
+(a target declared in any branch is listed), `include()`d files, functions
+and macros are not followed, and a target whose name refers to a variable
+the IDE does not know is not listed. CMakePresets.json and
+CMakeSettings.json are not read yet. A dropped folder (or one passed on the
+command line without a trailing `\`) is not opened as a folder; use File >
+Open Folder.
 
 The symbol scanner is lexical: only the first branch of `#if`/`#else` is
 scanned, macros are not expanded, local variables are not indexed, and

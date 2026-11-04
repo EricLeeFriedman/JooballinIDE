@@ -146,6 +146,22 @@ static String u32_to_string(Arena* arena, u32 value) {
     return str_make(out, len);
 }
 
+// The files of a project under `node`, in their folders.
+static void build_items(TreeBuild* tb, u32 node, const Project* project) {
+    Solution* sol = tb->sol;
+    Tree* tree = tb->tree;
+    for (u32 i = 0; i < project->item_count; ++i) {
+        u32 item_index = project->first_item + i;
+        ProjectItem* item = &sol->items[item_index];
+        if (item->flags & ITEM_FLAG_REMOVED) continue;
+        u32 folder = tree_folder_path(tb, node, item->virtual_dir);
+        if (item->flags & ITEM_FLAG_FOLDER) continue;
+        String name = path_file_name(item->include);
+        if (name.len == 0) continue;
+        if (tree_add(tb, folder, NODE_FILE, name, item_index, SORT_LEAF, 0) != INVALID_INDEX) ++tree->file_count;
+    }
+}
+
 static void build_project(TreeBuild* tb, u32 parent, u32 project_index) {
     Solution* sol = tb->sol;
     Tree* tree = tb->tree;
@@ -191,16 +207,7 @@ static void build_project(TreeBuild* tb, u32 parent, u32 project_index) {
         }
     }
 
-    for (u32 i = 0; i < project->item_count; ++i) {
-        u32 item_index = project->first_item + i;
-        ProjectItem* item = &sol->items[item_index];
-        if (item->flags & ITEM_FLAG_REMOVED) continue;
-        u32 folder = tree_folder_path(tb, node, item->virtual_dir);
-        if (item->flags & ITEM_FLAG_FOLDER) continue;
-        String name = path_file_name(item->include);
-        if (name.len == 0) continue;
-        if (tree_add(tb, folder, NODE_FILE, name, item_index, SORT_LEAF, 0) != INVALID_INDEX) ++tree->file_count;
-    }
+    build_items(tb, node, project);
 }
 
 struct SortEntry {
@@ -274,6 +281,29 @@ b32 tree_build(Tree* tree, Solution* sol, Memory* memory) {
     }
     memset(tb.folders.slots, 0xFF, (size_t)(slots * sizeof(u32)));
     tb.folders.mask = (u32)(slots - 1);
+
+    if (sol->format == SOLUTION_FORMAT_FOLDER) {
+        // An opened folder: its directories and files under the root, like
+        // Visual Studio's Folder View. The CMake targets are the toolbar's.
+        u32 root = tree_add(&tb, INVALID_INDEX, NODE_SOLUTION, sol->name, INVALID_INDEX, SORT_GROUP,
+                            NODE_FLAG_SORT_CHILDREN);
+        for (u32 i = 0; root != INVALID_INDEX && i < sol->project_count; ++i) {
+            if (sol->projects[i].kind == PROJECT_KIND_FOLDER) build_items(&tb, root, &sol->projects[i]);
+        }
+        if (root != INVALID_INDEX && sol->diagnostic_count) {
+            String warnings = str_concat3(strings, STR("Load Warnings ("), u32_to_string(strings, sol->diagnostic_count),
+                                          STR(")"));
+            u32 group = tree_add(&tb, root, NODE_GROUP, warnings, INVALID_INDEX, SORT_LAST, 0);
+            for (u32 i = 0; group != INVALID_INDEX && i < sol->diagnostic_count; ++i) {
+                tree_add(&tb, group, NODE_DIAGNOSTIC, sol->diagnostics[i], i, SORT_LEAF, 0);
+            }
+        }
+        tree_sort(tree, scratch);
+        arena_restore(mark);
+        memory->tree.used -= (u64)(tree->capacity - tree->count) * sizeof(TreeNode);
+        tree->capacity = tree->count;
+        return 1;
+    }
 
     // Root.
     u32 available = 0;
@@ -354,7 +384,7 @@ String tree_node_path(Tree* tree, Solution* sol, u32 node) {
     if (node >= tree->count) return str_make("", 0);
     TreeNode* n = &tree->nodes[node];
     switch (n->kind) {
-    case NODE_SOLUTION: return sol->path;
+    case NODE_SOLUTION: return sol->format == SOLUTION_FORMAT_FOLDER ? sol->dir : sol->path;
     case NODE_SOLUTION_FILE: return n->ref < sol->file_count ? sol->files[n->ref].abs_path : str_make("", 0);
     case NODE_PROJECT:
     case NODE_PROJECT_UNAVAILABLE: return n->ref < sol->project_count ? sol->projects[n->ref].abs_path : str_make("", 0);

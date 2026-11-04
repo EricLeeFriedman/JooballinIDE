@@ -5,6 +5,15 @@
 // targets, ...) is stored contiguously and addressed by first/count ranges.
 // All arrays are carved from the model arena with fixed capacities, so
 // loading never reallocates and can never grow without bound.
+//
+// A folder opens like a solution (Visual Studio's Open Folder). It is named
+// by its path with a trailing separator ("C:\src\Game\"), so everything
+// the IDE keeps by path (recent list, open tabs, the toolbar's choices, the
+// index cache in <folder>\.jooballin) tells it from a solution. Its model has
+// one project of kind PROJECT_KIND_FOLDER whose items are the folder's files
+// and directories; when the folder holds a CMakeLists.txt, every target the
+// CMake files declare is a PROJECT_KIND_CMAKE project the toolbar builds,
+// with CMake's configurations (solution_cmake.cpp).
 #pragma once
 
 #include "base/memory.h"
@@ -13,6 +22,7 @@ enum SolutionFormat {
     SOLUTION_FORMAT_UNKNOWN = 0,
     SOLUTION_FORMAT_SLN,
     SOLUTION_FORMAT_SLNX,
+    SOLUTION_FORMAT_FOLDER,  // an opened folder (with or without CMake)
 };
 
 enum ProjectKind {
@@ -24,12 +34,15 @@ enum ProjectKind {
     PROJECT_KIND_SHARED,     // .vcxitems / .shproj / .projitems
     PROJECT_KIND_OTHER_MSBUILD,
     PROJECT_KIND_WEBSITE,    // folder / URL based project, not an MSBuild file
+    PROJECT_KIND_FOLDER,     // the opened folder: its items are the files on disk
+    PROJECT_KIND_CMAKE,      // a CMake target (add_executable, add_library, ...)
 };
 
 enum ProjectFlags {
     PROJECT_FLAG_LOADED     = 1 << 0, // project file was read and parsed
     PROJECT_FLAG_SDK_STYLE  = 1 << 1, // <Project Sdk="..."> (implicit file globs)
     PROJECT_FLAG_HAS_FILTERS = 1 << 2, // a .filters file defined the virtual folders
+    PROJECT_FLAG_PROGRAM    = 1 << 3, // a CMake target that builds a program (add_executable)
 };
 
 enum ItemFlags {
@@ -214,6 +227,10 @@ struct Solution {
 
 SolutionCapacity solution_default_capacity(void);
 
+// Whether `path` names a folder (ends with a separator) rather than a
+// solution file.
+b32 solution_path_is_folder(String path);
+
 // Loads a .sln or .slnx and every project it references. Uses (and expects
 // freshly reset) files/strings/model/scratch arenas. Returns 0 only when the
 // solution file itself cannot be read; project problems become diagnostics
@@ -223,12 +240,32 @@ SolutionCapacity solution_default_capacity(void);
 // started; otherwise everything runs on the calling thread. The result is the
 // same either way: every project job writes into its own staged output and
 // the outputs are appended to the model in solution order afterwards.
+//
+// A path that ends with a separator, or names a directory, opens the folder
+// (SOLUTION_FORMAT_FOLDER): Solution::path is then the folder's absolute path
+// with a trailing separator, `dir` the folder and `name` its name. Every file
+// and directory below it is an item of its one folder project, except hidden
+// entries (names starting with '.': .git, .vs, .jooballin) and CMake build
+// trees (directories holding a CMakeCache.txt), which are not listed. A
+// CMakeLists.txt in the folder adds its targets (solution_parse_cmake).
 b32 solution_load(Memory* memory, String path, SolutionCapacity capacity, Solution* out);
 
 // Lower level entry points (used by solution_load and by tests).
 b32  solution_init(Solution* sol, Arena* model, SolutionCapacity capacity);
 void solution_parse_sln(Solution* sol, Memory* memory, String text);
 void solution_parse_slnx(Solution* sol, Memory* memory, String text);
+// Reads <dir>/CMakeLists.txt and the CMakeLists.txt of every directory it
+// adds (add_subdirectory), and adds a PROJECT_KIND_CMAKE project for each
+// target they declare: add_executable (PROJECT_FLAG_PROGRAM), add_library
+// (not INTERFACE, IMPORTED or ALIAS ones) and add_custom_target. A project's
+// name and `path` are the target's name, `abs_path` the CMakeLists.txt that
+// declares it. Variables set with set() and project() are expanded; a name
+// that refers to one that is not known is skipped, and function and macro
+// bodies are not run. Conditions are ignored, so a target declared in
+// several branches is added once. With a CMakeLists.txt the solution gets
+// CMake's configurations (Debug, Release, RelWithDebInfo, MinSizeRel) on
+// x64. Returns 0 when <dir>/CMakeLists.txt cannot be read.
+b32  solution_parse_cmake(Solution* sol, Memory* memory, String dir);
 // Parses project XML that has already been read and appends its items,
 // references, ... to the model (single threaded; used by tests).
 void project_parse(Solution* sol, Memory* memory, u32 project_index, String text);
@@ -273,6 +310,9 @@ b32  load_context_init(LoadContext* ctx, Solution* sol, Memory* memory, u32 work
 // for distinct projects; `worker` selects the per-worker memory.
 void project_load_staged(LoadContext* ctx, u32 project_index, u32 worker);
 void project_parse_staged(LoadContext* ctx, u32 project_index, u32 worker, String text);
+// Lists the folder of a PROJECT_KIND_FOLDER project into its staged output
+// (see solution_load for what is left out).
+void project_scan_folder_staged(LoadContext* ctx, u32 project_index, u32 worker);
 // Appends a staged output to the model (single threaded, in project order).
 void project_merge(Solution* sol, u32 project_index, ProjectOutput* output);
 

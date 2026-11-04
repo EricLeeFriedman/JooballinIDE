@@ -1271,6 +1271,8 @@ static void index_begin(SearchIndex* x, Tree* tree, Solution* sol, String cache_
             n->kind != NODE_SOLUTION) {
             continue;
         }
+        // An opened folder's root is the folder, not a file.
+        if (n->kind == NODE_SOLUTION && sol->format == SOLUTION_FORMAT_FOLDER) continue;
         String path = tree_node_path(tree, sol, node);
         if (path.len == 0 || path.len > SEARCH_MAX_PATH) continue;
         if (x->file_count >= x->config.max_files) {

@@ -4,14 +4,14 @@
 // usage: jooballin_dump [--kinds] [--quiet] [--profile] [--repeat N] [--threads N]
 //                       [--search-threads N] [--index] [--reindex] [--find-file TEXT]
 //                       [--find-symbol TEXT] [--find-text TEXT] [--find-refs NAME]
-//                       [--targets] [--config "NAME|PLATFORM"] <file.sln|file.slnx>
+//                       [--targets] [--config "NAME|PLATFORM"] <file.sln|file.slnx|folder>
 //
 //   --targets    print what the toolbar offers (configurations, platforms,
 //                startup projects) and, for the chosen solution configuration
 //                (--config, else the saved or default one), the configuration
 //                every project builds in and what Build runs for the
 //                startup project (its NMake command line, else the MSBuild
-//                arguments)
+//                arguments; a folder's CMake target: the CMake arguments)
 //   --profile    print where load time goes (phases, workers, slowest
 //                projects), arena usage and whether the process asked the OS
 //                for memory while loading
@@ -337,7 +337,15 @@ static void print_targets(Solution* sol, Memory* memory, const char* config_text
     if (ready && request->kind == PROJECT_KIND_CPP && build_evaluate(evaluation, &memory->files, &memory->scratch, request)) {
         build_nmake_commands(evaluation, BUILD_ACTION_BUILD, &nmake);
     }
-    if (nmake.makefile && nmake.unresolved.len == 0) {
+    if (ready && request->kind == PROJECT_KIND_CMAKE) {
+        if (build_cmake_arguments(request, BUILD_CMAKE_CONFIGURE, 0, line, &length, BUILD_COMMAND_CAPACITY)) {
+            printf("CMake configure arguments for %s:\n  %s\n", request->project_name, line);
+        }
+        length = 0;
+        if (build_cmake_arguments(request, BUILD_CMAKE_BUILD, 0, line, &length, BUILD_COMMAND_CAPACITY)) {
+            printf("CMake build arguments for %s:\n  %s\n", request->project_name, line);
+        }
+    } else if (nmake.makefile && nmake.unresolved.len == 0) {
         printf("NMake command line for %s (%.*s):\n  %.*s\n", request->project_name, (int)nmake.names[0].len,
                nmake.names[0].data, (int)nmake.commands[0].len, nmake.commands[0].data);
     } else {

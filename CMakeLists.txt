@@ -64,12 +64,15 @@ set(JOOBALLIN_CORE_SOURCES
     src/base/xml.cpp
     src/base/sha256.h
     src/base/sha256.cpp
+    src/base/json.h
+    src/base/json.cpp
     src/base/platform.h
     # solution/ - the solution model, its loaders and the Solution Explorer tree.
     src/solution/solution.h
     src/solution/solution.cpp
     src/solution/solution_sln.cpp
     src/solution/solution_slnx.cpp
+    src/solution/solution_cmake.cpp
     src/solution/project.cpp
     src/solution/tree.h
     src/solution/tree.cpp
@@ -100,6 +103,7 @@ set(JOOBALLIN_CORE_SOURCES
     src/ide/build.h
     src/ide/build.cpp
     src/ide/build_eval.cpp
+    src/ide/build_cmake.cpp
     src/ide/debugger.h
     src/ide/debugger.cpp
     src/ide/scaffold.h
