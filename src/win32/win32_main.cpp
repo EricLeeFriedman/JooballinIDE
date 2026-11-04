@@ -213,6 +213,7 @@ enum AppCommand {
     APP_CMD_ADD_REFERENCE,        // File > Add > Reference
     APP_CMD_CREATE_RUN,           // create what the dialog asked for
     APP_CMD_REMOVE_REFERENCE,     // the selected reference of a C# project (Del in the Solution Explorer)
+    APP_CMD_TRACK_ACTIVE,         // turn the Solution Explorer view's Track Active Item on or off
     APP_CMD_RELOAD_CHANGED,       // the solution's files changed on disk
     APP_CMD_GIT_FETCH,
     APP_CMD_GIT_PULL,
@@ -274,6 +275,11 @@ struct AppExplorerView {
     b32         ready;           // `explorer` belongs to the loaded solution
     UiTreeView  tree;
     u32         selected_node;   // INVALID_INDEX when nothing is selected
+    // Track Active Item (the button on the view's toolbar, on by default):
+    // the node of the file whose tab becomes active is selected and shown.
+    b32         track;
+    b32         track_saved;     // what the settings file says
+    u32         tracked_node;    // the active file's node the view last followed
 };
 
 // A document open in a tab: an editor buffer and its view. The buffers are
@@ -864,7 +870,10 @@ static void app_layout_load(void) {
     }
 }
 
+static void app_track_save(void);
+
 static b32 app_layout_save(void) {
+    app_track_save();
     if (!g_app.layout_file || !g_app.layout_file[0] || !g_app.layout_text) return 0;
     u32 length = dock_save(&g_app.dock, g_panel_names, APP_PANEL_KINDS, g_app.layout_text, APP_LAYOUT_BYTES);
     if (length >= APP_LAYOUT_BYTES) return 0;
@@ -1382,6 +1391,7 @@ static void app_reset_views(void) {
         memset(&view->explorer, 0, sizeof(view->explorer));
         ui_tree_view_init(&view->tree);
         view->selected_node = INVALID_INDEX;
+        view->tracked_node = INVALID_INDEX;
     }
     g_app.selected_node = INVALID_INDEX;
 }
@@ -1424,6 +1434,82 @@ static void app_sync_tree_selection(u32 view) {
     AppExplorerView* v = &g_app.explorers[view];
     v->tree.selected = e ? explorer_row(e, v->selected_node) : INVALID_INDEX;
     app_dirty();
+}
+
+// The node of the active document (INVALID_INDEX for files outside the
+// solution, the welcome page and when no file is active).
+static u32 app_active_node(void) {
+    AppDocument* doc = app_active_document();
+    return doc && doc->node < g_app.workspace.tree.count ? doc->node : INVALID_INDEX;
+}
+
+// Track Active Item, like Visual Studio's: when another file of the solution
+// becomes the active document (a tab clicked, a file opened), the view
+// selects its node, expanding its parents, and scrolls it into view. Only a
+// change is followed, so the user can still collapse or select other rows
+// while the file stays active. Costs a compare per frame until then.
+static void app_track_active(u32 view) {
+    AppExplorerView* v = &g_app.explorers[view];
+    Explorer* e = app_view_explorer(view);
+    if (!v->track || !e) return;
+    u32 node = app_active_node();
+    if (node == v->tracked_node) return;
+    v->tracked_node = node;
+    if (node == INVALID_INDEX) return;
+    u32 row = explorer_reveal(e, node);
+    if (row == INVALID_INDEX) return;
+    v->tree.selected = row;
+    v->tree.reveal = row;
+    v->selected_node = node;
+    g_app.selected_node = node;
+    app_dirty();
+}
+
+// Turns a view's Track Active Item on or off; turning it on follows the
+// active file at once.
+static void app_set_track_active(u32 view, b32 on) {
+    if (view >= APP_EXPLORER_VIEWS) return;
+    AppExplorerView* v = &g_app.explorers[view];
+    v->track = on ? 1 : 0;
+    v->tracked_node = INVALID_INDEX;
+    app_dirty();
+}
+
+// Track Active Item of each view is kept next to the recent solutions. It
+// is read at start-up and written with the layout when the IDE closes, and
+// only when it changed: clicking the button never waits on the disk.
+#define APP_TRACK_SECTION L"Solution Explorer"
+
+static void app_track_key(u32 view, wchar_t* key, u32 capacity) {
+    swprintf(key, capacity, L"TrackActiveItem%u", view + 1);
+}
+
+static void app_track_load(void) {
+    b32 file = g_app.recent_file && g_app.recent_file[0];
+    for (u32 v = 0; v < APP_EXPLORER_VIEWS; ++v) {
+        wchar_t key[32];
+        app_track_key(v, key, ARRAY_COUNT(key));
+        AppExplorerView* view = &g_app.explorers[v];
+        view->track = file ? GetPrivateProfileIntW(APP_TRACK_SECTION, key, 1, g_app.recent_file) != 0 : 1;
+        view->track_saved = view->track;
+        view->tracked_node = INVALID_INDEX;
+    }
+}
+
+static void app_track_save(void) {
+    if (!g_app.recent_file || !g_app.recent_file[0]) return;
+    b32 wrote = 0;
+    for (u32 v = 0; v < APP_EXPLORER_VIEWS; ++v) {
+        AppExplorerView* view = &g_app.explorers[v];
+        if ((view->track != 0) == (view->track_saved != 0)) continue;
+        wchar_t key[32];
+        app_track_key(v, key, ARRAY_COUNT(key));
+        if (WritePrivateProfileStringW(APP_TRACK_SECTION, key, view->track ? L"1" : L"0", g_app.recent_file)) {
+            view->track_saved = view->track;
+            wrote = 1;
+        }
+    }
+    if (wrote) WritePrivateProfileStringW(0, 0, 0, g_app.recent_file);
 }
 
 static u32 app_node_icon(u32 node, b32 expanded) {
@@ -1737,6 +1823,9 @@ static void app_workspace_loaded(void) {
             view->tree.selected = row != INVALID_INDEX ? row : 0;
             view->tree.reveal = row;
             view->selected_node = row != INVALID_INDEX ? node : 0;
+            // What the load selects stays: Track Active Item follows the
+            // next file that becomes active.
+            view->tracked_node = app_active_node();
         }
         g_app.selected_node = node;
         if (!stay) {
@@ -4204,6 +4293,11 @@ static void app_execute(u32 command) {
         v->tree.reveal = v->tree.selected;
         break;
     }
+    case APP_CMD_TRACK_ACTIVE: {
+        u32 view = g_app.explorer_view;
+        if (view < APP_EXPLORER_VIEWS) app_set_track_active(view, !g_app.explorers[view].track);
+        break;
+    }
     case APP_CMD_OPEN_SELECTED: {
         u32 node = g_app.explorers[g_app.explorer_view].selected_node;
         if (workspace_ready(ws) && node != INVALID_INDEX) app_select_node(node);
@@ -4633,15 +4727,52 @@ static const UiMenuItem g_explorer_context[] = {
     { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
     { STR("&Expand All"), STR(""), APP_CMD_EXPAND_ALL, 0, 0, 0 },
     { STR("&Collapse All"), STR(""), APP_CMD_COLLAPSE_ALL, 0, 0, 0 },
+    { STR("Track &Active Item"), STR(""), APP_CMD_TRACK_ACTIVE, 0, 0, 0 },
     { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
     { STR("Open Containing Folder in File E&xplorer"), STR(""), APP_CMD_REVEAL_EXPLORER, 0, 0, 0 },
     { STR("Open Containing Folder in &Terminal"), STR(""), APP_CMD_REVEAL_TERMINAL, 0, 0, 0 },
 };
 
+// The strip above a Solution Explorer view's tree that holds its buttons.
+static f32 app_explorer_bar_height(const UiMetrics* m) {
+    return app_round(m->row_height + 0.25f * m->padding);
+}
+
+static UiId app_track_button_id(u32 view) {
+    return ui_part_id(0x747261636B627574ull, view);
+}
+
+// The view's toolbar: Track Active Item, a toggle drawn pressed while on.
+static void app_explorer_bar(Ui* ui, UiRect r, u32 view) {
+    const UiColors* c = &ui->colors;
+    const UiMetrics* m = &ui->m;
+    AppExplorerView* v = &g_app.explorers[view];
+    ui_fill(ui, ui_rect(r.x0, r.y1 - m->border, r.x1, r.y1), c->border);
+    f32 inset = MAX(app_round(0.125f * m->padding), 1.0f);
+    UiRect row = ui_rect(r.x0 + inset, r.y0 + inset, r.x1 - inset, r.y1 - m->border - inset);
+    String label = STR("Track Active Item");
+    f32 h = ui_height(row);
+    f32 w = app_round(h + ui_text_width(ui, UI_FONT_UI, label) + m->padding);
+    UiRect b = ui_cut_left(&row, MIN(w, ui_width(row)));
+    if (ui_width(b) <= 0.0f || h <= 0.0f) return;
+    UiResponse resp = ui_interact(ui, app_track_button_id(view), b, 0);
+    if (resp.clicked) app_set_track_active(view, !v->track);
+    if (resp.held) ui_fill(ui, b, c->pressed);
+    else if (v->track) ui_fill(ui, b, resp.hovered ? c->hover : c->selection_inactive);
+    else if (resp.hovered) ui_fill(ui, b, c->hover);
+    if (v->track) ui_outline(ui, b, m->border, c->accent);
+    ui_set_clip(ui, b);
+    UiRect content = b;
+    ui_icon(ui, ui_cut_left(&content, h), UI_ICON_SWITCH, v->track ? c->text : c->text_dim);
+    ui_text(ui, UI_FONT_UI, content, label, v->track ? c->text : c->text_dim, UI_ALIGN_LEFT);
+    ui_reset_clip(ui);
+}
+
 static u32 app_explorer(Ui* ui, UiRect r, u32 view) {
     const UiColors* c = &ui->colors;
     Workspace* ws = &g_app.workspace;
     ui_fill(ui, r, c->panel);
+    app_explorer_bar(ui, ui_cut_top(&r, MIN(app_explorer_bar_height(&ui->m), ui_height(r))), view);
     Explorer* e = app_view_explorer(view);
     if (!e) {
         UiRect text = ui_shrink(r, ui->m.padding);
@@ -4654,6 +4785,7 @@ static u32 app_explorer(Ui* ui, UiRect r, u32 view) {
     }
     AppExplorerView* v = &g_app.explorers[view];
     UiId id = app_explorer_id(view);
+    app_track_active(view);
     UiTreeResult result;
     ui_tree_view(ui, id, r, &v->tree, e->row_count, app_tree_row, e, &result);
     if (result.selected != INVALID_INDEX) {
@@ -4700,6 +4832,7 @@ static u32 app_explorer(Ui* ui, UiRect r, u32 view) {
             (!removable && command == APP_CMD_REMOVE_REFERENCE)) {
             items[i].flags = UI_MENU_DISABLED;
         }
+        if (command == APP_CMD_TRACK_ACTIVE && v->track) items[i].flags = UI_MENU_CHECKED;
     }
     return ui_context_menu(ui, id, items, ARRAY_COUNT(items));
 }
@@ -6318,6 +6451,7 @@ static b32 app_init(HINSTANCE instance, b32 force_software, const wchar_t* path,
     app_git_branch_menu();
     app_debugger_find();
     app_layout_load();
+    app_track_load();
     app_show_welcome();
 
     static const char* const ui_fonts[] = { "segoeui.ttf", "tahoma.ttf", "arial.ttf" };

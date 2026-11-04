@@ -155,6 +155,7 @@ enum UiFont {
 #define UI_ICON_CHECK 0xE73E
 #define UI_ICON_PIN 0xE718      // docked: Auto Hide
 #define UI_ICON_UNPIN 0xE77A    // auto-hidden: dock again
+#define UI_ICON_SWITCH 0xE8AB   // two arrows, right and left: Track Active Item
 
 #define UI_CODE_COLORS 12        // one per SyntaxKind (syntax.h)
 

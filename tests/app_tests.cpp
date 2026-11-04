@@ -465,7 +465,8 @@ static void shell_tab_command(u32 panel, u32 index) {
     shell_tab_menu_click(index);
 }
 
-// Scrolls a tree row into view and returns its center in the window.
+// Scrolls a tree row into view and returns its center in the window (the
+// tree is under the view's toolbar).
 static void shell_tree_row(u32 row, s32* x, s32* y) {
     AppExplorerView* view = &g_app.explorers[0];
     view->tree.reveal = row;
@@ -473,8 +474,22 @@ static void shell_tree_row(u32 row, s32* x, s32* y) {
     settle_shell();
     const UiMetrics* m = &g_app.ui.m;
     UiRect r = shell_panel_rect(dock_find(&g_app.dock, APP_PANEL_EXPLORER, 0));
+    r.y0 += app_explorer_bar_height(m);
     *x = (s32)(r.x0 + m->padding + 4.0f * m->indent);
     *y = (s32)(r.y0 + ((f32)row + 0.5f) * m->row_height - floorf(view->tree.scroll));
+}
+
+// The center of what the main window last drew under `id`.
+static b32 shell_hit_id(UiId id, s32* x, s32* y) {
+    const UiViewport* vp = &g_app.window.viewport;
+    const UiHitList* list = &vp->hits[vp->hit_current];
+    for (u32 i = 0; i < list->count; ++i) {
+        if (list->ids[i] != id) continue;
+        *x = (s32)(0.5f * (list->rects[i].x0 + list->rects[i].x1));
+        *y = (s32)(0.5f * (list->rects[i].y0 + list->rects[i].y1));
+        return 1;
+    }
+    return 0;
 }
 
 static char g_cell[1024];
@@ -908,6 +923,80 @@ static void test_shell_solution(void) {
     app_execute(APP_CMD_COLLAPSE_ALL);
     settle_shell();
     CHECK(ws->explorer.row_count < 10 && view->tree.selected != INVALID_INDEX);
+
+    printf("shell: track active item\n");
+    // Every view's Track Active Item is on unless the settings say otherwise.
+    app_track_load();
+    for (u32 v = 0; v < APP_EXPLORER_VIEWS; ++v) CHECK(g_app.explorers[v].track);
+    {
+        u32 notes = shell_find_node("notes.txt");
+        require(notes != INVALID_INDEX, "notes.txt node");
+        u32 game = ws->tree.nodes[header].parent;   // the project (or folder) the header is in
+        require(game < ws->tree.count, "Widget.h's parent");
+        // Opening a file selects it in the collapsed tree.
+        app_select_node(header);
+        settle_shell();
+        AppDocument* header_doc = app_active_document();
+        require(header_doc && header_doc->node == header, "Widget.h tab to track");
+        CHECK(explorer_is_expanded(&ws->explorer, game) && view->selected_node == header &&
+              view->tree.selected == explorer_row(&ws->explorer, header));
+        app_select_node(notes);
+        settle_shell();
+        AppDocument* notes_doc = app_active_document();
+        require(notes_doc && notes_doc->node == notes && notes_doc != header_doc, "notes.txt tab to track");
+        // Only a change is followed: collapsing hides the active file.
+        app_execute(APP_CMD_COLLAPSE_ALL);
+        settle_shell();
+        CHECK(explorer_row(&ws->explorer, notes) == INVALID_INDEX && ws->explorer.row_count < 10);
+        // Clicking the other file's tab expands its project, selects it and
+        // scrolls it into view; the keyboard goes to the document.
+        shell_click(shell_tab_x(header_doc->panel, dock_tab_index(&g_app.dock, header_doc->panel)),
+                    shell_tab_y(header_doc->panel));
+        CHECK(app_active_document() == header_doc && ui_has_focus(&g_app.ui, app_document_id(header_doc)));
+        u32 row = explorer_row(&ws->explorer, header);
+        CHECK(row != INVALID_INDEX && view->tree.selected == row && view->selected_node == header);
+        CHECK(g_app.selected_node == header && explorer_is_expanded(&ws->explorer, game));
+        f32 tree_h = shell_panel_rect(dock_find(&g_app.dock, APP_PANEL_EXPLORER, 0)).y1 -
+                     shell_panel_rect(dock_find(&g_app.dock, APP_PANEL_EXPLORER, 0)).y0 - app_explorer_bar_height(m);
+        f32 row_y = (f32)row * m->row_height - view->tree.scroll;
+        CHECK(row_y >= 0.0f && row_y + m->row_height <= tree_h);
+        // The button turns it off: switching tabs leaves the tree alone.
+        s32 bx, by;
+        CHECK(shell_hit_id(app_track_button_id(0), &bx, &by));
+        shell_click(bx, by);
+        CHECK(!view->track && app_active_document() == header_doc);
+        app_execute(APP_CMD_COLLAPSE_ALL);
+        settle_shell();
+        u32 before = view->selected_node;
+        shell_click(shell_tab_x(notes_doc->panel, dock_tab_index(&g_app.dock, notes_doc->panel)),
+                    shell_tab_y(notes_doc->panel));
+        CHECK(app_active_document() == notes_doc);
+        CHECK(explorer_row(&ws->explorer, notes) == INVALID_INDEX && view->selected_node == before);
+        // Turning it on follows the active file at once.
+        CHECK(shell_hit_id(app_track_button_id(0), &bx, &by));
+        shell_click(bx, by);
+        CHECK(view->track && view->selected_node == notes &&
+              view->tree.selected == explorer_row(&ws->explorer, notes) && view->tree.selected != INVALID_INDEX);
+        // The explorer's context menu toggles it too.
+        g_app.explorer_view = 0;
+        app_execute(APP_CMD_TRACK_ACTIVE);
+        CHECK(!view->track);
+        // It is kept for the next run (written when the IDE closes, with the
+        // layout).
+        app_track_save();
+        CHECK(GetPrivateProfileIntW(L"Solution Explorer", L"TrackActiveItem1", 1, g_app.recent_file) == 0u);
+        app_track_load();
+        CHECK(!view->track && g_app.explorers[1].track);
+        app_execute(APP_CMD_TRACK_ACTIVE);
+        CHECK(view->track);
+        app_track_save();
+        CHECK(GetPrivateProfileIntW(L"Solution Explorer", L"TrackActiveItem1", 0, g_app.recent_file) == 1u);
+        app_close_document(notes_doc);
+        app_close_document(header_doc);
+        app_execute(APP_CMD_COLLAPSE_ALL);
+        settle_shell();
+        CHECK(app_document_count() == 0);
+    }
 
     printf("shell: edit and save\n");
     // Editing marks the document; Ctrl+S writes it.
@@ -1665,16 +1754,7 @@ static int fake_shell(void) {
 
 // Center of the hit rectangle `label` registered in the last frame.
 static b32 shell_hit(const char* label, s32* x, s32* y) {
-    UiId id = ui_id(&g_app.ui, str_cstr(label));
-    const UiViewport* vp = &g_app.window.viewport;
-    const UiHitList* list = &vp->hits[vp->hit_current];
-    for (u32 i = 0; i < list->count; ++i) {
-        if (list->ids[i] != id) continue;
-        *x = (s32)(0.5f * (list->rects[i].x0 + list->rects[i].x1));
-        *y = (s32)(0.5f * (list->rects[i].y0 + list->rects[i].y1));
-        return 1;
-    }
-    return 0;
+    return shell_hit_id(ui_id(&g_app.ui, str_cstr(label)), x, y);
 }
 
 // Pumps messages until the build (and the Start that follows it) ends.
