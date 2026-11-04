@@ -159,6 +159,11 @@ software rasterizer.
   **Open Containing Folder in File Explorer** (the file selected) and **Open
   Containing Folder in Terminal** (Windows Terminal, else `cmd.exe`); a
   background thread starts them so the window never waits.
+* **A tab's context menu** (right-click it) has **Close Tabs to the Left**
+  and **Close Tabs to the Right**, which close every tab on that side of it
+  in its group and show it. Each tab with unsaved changes asks first: Save
+  or Don't Save closes it and goes on with the rest; Cancel keeps it and
+  the tabs after it.
 * **The editor** keeps each document in a gap buffer with a line index, undo
   log and caret table allocated once per tab, and edits like Visual Studio:
   arrows, `Home`/`End`, `Page Up`/`Page Down` (`Shift` selects, `Ctrl` moves
