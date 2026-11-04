@@ -1296,6 +1296,8 @@ static void test_shell_solution(void) {
 // ---------------------------------------------------------------------------
 // Open Folder
 
+static void shell_remove_tree(const wchar_t* dir);
+
 // A folder opens in the Folder Explorer: its files in a tree, the targets of
 // its CMakeLists.txt on the toolbar, and Track Active Item follows the
 // active file as it does in the Solution Explorer.
