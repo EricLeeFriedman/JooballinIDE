@@ -2616,13 +2616,17 @@ static void app_show_output(b32 focus) {
 // Appends to the Output panel. Like Visual Studio's, it follows the end
 // while its caret is there and it shows the end: scrolling up (the wheel,
 // the scroll bar) keeps what is shown in place while output streams in, and
-// scrolling back to the end follows again.
+// scrolling back to the end follows again. While the panel is not shown
+// (closed, or another tab of its group) where it was scrolled to is not
+// current, so it follows and shows the end when it comes back.
 static void app_output_append(String text) {
     AppDocument* doc = &g_app.output;
     EditorBuffer* out = &doc->editor;
     u32 length = editor_length(out);
+    u32 panel = dock_find(&g_app.dock, APP_PANEL_OUTPUT, 0);
+    b32 shown = panel != INVALID_INDEX && dock_panel_shown(&g_app.dock, panel);
     b32 follow = out->caret_count == 1 && out->carets[0].head == length && out->carets[0].anchor == length &&
-                 !doc->view.scrolled_up;
+                 (!shown || !doc->view.scrolled_up);
     editor_append(out, text);
     if (follow) {
         u32 end = editor_length(out);
