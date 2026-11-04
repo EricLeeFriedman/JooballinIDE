@@ -430,6 +430,41 @@ static s32 shell_tab_y(u32 panel) {
     return (s32)(g_app.dock.node_rect[g_app.dock.panel_node[panel]].y0 + g_app.ui.m.tab_height * 0.5f);
 }
 
+// The tab menu's items: Close, Close Tabs to the Left, Close Tabs to the
+// Right | New Vertical, New Horizontal Document Group | Auto Hide | Open
+// Containing Folder in File Explorer, in Terminal.
+enum ShellTabMenuItem {
+    SHELL_TAB_CLOSE = 0,
+    SHELL_TAB_CLOSE_LEFT = 1,
+    SHELL_TAB_CLOSE_RIGHT = 2,
+    SHELL_TAB_AUTO_HIDE = 7,
+};
+
+// Clicks item `index` of the open tab menu.
+static void shell_tab_menu_click(u32 index) {
+    const UiMetrics* m = &g_app.ui.m;
+    u32 item = (u32)m->popup_item_height;
+    u32 sep = (u32)m->separator_height;
+    const u32 heights[] = { item, item, item, sep, item, item, sep, item, sep, item, item };
+    s32 x = 0;
+    s32 y = 0;
+    shell_popup_item(0, heights, index, &x, &y);
+    shell_click(x, y);
+}
+
+// Right clicks `panel`'s tab (its menu opens) and chooses item `index`.
+static void shell_tab_command(u32 panel, u32 index) {
+    HWND hwnd = g_app.window.hwnd;
+    s32 x = shell_tab_x(panel, dock_tab_index(&g_app.dock, panel));
+    s32 y = shell_tab_y(panel);
+    SendMessageW(hwnd, WM_MOUSEMOVE, 0, client_lparam(x, y));
+    SendMessageW(hwnd, WM_RBUTTONDOWN, MK_RBUTTON, client_lparam(x, y));
+    SendMessageW(hwnd, WM_RBUTTONUP, 0, client_lparam(x, y));
+    settle_shell();
+    CHECK(g_app.window.viewport.popup_count == 1 && g_app.context_panel == panel);
+    shell_tab_menu_click(index);
+}
+
 // Scrolls a tree row into view and returns its center in the window.
 static void shell_tree_row(u32 row, s32* x, s32* y) {
     AppExplorerView* view = &g_app.explorers[0];
@@ -992,6 +1027,63 @@ static void test_shell_solution(void) {
     app_request_close_panel(doc->panel);
     settle_shell();
     CHECK(app_document_count() == 0);
+
+    printf("shell: close tabs to the left or right\n");
+    // A tab's menu closes the tabs to its right or to its left in its group
+    // and shows that tab. A tab with unsaved changes asks first: Cancel keeps
+    // it and the tabs after it; Don't Save closes it and goes on with the rest.
+    {
+        const char* const names[] = { "Widget.h", "notes.txt", "Widget.cpp", "Game.slnx" };
+        AppDocument* tabs[ARRAY_COUNT(names)];
+        for (u32 i = 0; i < ARRAY_COUNT(names); ++i) {
+            char path[MAX_PATH * 3];
+            snprintf(path, sizeof(path), "%ls\\%s", dir, names[i]);
+            error = 0;
+            CHECK(app_open_file(str_cstr(path), INVALID_INDEX, &error));
+            tabs[i] = app_active_document();
+            require(tabs[i] != 0, "a tab to close");
+        }
+        settle_shell();
+        Dock* d = &g_app.dock;
+        CHECK(app_document_count() == 4);
+        for (u32 i = 1; i < ARRAY_COUNT(names); ++i) {
+            CHECK(d->panel_node[tabs[i]->panel] == d->panel_node[tabs[0]->panel]);
+            CHECK(dock_tab_index(d, tabs[i - 1]->panel) + 1 == dock_tab_index(d, tabs[i]->panel));
+        }
+        // The third tab has unsaved changes.
+        app_activate_panel(tabs[2]->panel);
+        settle_shell();
+        ui_set_focus(&g_app.ui, app_document_id(tabs[2]));
+        editor_set_caret(&tabs[2]->editor, 0, 0);
+        shell_type("z");
+        CHECK(editor_dirty(&tabs[2]->editor));
+        s32 changed = (s32)(tabs[2] - g_app.documents);
+        // Close Tabs to the Right of the second tab asks about the third.
+        shell_tab_command(tabs[1]->panel, SHELL_TAB_CLOSE_RIGHT);
+        CHECK(g_app.prompt_open && g_app.prompt_document == changed && w->viewport.modal != 0);
+        shell_key(VK_ESCAPE);
+        CHECK(!g_app.prompt_open && app_document_count() == 4);
+        CHECK(tabs[2]->used && tabs[3]->used && editor_dirty(&tabs[2]->editor));
+        shell_tab_command(tabs[1]->panel, SHELL_TAB_CLOSE_RIGHT);
+        CHECK(g_app.prompt_open && g_app.prompt_document == changed);
+        shell_key(VK_LEFT);   // from Cancel to Don't Save
+        shell_key(VK_RETURN);
+        CHECK(!g_app.prompt_open && app_document_count() == 2);
+        CHECK(tabs[0]->used && tabs[1]->used && !tabs[2]->used && !tabs[3]->used);
+        CHECK(app_active_document() == tabs[1] && ui_has_focus(&g_app.ui, app_document_id(tabs[1])));
+        CHECK(shell_read_file(dir, L"Widget.cpp", saved, sizeof(saved)) && strcmp(saved, "#include \"Widget.h\"\n") == 0);
+        // With nothing to its right the item does nothing (the menu stays);
+        // Close Tabs to the Left closes the first tab.
+        shell_tab_command(tabs[1]->panel, SHELL_TAB_CLOSE_RIGHT);
+        CHECK(w->viewport.popup_count == 1 && app_document_count() == 2);
+        shell_tab_menu_click(SHELL_TAB_CLOSE_LEFT);
+        CHECK(w->viewport.popup_count == 0 && !g_app.prompt_open && app_document_count() == 1);
+        CHECK(!tabs[0]->used && tabs[1]->used && app_active_document() == tabs[1]);
+        CHECK(dock_tab_index(d, tabs[1]->panel) == 0 && dock_validate(d));
+        app_request_close_panel(tabs[1]->panel);
+        settle_shell();
+        CHECK(app_document_count() == 0);
+    }
 
     printf("shell: tabs kept with the solution\n");
     // The open tabs are kept next to the solution: opening it again opens
@@ -2106,9 +2198,7 @@ static void test_shell_window(void) {
     SendMessageW(hwnd, WM_RBUTTONUP, 0, client_lparam(shell_tab_x(stats, 0), shell_tab_y(stats)));
     settle_shell();
     CHECK(w->viewport.popup_count == 1 && g_app.context_panel == stats);
-    const u32 tab_menu[] = { (u32)item, (u32)sep, (u32)item, (u32)item, (u32)sep, (u32)item };
-    shell_popup_item(0, tab_menu, 5, &ix, &iy);
-    shell_click(ix, iy);
+    shell_tab_menu_click(SHELL_TAB_AUTO_HIDE);
     CHECK(d->panel_hidden[stats] == DOCK_RIGHT + 1 && d->window_area[0].x1 < (f32)width && dock_validate(d));
     app_execute(APP_CMD_STATISTICS);
     settle_shell();

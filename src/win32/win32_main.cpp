@@ -182,6 +182,8 @@ enum AppCommand {
     APP_CMD_NEW_EXPLORER,         // another Solution Explorer view
     // The panel whose tab was right clicked (context_panel):
     APP_CMD_PANEL_CLOSE,
+    APP_CMD_PANEL_CLOSE_LEFT,     // Close Tabs to the Left (of it, in its group)
+    APP_CMD_PANEL_CLOSE_RIGHT,    // Close Tabs to the Right
     APP_CMD_PANEL_AUTO_HIDE,
     APP_CMD_PANEL_DOCK,           // an auto-hidden panel docks again
     APP_CMD_PANEL_GROUP_RIGHT,    // New Vertical Document Group
@@ -421,7 +423,7 @@ struct App {
     // Unsaved changes: the question asked before closing a tab or the solution.
     b32         prompt_open;
     s32         prompt_document; // the document slot being closed, or -1 for every document
-    u32         prompt_command;  // what runs once answered (0 for closing prompt_tab)
+    u32         prompt_command;  // what runs once answered: for a document, once it closed (0 for nothing)
     b32         unsaved_answered;   // the next command may discard unsaved changes
     b32         exit_confirmed;
     b32         exit_pending;    // closed: the process ends once the tabs are saved
@@ -1262,9 +1264,11 @@ static b32 app_save_all(void) {
     return 1;
 }
 
-// Asks before closing document `slot` (command 0), or before `command`
-// closes every document, throws away unsaved changes. Returns 1 when it may
-// go ahead now; otherwise the question is shown and the answer continues it.
+// Asks before closing document `slot`, or before `command` closes every
+// document (slot -1), throws away unsaved changes. Returns 1 when it may go
+// ahead now; otherwise the question is shown and the answer continues it.
+// For a document, `command` (0 for none) runs again once it was closed, so
+// a command closing several tabs goes on with the rest.
 static b32 app_check_unsaved(u32 command, s32 slot) {
     if (g_app.unsaved_answered) return 1;
     b32 dirty = slot >= 0 ? editor_dirty(&g_app.documents[slot].editor) : app_any_unsaved();
@@ -1283,14 +1287,15 @@ static b32 app_check_unsaved(u32 command, s32 slot) {
     return 0;
 }
 
-// Closes a panel's tab: documents ask about unsaved changes first.
-static void app_request_close_panel(u32 panel) {
+// Closes a panel's tab: documents ask about unsaved changes first (and
+// `then`, when not 0, runs once the answer closed it).
+static void app_request_close_panel_then(u32 panel, u32 then) {
     Dock* d = &g_app.dock;
     if (!dock_panel_used(d, panel)) return;
     u32 kind = d->panel_kind[panel];
     if (kind == APP_PANEL_DOCUMENT) {
         s32 slot = (s32)d->panel_instance[panel];
-        if (app_check_unsaved(0, slot)) app_close_document(&g_app.documents[slot]);
+        if (app_check_unsaved(then, slot)) app_close_document(&g_app.documents[slot]);
     } else if (kind == APP_PANEL_WELCOME) {
         app_close_document(&g_app.welcome);
     } else {
@@ -1298,6 +1303,43 @@ static void app_request_close_panel(u32 panel) {
         dock_panel_remove(d, panel);
         app_dirty();
     }
+}
+
+static void app_request_close_panel(u32 panel) {
+    app_request_close_panel_then(panel, 0);
+}
+
+// The tabs before (or after) `panel` in its group, in the bar's order.
+// Returns how many were written to `out`.
+static u32 app_tabs_beside(u32 panel, b32 right, u32* out, u32 capacity) {
+    Dock* d = &g_app.dock;
+    if (!dock_panel_used(d, panel) || d->panel_node[panel] == INVALID_INDEX) return 0;
+    u32 tabs[DOCK_MAX_PANELS];
+    u32 count = dock_tabs(d, d->panel_node[panel], tabs, DOCK_MAX_PANELS);
+    u32 at = 0;
+    while (at < count && tabs[at] != panel) ++at;
+    if (at == count) return 0;
+    u32 first = right ? at + 1 : 0;
+    u32 end = right ? count : at;
+    u32 n = 0;
+    for (u32 i = first; i < end && n < capacity; ++i) out[n++] = tabs[i];
+    return n;
+}
+
+// Close Tabs to the Left / Right of `panel`, in the bar's order. A tab with
+// unsaved changes asks first: Save or Don't Save closes it and `command` runs
+// again for the rest, Cancel keeps it and the tabs after it. Once they are
+// closed, `panel` is the group's shown tab and has the keyboard.
+static void app_close_tabs_beside(u32 panel, b32 right, u32 command) {
+    u32 tabs[DOCK_MAX_PANELS];
+    u32 count = app_tabs_beside(panel, right, tabs, DOCK_MAX_PANELS);
+    for (u32 i = 0; i < count && !g_app.prompt_open; ++i) app_request_close_panel_then(tabs[i], command);
+    if (!g_app.prompt_open && dock_panel_used(&g_app.dock, panel)) {
+        app_activate_panel(panel);
+        app_focus_panel(panel);
+    }
+    app_post_sync();
+    app_dirty();
 }
 
 static void app_post_command(u32 command);
@@ -1311,6 +1353,7 @@ static void app_answer_unsaved(u32 answer) {
     if (slot >= 0 && slot < APP_DOCUMENT_SLOTS && g_app.documents[slot].used) {
         if (answer == 1 && !app_save_document(&g_app.documents[slot])) return;
         app_close_document(&g_app.documents[slot]);
+        app_post_command(g_app.prompt_command);
         return;
     }
     if (answer == 1 && !app_save_all()) return;
@@ -4173,6 +4216,10 @@ static void app_execute(u32 command) {
     case APP_CMD_SHOW_EXPLORER:
     case APP_CMD_NEW_EXPLORER: app_show_explorer(command == APP_CMD_NEW_EXPLORER); break;
     case APP_CMD_PANEL_CLOSE: app_request_close_panel(g_app.context_panel); break;
+    case APP_CMD_PANEL_CLOSE_LEFT:
+    case APP_CMD_PANEL_CLOSE_RIGHT:
+        app_close_tabs_beside(g_app.context_panel, command == APP_CMD_PANEL_CLOSE_RIGHT, command);
+        break;
     case APP_CMD_PANEL_AUTO_HIDE:
         if (dock_panel_used(&g_app.dock, g_app.context_panel)) dock_auto_hide(&g_app.dock, g_app.dock.panel_node[g_app.context_panel]);
         break;
@@ -5108,8 +5155,15 @@ static u32 app_dock_area(Ui* ui, UiRect r, u32 window) {
         u32 unless_split = document && !alone ? 0u : (u32)UI_MENU_DISABLED;
         AppDocument* doc = app_file_panel_document(panel);
         u32 unless_file = doc && doc->path[0] ? 0u : (u32)UI_MENU_DISABLED;
+        u32 node = d->panel_node[panel];
+        b32 left = node != INVALID_INDEX && d->node_first[node] != panel;
+        b32 right = node != INVALID_INDEX && d->panel_next[panel] != INVALID_INDEX;
+        u32 unless_left = left ? 0u : (u32)UI_MENU_DISABLED;
+        u32 unless_right = right ? 0u : (u32)UI_MENU_DISABLED;
         UiMenuItem items[] = {
             { STR("&Close"), document ? STR("Ctrl+W") : STR(""), APP_CMD_PANEL_CLOSE, 0, 0, 0 },
+            { STR("Close Tabs to the &Left"), STR(""), APP_CMD_PANEL_CLOSE_LEFT, unless_left, 0, 0 },
+            { STR("Close Tabs to the &Right"), STR(""), APP_CMD_PANEL_CLOSE_RIGHT, unless_right, 0, 0 },
             { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
             { STR("New &Vertical Document Group"), STR(""), APP_CMD_PANEL_GROUP_RIGHT, unless_split, 0, 0 },
             { STR("New &Horizontal Document Group"), STR(""), APP_CMD_PANEL_GROUP_BELOW, unless_split, 0, 0 },
