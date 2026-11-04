@@ -13616,7 +13616,9 @@ static void test_build_runner_cmake(void) {
     CHECK(str_starts_with(text, STR("------ Build started: Project: hello, Configuration: Debug x64 ------")));
     CHECK(str_find(text, STR("-- Configuring done"), 0) != INVALID_INDEX);
     CHECK(str_find(text, STR("arg: -DCMAKE_BUILD_TYPE=Debug"), 0) != INVALID_INDEX);
-    CHECK(str_find(text, STR("arg: --target\narg: hello"), 0) != INVALID_INDEX);
+    // The target follows --target (lines end with "\r\n" on Windows).
+    u32 target_at = str_find(text, STR("arg: --target"), 0);
+    CHECK(target_at != INVALID_INDEX && str_find(text, STR("arg: hello"), target_at) != INVALID_INDEX);
     CHECK(str_find(text, STR("hello.vcxproj -> built"), 0) != INVALID_INDEX);
     String query = build_cmake_query_path(&memory.scratch, str_cstr(request.build_dir));
     CHECK(platform_file_exists(&memory.scratch, query));
