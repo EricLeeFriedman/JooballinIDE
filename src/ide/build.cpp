@@ -448,10 +448,6 @@ b32 build_msbuild_arguments(const BuildRequest* request, b32 query, char* line, 
 // ---------------------------------------------------------------------------
 // -getProperty output.
 
-static void json_skip_space(String text, u32* at) {
-    while (*at < text.len && char_is_space(text.data[*at])) ++*at;
-}
-
 b32 build_parse_properties(Arena* arena, String output, BuildRunProperties* out) {
     for (u32 i = 0; i < BUILD_PROP_COUNT; ++i) out->values[i] = str_make("", 0);
     u32 key = str_find(output, STR("\"Properties\""), 0);

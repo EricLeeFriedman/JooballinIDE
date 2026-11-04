@@ -436,10 +436,7 @@ u32 workspace_status(Workspace* ws, char* out, u32 capacity) {
     case WORKSPACE_READY: {
         u64 used = m->files.used + m->strings.used + m->model.used + m->tree.used + m->scratch.used;
         if (ws->sol.format == SOLUTION_FORMAT_FOLDER) {
-            u32 targets = 0;
-            for (u32 i = 0; i < ws->sol.project_count; ++i) {
-                if (ws->sol.projects[i].kind == PROJECT_KIND_CMAKE) ++targets;
-            }
+            u32 targets = ws->sol.cmake_target_count;
             n = snprintf(out, capacity,
                          "%u CMake target%s | %u files | %u nodes | ready %.1f ms (load %.1f, tree %.1f) | "
                          "%.1f MB of %.0f MB%s",
@@ -531,10 +528,7 @@ String workspace_details(Workspace* ws, Arena* arena, u32 node_index) {
         ProjectTarget* t = &sol->targets[node->ref];
         if (t->depends_on.len) workspace_line(arena, STR("Ordering"), t->depends_on);
     } else if (node->kind == NODE_SOLUTION && sol->format == SOLUTION_FORMAT_FOLDER) {
-        u32 targets = 0;
-        for (u32 i = 0; i < sol->project_count; ++i) {
-            if (sol->projects[i].kind == PROJECT_KIND_CMAKE) ++targets;
-        }
+        u32 targets = sol->cmake_target_count;
         snprintf(number, sizeof(number), "%u", ws->tree.file_count);
         workspace_line(arena, STR("Files"), str_cstr(number));
         snprintf(number, sizeof(number), "%u", targets);

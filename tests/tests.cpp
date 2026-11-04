@@ -13189,7 +13189,7 @@ static void test_folder_cmake_targets(void) {
     // names, aliases, imported and interface libraries are not targets.
     u32 cmake_targets = 0;
     for (u32 i = 0; i < sol.project_count; ++i) cmake_targets += sol.projects[i].kind == PROJECT_KIND_CMAKE ? 1 : 0;
-    CHECK(cmake_targets == 7);
+    CHECK(cmake_targets == 7 && sol.cmake_target_count == 7);
     CHECK(cmake_test_target(&sol, "not_a_target") == INVALID_INDEX);
     CHECK(cmake_test_target(&sol, "changed_in_engine") == INVALID_INDEX);
     if (game != INVALID_INDEX && engine != INVALID_INDEX && packer != INVALID_INDEX) {
@@ -13321,6 +13321,50 @@ static void test_folder_cmake_hostile(void) {
         }
         if (t == 11) CHECK(cmake_test_target(&sol, "bom") != INVALID_INDEX);
         if (t == 12) CHECK(cmake_test_target(&sol, "a") != INVALID_INDEX);
+    }
+    // Values that double with every set() would fill memory: past a length
+    // (and a total) they are not known, the arena is never full and the
+    // targets after them are still read.
+    {
+        static char chain[16384];
+        u32 n = (u32)snprintf(chain, sizeof(chain), "set(V0 0123456789abcdef)\n");
+        for (u32 i = 1; i <= 60 && n + 64 < sizeof(chain); ++i) {
+            n += (u32)snprintf(chain + n, sizeof(chain) - n, "set(V%u \"${V%u}${V%u}\")\n", i, i - 1, i - 1);
+        }
+        for (u32 i = 0; i < 200 && n + 64 < sizeof(chain); ++i) {
+            n += (u32)snprintf(chain + n, sizeof(chain) - n, "set(W%u \"${V12}\" ${V12} \"${V12}\")\n", i);
+        }
+        snprintf(chain + n, sizeof(chain) - n, "add_executable(${V60} y.c)\nadd_executable(after x.c)\n");
+        CHECK(write_test_file(dir, "CMakeLists.txt", chain));
+        memory_reset_solution(&memory);
+        static Solution sol;
+        CHECK(solution_load(&memory, str_cstr(dir), test_capacity(), &sol));
+        CHECK(!memory.scratch.overflowed && !sol.truncated);
+        CHECK(cmake_test_target(&sol, "after") != INVALID_INDEX && sol.cmake_target_count == 1);
+        b32 said = 0;
+        for (u32 i = 0; i < sol.diagnostic_count; ++i) {
+            if (str_find(sol.diagnostics[i], STR("CMake"), 0) != INVALID_INDEX) said = 1;
+        }
+        CHECK(said);
+    }
+    // Many targets, each declared several times, are found once each.
+    {
+        static char many[64 * 1024];
+        u32 n = 0;
+        for (u32 round = 0; round < 3; ++round) {
+            for (u32 i = 0; i < 200 && n + 64 < sizeof(many); ++i) {
+                n += (u32)snprintf(many + n, sizeof(many) - n, "add_library(lib%u STATIC a.c)\n", i);
+            }
+        }
+        // Names differing in case are different targets.
+        snprintf(many + n, sizeof(many) - n, "add_executable(Tool t.c)\nadd_executable(tool t.c)\n");
+        CHECK(write_test_file(dir, "CMakeLists.txt", many));
+        memory_reset_solution(&memory);
+        static Solution sol;
+        CHECK(solution_load(&memory, str_cstr(dir), test_capacity(), &sol));
+        CHECK(sol.cmake_target_count == 202 && sol.project_count == 203);
+        CHECK(cmake_test_target(&sol, "lib199") != INVALID_INDEX && cmake_test_target(&sol, "Tool") != INVALID_INDEX &&
+              cmake_test_target(&sol, "tool") != INVALID_INDEX);
     }
     // Random bytes.
     u64 seed = 0x9E3779B97F4A7C15ull;

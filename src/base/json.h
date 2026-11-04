@@ -38,6 +38,8 @@ b32 json_next(JsonValue array, u32* cursor, JsonValue* out);
 // A string value decoded into `arena` (null terminated). Returns 0 for a
 // value that is not a string.
 b32 json_string(Arena* arena, JsonValue value, String* out);
+// Moves *at past white space.
+void json_skip_space(String text, u32* at);
 // The string starting at text[*at] == '"', decoded into `arena` (null
 // terminated). Leaves *at after the closing quote.
 b32 json_decode_string(Arena* arena, String text, u32* at, String* out);

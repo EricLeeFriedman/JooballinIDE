@@ -1,7 +1,7 @@
 // json.cpp - reading JSON in place (see json.h).
 #include "base/json.h"
 
-static void json_skip_space(String text, u32* at) {
+void json_skip_space(String text, u32* at) {
     while (*at < text.len && char_is_space(text.data[*at])) ++*at;
 }
 

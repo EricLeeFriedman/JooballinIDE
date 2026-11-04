@@ -4,9 +4,12 @@
 // This is not CMake: it reads the commands that declare targets and the
 // variables their names are built from, which is what the toolbar needs to
 // list, build and start them. CMake itself configures and builds them
-// (build_cmake.cpp). Every read is bounded: files, their size, the depth of
-// add_subdirectory, the variables and the arguments looked at.
+// (build_cmake.cpp). Every read is bounded: files, their size and all of
+// them together, the depth of add_subdirectory, the variables, the length
+// of a value and all of them together, and the arguments looked at. What
+// runs out leaves the rest unknown (and says so), never the arena full.
 #include "solution/solution.h"
+#include "base/hash.h"
 #include "base/platform.h"
 #include "base/text.h"
 
@@ -16,6 +19,9 @@
 #define CMAKE_MAX_VARIABLES 8192
 #define CMAKE_MAX_ARGS 16           // the arguments of a command looked at
 #define CMAKE_MAX_EXPANSION 8       // nested ${...}
+#define CMAKE_MAX_VALUE KB(64)      // a longer expansion is not known
+#define CMAKE_MAX_READ MB(32)       // the CMake files read (x4), at most (and a quarter of the scratch left)
+#define CMAKE_MAX_VALUES MB(8)      // the values made, at most (and an eighth of the scratch left)
 
 struct CmakeVar {
     String name;
@@ -35,8 +41,30 @@ struct CmakeParse {
     CmakeVar* vars;
     u32       var_count;
     u32       files;
+    u64       read_left;  // bytes of CMake files that may still be read
+    u64       values_left;// bytes of values that may still be made
+    StrMap    targets;    // target name -> project, for duplicates
     b32       full;       // a capacity ran out: the targets are partial
 };
+
+// *out = a + b + c in `temp`, when the result is no longer than
+// CMAKE_MAX_VALUE and fits what is left for values. Else returns 0 with
+// *out "" and *unresolved set: the value is not known (and the parse is
+// marked full).
+static b32 cmake_concat3(CmakeParse* cp, String a, String b, String c, String* out, b32* unresolved) {
+    u64 total = (u64)a.len + b.len + c.len;
+    String joined = total <= CMAKE_MAX_VALUE && total + 1 <= cp->values_left ? str_concat3(cp->temp, a, b, c)
+                                                                               : str_make("", 0);
+    if (joined.len != total || (total && !joined.data)) {
+        *out = str_make("", 0);
+        *unresolved = 1;
+        cp->full = 1;
+        return 0;
+    }
+    cp->values_left -= total + 1;
+    *out = joined;
+    return 1;
+}
 
 static b32 cmake_ident_char(char c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
@@ -104,12 +132,13 @@ static String cmake_expand(CmakeParse* cp, String text, b32* unresolved, u32 dep
         } else {
             *unresolved = 1;
         }
-        out = str_concat3(cp->temp, out, str_make(text.data + copied, dollar - copied), value);
+        if (!cmake_concat3(cp, out, str_make(text.data + copied, dollar - copied), value, &out, unresolved)) return out;
         at = close + 1;
         copied = at;
     }
     if (copied == 0) return text;
-    return str_concat(cp->temp, out, str_make(text.data + copied, text.len - copied));
+    cmake_concat3(cp, out, str_make(text.data + copied, text.len - copied), str_make("", 0), &out, unresolved);
+    return out;
 }
 
 // "[[" "[=[" ... at text[at] == '['; the number of '=' in *level.
@@ -241,13 +270,12 @@ static b32 cmake_is(String a, const char* b) {
 static void cmake_add_target(CmakeParse* cp, CmakeArg name, String lists, String dir, b32 program) {
     Solution* sol = cp->sol;
     if (name.unresolved || name.value.len == 0 || str_find_char(name.value, '$', 0) != INVALID_INDEX) return;
-    for (u32 i = 0; i < sol->project_count; ++i) {
-        const Project* p = &sol->projects[i];
-        if (p->kind == PROJECT_KIND_CMAKE && p->name == name.value) {
-            // Declared again (another branch of an if): a program wins.
-            if (program) sol->projects[i].flags |= PROJECT_FLAG_PROGRAM;
-            return;
-        }
+    // Declared again (another branch of an if): a program wins. The map
+    // ignores case; target names do not, so a match is checked.
+    u32 seen = strmap_get(&cp->targets, name.value);
+    if (seen < sol->project_count && sol->projects[seen].name == name.value) {
+        if (program) sol->projects[seen].flags |= PROJECT_FLAG_PROGRAM;
+        return;
     }
     String copy = str_copy(&cp->memory->strings, name.value);
     if (copy.len != name.value.len) {
@@ -264,6 +292,8 @@ static void cmake_add_target(CmakeParse* cp, CmakeArg name, String lists, String
     p->abs_path = lists;
     p->dir = dir;
     p->flags = PROJECT_FLAG_LOADED | (program ? (u32)PROJECT_FLAG_PROGRAM : 0u);
+    ++sol->cmake_target_count;
+    if (seen == INVALID_INDEX) strmap_insert(&cp->targets, copy, index);
 }
 
 static b32 cmake_parse_dir(CmakeParse* cp, String dir, u32 depth);
@@ -325,7 +355,8 @@ static void cmake_parse_text(CmakeParse* cp, String text, String lists, String d
                 String value = str_make("", 0);
                 b32 unresolved = 0;
                 for (u32 i = 1; i < end; ++i) {
-                    value = i == 1 ? args[i].value : str_concat3(cp->temp, value, STR(";"), args[i].value);
+                    if (i == 1) value = args[i].value;
+                    else if (!cmake_concat3(cp, value, STR(";"), args[i].value, &value, &unresolved)) break;
                     unresolved |= args[i].unresolved;
                 }
                 // set(VAR) unsets it.
@@ -379,13 +410,21 @@ static b32 cmake_parse_dir(CmakeParse* cp, String dir, u32 depth) {
     PlatformFileInfo info;
     memset(&info, 0, sizeof(info));
     String raw = str_make("", 0);
-    if (!lists.len || !platform_file_info(cp->temp, lists, &info) || info.size > CMAKE_MAX_FILE_BYTES ||
-        !platform_read_file(cp->temp, cp->temp, lists, &raw)) {
+    if (!lists.len || !platform_file_info(cp->temp, lists, &info)) {
         if (depth > 0) {
             solution_add_diagnostic(cp->sol, memory, STR("CMake: unable to read "), lists, STR(""));
         }
         return 0;
     }
+    // The file, its decoding (UTF-16 may double it) and the unescaped
+    // arguments of its commands (no longer than it).
+    u64 need = info.size * 4 + 64;
+    if (info.size > CMAKE_MAX_FILE_BYTES || need > cp->read_left ||
+        !platform_read_file(cp->temp, cp->temp, lists, &raw)) {
+        cp->full = 1;
+        return 0;
+    }
+    cp->read_left -= need;
     ++cp->files;
     String text = text_decode_to_utf8(cp->temp, raw);
     cmake_set(cp, STR("CMAKE_CURRENT_SOURCE_DIR"), persistent_dir, 0);
@@ -402,7 +441,11 @@ b32 solution_parse_cmake(Solution* sol, Memory* memory, String dir) {
     cp.memory = memory;
     cp.temp = &memory->scratch;
     cp.vars = ARENA_PUSH_ARRAY_NOZERO(&memory->scratch, CmakeVar, CMAKE_MAX_VARIABLES);
-    b32 ok = cp.vars != 0;
+    b32 ok = cp.vars != 0 && strmap_init(&cp.targets, &memory->scratch, sol->capacity.projects);
+    // What the parse may take of the scratch arena: never all of it.
+    u64 left = arena_remaining(&memory->scratch);
+    cp.read_left = MIN((u64)CMAKE_MAX_READ, left / 4);
+    cp.values_left = MIN((u64)CMAKE_MAX_VALUES, left / 8);
     if (ok) {
         String root = path_join_normalize(&memory->strings, dir, STR(""), PATH_SEP);
         cmake_set(&cp, STR("CMAKE_SOURCE_DIR"), root, 0);

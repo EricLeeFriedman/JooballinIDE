@@ -219,6 +219,8 @@ struct Solution {
     String*           diagnostics;     u32 diagnostic_count;
     SolutionConfigRule* config_rules;  u32 config_rule_count;
 
+    u32 cmake_target_count;   // PROJECT_KIND_CMAKE projects (an opened folder's CMake targets)
+
     SolutionCapacity capacity;
     b32 truncated;   // some capacity was exhausted; the model is partial
     f64 load_ms;
