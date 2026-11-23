@@ -569,7 +569,7 @@ software rasterizer.
     first, since Git works with the files on disk, and Undo Changes asks you
     to save the file's tab if it has unsaved edits; undone files open in
     tabs are read again. Each command lists the changes again when
-    it is done, and so do saving a document, coming back to the IDE and the
+    it is done, and so do saving documents (once the saves pause), coming back to the IDE and the
     Git menu's commands while the window is open. The list holds 4096
     files and 4 MB of diff text and says when more did not fit. File names
     go to Git as literal paths after `--`, so none is taken for an option

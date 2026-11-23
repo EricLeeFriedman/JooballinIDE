@@ -108,6 +108,8 @@
 #define APP_TIMER_COMPLETION 5
 #define APP_TIMER_EXIT 6
 #define APP_TIMER_LIVE 7
+#define APP_TIMER_GIT_CHANGES 8
+#define APP_GIT_CHANGES_DELAY_MS 750                      // saves list Git Changes again once they pause this long
 #define APP_LIVE_TIMER_MS 300                             // edits reach the symbol index this long after typing
 #define APP_EXIT_TIMEOUT_MS 2000                          // closing waits this long at most for the tabs to be saved
 #define APP_COMPLETION_TIMER_MS 16                        // polls the completion worker while it works
@@ -1344,7 +1346,7 @@ static void app_open_file_path(String path) {
 
 // Writes a document to its file: to a temporary file next to it first, which
 // then replaces the original, so a failed save never leaves half a file.
-static void app_git_changes_auto(void);
+static void app_git_changes_soon(void);
 
 static b32 app_save_document(AppDocument* doc) {
     if (!doc->path[0]) return 1;   // a reference assembly's metadata: nothing to save
@@ -1370,7 +1372,7 @@ static b32 app_save_document(AppDocument* doc) {
         return 0;
     }
     editor_mark_saved(&doc->editor);
-    app_git_changes_auto();
+    app_git_changes_soon();
     app_dirty();
     return 1;
 }
@@ -3031,6 +3033,8 @@ static void app_git_tree_changed(void) {
 static void app_git_take_diff_text(void* user, String text) {
     AppDocument* doc = (AppDocument*)user;
     EditorBuffer* e = &doc->editor;
+    // The same text again (a new list, the file unchanged) keeps the place in it.
+    if (text.len && editor_text(e) == text) return;
     static const String cut = STR("\n(The rest of this file's diff is too large to show here.)\n");
     b32 fits = editor_set_text(e, text);
     if (!fits) {
@@ -3159,6 +3163,14 @@ static void app_git_changes_open(void) {
 static void app_git_changes_auto(void) {
     if (!g_app.git_ready || !g_app.git_state.found || !g_app.git_changes_asked || !app_git_changes_shown()) return;
     git_worker_post(&g_app.git, GIT_OP_CHANGES, str_cstr(g_app.git_folder), STR(""));
+}
+
+// After a save: lists the changes again once saves pause (each save
+// restarts the wait), so a burst of saves costs one listing.
+static void app_git_changes_soon(void) {
+    if (!g_app.git_ready || !g_app.git_state.found || !g_app.git_changes_asked || !app_git_changes_shown()) return;
+    HWND hwnd = g_app.window.hwnd;
+    if (!hwnd || !SetTimer(hwnd, APP_TIMER_GIT_CHANGES, APP_GIT_CHANGES_DELAY_MS, 0)) app_git_changes_auto();
 }
 
 // Stage or Unstage file `file` of the list (INVALID_INDEX: every file).
@@ -7345,6 +7357,12 @@ static b32 app_hook(Win32Window* window, UINT message, WPARAM wparam, LPARAM lpa
         if (wparam == APP_TIMER_EXIT) {
             // The tabs were not saved in time; the process ends anyway.
             if (g_app.exit_pending) app_exit_now();
+            *result = 0;
+            return 1;
+        }
+        if (wparam == APP_TIMER_GIT_CHANGES) {
+            KillTimer(window->hwnd, APP_TIMER_GIT_CHANGES);
+            app_git_changes_auto();
             *result = 0;
             return 1;
         }

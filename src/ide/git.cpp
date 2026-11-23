@@ -790,9 +790,14 @@ void git_changes_make(Arena* arena, String status, b32 status_truncated, String 
     GitStatusEntry e;
     while (git_status_next(status, &at, &e)) {
         // The table ignores case; a path is the same file only when it matches exactly.
+        // A miss is the answer; only a case-mismatched hit (or no table) scans.
         u32 file = mapped ? strmap_get(&map, e.path) : INVALID_INDEX;
-        if (file != INVALID_INDEX && git_diff_path(out, file) != e.path) file = INVALID_INDEX;
-        for (u32 i = 0; file == INVALID_INDEX && i < listed; ++i) {
+        b32 scan = !mapped;
+        if (file != INVALID_INDEX && git_diff_path(out, file) != e.path) {
+            file = INVALID_INDEX;
+            scan = 1;
+        }
+        for (u32 i = 0; scan && file == INVALID_INDEX && i < listed; ++i) {
             if (git_diff_path(out, i) == e.path) file = i;
         }
         u16 flags = git_status_flags(&e);
