@@ -5849,6 +5849,13 @@ static void test_completion_parameter_info(void) {
             src.caret = caret_text(hostile, g_completion_text, sizeof(g_completion_text));
             src.length = (u32)strlen(g_completion_text);
             CHECK(!completion_signature(0, &src, &g_context, &sig));
+            // So is one whose last token read closes a nested pair, not the list.
+            n = (u32)snprintf(hostile, sizeof(hostile), "int deep(f(");
+            for (u32 i = 0; i < 126; ++i) n += (u32)snprintf(hostile + n, sizeof(hostile) - n, "a ");
+            n += (u32)snprintf(hostile + n, sizeof(hostile) - n, ") int b) {}\nvoid g() { deep(|");
+            src.caret = caret_text(hostile, g_completion_text, sizeof(g_completion_text));
+            src.length = (u32)strlen(g_completion_text);
+            CHECK(!completion_signature(0, &src, &g_context, &sig));
         }
         // C#: access modifiers are left out, as in Visual Studio.
         src.language = SOURCE_CSHARP;
