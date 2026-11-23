@@ -150,6 +150,8 @@ enum AppCommand {
     APP_CMD_REBUILD_INDEX,
     APP_CMD_CLOSE_SOLUTION,
     APP_CMD_CLOSE_TAB,
+    APP_CMD_NAVIGATE_BACKWARD,    // the tab activated before (the mouse's back button)
+    APP_CMD_NAVIGATE_FORWARD,     // the tab Navigate Backward left (the mouse's forward button)
     APP_CMD_EXIT,
     APP_CMD_EXPAND_ALL,
     APP_CMD_COLLAPSE_ALL,
@@ -1036,6 +1038,14 @@ static void app_activate_panel(u32 panel) {
         g_app.explorer_view = g_app.dock.panel_instance[panel];
     }
     app_dirty();
+}
+
+// Navigate Backward (step -1) and Forward (+1) through the tab history.
+static void app_navigate_tabs(s32 step) {
+    u32 panel = dock_history_step(&g_app.dock, step);
+    if (panel == INVALID_INDEX) return;
+    app_activate_panel(panel);
+    app_focus_panel(panel);
 }
 
 // A panel of a kind placed where documents go (made when missing).
@@ -4875,6 +4885,8 @@ static void app_execute(u32 command) {
     case APP_CMD_CLOSE_TAB:
         app_request_close_panel(g_app.dock.active_document);
         break;
+    case APP_CMD_NAVIGATE_BACKWARD: app_navigate_tabs(-1); break;
+    case APP_CMD_NAVIGATE_FORWARD: app_navigate_tabs(1); break;
     case APP_CMD_SAVE:
         if (app_active_document()) app_save_document(app_active_document());
         break;
@@ -6430,6 +6442,11 @@ static u32 app_build_ui(Ui* ui, UiRect screen) {
         { STR("&Terminal"), STR("Ctrl+`"), APP_CMD_SHOW_TERMINAL, 0, 0, 0 },
         { STR("&Find Results"), STR(""), APP_CMD_SHOW_FIND_RESULTS, unless_search, 0, 0 },
         { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
+        { STR("Navigate &Backward"), STR("Mouse Back"), APP_CMD_NAVIGATE_BACKWARD,
+          dock_history_can_step(&g_app.dock, -1) ? 0u : (u32)UI_MENU_DISABLED, 0, 0 },
+        { STR("Navigate For&ward"), STR("Mouse Forward"), APP_CMD_NAVIGATE_FORWARD,
+          dock_history_can_step(&g_app.dock, 1) ? 0u : (u32)UI_MENU_DISABLED, 0, 0 },
+        { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
         { STR("&Expand All"), STR(""), APP_CMD_EXPAND_ALL, unless_loaded, 0, 0 },
         { STR("&Collapse All"), STR(""), APP_CMD_COLLAPSE_ALL, unless_loaded, 0, 0 },
         { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
@@ -6667,6 +6684,8 @@ static u32 app_shortcuts(Ui* ui) {
     if (ui_key(ui, 'O', UI_MOD_CTRL)) command = APP_CMD_OPEN_SOLUTION;
     if (ui_key(ui, 'O', UI_MOD_CTRL | UI_MOD_SHIFT | UI_MOD_ALT)) command = APP_CMD_OPEN_FOLDER;
     if (ui_key(ui, 'W', UI_MOD_CTRL)) command = APP_CMD_CLOSE_TAB;
+    if (ui_key(ui, UI_KEY_BACK, 0)) command = APP_CMD_NAVIGATE_BACKWARD;
+    if (ui_key(ui, UI_KEY_FORWARD, 0)) command = APP_CMD_NAVIGATE_FORWARD;
     if (ui_key(ui, 'O', UI_MOD_ALT | UI_MOD_SHIFT)) command = APP_CMD_OPEN_ANY_FILE;
     if (ui_key(ui, 'O', UI_MOD_ALT)) command = APP_CMD_TOGGLE_HEADER_SOURCE;
     if (ui_key(ui, 'S', UI_MOD_ALT | UI_MOD_SHIFT)) command = APP_CMD_GOTO_SYMBOL;

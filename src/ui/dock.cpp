@@ -183,6 +183,50 @@ static void dock_insert(Dock* d, u32 panel, u32 node, u32 index) {
     if (d->panel_flags[panel] & DOCK_PANEL_DOCUMENT) d->node_flags[node] |= DOCK_NODE_DOCUMENTS;
 }
 
+// ---------------------------------------------------------------------------
+// Tab history.
+
+// Makes `panel` the current entry, dropping the entries ahead of the current
+// one, unless it is the current entry already.
+static void dock_history_add(Dock* d, u32 panel) {
+    if (d->history_count && d->history[d->history_position] == panel) return;
+    u32 count = d->history_count ? d->history_position + 1 : 0;
+    if (count == DOCK_HISTORY) {
+        memmove(d->history, d->history + 1, (DOCK_HISTORY - 1) * sizeof(d->history[0]));
+        --count;
+    }
+    d->history[count] = panel;
+    d->history_count = count + 1;
+    d->history_position = count;
+}
+
+// Takes every entry of `panel` out, then joins neighbors left equal.
+static void dock_history_remove(Dock* d, u32 panel) {
+    u32 kept = 0;
+    u32 position = 0;
+    for (u32 i = 0; i < d->history_count; ++i) {
+        u32 p = d->history[i];
+        if (i == d->history_position) position = kept ? kept - 1 : 0;
+        if (p == panel || (kept && d->history[kept - 1] == p)) continue;
+        d->history[kept++] = p;
+        if (i == d->history_position) position = kept - 1;
+    }
+    d->history_count = kept;
+    d->history_position = kept ? MIN(position, kept - 1) : 0;
+}
+
+u32 dock_history_step(Dock* d, s32 step) {
+    if (!dock_history_can_step(d, step)) return INVALID_INDEX;
+    d->history_position = (u32)((s32)d->history_position + step);
+    return d->history[d->history_position];
+}
+
+b32 dock_history_can_step(const Dock* d, s32 step) {
+    if (!d->history_count || step == 0) return 0;
+    s64 target = (s64)d->history_position + step;
+    return target >= 0 && target < (s64)d->history_count;
+}
+
 void dock_panel_remove(Dock* d, u32 panel) {
     if (!dock_panel_used(d, panel)) return;
     dock_unlink(d, panel);
@@ -198,6 +242,8 @@ void dock_panel_remove(Dock* d, u32 panel) {
             }
         }
     }
+    dock_history_remove(d, panel);
+    if (dock_is_document(d, d->active_document)) dock_history_add(d, d->active_document);
     while (d->panel_count && !(d->panel_flags[d->panel_count - 1] & DOCK_PANEL_USED)) --d->panel_count;
     ++d->version;
 }
@@ -222,7 +268,10 @@ void dock_activate(Dock* d, u32 panel) {
     if (node != INVALID_INDEX) d->node_active[node] = panel;
     else if (d->panel_hidden[panel]) d->flyout = panel;
     d->active_panel = panel;
-    if (d->panel_flags[panel] & DOCK_PANEL_DOCUMENT) d->active_document = panel;
+    if (d->panel_flags[panel] & DOCK_PANEL_DOCUMENT) {
+        d->active_document = panel;
+        dock_history_add(d, panel);
+    }
     ++d->version;
 }
 
@@ -850,5 +899,9 @@ b32 dock_validate(const Dock* d) {
         if (node != INVALID_INDEX && d->panel_hidden[p]) return 0;
     }
     if (d->flyout != INVALID_INDEX && (!dock_panel_used(d, d->flyout) || !d->panel_hidden[d->flyout])) return 0;
+    if (d->history_count > DOCK_HISTORY || (d->history_count && d->history_position >= d->history_count)) return 0;
+    for (u32 i = 0; i < d->history_count; ++i) {
+        if (!dock_is_document(d, d->history[i]) || (i && d->history[i - 1] == d->history[i])) return 0;
+    }
     return 1;
 }

@@ -94,6 +94,8 @@ enum UiKey {
     UI_KEY_MENU,       // the context menu key (or Shift+F10)
     UI_KEY_BACKQUOTE,  // the key left of 1 (` on US keyboards)
     UI_KEY_F1 = 0x120, // UI_KEY_F1 + n - 1 for Fn
+    UI_KEY_BACK = 0x140, // the mouse's back button (or Browser Back); sent without modifiers
+    UI_KEY_FORWARD,      // the mouse's forward button (or Browser Forward)
 };
 
 #define UI_MAX_KEYS 64

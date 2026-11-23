@@ -194,6 +194,11 @@ software rasterizer.
   **Open Containing Folder in File Explorer** (the file selected) and **Open
   Containing Folder in Terminal** (Windows Terminal, else `cmd.exe`); a
   background thread starts them so the window never waits.
+* **View > Navigate Backward**/**Navigate Forward** (the mouse's back and
+  forward buttons, or a keyboard's Browser Back and Forward keys) walk the
+  tab history: the documents in the order they were activated, like a
+  browser's history. Activating another tab drops the entries ahead; a
+  closed tab leaves the history.
 * **A tab's context menu** (right-click it) has **Close Tabs to the Left**
   and **Close Tabs to the Right**, which close every tab on that side of it
   in its group and show it. Each tab with unsaved changes asks first: Save
