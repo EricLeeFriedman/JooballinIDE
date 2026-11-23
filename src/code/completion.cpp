@@ -1051,9 +1051,11 @@ static void cpl_open_brace(CplAnalyzer* an) {
     }
     b32 nested = an->open_n > top->open_base;
     b32 returning = e > s && cpl_tok_is(&an->lx, &t[s], "return");
+    // C# top-level statements are code outside any function.
+    b32 top_level_code = an->lx.lang == SOURCE_CSHARP && top->kind == SC_FILE;
     if (nested || has_equals || returning) {
         // A lambda body or an initializer inside an expression.
-        b32 code = cpl_code_scope(top->kind) || (e > s && cpl_punct(&t[e - 1], ')'));
+        b32 code = cpl_code_scope(top->kind) || top_level_code || (e > s && cpl_punct(&t[e - 1], ')'));
         cpl_push(an, code ? SC_BLOCK : SC_INIT, 1);
         if (code && e > s && cpl_punct(&t[e - 1], ')')) {
             u32 open = cpl_match_backward(t, e - 1, s, '(', ')');
@@ -1142,7 +1144,7 @@ static void cpl_open_brace(CplAnalyzer* an) {
         }
         return;
     }
-    if (cpl_code_scope(top->kind)) {
+    if (cpl_code_scope(top->kind) || top_level_code) {
         // if/for/while/catch/using (...) {: the last group declares its variables.
         if (e > s && cpl_punct(&t[e - 1], ')')) {
             u32 open = cpl_match_backward(t, e - 1, s, '(', ')');
@@ -1239,6 +1241,48 @@ static void cpl_semicolon(CplAnalyzer* an) {
     cpl_stmt_reset(an);
 }
 
+static void cpl_chain_backward(const CplLex* lx, const CplTok* t, u32 begin, u32 last, CompletionChain* chain);
+
+// C#: `out var x` or `out Type x` just before a ')' or ',' of a call's
+// arguments declares x in the statement's scope.
+static void cpl_out_declaration(CplAnalyzer* an) {
+    CplScope* top = cpl_top(an);
+    if (!cpl_code_scope(top->kind) && top->kind != SC_FILE) return;   // code, or top-level statements
+    if (an->open_lost || an->open_n <= top->open_base || an->open[an->open_n - 1].c != '(') return;
+    const CplTok* t = an->stmt;
+    u32 n = an->n;
+    u32 s = top->stmt_base;
+    if (n < s + 3) return;
+    u32 name = n - 1;
+    u32 type = n - 2;
+    if (cpl_punct(&t[type], '?') && type > s) --type;   // out Type? x
+    if (type == 0 || type - 1 < s || t[name].type != CT_IDENT || t[type].type != CT_IDENT ||
+        !cpl_tok_is(&an->lx, &t[type - 1], "out") || cpl_tok_keyword(&t[name], an->lx.lang)) {
+        return;
+    }
+    u32 open = an->open[an->open_n - 1].tok;
+    if (open <= s || open >= n) return;
+    CompletionChain chain;
+    cpl_chain_backward(&an->lx, t, s, open - 1, &chain);
+    if (!chain.count) return;
+    CompletionDecl d;
+    memset(&d, 0, sizeof(d));
+    d.name_start = t[name].start;
+    d.name_len = t[name].len;
+    if (!cpl_is_auto(an->lx.text, &t[type])) {
+        d.type_start = t[type].start;
+        d.type_len = t[type].len;
+    }
+    d.init_start = chain.start[0];
+    d.init_len = t[open - 1].start + t[open - 1].len - chain.start[0];
+    d.decl_start = t[type - 1].start;
+    d.line = t[name].line;
+    d.depth = cpl_decl_depth(an);
+    d.kind = COMPLETION_KIND_LOCAL;
+    d.out_param = 1;
+    cpl_add_decl(an, &d);
+}
+
 static void cpl_feed(CplAnalyzer* an, const CplTok* t) {
     CplScope* top = cpl_top(an);
     if (t->type == CT_PUNCT) {
@@ -1282,6 +1326,7 @@ static void cpl_feed(CplAnalyzer* an, const CplTok* t) {
         an->stmt_full = 1;
         return;
     }
+    if (t->type == CT_PUNCT && (t->c == ')' || t->c == ',') && an->lx.lang == SOURCE_CSHARP) cpl_out_declaration(an);
     u32 index = an->n;
     an->stmt[an->n++] = *t;
     if (t->type == CT_PUNCT) {
@@ -1542,19 +1587,39 @@ struct CplResolver {
 };
 
 #define CPL_MAX_STEPS 64
+// How deep a resolution nests: a local whose initializer names a local
+// whose initializer names another costs three levels a hop (declaration,
+// initializer, chain), so this follows about five of them.
+#define CPL_MAX_NESTING 15
+
+#define CPL_SUBST 4   // type arguments a reference assembly type passes on to its members
 
 struct CplType {
     char name[COMPLETION_NAME_CAP];
     u32  len;
     char arg[COMPLETION_NAME_CAP];
     u32  arg_len;
+    // C#: the type as a reference assembly's signature names it (a DotnetRef
+    // + 1; 0 when the type is only a name), and the refs (+ 1) its generic
+    // parameters stand for (`T` of IReadOnlyList<T> in IReadOnlyList<ContentBlock>).
+    u32  dotnet_ref;
+    u32  subst[CPL_SUBST];
+    // The type as C# spells it (`IReadOnlyList<ContentBlock>`), when known.
+    char full[COMPLETION_NAME_CAP];
+    u32  full_len;
 };
 
 static void cpl_type_set(CplType* t, const char* name, u32 len, const char* arg, u32 arg_len) {
+    char copy[COMPLETION_NAME_CAP];
+    u32 n = arg ? MIN(arg_len, (u32)COMPLETION_NAME_CAP - 1) : 0;
+    if (n) memcpy(copy, arg, n);   // `arg` may be t->arg
     t->len = MIN(len, (u32)COMPLETION_NAME_CAP - 1);
-    memcpy(t->name, name, t->len);
-    t->arg_len = arg ? MIN(arg_len, (u32)COMPLETION_NAME_CAP - 1) : 0;
-    if (t->arg_len) memcpy(t->arg, arg, t->arg_len);
+    memmove(t->name, name, t->len);
+    t->arg_len = n;
+    if (n) memcpy(t->arg, copy, n);
+    t->dotnet_ref = 0;
+    memset(t->subst, 0, sizeof(t->subst));
+    t->full_len = 0;
 }
 
 static b32 cpl_name_is_raw(const char* a, u32 alen, const char* b, u32 blen) {
@@ -1826,6 +1891,8 @@ static b32 cpl_type_before(String text, u32 pos, u32 len, SourceLanguage lang, C
 }
 
 static u32 cpl_find_type(CplResolver* r, const char* name, u32 len, u32 depth);
+static u32 cpl_dotnet_type(const CompletionSession* s, const char* name, u32 len);
+static u32 cpl_dotnet_base(const CompletionSession* s, u32 type);
 static b32 cpl_resolve_text(CplResolver* r, String text, u32 start, u32 len, b32 document, CplType* out, u32 depth);
 static b32 cpl_type_of_symbol(CplResolver* r, u32 symbol, CplType* out, u32 depth);
 
@@ -1996,7 +2063,7 @@ static u32 cpl_member(CplResolver* r, const char* type, u32 type_len, const char
 
 static b32 cpl_type_of_symbol(CplResolver* r, u32 symbol, CplType* out, u32 depth) {
     SearchIndex* x = r->x;
-    if (depth > 6 || ++r->steps > CPL_MAX_STEPS) return 0;
+    if (depth > CPL_MAX_NESTING || ++r->steps > CPL_MAX_STEPS) return 0;
     u32 kind = x->symbol_kind[symbol];
     String name = cpl_symbol_name(x, symbol);
     if (cpl_type_kind(kind) || kind == SYMBOL_NAMESPACE || kind == SYMBOL_TYPEDEF) {
@@ -2023,6 +2090,161 @@ static b32 cpl_type_of_symbol(CplResolver* r, u32 symbol, CplType* out, u32 dept
     b32 resolved = cpl_resolve_text(r, text, init_start, init_len, 0, out, depth + 1);
     cpl_pin(r->src->files, text, -1);
     return resolved;
+}
+
+// ---------------------------------------------------------------------------
+// Types through the reference assemblies (C#)
+
+static const DotnetTypes* cpl_types(const CplResolver* r) {
+    const DotnetTypes* t = r->src->types;
+    return r->src->language == SOURCE_CSHARP && t && t->type_count && r->src->namespaces ? t : 0;
+}
+
+// Follows generic parameters through `subst` to the ref they stand for.
+static u32 cpl_ref_resolve(const DotnetTypes* t, u32 ref, const u32* subst) {
+    for (u32 i = 0; i < 4 && ref < t->ref_count && t->ref_kind[ref] == DOTNET_REF_VAR; ++i) {
+        u32 n = t->ref_name[ref];
+        if (!subst || n >= CPL_SUBST || !subst[n]) return ref;
+        ref = subst[n] - 1;
+    }
+    return ref;
+}
+
+// `out` is ref `ref` (whose generic parameters stand for `subst`): its
+// name, its first type argument's name, and its C# spelling.
+static b32 cpl_type_from_ref(CplResolver* r, u32 ref, const u32* subst, CplType* out) {
+    const DotnetTypes* t = cpl_types(r);
+    if (!t) return 0;
+    ref = cpl_ref_resolve(t, ref, subst);
+    if (ref >= t->ref_count) return 0;
+    u32 kind = t->ref_kind[ref];
+    if (kind != DOTNET_REF_TYPE && kind != DOTNET_REF_ARRAY) return 0;
+    // An array is named like its element, so elements read the same way
+    // as before (`for (x : array)`), but its members are System.Array's.
+    u32 named = ref;
+    for (u32 i = 0; i < 8 && named < t->ref_count && t->ref_kind[named] == DOTNET_REF_ARRAY; ++i) {
+        named = cpl_ref_resolve(t, t->ref_arg[named], subst);
+    }
+    if (named >= t->ref_count || t->ref_kind[named] != DOTNET_REF_TYPE || t->ref_name[named] >= t->name_count) return 0;
+    String name = dotnet_name(t, t->ref_name[named]);
+    String arg = str_make("", 0);
+    if (kind == DOTNET_REF_TYPE) {
+        u32 a = cpl_ref_resolve(t, t->ref_arg[ref], subst);
+        if (a < t->ref_count && t->ref_kind[a] == DOTNET_REF_TYPE && t->ref_name[a] < t->name_count) {
+            arg = dotnet_name(t, t->ref_name[a]);
+        }
+    }
+    cpl_type_set(out, name.data, name.len, arg.data, arg.len);
+    out->dotnet_ref = ref + 1;
+    u32 refs[CPL_SUBST];
+    for (u32 i = 0; i < CPL_SUBST; ++i) {
+        out->subst[i] = subst ? subst[i] : 0;
+        refs[i] = out->subst[i] ? out->subst[i] - 1 : INVALID_INDEX;
+    }
+    out->full_len = dotnet_ref_spell(t, ref, refs, CPL_SUBST, out->full, sizeof(out->full));
+    return 1;
+}
+
+// The assembly type a CplType names: by its ref, else by its name and the
+// document's imports. INVALID_INDEX when it is none.
+static u32 cpl_dotnet_of(CplResolver* r, const CplType* type) {
+    const DotnetTypes* t = cpl_types(r);
+    if (!t) return INVALID_INDEX;
+    if (type->dotnet_ref) {
+        u32 ref = type->dotnet_ref - 1;
+        if (ref >= t->ref_count) return INVALID_INDEX;
+        if (t->ref_kind[ref] == DOTNET_REF_ARRAY) {
+            return dotnet_types_find(t, dotnet_namespaces_find(r->src->namespaces, STR("System")), STR("Array"));
+        }
+        return dotnet_ref_type(t, r->src->namespaces, ref);
+    }
+    return cpl_dotnet_type(r->s, type->name, type->len);
+}
+
+// The full name of the assembly type a CplType names
+// ("Anthropic.Services.IMessageService"), so a scope finds it without the
+// document importing its namespace. 0 when it is not one.
+static u32 cpl_dotnet_scope_name(CplResolver* r, const CplType* type, char* out, u32 capacity) {
+    u32 found = cpl_dotnet_of(r, type);
+    if (found == INVALID_INDEX) return 0;
+    const DotnetTypes* t = r->src->types;
+    String ns = dotnet_namespace(r->src->namespaces, t->type_namespace[found]);
+    String name = dotnet_name(t, t->type_name[found]);
+    if (ns.len + 1 + name.len >= capacity) return 0;
+    u32 n = 0;
+    if (ns.len) {
+        memcpy(out, ns.data, ns.len);
+        n = ns.len;
+        out[n++] = '.';
+    }
+    memcpy(out + n, name.data, name.len);
+    return n + name.len;
+}
+
+// The element of a collection: an array's, else the first type argument
+// (`foreach (var x in list)`, `list[i]`).
+static b32 cpl_element(CplResolver* r, const CplType* in, CplType* out) {
+    const DotnetTypes* t = cpl_types(r);
+    if (t && in->dotnet_ref && in->dotnet_ref - 1 < t->ref_count) {
+        u32 ref = cpl_ref_resolve(t, in->dotnet_ref - 1, in->subst);
+        u32 element = ref < t->ref_count ? t->ref_arg[ref] : INVALID_INDEX;
+        if (element != INVALID_INDEX && cpl_type_from_ref(r, element, in->subst, out)) return 1;
+    }
+    if (in->arg_len) cpl_type_set(out, in->arg, in->arg_len, 0, 0);
+    else if (in->dotnet_ref) return 0;
+    else cpl_type_set(out, in->name, in->len, 0, 0);
+    return 1;
+}
+
+// The type of member `name` of assembly type `receiver` (or of its bases):
+// a field's or property's type, a method's return type, or with
+// `out_param` its last out parameter's.
+static b32 cpl_dotnet_member(CplResolver* r, const CplType* receiver, const char* name, u32 len, b32 out_param,
+                             CplType* out) {
+    const DotnetTypes* t = cpl_types(r);
+    if (!t || ++r->steps > CPL_MAX_STEPS) return 0;
+    u32 type = cpl_dotnet_of(r, receiver);
+    // The receiver's type arguments are what its generic parameters stand for.
+    u32 subst[CPL_SUBST];
+    memset(subst, 0, sizeof(subst));
+    if (receiver->dotnet_ref) {
+        for (u32 i = 0; i < CPL_SUBST; ++i) {
+            u32 a = dotnet_ref_argument(t, cpl_ref_resolve(t, receiver->dotnet_ref - 1, receiver->subst), i);
+            if (a != INVALID_INDEX) subst[i] = cpl_ref_resolve(t, a, receiver->subst) + 1;
+        }
+    }
+    String wanted = str_make(name, len);
+    for (u32 depth = 0; type != INVALID_INDEX && depth < 16; ++depth) {
+        u32 first = t->type_first[type];
+        u32 end = first + t->type_member_count[type];
+        for (u32 m = first; m < end && m < t->member_count; ++m) {
+            if (dotnet_name(t, t->member_name[m]) != wanted) continue;
+            u32 ref = out_param ? t->member_out[m] : t->member_type[m];
+            if (ref >= t->ref_count) return 0;
+            if (cpl_type_from_ref(r, ref, subst, out)) return 1;
+            // `T` of a receiver known only by name: its written argument.
+            if (t->ref_kind[ref] == DOTNET_REF_VAR && t->ref_name[ref] == 0 && !receiver->dotnet_ref &&
+                receiver->arg_len && depth == 0) {
+                cpl_type_set(out, receiver->arg, receiver->arg_len, 0, 0);
+                return 1;
+            }
+            return 0;
+        }
+        type = cpl_dotnet_base(r->s, type);
+        memset(subst, 0, sizeof(subst));   // a base's parameters are not followed
+    }
+    return 0;
+}
+
+// `await e`: what the task gives (Task<T>, ValueTask<T>: a T).
+static b32 cpl_awaited(CplResolver* r, CplType* type) {
+    b32 task = cpl_word(type->name, 0, type->len, "Task") || cpl_word(type->name, 0, type->len, "ValueTask");
+    if (!task || (!type->arg_len && !type->dotnet_ref)) return 0;
+    CplType result;
+    memset(&result, 0, sizeof(result));
+    if (!cpl_element(r, type, &result)) return 0;
+    *type = result;
+    return 1;
 }
 
 static b32 cpl_name_is(const char* a, u32 alen, const char* b, u32 blen) {
@@ -2081,23 +2303,47 @@ static b32 cpl_member_type(CplResolver* r, const char* type, u32 type_len, const
     return m != INVALID_INDEX && cpl_type_of_symbol(r, m, out, depth + 1);
 }
 
+// `x` of `out var x`: the out parameter's type of the call d->init names
+// (`block.TryPickText` in `block.TryPickText(out var x)`).
+static b32 cpl_out_type(CplResolver* r, const CompletionDecl* d, CplType* out, u32 depth) {
+    if (!cpl_types(r)) return 0;
+    String text = str_make(r->src->text, r->src->length);
+    CplLex lx;
+    cpl_lex_init(&lx, text.data, d->init_start, MIN(d->init_start + d->init_len, text.len), r->src->language);
+    CplTok t[CPL_DECL_TOKENS];
+    u32 n = 0;
+    CplTok tok;
+    while (n < CPL_DECL_TOKENS) {
+        cpl_next(&lx, &tok);
+        if (tok.type == CT_EOF) break;
+        t[n++] = tok;
+    }
+    if (!n) return 0;
+    CompletionChain chain;
+    cpl_chain_backward(&lx, t, 0, n - 1, &chain);
+    if (chain.count < 2 || chain.sep[chain.count - 2] != COMPLETION_ACCESS_MEMBER) return 0;
+    CompletionChain receiver = chain;
+    --receiver.count;
+    CplType type;
+    memset(&type, 0, sizeof(type));
+    if (!cpl_resolve_chain(r, text, &receiver, 1, &type, depth + 1)) return 0;
+    return cpl_dotnet_member(r, &type, text.data + chain.start[chain.count - 1], chain.len[chain.count - 1], 1, out);
+}
+
 static b32 cpl_type_of_decl(CplResolver* r, const CompletionDecl* d, CplType* out, u32 depth) {
     const char* text = r->src->text;
-    if (depth > 6 || ++r->steps > CPL_MAX_STEPS) return 0;
+    if (depth > CPL_MAX_NESTING || ++r->steps > CPL_MAX_STEPS) return 0;
     if (d->type_len) {
         cpl_type_set(out, text + d->type_start, d->type_len, text + d->arg_start, d->arg_len);
         return 1;
     }
     if (!d->init_len) return 0;
+    if (d->out_param) return cpl_out_type(r, d, out, depth);
     CplType range;
     memset(&range, 0, sizeof(range));
     if (!cpl_resolve_text(r, str_make(text, r->src->length), d->init_start, d->init_len, 1, &range, depth + 1)) return 0;
-    if (d->range_for) {
-        // The element of a container (its template argument) or of an array.
-        if (range.arg_len) cpl_type_set(out, range.arg, range.arg_len, 0, 0);
-        else cpl_type_set(out, range.name, range.len, 0, 0);
-        return 1;
-    }
+    // The element of a container (its template argument) or of an array.
+    if (d->range_for) return cpl_element(r, &range, out);
     *out = range;
     return 1;
 }
@@ -2151,7 +2397,13 @@ static b32 cpl_resolve_first(CplResolver* r, String text, const CompletionChain*
         cpl_type_set(out, name, len, 0, 0);
         return 1;
     }
-    if (!r->x) return 0;
+    if (!r->x) {
+        if (!call && cpl_types(r) && cpl_dotnet_type(r->s, name, len) != INVALID_INDEX) {
+            cpl_type_set(out, name, len, 0, 0);
+            return 1;
+        }
+        return 0;
+    }
     if (!call || chain->sep[0] == COMPLETION_ACCESS_SCOPE) {
         u32 t = cpl_find_type(r, name, len, 0);
         if (t != INVALID_INDEX) {
@@ -2159,6 +2411,11 @@ static b32 cpl_resolve_first(CplResolver* r, String text, const CompletionChain*
             cpl_type_set(out, n.data, n.len, 0, 0);
             return 1;
         }
+    }
+    // C#: a reference assembly's type (`Console.ReadLine()`, `Model.X`).
+    if (!call && cpl_types(r) && cpl_dotnet_type(r->s, name, len) != INVALID_INDEX) {
+        cpl_type_set(out, name, len, 0, 0);
+        return 1;
     }
     // Variables of the document's own file, then any declared name.
     u32 first, count;
@@ -2184,13 +2441,16 @@ static b32 cpl_resolve_first(CplResolver* r, String text, const CompletionChain*
 
 static b32 cpl_resolve_chain(CplResolver* r, String text, const CompletionChain* chain, b32 document, CplType* out,
                              u32 depth) {
-    if (!chain->count || depth > 8) return 0;
+    if (!chain->count || depth > CPL_MAX_NESTING + 2) return 0;
     CplType type;
     memset(&type, 0, sizeof(type));
     if (!cpl_resolve_first(r, text, chain, document, &type, depth)) return 0;
     for (u32 i = 0;; ++i) {
         if (chain->flags[i] & COMPLETION_CHAIN_INDEX) {
-            if (type.arg_len) cpl_type_set(&type, type.arg, type.arg_len, 0, 0);
+            CplType element;
+            memset(&element, 0, sizeof(element));
+            if (type.dotnet_ref && cpl_element(r, &type, &element)) type = element;
+            else if (type.arg_len) cpl_type_set(&type, type.arg, type.arg_len, 0, 0);
             else type.arg_len = 0;
         }
         if (chain->arrow[i] && cpl_smart_pointer(&type)) cpl_type_set(&type, type.arg, type.arg_len, 0, 0);
@@ -2200,7 +2460,11 @@ static b32 cpl_resolve_chain(CplResolver* r, String text, const CompletionChain*
         b32 call = (chain->flags[i + 1] & COMPLETION_CHAIN_CALL) != 0;
         CplType next;
         memset(&next, 0, sizeof(next));
-        b32 found = cpl_member_type(r, type.name, type.len, name, len, call, &next, depth);
+        // A reference assembly's type is followed through its signatures;
+        // a type known only by name is looked for in the solution first.
+        b32 found = type.dotnet_ref && cpl_dotnet_member(r, &type, name, len, 0, &next);
+        if (!found) found = cpl_member_type(r, type.name, type.len, name, len, call, &next, depth);
+        if (!found && !type.dotnet_ref) found = cpl_dotnet_member(r, &type, name, len, 0, &next);
         if (!found && chain->sep[i] == COMPLETION_ACCESS_SCOPE) {
             // Namespace::Type
             u32 t = r->x ? cpl_find_type(r, name, len, 0) : INVALID_INDEX;
@@ -2228,7 +2492,7 @@ static b32 cpl_resolve_chain(CplResolver* r, String text, const CompletionChain*
 // Resolves an expression like an initializer: `new Foo(...)`, `make()`,
 // `a.b->c`, `static_cast<T*>(p)`.
 static b32 cpl_resolve_text(CplResolver* r, String text, u32 start, u32 len, b32 document, CplType* out, u32 depth) {
-    if (depth > 8 || ++r->steps > CPL_MAX_STEPS) return 0;
+    if (depth > CPL_MAX_NESTING + 2 || ++r->steps > CPL_MAX_STEPS) return 0;
     CplLex lx;
     cpl_lex_init(&lx, text.data, start, MIN(start + len, text.len), r->src->language);
     CplTok t[CPL_DECL_TOKENS];
@@ -2242,7 +2506,12 @@ static b32 cpl_resolve_text(CplResolver* r, String text, u32 start, u32 len, b32
     if (!n) return 0;
     u32 i = 0;
     b32 constructed = 0;
-    if (cpl_tok_is(&lx, &t[0], "new")) {
+    u32 awaits = 0;
+    while (i < n && r->src->language == SOURCE_CSHARP && cpl_tok_is(&lx, &t[i], "await")) {
+        ++awaits;
+        ++i;
+    }
+    if (i < n && cpl_tok_is(&lx, &t[i], "new")) {
         constructed = 1;
         ++i;
     }
@@ -2287,7 +2556,11 @@ static b32 cpl_resolve_text(CplResolver* r, String text, u32 start, u32 len, b32
         cpl_type_set(out, text.data + chain.arg_start[0], chain.arg_len[0], 0, 0);
         return 1;
     }
-    return cpl_resolve_chain(r, text, &chain, document, out, depth + 1);
+    if (!cpl_resolve_chain(r, text, &chain, document, out, depth + 1)) return 0;
+    for (u32 k = 0; k < awaits; ++k) {
+        if (!cpl_awaited(r, out)) return 0;
+    }
+    return 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -3260,13 +3533,19 @@ b32 completion_begin(CompletionSession* s, SearchIndex* index, const CompletionS
         r.src = &s->source;
         r.ctx = ctx;
         const char* text = source->text;
+        // C#: what the document imports decides which assembly types its names are.
+        if (source->language == SOURCE_CSHARP) cpl_read_imports(s);
         if (s->access != COMPLETION_ACCESS_NONE) {
             // The members of the type before '.', '->' or '::' (and of its bases).
             CplType type;
             memset(&type, 0, sizeof(type));
             if (cpl_resolve_chain(&r, str_make(text, source->length), &ctx->access_chain, 1, &type, 0)) {
                 r.steps = 0;
-                cpl_add_type_scopes(&r, type.name, type.len);
+                // An assembly type by its full name, imported or not.
+                char full[COMPLETION_NAME_CAP];
+                u32 full_len = type.dotnet_ref ? cpl_dotnet_scope_name(&r, &type, full, sizeof(full)) : 0;
+                if (full_len) cpl_add_scope(s, full, full_len, INVALID_INDEX);
+                else cpl_add_type_scopes(&r, type.name, type.len);
                 s->own_class = ctx->class_len && s->scope_count &&
                                cpl_name_is(s->scope[0], s->scope_len[0], text + ctx->class_start, ctx->class_len);
                 if (s->own_class) {
@@ -3282,7 +3561,6 @@ b32 completion_begin(CompletionSession* s, SearchIndex* index, const CompletionS
             if (source->language == SOURCE_CSHARP && s->access == COMPLETION_ACCESS_MEMBER) {
                 // The reference assemblies: a solution type's assembly bases,
                 // or what the index does not know at all.
-                cpl_read_imports(s);
                 if (s->resolved) s->dotnet_members = COMPLETION_DOTNET_INSTANCE;
                 else cpl_dotnet_access(s);
             }
@@ -3295,7 +3573,6 @@ b32 completion_begin(CompletionSession* s, SearchIndex* index, const CompletionS
             }
         }
         if (source->language == SOURCE_CSHARP && s->access == COMPLETION_ACCESS_NONE) {
-            cpl_read_imports(s);
             s->dotnet_members = COMPLETION_DOTNET_STATIC | COMPLETION_DOTNET_INSTANCE;
         }
     }

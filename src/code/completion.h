@@ -29,7 +29,10 @@
 //     namespaces the document imports, `Ns.` lists a namespace's namespaces
 //     and types, and `Type.` and `value.` (a value whose declared type is
 //     an assembly type) list the type's public members and its bases'.
-//     Assembly members have names only: nothing after them resolves.
+//     An assembly member's type comes from its signature, so chains go on
+//     through it (`client.Messages.Create(p).`), and so do `await` (a
+//     Task<T> gives a T), `foreach (var x in e)` (an element of e) and
+//     `f(out var x)` (f's out parameter). Top-level statements are code.
 //   * completion_step scans the index for symbols in budgeted slices; items
 //     improve while it runs and while the index grows.
 //   * The completion worker (at the end of this file) runs all of this on
@@ -110,6 +113,7 @@ struct CompletionDecl {
     u16 depth;                  // brace depth of the scope that declares it
     u8  kind;                   // COMPLETION_KIND_LOCAL / _PARAMETER, SYMBOL_VARIABLE or SYMBOL_FUNCTION (members)
     u8  range_for;              // `for (Type x : range)`: x is an element of init
+    u8  out_param;              // C# `f(out var x)`: x is f's out parameter; init is `f`
 };
 
 // A class body the document declares before the caret, and its members.
@@ -329,7 +333,9 @@ void completion_signature_select(SearchIndex* index, const CompletionSource* sou
 //
 // In C# the reference assemblies' types and members count too (dotnet.h):
 // `Ns.Type`, a type the document imports, a `using static` type's
-// members, members of an assembly type a value or `Type.` resolves to, and
+// members, members of an assembly type a value or `Type.` resolves to
+// (through assembly members' types, imported or not: the type of
+// `client.Messages` need not be in a namespace the document uses), and
 // the assembly bases of the enclosing class. A solution declaration that
 // is a member of the resolved scope, or outside any class, is preferred to
 // them; the assemblies to a member of an unrelated class.
