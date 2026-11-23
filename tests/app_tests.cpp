@@ -1088,6 +1088,16 @@ static void test_shell_solution(void) {
             typed = search_declared_name(&g_app.search, typed_name.data, typed_name.len) != INVALID_INDEX;
             if (!typed) Sleep(10);
         }
+        if (!typed || !doc->live_text) {
+            SearchProgress progress;
+            memset(&progress, 0, sizeof(progress));
+            search_progress(&g_app.search, &progress);
+            printf("live symbols: typed %d, live_text %d, versions %u/%u, timer %d, file %u, state %u, updates %u, "
+                   "pending %u, generation %u/%u\n",
+                   (int)typed, (int)doc->live_text, doc->live_version, doc->editor.version, (int)g_app.live_timer,
+                   search_file_index(&g_app.search, str_cstr(doc->path)), progress.state, progress.live_updates,
+                   progress.live_pending, search_live_generation(&g_app.search), g_app.live_generation);
+        }
         CHECK(typed && doc->live_text && editor_dirty(&doc->editor));
         // The folders of the source files are watched once the index is in place.
         CHECK(g_app.source_watch_ready);
