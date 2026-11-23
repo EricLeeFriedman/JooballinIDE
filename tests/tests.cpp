@@ -11608,6 +11608,22 @@ static void test_go_to_definition_through_assemblies(void) {
         { "using Anthropic;\nAnthropicClient c = new();\nvar m = await c.Messages.Create(null);\n|var u = m.Usage;",
           "Usage" },
         { "using Anthropic;\nvar c = new AnthropicClient();\n|var s = c.Nothing;", "" },
+        // The screenshot's program: the awaited message, its content blocks
+        // and the out variable of TryPickText.
+        { "using Anthropic;\nAnthropicClient c = new();\n|var m = await c.Messages.Create(null);", "Message" },
+        { "using Anthropic;\nAnthropicClient c = new();\nvar m = await c.Messages.Create(null);\n"
+          "foreach (|var block in m.Content) { }", "ContentBlock" },
+        { "using Anthropic;\nAnthropicClient c = new();\nvar m = await c.Messages.Create(null);\n"
+          "foreach (var block in m.Content) { if (block.TryPickText(out |var tb)) { } }", "TextBlock" },
+        { "using Anthropic.Models.Messages;\nclass C { void M(ContentBlock b) {\n"
+          "    if (b.TryPickText(out va|r tb)) { } } }", "TextBlock" },
+        { "using Anthropic.Models.Messages;\nclass C { void M(ContentBlock b) {\n"
+          "    F(b.TryPickText(out |var tb), 1); } }", "TextBlock" },
+        // Not an out parameter the signature has: not known.
+        { "using Anthropic.Models.Messages;\nclass C { void M(ContentBlock b) {\n"
+          "    if (b.Nothing(out |var tb)) { } } }", "" },
+        { "using Anthropic.Models.Messages;\nclass C { void M(ContentBlock b) {\n"
+          "    if (b.TryPickText(ref |var tb)) { } } }", "" },
     };
     for (u32 i = 0; i < ARRAY_COUNT(explicit_cases); ++i) {
         const char* got = explicit_type(explicit_cases[i].marked, 0, INVALID_INDEX, 0, &g_using_namespaces, types);

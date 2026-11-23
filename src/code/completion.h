@@ -323,8 +323,8 @@ void completion_signature_select(SearchIndex* index, const CompletionSource* sou
 // ---------------------------------------------------------------------------
 // Use Explicit Type: with the caret on the `var` of a C# local
 // (`var x = ...;`, `for (var i = 0; ...)`, `using (var s = ...)`,
-// `foreach (var x in e)`), the type it stands for, so that it can be
-// written instead, as Visual Studio's quick action does.
+// `foreach (var x in e)`, `f(out var x)`), the type it stands for, so that
+// it can be written instead, as Visual Studio's quick action does.
 //
 // Lexical like the rest: only a type known for certain is offered. The
 // initializer is one literal (`5` int, `5L` long, `2.0` double, `"s"`
@@ -335,8 +335,10 @@ void completion_signature_select(SearchIndex* index, const CompletionSource* sou
 // declaration the index finds, as completion resolves it. `await e`
 // unwraps e's Task<T> or ValueTask<T>; a foreach variable is the element
 // of an array, a string (char) or a known collection (List<T>,
-// IEnumerable<T>, Dictionary<K, V> as KeyValuePair<K, V>, ...). Anything
-// else (operators, lambdas, `?.`, generic methods' T) is not known.
+// IEnumerable<T>, Dictionary<K, V> as KeyValuePair<K, V>, ...); an out
+// variable has the type of a reference assembly method's out parameter.
+// Anything else (operators, lambdas, `?.`, generic methods' T, out
+// parameters of the solution's own methods) is not known.
 
 struct CompletionExplicitType {
     u32  var_start;   // the `var` keyword the caret is on
