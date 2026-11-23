@@ -266,7 +266,8 @@ struct CompletionSignature {
     u32  param_start, param_end; // the current parameter in `text` (equal when unknown)
     u32  overload;               // which of `overloads` is shown
     u32  overloads;
-    u32  symbols[COMPLETION_MAX_OVERLOADS];
+    u32  symbols[COMPLETION_MAX_OVERLOADS]; // index symbols, or where the names are in the document
+    b32  document;               // declared only in the document: `symbols` are its offsets
     u32  call_paren;             // the call's '(' in the document
     u32  argument;
     u32  index_version;          // SearchIndex::version the symbols were found under
@@ -295,7 +296,10 @@ u32  completion_declaration(CompletionSession* s, const CompletionItem* item, co
                             char* out, u32 capacity);
 
 // Finds the call whose arguments hold the caret and the declarations of
-// the function it calls. Returns 0 when there is none or it is unknown.
+// the function it calls: from the index, else (a function the index does
+// not know yet, or no index) the document's own declarations of it. The
+// text is the declaration as written, return type included, without
+// access modifiers. Returns 0 when there is none or it is unknown.
 b32  completion_signature(SearchIndex* index, const CompletionSource* source, CompletionContext* scratch,
                           CompletionSignature* out);
 // Shows another overload (wrapping) and finds its current parameter again.

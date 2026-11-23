@@ -250,8 +250,10 @@ software rasterizer.
   range-based `for`, and chains such as `a.b()->c[0].`; namespaces and enums
   list what they contain. Under the list the chosen item's declaration and
   where it comes from are shown. Typing `(` after a function shows its
-  declaration above the caret with the current parameter highlighted (`Up`
-  and `Down` step through overloads; constructors too). **Edit >
+  declaration, return type included, above the caret with the current
+  parameter highlighted as you type commas (`Up` and `Down` step through
+  overloads; constructors too). Functions the document declares itself are
+  shown before the index has them (unsaved, or no solution open). **Edit >
   IntelliSense** has **List Members** (`Ctrl+J`), **Parameter Info**
   (`Ctrl+Shift+Space`) and **Complete Word** (`Ctrl+Space`, which inserts
   at once when only one name matches). Class bodies the document declares

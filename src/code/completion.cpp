@@ -1562,6 +1562,7 @@ static b32 cpl_name_is_raw(const char* a, u32 alen, const char* b, u32 blen) {
 }
 
 static u32 cpl_locate(String text, u32 line, const char* name, u32 len);
+static b32 cpl_declaration_like(String text, u32 p);
 
 u64 completion_files_memory_required(void) {
     return COMPLETION_FILE_SLOTS * (COMPLETION_FILE_BYTES + 64) + KB(64) + 64;
@@ -1632,15 +1633,27 @@ static b32 cpl_symbol_text(SearchIndex* x, const CompletionSource* src, u32 symb
     String name = str_make(x->name_chars + x->symbol_name[symbol], x->symbol_name_len[symbol]);
     u32 file = x->symbol_file[symbol];
     u32 line = x->symbol_line[symbol];
+    String doc = str_make("", 0);
+    u32 doc_pos = INVALID_INDEX;
     if (file == src->file && src->text) {
-        *text = str_make(src->text, src->length);
-        *pos = cpl_locate(*text, line, name.data, name.len);
-        if (*pos != INVALID_INDEX) return 1;
+        // The open document is newer than the index: lines may have moved
+        // since, so a use of the name where the declaration was is not it.
+        doc = str_make(src->text, src->length);
+        doc_pos = cpl_locate(doc, line, name.data, name.len);
+        if (doc_pos != INVALID_INDEX && cpl_declaration_like(doc, doc_pos)) {
+            *text = doc;
+            *pos = doc_pos;
+            return 1;
+        }
     }
-    if (!src->files || file == INVALID_INDEX) return 0;
-    *text = cpl_read_file(src->files, x, file);
-    *pos = cpl_locate(*text, line, name.data, name.len);
-    return *pos != INVALID_INDEX;
+    if (src->files && file != INVALID_INDEX) {
+        *text = cpl_read_file(src->files, x, file);
+        *pos = cpl_locate(*text, line, name.data, name.len);
+        if (*pos != INVALID_INDEX && (doc_pos == INVALID_INDEX || cpl_declaration_like(*text, *pos))) return 1;
+    }
+    *text = doc;
+    *pos = doc_pos;
+    return doc_pos != INVALID_INDEX;
 }
 
 static u32 cpl_line_start(String text, u32 line) {
@@ -3409,6 +3422,9 @@ static u32 cpl_declaration_end(String text, u32 pos, SourceLanguage lang, b32 fu
     return end;
 }
 
+static u32 cpl_text_declaration(String text, u32 pos, SourceLanguage language, b32 function_only, char* out,
+                                u32 capacity, u32* name_offset);
+
 static u32 cpl_symbol_declaration(SearchIndex* x, const CompletionSource* source, u32 symbol, b32 function_only,
                                   char* out, u32 capacity, u32* name_offset) {
     String text;
@@ -3439,10 +3455,17 @@ static u32 cpl_symbol_declaration(SearchIndex* x, const CompletionSource* source
         out[k] = 0;
         return k;
     }
-    start = cpl_statement_start(text, pos);
+    return cpl_text_declaration(text, pos, source->language, function_only, out, capacity, name_offset);
+}
+
+// The declaration whose name is at `pos` in `text`, from its statement's
+// start, whitespace collapsed.
+static u32 cpl_text_declaration(String text, u32 pos, SourceLanguage language, b32 function_only, char* out,
+                                u32 capacity, u32* name_offset) {
+    u32 start = cpl_statement_start(text, pos);
     // Skip comments and access labels before the declaration.
     CplLex lx;
-    cpl_lex_init(&lx, text.data, start, pos + 1, source->language);
+    cpl_lex_init(&lx, text.data, start, pos + 1, language);
     CplTok t;
     for (;;) {
         cpl_next(&lx, &t);
@@ -3462,11 +3485,11 @@ static u32 cpl_symbol_declaration(SearchIndex* x, const CompletionSource* source
         }
         break;
     }
-    end = cpl_declaration_end(text, pos, source->language, function_only);
-    u32 n = cpl_copy_tokens(text, start, end, source->language, out, capacity);
+    u32 end = cpl_declaration_end(text, pos, language, function_only);
+    u32 n = cpl_copy_tokens(text, start, end, language, out, capacity);
     if (name_offset) {
         char before[COMPLETION_SIGNATURE_CAP];
-        *name_offset = cpl_copy_tokens(text, start, pos, source->language, before, sizeof(before));
+        *name_offset = cpl_copy_tokens(text, start, pos, language, before, sizeof(before));
         if (*name_offset && *name_offset < n && out[*name_offset] == ' ') ++*name_offset;
     }
     return n;
@@ -3545,16 +3568,131 @@ static void cpl_signature_param(CompletionSignature* sig, u32 name_offset) {
     }
 }
 
+// Drops access modifiers before the declaration (`public void Start(int)`
+// shows as `void Start(int)`, as Visual Studio does).
+static void cpl_signature_trim(CompletionSignature* sig, u32* name_offset) {
+    static const char* const k_access[] = { "public ", "private ", "protected ", "internal " };
+    for (b32 again = 1; again;) {
+        again = 0;
+        for (u32 i = 0; i < ARRAY_COUNT(k_access); ++i) {
+            u32 n = (u32)strlen(k_access[i]);
+            if (sig->length > n && *name_offset >= n && memcmp(sig->text, k_access[i], n) == 0) {
+                memmove(sig->text, sig->text + n, sig->length - n);
+                sig->length -= n;
+                sig->text[sig->length] = 0;
+                *name_offset -= n;
+                again = 1;
+            }
+        }
+    }
+}
+
 static void cpl_signature_text(SearchIndex* x, const CompletionSource* source, CompletionSignature* sig) {
     sig->length = 0;
     sig->param_start = sig->param_end = 0;
     if (!sig->overloads) return;
     u32 sym = sig->symbols[sig->overload % sig->overloads];
-    // Symbols found before the index changed may name something else now.
-    if (atomic_load_u32(&x->version) != sig->index_version || !search_symbol_alive(x, sym)) return;
     u32 name_offset = 0;
-    sig->length = cpl_symbol_declaration(x, source, sym, 1, sig->text, sizeof(sig->text), &name_offset);
+    if (sig->document) {
+        // Offsets into the document the request came with.
+        if (!source->text || sym >= source->length) return;
+        sig->length = cpl_text_declaration(str_make(source->text, source->length), sym, source->language, 1,
+                                           sig->text, sizeof(sig->text), &name_offset);
+    } else {
+        // Symbols found before the index changed may name something else now.
+        if (!x || atomic_load_u32(&x->version) != sig->index_version || !search_symbol_alive(x, sym)) return;
+        sig->length = cpl_symbol_declaration(x, source, sym, 1, sig->text, sizeof(sig->text), &name_offset);
+        if (x->symbol_kind[sym] == SYMBOL_MACRO) {
+            // `#define NAME value` takes no arguments: nothing to show.
+            u32 after = name_offset + x->symbol_name_len[sym];
+            if (after >= sig->length || sig->text[after] != '(') sig->length = 0;
+        }
+    }
+    if (sig->length > sizeof(sig->text) - 1) sig->length = sizeof(sig->text) - 1;
+    sig->text[sig->length] = 0;
+    cpl_signature_trim(sig, &name_offset);
     cpl_signature_param(sig, name_offset);
+}
+
+// Whether the tokens of a parenthesized list read like parameters: empty,
+// `void`, or every comma-separated part a type and a name (`Foo x(a, b);`
+// constructs a variable).
+static b32 cpl_parameter_list(const CplTok* t, u32 count) {
+    if (count == 0) return 1;
+    u32 part = 0;
+    u32 depth = 0;
+    for (u32 i = 0; i < count; ++i) {
+        if (cpl_punct(&t[i], '(') || cpl_punct(&t[i], '<') || cpl_punct(&t[i], '[') || cpl_punct(&t[i], '{')) ++depth;
+        else if ((cpl_punct(&t[i], ')') || cpl_punct(&t[i], '>') || cpl_punct(&t[i], ']') || cpl_punct(&t[i], '}')) &&
+                 depth) {
+            --depth;
+        }
+        if (depth == 0 && cpl_punct(&t[i], ',')) {
+            if (part < 2) return 0;
+            part = 0;
+            continue;
+        }
+        if (t[i].type == CT_NUMBER || t[i].type == CT_STRING) {
+            if (depth == 0 && part == 0) return 0; // a value, not a type
+        }
+        ++part;
+    }
+    return part >= 2 || count == 1; // `(void)`, `(...)`, or one unnamed type: `(int)`
+}
+
+static void cpl_add_overload(CompletionSignature* sig, u32 sym);
+
+#define CPL_DOC_PARAM_TOKENS 128
+
+// Every declaration of function `name` the document itself makes: the name
+// after a type (or on its own line after one), then a parameter list, then
+// a body, ';' or what may come between (const, noexcept, -> type, = 0, a
+// constructor's ':'). Calls and `Type::name` definitions are not.
+static void cpl_document_overloads(const CompletionSource* src, const char* name, u32 len, CompletionSignature* sig) {
+    if (!src->text || !len) return;
+    CplLex lx;
+    cpl_lex_init(&lx, src->text, 0, src->length, src->language);
+    CplTok prev;
+    memset(&prev, 0, sizeof(prev));
+    CplTok t = {};
+    u64 hash = cpl_word_hash(name, len);
+    for (;;) {
+        cpl_next(&lx, &t);
+        if (t.type == CT_EOF) break;
+        b32 candidate = t.type == CT_IDENT && t.hash == hash && t.len == len && memcmp(src->text + t.start, name, len) == 0;
+        CplTok before = prev;
+        prev = t;
+        if (!candidate || sig->overloads >= COMPLETION_MAX_OVERLOADS) continue;
+        // After a return type: a type's name, a built-in type, or the end of one.
+        b32 typed = cpl_punct(&before, '*') || cpl_punct(&before, '&') || cpl_punct(&before, '>') ||
+                    (before.type == CT_IDENT &&
+                     (!cpl_tok_keyword(&before, src->language) || cpl_tok_in(&before, &k_builtin_types_set) ||
+                      cpl_tok_is(&lx, &before, "auto")));
+        if (!typed) continue;
+        CplLex peek = lx;
+        CplTok open = {};
+        cpl_next(&peek, &open);
+        if (!cpl_punct(&open, '(')) continue;
+        CplTok params[CPL_DOC_PARAM_TOKENS];
+        u32 count = 0;
+        u32 depth = 1;
+        CplTok q = {};
+        for (;;) {
+            cpl_next(&peek, &q);
+            if (q.type == CT_EOF || cpl_punct(&q, ';') || cpl_punct(&q, '{') || cpl_punct(&q, '}')) break;
+            if (cpl_punct(&q, '(')) ++depth;
+            else if (cpl_punct(&q, ')') && --depth == 0) break;
+            if (count < CPL_DOC_PARAM_TOKENS) params[count] = q;
+            ++count;
+        }
+        if (!cpl_punct(&q, ')') || count > CPL_DOC_PARAM_TOKENS) continue;
+        CplTok after = {};
+        cpl_next(&peek, &after);
+        b32 body = cpl_punct(&after, '{') || cpl_punct(&after, ':') || cpl_punct(&after, CPL_ARROW) ||
+                   cpl_punct(&after, '=') || after.type == CT_IDENT;
+        if (!(body || (cpl_punct(&after, ';') && cpl_parameter_list(params, count)))) continue;
+        cpl_add_overload(sig, t.start);
+    }
 }
 
 static void cpl_add_overload(CompletionSignature* sig, u32 sym) {
@@ -3588,13 +3726,45 @@ static void cpl_member_overloads(CplResolver* r, const char* type, u32 type_len,
     }
 }
 
+static void cpl_index_signature(SearchIndex* x, const CompletionSource* source, CompletionContext* ctx,
+                                CompletionSignature* out);
+
 b32 completion_signature(SearchIndex* index, const CompletionSource* source, CompletionContext* ctx,
                          CompletionSignature* out) {
     memset(out, 0, sizeof(*out));
     SearchIndex* x = index && index->initialized ? index : 0;
-    if (!x || source->language == SOURCE_NONE) return 0;
+    if (source->language == SOURCE_NONE || !source->text) return 0;
     completion_analyze(str_make(source->text, source->length), source->caret, source->language, ctx);
     if (!ctx->in_code || !ctx->call_name_len || !ctx->call_chain.count) return 0;
+    const char* name = source->text + ctx->call_name_start;
+    u32 len = ctx->call_name_len;
+    out->call_paren = ctx->call_paren;
+    out->argument = ctx->call_argument;
+    if (x) {
+        cpl_index_signature(x, source, ctx, out);
+    } else if (ctx->call_chain.count == 1 && !ctx->call_constructs) {
+        // No index (a file outside any solution): the document's own.
+        cpl_document_overloads(source, name, len, out);
+        out->document = out->overloads > 0;
+    }
+    if (!out->overloads) return 0;
+    // The first overload with enough parameters for the arguments so far.
+    out->overload = 0;
+    for (u32 i = 0; i < out->overloads; ++i) {
+        out->overload = i;
+        cpl_signature_text(x, source, out);
+        if (out->param_end > out->param_start) break;
+    }
+    if (!out->length) {
+        out->overload = 0;
+        cpl_signature_text(x, source, out);
+    }
+    return out->length > 0;
+}
+
+// The overloads of the function called around the caret, from the index.
+static void cpl_index_signature(SearchIndex* x, const CompletionSource* source, CompletionContext* ctx,
+                                CompletionSignature* out) {
     CplResolver r;
     memset(&r, 0, sizeof(r));
     r.x = x;
@@ -3604,8 +3774,6 @@ b32 completion_signature(SearchIndex* index, const CompletionSource* source, Com
     u32 len = ctx->call_name_len;
     const CompletionChain* chain = &ctx->call_chain;
     String text = str_make(source->text, source->length);
-    out->call_paren = ctx->call_paren;
-    out->argument = ctx->call_argument;
     out->index_version = atomic_load_u32(&x->version);
     if (ctx->call_constructs) {
         // new Type(...), Type name(...): its constructors.
@@ -3627,6 +3795,12 @@ b32 completion_signature(SearchIndex* index, const CompletionSource* source, Com
         }
     } else {
         if (ctx->class_len) cpl_member_overloads(&r, source->text + ctx->class_start, ctx->class_len, name, len, out, 0);
+        if (!out->overloads) {
+            // The document's own declarations: newer than the index, and
+            // they name what this file means by the name.
+            cpl_document_overloads(source, name, len, out);
+            out->document = out->overloads > 0;
+        }
         if (!out->overloads) {
             // Type(...) and new Type(...): its constructors.
             r.steps = 0;
@@ -3653,24 +3827,11 @@ b32 completion_signature(SearchIndex* index, const CompletionSource* source, Com
             }
         }
     }
-    if (!out->overloads) return 0;
-    // The first overload with enough parameters for the arguments so far.
-    out->overload = 0;
-    for (u32 i = 0; i < out->overloads; ++i) {
-        out->overload = i;
-        cpl_signature_text(x, source, out);
-        if (out->param_end > out->param_start) break;
-    }
-    if (!out->length) {
-        out->overload = 0;
-        cpl_signature_text(x, source, out);
-    }
-    return out->length > 0;
 }
 
 void completion_signature_select(SearchIndex* index, const CompletionSource* source, CompletionSignature* sig,
                                  s32 delta) {
-    if (!sig->overloads || !index) return;
+    if (!sig->overloads || (!index && !sig->document)) return;
     s32 n = (s32)sig->overloads;
     sig->overload = (u32)((((s32)sig->overload + delta) % n + n) % n);
     cpl_signature_text(index, source, sig);
@@ -4511,7 +4672,7 @@ static void cpw_side(CompletionWorker* w) {
         w->seen = MAX(w->seen, overload_seq);
         if (out->signature_seq && out->signature.overloads) {
             SearchIndex* x = cpw_enter(w, (r->flags & COMPLETION_REQUEST_INDEX) != 0);
-            if (x) {
+            if (x || out->signature.document) {
                 s32 delta = (s32)(overload % out->signature.overloads) - (s32)out->signature.overload;
                 completion_signature_select(x, &src, &out->signature, delta);
             }
