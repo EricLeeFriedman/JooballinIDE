@@ -87,3 +87,16 @@ u64 symbols_identifier_hash(const char* text, u32 len);
 // REFERENCE_MAX_LINE). Never allocates.
 u32 symbols_scan_references(String text, SourceLanguage language, u16* key, u32* check, u32* pos, u32 capacity,
                             b32* truncated);
+
+// Whether `name` is a reserved keyword of `language` (the words the
+// reference scanner never reports).
+b32 symbols_is_keyword(String name, SourceLanguage language);
+
+// The references to one identifier (Rename): scans like
+// symbols_scan_references, but keeps only the occurrences of `name` ("@name"
+// finds "name") and writes the byte offset of each one's first character
+// (after a C# '@'), in source order. Each occurrence is name's length long
+// (without the '@'). Writes up to `capacity` and returns the number written;
+// sets *truncated when the text holds more. Never allocates.
+u32 symbols_find_identifier(String text, SourceLanguage language, String name, u32* offsets, u32 capacity,
+                            b32* truncated);

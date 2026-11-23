@@ -38,6 +38,8 @@
 #include "ide/workspace.h"
 #include "code/finder.h"
 #include "code/editor.h"
+#include "code/rename.h"
+#include "ide/rename_files.h"
 #include "code/symbol_colors.h"
 #include "code/completion.h"
 #include "ui/dock.h"
@@ -7345,6 +7347,282 @@ static b32 test_write_file(const char* path, const char* text) {
     return 1;
 }
 
+// ---------------------------------------------------------------------------
+// Rename.
+
+static b32 test_offsets_are(const u32* offsets, u32 count, const u32* expected, u32 expected_count) {
+    if (count != expected_count) return 0;
+    for (u32 i = 0; i < count; ++i) {
+        if (offsets[i] != expected[i]) return 0;
+    }
+    return 1;
+}
+
+static void test_rename_finds_only_references(void) {
+    u32 offsets[16];
+    b32 truncated = 1;
+    // Comments, strings, #include lines and longer identifiers are not references.
+    const char* cpp = "#include \"foo.h\"\n"
+                      "int foo = 1; // foo\n"
+                      "/* foo */ const char* s = \"foo\";\n"
+                      "int foobar = foo + Foo + a.foo;\n"
+                      "#define BAR foo\n";
+    String text = str_cstr(cpp);
+    u32 n = symbols_find_identifier(text, SOURCE_C_FAMILY, STR("foo"), offsets, ARRAY_COUNT(offsets), &truncated);
+    u32 a = (u32)(strstr(cpp, "int foo") - cpp) + 4;
+    u32 b = (u32)(strstr(cpp, "= foo +") - cpp) + 2;
+    u32 c = (u32)(strstr(cpp, "a.foo") - cpp) + 2;
+    u32 d = (u32)(strstr(cpp, "BAR foo") - cpp) + 4;
+    u32 expected[] = { a, b, c, d };
+    CHECK(!truncated && test_offsets_are(offsets, n, expected, ARRAY_COUNT(expected)));
+    // Every reference the reference scanner reports for the name is found.
+    u16 key[64];
+    u32 check[64], pos[64];
+    u32 refs = symbols_scan_references(text, SOURCE_C_FAMILY, key, check, pos, 64, &truncated);
+    u64 h = symbols_identifier_hash("foo", 3);
+    u32 same = 0;
+    for (u32 i = 0; i < refs; ++i) same += key[i] == reference_key(h) && check[i] == reference_check(h) ? 1u : 0u;
+    CHECK(same == n);
+
+    // C#: "@foo" is "foo"; the offset is after the '@'. Interpolation holes are code.
+    const char* cs = "var @foo = 1; var s = $\"{foo} foo\"; // foo\n";
+    n = symbols_find_identifier(str_cstr(cs), SOURCE_CSHARP, STR("foo"), offsets, ARRAY_COUNT(offsets), &truncated);
+    u32 cs_expected[] = { (u32)(strstr(cs, "@foo") - cs) + 1, (u32)(strstr(cs, "{foo}") - cs) + 1 };
+    CHECK(test_offsets_are(offsets, n, cs_expected, ARRAY_COUNT(cs_expected)));
+    // A keyword is only a reference as a verbatim identifier.
+    const char* kw = "class @class { int x = @class.y; }";
+    n = symbols_find_identifier(str_cstr(kw), SOURCE_CSHARP, STR("class"), offsets, ARRAY_COUNT(offsets), &truncated);
+    CHECK(n == 2 && offsets[0] == 7);
+    CHECK(symbols_find_identifier(str_cstr(kw), SOURCE_CSHARP, STR("@class"), offsets, 16, &truncated) == 2);
+
+    // Capacity: the rest is reported as truncated, never written.
+    const char* many = "x x x x x";
+    offsets[2] = 12345;
+    CHECK(symbols_find_identifier(str_cstr(many), SOURCE_C_FAMILY, STR("x"), offsets, 2, &truncated) == 2);
+    CHECK(truncated && offsets[2] == 12345);
+    // Nothing to find in empty text, with an empty name or no language.
+    CHECK(symbols_find_identifier(str_make("", 0), SOURCE_C_FAMILY, STR("x"), offsets, 16, &truncated) == 0);
+    CHECK(symbols_find_identifier(str_cstr(many), SOURCE_C_FAMILY, str_make("", 0), offsets, 16, &truncated) == 0);
+    CHECK(symbols_find_identifier(str_cstr(many), SOURCE_NONE, STR("x"), offsets, 16, &truncated) == 0);
+    // Unterminated comments and literals end the scan without reading past the text.
+    const char* broken[] = { "foo /* foo", "foo \"foo", "foo R\"x(foo", "foo '\\", "foo\n#define foo \\" };
+    for (u32 i = 0; i < ARRAY_COUNT(broken); ++i) {
+        String t = str_cstr(broken[i]);
+        CHECK(symbols_find_identifier(t, SOURCE_C_FAMILY, STR("foo"), offsets, 16, &truncated) >= 1);
+        CHECK(offsets[0] == 0);
+    }
+}
+
+static void test_rename_new_names(void) {
+    CHECK(rename_name_valid(STR("value"), SOURCE_C_FAMILY));
+    CHECK(rename_name_valid(STR("_Value2"), SOURCE_C_FAMILY));
+    CHECK(rename_name_valid(STR("na\xC3\xAFve"), SOURCE_C_FAMILY));      // UTF-8 letters
+    CHECK(!rename_name_valid(STR("na\xC3"), SOURCE_C_FAMILY));           // broken UTF-8
+    CHECK(!rename_name_valid(STR("2value"), SOURCE_C_FAMILY));
+    CHECK(!rename_name_valid(STR("my value"), SOURCE_C_FAMILY));
+    CHECK(!rename_name_valid(STR("a-b"), SOURCE_C_FAMILY));
+    CHECK(!rename_name_valid(str_make("", 0), SOURCE_C_FAMILY));
+    CHECK(!rename_name_valid(STR("class"), SOURCE_C_FAMILY));
+    CHECK(!rename_name_valid(STR("foreach"), SOURCE_CSHARP));
+    CHECK(rename_name_valid(STR("foreach"), SOURCE_C_FAMILY));            // not a C++ keyword
+    char longest[RENAME_MAX_NAME + 2];
+    memset(longest, 'a', sizeof(longest));
+    CHECK(rename_name_valid(str_make(longest, RENAME_MAX_NAME), SOURCE_C_FAMILY));
+    CHECK(!rename_name_valid(str_make(longest, RENAME_MAX_NAME + 1), SOURCE_C_FAMILY));
+}
+
+static void test_rename_text(void) {
+    u32 offsets[8];
+    char out[128];
+    u32 length = 0, count = 0;
+    String text = STR("int count = 0; // count\ncount++; recount(count);\n");
+    CHECK(rename_text(text, SOURCE_C_FAMILY, STR("count"), STR("total"), offsets, 8, out, sizeof(out), &length,
+                      &count) == RENAME_OK);
+    CHECK(count == 3 && str_make(out, length) == STR("int total = 0; // count\ntotal++; recount(total);\n"));
+    // Longer and shorter names.
+    CHECK(rename_text(text, SOURCE_C_FAMILY, STR("count"), STR("n"), offsets, 8, out, sizeof(out), &length, &count) ==
+          RENAME_OK);
+    CHECK(str_make(out, length) == STR("int n = 0; // count\nn++; recount(n);\n"));
+    // No reference: nothing written.
+    CHECK(rename_text(text, SOURCE_C_FAMILY, STR("missing"), STR("x"), offsets, 8, out, sizeof(out), &length,
+                      &count) == RENAME_NONE);
+    CHECK(length == 0 && count == 0);
+    // Out of room: refused whole.
+    CHECK(rename_text(text, SOURCE_C_FAMILY, STR("count"), STR("total"), offsets, 2, out, sizeof(out), &length,
+                      &count) == RENAME_TOO_MANY);
+    CHECK(rename_text(text, SOURCE_C_FAMILY, STR("count"), STR("a_much_longer_name_than_before"), offsets, 8, out,
+                      text.len + 10, &length, &count) == RENAME_TOO_LARGE);
+    CHECK(length == 0 && count == 0);
+}
+
+static void test_rename_edits_documents_as_one_undo(void) {
+    u8* block = (u8*)malloc(MB(4));
+    Arena arena;
+    arena_init(&arena, block, MB(4), "rename editor");
+    EditorBuffer e;
+    CHECK(editor_init(&e, &arena, 256, 32, 64, 4096));
+    CHECK(editor_set_text(&e, STR("int foo;\nfoo = foo + 1;\n")));
+    editor_set_caret(&e, 11, 11);   // inside the second "foo"
+    u32 offsets[8];
+    b32 truncated = 0;
+    u32 n = symbols_find_identifier(editor_text(&e), SOURCE_C_FAMILY, STR("foo"), offsets, 8, &truncated);
+    CHECK(n == 3);
+    CHECK(editor_replace_ranges(&e, offsets, n, 3, STR("value")));
+    CHECK(editor_is(&e, "int value;\nvalue = value + 1;\n") && editor_lines_ok(&e) && editor_dirty(&e));
+    CHECK(e.caret_count == 1 && e.carets[0].head == 16);   // after the renamed reference
+    // One undo step restores everything.
+    CHECK(editor_undo(&e) && editor_is(&e, "int foo;\nfoo = foo + 1;\n") && !editor_dirty(&e));
+    CHECK(editor_redo(&e) && editor_is(&e, "int value;\nvalue = value + 1;\n"));
+    CHECK(editor_undo(&e));
+    // Overlapping, unsorted or out of range ranges are refused, changing nothing.
+    u32 bad_order[] = { 9, 4 };
+    u32 overlap[] = { 4, 5 };
+    u32 outside[] = { 4, 30 };
+    CHECK(!editor_replace_ranges(&e, bad_order, 2, 3, STR("x")));
+    CHECK(!editor_replace_ranges(&e, overlap, 2, 3, STR("x")));
+    CHECK(!editor_replace_ranges(&e, outside, 2, 3, STR("x")));
+    CHECK(editor_is(&e, "int foo;\nfoo = foo + 1;\n") && !editor_dirty(&e));
+    // A result that does not fit is refused whole.
+    char huge[200];
+    memset(huge, 'a', sizeof(huge));
+    CHECK(!editor_replace_ranges(&e, offsets, n, 3, str_make(huge, sizeof(huge))));
+    CHECK(editor_is(&e, "int foo;\nfoo = foo + 1;\n") && e.overflowed);
+    CHECK(editor_replace_ranges(&e, offsets, 0, 3, STR("x")));   // nothing to do
+    // A change the undo log cannot hold is refused whole: it could not be put back.
+    EditorBuffer few;
+    CHECK(editor_init(&few, &arena, 256, 32, 2, 4096));   // 2 records, 3 references
+    CHECK(editor_set_text(&few, STR("int foo;\nfoo = foo + 1;\n")));
+    CHECK(!editor_replace_ranges(&few, offsets, n, 3, STR("value")));
+    CHECK(editor_is(&few, "int foo;\nfoo = foo + 1;\n") && !editor_dirty(&few));
+    EditorBuffer small;
+    CHECK(editor_init(&small, &arena, 256, 32, 64, 16));   // 3 * (3 + 5) bytes do not fit 16
+    CHECK(editor_set_text(&small, STR("int foo;\nfoo = foo + 1;\n")));
+    CHECK(!editor_replace_ranges(&small, offsets, n, 3, STR("value")));
+    CHECK(editor_is(&small, "int foo;\nfoo = foo + 1;\n") && !editor_dirty(&small));
+    CHECK(editor_replace_ranges(&small, offsets, 1, 3, STR("value")) && editor_undo(&small));   // one fits
+    CHECK(editor_is(&small, "int foo;\nfoo = foo + 1;\n") && !editor_dirty(&small));
+    free(block);
+}
+
+static String test_read_text(Arena* arena, Arena* scratch, String path) {
+    String contents = str_make("", 0);
+    if (!platform_read_file(arena, scratch, path, &contents)) return str_make("", 0);
+    return contents;
+}
+
+static void test_rename_rewrites_files_on_disk(void) {
+    u64 size = renamer_memory_required() + MB(4);
+    u8* block = (u8*)malloc(size);
+    Arena arena;
+    arena_init(&arena, block, size, "renamer");
+    u8* scratch_block = (u8*)malloc(MB(1));
+    Arena scratch;
+    arena_init(&scratch, scratch_block, MB(1), "renamer scratch");
+    Renamer* r = (Renamer*)malloc(sizeof(Renamer));
+    CHECK(renamer_init(r, &arena, 0, 0));
+
+    char dir[128], path[256];
+    snprintf(dir, sizeof(dir), "jooballin_rename_test_%llu", (unsigned long long)platform_ticks());
+    CHECK(test_make_directory(dir));
+    const char* names[] = { "a.cpp", "b.h", "c.cs", "none.cpp", "bom.cpp", "utf16.cpp" };
+    const char* texts[] = {
+        "int widget = 0; // widget\nvoid f() { widget++; }\n",
+        "extern int widget;\r\n",
+        "class C { int widget; string s = \"widget\"; }\n",
+        "int other;\n",
+        "\xEF\xBB\xBFwidget = 1;\n",
+        "\xFF\xFEw\0i\0",
+    };
+    String full[ARRAY_COUNT(names)] = {};
+    for (u32 i = 0; i < ARRAY_COUNT(names); ++i) {
+        snprintf(path, sizeof(path), "%s/%s", dir, names[i]);
+        if (i == 5) {
+            FILE* f = fopen(path, "wb");
+            CHECK(f != 0);
+            if (f) {
+                fwrite(texts[i], 1, 6, f);
+                fclose(f);
+            }
+        } else {
+            CHECK(test_write_file(path, texts[i]));
+        }
+        full[i] = platform_absolute_path(&arena, &scratch, str_cstr(path));
+    }
+    // One file at a time.
+    u32 references = 0;
+    b32 renamed = 0;
+    CHECK(renamer_rename_file(r, full[0], STR("widget"), STR("gadget"), &references, &renamed) == RENAMER_FAILED_NONE);
+    CHECK(renamed && references == 2);
+    CHECK(test_read_text(&arena, &scratch, full[0]) == STR("int gadget = 0; // widget\nvoid f() { gadget++; }\n"));
+    CHECK(renamer_rename_file(r, full[3], STR("widget"), STR("gadget"), &references, &renamed) == RENAMER_FAILED_NONE);
+    CHECK(!renamed && references == 0 && test_read_text(&arena, &scratch, full[3]) == STR("int other;\n"));
+    CHECK(renamer_rename_file(r, full[5], STR("widget"), STR("gadget"), &references, &renamed) == RENAMER_FAILED_TEXT);
+    // A file several times the staging buffer: every reference across the
+    // pieces it is written in is renamed, and the text between them is kept.
+    {
+        const u32 lines = 20000;
+        char* big = (char*)malloc((u64)lines * 24 + 1);
+        char* want = (char*)malloc((u64)lines * 32 + 1);
+        u32 big_len = 0, want_len = 0;
+        for (u32 i = 0; i < lines; ++i) {
+            big_len += (u32)snprintf(big + big_len, 24, "x%u = widget;\n", i);
+            want_len += (u32)snprintf(want + want_len, 32, "x%u = gadgetry;\n", i);
+        }
+        snprintf(path, sizeof(path), "%s/big.cpp", dir);
+        CHECK(test_write_file(path, big));
+        String big_path = platform_absolute_path(&arena, &scratch, str_cstr(path));
+        CHECK(big_len > 3 * RENAMER_STAGE_BYTES);
+        CHECK(renamer_rename_file(r, big_path, STR("widget"), STR("gadgetry"), &references, &renamed) ==
+              RENAMER_FAILED_NONE);
+        CHECK(renamed && references == lines);
+        CHECK(test_read_text(&arena, &scratch, big_path) == str_make(want, want_len));
+        CHECK(platform_delete_file(&scratch, big_path));
+        free(big);
+        free(want);
+    }
+    snprintf(path, sizeof(path), "%s/missing.cpp", dir);
+    String missing = platform_absolute_path(&arena, &scratch, str_cstr(path));
+    CHECK(renamer_rename_file(r, missing, STR("widget"), STR("gadget"), &references, &renamed) == RENAMER_FAILED_READ);
+
+    // A job on the renamer's thread: line breaks and the byte order mark stay.
+    CHECK(renamer_begin(r, STR("widget"), STR("gizmo")));
+    for (u32 i = 1; i < ARRAY_COUNT(names); ++i) CHECK(renamer_add(r, full[i]));
+    CHECK(renamer_add(r, missing));
+    renamer_submit(r);
+    RenamerReport report;
+    memset(&report, 0, sizeof(report));
+    u64 start = platform_ticks();
+    for (;;) {
+        renamer_report(r, &report);
+        if (!report.running || platform_ticks_to_ms(platform_ticks() - start) > 10000) break;
+        platform_sleep_ms(1);
+    }
+    CHECK(!report.running && report.job != 0 && report.files == 6 && report.files_done == 6);
+    CHECK(report.files_renamed == 3 && report.references == 3 && report.files_unchanged == 1);
+    CHECK(report.files_failed == 2 && report.failure == RENAMER_FAILED_TEXT);
+    CHECK(str_cstr(report.failed_path) == full[5]);
+    CHECK(str_cstr(report.from) == STR("widget") && str_cstr(report.to) == STR("gizmo"));
+    CHECK(test_read_text(&arena, &scratch, full[1]) == STR("extern int gizmo;\r\n"));
+    CHECK(test_read_text(&arena, &scratch, full[2]) == STR("class C { int gizmo; string s = \"widget\"; }\n"));
+    CHECK(test_read_text(&arena, &scratch, full[4]) == STR("\xEF\xBB\xBFgizmo = 1;\n"));
+    // A second job may start once the first ended; bad names are refused.
+    CHECK(!renamer_begin(r, STR("gizmo"), str_make("", 0)));
+    CHECK(renamer_begin(r, STR("gizmo"), STR("thing")));
+    renamer_submit(r);   // no files: ends at once
+    renamer_report(r, &report);
+    CHECK(!report.running && report.files == 0);
+    renamer_shutdown(r);
+
+    for (u32 i = 0; i < ARRAY_COUNT(names); ++i) {
+        snprintf(path, sizeof(path), "%s/%s", dir, names[i]);
+        CHECK(remove(path) == 0);
+    }
+    test_remove_directory(dir);
+    free(r);
+    free(scratch_block);
+    free(block);
+}
+
 // The indexed file `rel` (relative to `dir`), or INVALID_INDEX.
 static u32 test_indexed_file(SearchIndex* index, Arena* scratch, String dir, const char* rel) {
     ArenaMark mark = arena_mark(scratch);
@@ -14525,6 +14803,11 @@ int main(int argc, char** argv) {
     test_recent_list();
     test_finder();
     test_editor_basics();
+    test_rename_finds_only_references();
+    test_rename_new_names();
+    test_rename_text();
+    test_rename_edits_documents_as_one_undo();
+    test_rename_rewrites_files_on_disk();
     test_editor_multi_caret();
     test_editor_lines_cut_indent();
     test_editor_braces();

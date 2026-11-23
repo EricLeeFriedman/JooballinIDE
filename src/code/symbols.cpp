@@ -1207,17 +1207,33 @@ struct RefScanner {
     u32  count;
     u32  capacity;
     b32  full;       // out of capacity (or lines): stop scanning
+    // symbols_find_identifier: only occurrences of `find` are kept, as byte
+    // offsets.
+    const char* find;
+    u32  find_len;
+    b32  find_keyword;
+    u32* offsets;
 };
 
 static inline void ref_newline(RefScanner* rs, u32 after) {
     ++rs->line;
     rs->column_at = after;
     rs->column = 0;
-    if (rs->line > REFERENCE_MAX_LINE) rs->full = 1;
+    if (rs->line > REFERENCE_MAX_LINE && !rs->find) rs->full = 1;
 }
 
 // `verbatim`: a C# @identifier, which is never a keyword.
 static void ref_emit(RefScanner* rs, u32 start, u32 end, b32 verbatim) {
+    if (rs->find) {
+        if (end - start != rs->find_len || memcmp(rs->text + start, rs->find, rs->find_len) != 0) return;
+        if (!verbatim && rs->find_keyword) return;
+        if (rs->count >= rs->capacity) {
+            rs->full = 1;
+            return;
+        }
+        rs->offsets[rs->count++] = start;
+        return;
+    }
     u64 h = ident_hash(rs->text + start, end - start);
     if (!verbatim && keyword_hash(rs->keywords, h)) return;
     if (rs->count >= rs->capacity) {
@@ -1515,6 +1531,37 @@ u32 symbols_scan_references(String text, SourceLanguage language, u16* key, u32*
     rs.out_pos = pos;
     rs.capacity = capacity;
     if (language != SOURCE_NONE && text.data) ref_code(&rs, 0);
+    if (truncated) *truncated = rs.full;
+    return rs.count;
+}
+
+b32 symbols_is_keyword(String name, SourceLanguage language) {
+    if (!name.len || !name.data) return 0;
+    const KeywordTable* table = language == SOURCE_CSHARP ? &k_csharp_keyword_table : &k_cpp_keyword_table;
+    return keyword_hash(table, ident_hash(name.data, name.len));
+}
+
+u32 symbols_find_identifier(String text, SourceLanguage language, String name, u32* offsets, u32 capacity,
+                            b32* truncated) {
+    if (truncated) *truncated = 0;
+    if (name.len > 1 && name.data[0] == '@') {
+        ++name.data;
+        --name.len;
+    }
+    if (language == SOURCE_NONE || !text.data || !name.len || !name.data) return 0;
+    RefScanner rs;
+    memset(&rs, 0, sizeof(rs));
+    rs.text = text.data;
+    rs.len = text.len;
+    rs.line = 1;
+    rs.csharp = language == SOURCE_CSHARP;
+    rs.keywords = rs.csharp ? &k_csharp_keyword_table : &k_cpp_keyword_table;
+    rs.find = name.data;
+    rs.find_len = name.len;
+    rs.find_keyword = keyword_hash(rs.keywords, ident_hash(name.data, name.len));
+    rs.offsets = offsets;
+    rs.capacity = capacity;
+    ref_code(&rs, 0);
     if (truncated) *truncated = rs.full;
     return rs.count;
 }

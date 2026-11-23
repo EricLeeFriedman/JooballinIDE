@@ -344,6 +344,20 @@ software rasterizer.
   selected, and `Escape` returns to the document. When the index ran out of
   room, the status line says how many source files have no references
   indexed.
+* **Edit > Rename...** (`Alt+Shift+R`, Visual Studio's `Ctrl+R, Ctrl+R`, or
+  the editor's context menu) renames the identifier at the caret and every
+  reference to it in the solution's C/C++ and C# files, by the same lexical
+  rules as Find All References. A bar over the document takes the new name
+  (it must be an identifier, not a keyword) while the Find Results panel
+  shows what will change; `Enter` renames and `Escape` cancels. If the index
+  is still being built, `Enter` waits for it without blocking. Open documents
+  are edited in place, unsaved, and one `Ctrl+Z` puts each back; if one of
+  them cannot take the rename, nothing is renamed. Every other file that
+  references the name is rewritten on disk on a background thread (through a
+  temporary file, a UTF-8 byte order mark kept). The status bar shows the
+  progress and the result; files that could not be renamed (not UTF-8,
+  larger than 2 MB, or unreadable) are listed in a message. As with Find All
+  References, the index reflects the files as they were at the last load.
 * The first three open a search box over the window that opens instantly,
   even while the solution is still loading or being indexed; results appear
   and improve as the index fills in. Arrows choose a result, `Enter` (or a
