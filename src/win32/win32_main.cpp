@@ -50,6 +50,7 @@
 #include "base/platform.h"
 #include "render/render_d3d11.h"
 #include "ide/reveal.h"
+#include "ide/rename_files.h"
 #include "ide/session.h"
 #include "code/symbol_colors.h"
 #include "code/syntax.h"
@@ -134,6 +135,7 @@ enum AppMessage {
     APP_WM_UPDATE,                // the updater has a new report
     APP_WM_SESSION,               // the session thread has a restored tab ready or wrote the tabs
     APP_WM_JUMP_LIST,             // the user removed solutions from the taskbar's Jump List
+    APP_WM_RENAME,                // the renamer wrote files of a Rename
 };
 
 enum AppCommand {
@@ -164,6 +166,7 @@ enum AppCommand {
     APP_CMD_FIND_IN_FILES,
     APP_CMD_FIND_REFERENCES,
     APP_CMD_FIND_REFERENCES_AT,   // the identifier at the active document's caret
+    APP_CMD_RENAME,               // renames the identifier at the active document's caret
     APP_CMD_GO_TO_DEFINITION,     // where the identifier at the active document's caret is declared (F12)
     APP_CMD_DEFENDER_EXCLUDE,
     APP_CMD_DEFENDER_RUN,
@@ -394,6 +397,25 @@ struct App {
     u32         find_count;
     u32         find_version;    // text version find_count was counted for
     AppDocument* find_document;
+    // Rename (Alt+Shift+R): the bar over the document it started in, the
+    // name it renames, whether Enter is waiting for the references, and the
+    // renamer that rewrites the files that are not open.
+    b32         rename_open;
+    b32         rename_waiting;
+    AppDocument* rename_doc;
+    UiTextField rename_field;
+    char        rename_text[RENAME_MAX_NAME + 1];
+    char        rename_from[RENAME_MAX_NAME + 1];
+    const char* rename_problem;      // why Enter did nothing (shown in the bar), or null
+    u32*        rename_offsets;      // RENAMER_MAX_REFERENCES: references in one open document
+    Renamer     renamer;
+    b32         renamer_ready;
+    RenamerReport rename_report;     // the renamer's newest report
+    u32         rename_reported;     // the job whose end was reported
+    u32         rename_open_refs;    // references renamed in open documents by the newest Rename
+    u32         rename_open_files;
+    u32         rename_skipped;      // references the index could not list (past its capacity)
+    b32         rename_status;       // the status bar shows the newest Rename
     // New Blank Solution / Add New Project: the dialog, what it asked for
     // (created once unsaved changes are settled) and the project to select
     // once the solution shows it.
@@ -1039,6 +1061,11 @@ static void app_close_document(AppDocument* doc) {
     doc->metadata[0] = 0;
     if (g_app.find_document == doc) g_app.find_document = 0;
     if (g_app.definition_doc == doc) g_app.definition_doc = 0;
+    if (g_app.rename_doc == doc) {
+        g_app.rename_doc = 0;
+        g_app.rename_open = 0;
+        g_app.rename_waiting = 0;
+    }
     app_dirty();
 }
 
@@ -3573,6 +3600,295 @@ static void app_find_step(b32 forward) {
     app_dirty();
 }
 
+// ---------------------------------------------------------------------------
+// Rename (Alt+Shift+R): renames the identifier at the caret and every
+// reference to it, lexically, like Find All References. The bar over the
+// document takes the new name while the Find Results panel shows the
+// references that will change. Enter waits (without blocking) until the
+// index has answered, then edits every open document of the solution in
+// place (unsaved, one undo step each) and hands the other files that
+// reference the name to the renamer's thread, which rewrites them on disk.
+
+static UiId app_rename_field_id(void) {
+    return ui_id(&g_app.ui, STR("rename field"));
+}
+
+static SourceLanguage app_document_source(const AppDocument* doc) {
+    return source_language_from_path(str_cstr(doc->path));
+}
+
+static void app_close_rename(void) {
+    if (!g_app.rename_open) return;
+    g_app.rename_open = 0;
+    g_app.rename_waiting = 0;
+    AppDocument* doc = g_app.rename_doc;
+    if (ui_has_focus(&g_app.ui, app_rename_field_id()) && doc && doc->used) {
+        ui_set_focus(&g_app.ui, app_document_id(doc));
+    }
+    g_app.rename_doc = 0;
+    app_dirty();
+}
+
+// Whether Rename can start at the active document's caret.
+static b32 app_can_rename(void) {
+    AppDocument* doc = app_active_document();
+    if (!doc || app_read_only(doc) || !doc->path[0] || !g_app.search_ready || !workspace_ready(&g_app.workspace)) {
+        return 0;
+    }
+    SourceLanguage language = app_document_source(doc);
+    char word[RENAME_MAX_NAME + 1];
+    return language != SOURCE_NONE && app_caret_word(word, sizeof(word)) && rename_name_valid(str_cstr(word), language);
+}
+
+static void app_open_rename(void) {
+    // Only a name that can be a reference (not a keyword, not a number).
+    if (!app_can_rename()) return;
+    AppDocument* doc = app_active_document();
+    char word[RENAME_MAX_NAME + 1];
+    app_caret_word(word, sizeof(word));
+    String name = str_cstr(word);
+    app_close_find();
+    memcpy(g_app.rename_from, word, name.len + 1);
+    ui_text_field_set(&g_app.rename_field, name);
+    g_app.rename_open = 1;
+    g_app.rename_waiting = 0;
+    g_app.rename_problem = 0;
+    g_app.rename_doc = doc;
+    // The Find Results panel previews what will change; the bar keeps the keyboard.
+    if (app_show_bottom_panel(APP_PANEL_FIND_RESULTS) != INVALID_INDEX) {
+        ui_text_field_set(&g_app.refs_field, name);
+        app_refs_post();
+    }
+    ui_set_focus(&g_app.ui, app_rename_field_id());
+    app_dirty();
+}
+
+// Whether the Find Results hold the final answer for the name being renamed
+// (posting the query again when the panel was given another name).
+static b32 app_rename_references_final(void) {
+    if (strcmp(g_app.refs.query, g_app.rename_from) != 0) {
+        ui_text_field_set(&g_app.refs_field, str_cstr(g_app.rename_from));
+        app_refs_post();
+        return 0;
+    }
+    app_refs_poll();
+    if (g_app.refs.searching) return 0;
+    SearchProgress progress;
+    memset(&progress, 0, sizeof(progress));
+    search_progress(&g_app.search, &progress);
+    return progress.state == SEARCH_STATE_READY;
+}
+
+// Renames in every open document of the solution, then hands the other
+// files the references are in to the renamer. Returns 0 (with
+// rename_problem set, nothing changed) when it cannot start.
+static b32 app_rename_apply(String to) {
+    String from = str_cstr(g_app.rename_from);
+    if (!g_app.renamer_ready || !renamer_begin(&g_app.renamer, from, to)) {
+        g_app.rename_problem = g_app.renamer_ready ? "The previous rename is still being written; try again shortly."
+                                                   : "Files cannot be renamed on disk.";
+        return 0;
+    }
+    SearchIndex* index = &g_app.search;
+    u32 open_refs = 0, open_files = 0, open_failed = 0;
+    const char* failed_doc = 0;
+    for (u32 i = 0; i < APP_DOCUMENT_SLOTS; ++i) {
+        AppDocument* doc = &g_app.documents[i];
+        if (!doc->used || app_read_only(doc) || !doc->path[0]) continue;
+        SourceLanguage language = app_document_source(doc);
+        if (language == SOURCE_NONE) continue;
+        if (doc != g_app.rename_doc && search_file_index(index, str_cstr(doc->path)) == INVALID_INDEX) continue;
+        EditorBuffer* e = &doc->editor;
+        b32 truncated = 0;
+        u32 count = symbols_find_identifier(editor_text(e), language, from, g_app.rename_offsets,
+                                            RENAMER_MAX_REFERENCES, &truncated);
+        if (count == 0 && !truncated) continue;
+        if (truncated || !editor_replace_ranges(e, g_app.rename_offsets, count, from.len, to)) {
+            ++open_failed;
+            if (!failed_doc) failed_doc = doc->path;
+            continue;
+        }
+        open_refs += count;
+        ++open_files;
+        if (doc == g_app.rename_doc) doc->view.reveal = 1;
+    }
+    // The files the references are in (results come in file order), except open ones.
+    u32 last = INVALID_INDEX;
+    for (u32 r = 0; r < g_app.refs.count; ++r) {
+        u32 file = search_reference_file(g_app.refs.refs[r]);
+        if (file == last) continue;
+        last = file;
+        String path = search_file_path(index, file);
+        b32 open = 0;
+        for (u32 i = 0; i < APP_DOCUMENT_SLOTS && !open; ++i) {
+            AppDocument* doc = &g_app.documents[i];
+            open = doc->used && !app_read_only(doc) && doc->path[0] && str_cstr(doc->path) == path;
+        }
+        if (!open) renamer_add(&g_app.renamer, path);
+    }
+    g_app.rename_open_refs = open_refs;
+    g_app.rename_open_files = open_files;
+    g_app.rename_skipped = g_app.refs.ref_info.total > g_app.refs.count ? g_app.refs.ref_info.total - g_app.refs.count : 0;
+    g_app.rename_status = 1;
+    renamer_submit(&g_app.renamer);
+    renamer_report(&g_app.renamer, &g_app.rename_report);
+    if (open_failed) {
+        char first[128];
+        snprintf(first, sizeof(first), "%u open document%s could not be renamed (too large or too many references):\n",
+                 open_failed, open_failed == 1 ? "" : "s");
+        app_show_error(first, str_cstr(failed_doc));
+    }
+    // Find Results follow the new name.
+    ui_text_field_set(&g_app.refs_field, to);
+    app_refs_post();
+    return 1;
+}
+
+// Enter in the bar: checks the name, then renames once the references are known.
+static void app_rename_submit(void) {
+    AppDocument* doc = g_app.rename_doc;
+    if (!doc || !doc->used) {
+        app_close_rename();
+        return;
+    }
+    String to = str_trim(ui_text_field_string(&g_app.rename_field));
+    if (to == str_cstr(g_app.rename_from)) {
+        app_close_rename();
+        return;
+    }
+    if (!rename_name_valid(to, app_document_source(doc))) {
+        g_app.rename_problem = "Not a valid identifier.";
+        g_app.rename_waiting = 0;
+        app_dirty();
+        return;
+    }
+    g_app.rename_problem = 0;
+    g_app.rename_waiting = 1;
+    if (!app_rename_references_final()) {
+        app_dirty();
+        return;
+    }
+    g_app.rename_waiting = 0;
+    if (app_rename_apply(to)) app_close_rename();
+    app_dirty();
+}
+
+// The bar over the document a Rename started in.
+static void app_rename_bar(Ui* ui, UiRect r) {
+    const UiColors* c = &ui->colors;
+    const UiMetrics* m = &ui->m;
+    ui_fill(ui, r, c->panel);
+    UiRect row = ui_shrink(r, m->padding * 0.5f);
+    char label[RENAME_MAX_NAME + 32];
+    int label_n = snprintf(label, sizeof(label), "Rename %s to", g_app.rename_from);
+    String label_text = str_make(label, (u32)MAX(MIN(label_n, (int)sizeof(label) - 1), 0));
+    f32 label_w = MIN(ui_text_width(ui, UI_FONT_UI, label_text) + m->padding, ui_width(row) * 0.3f);
+    UiRect label_rect = ui_cut_left(&row, label_w);
+    ui_set_clip(ui, label_rect);
+    ui_text(ui, UI_FONT_UI, label_rect, label_text, c->text, UI_ALIGN_LEFT);
+    ui_reset_clip(ui);
+    UiRect field = ui_cut_left(&row, MIN(floorf(280.0f * m->scale), ui_width(row) * 0.5f));
+    u32 result = ui_text_field(ui, app_rename_field_id(), field, &g_app.rename_field, STR("New name"));
+    if (result & UI_TEXT_CANCELLED) {
+        app_close_rename();
+        return;
+    }
+    if (result & UI_TEXT_CHANGED) {
+        g_app.rename_problem = 0;
+        g_app.rename_waiting = 0;
+    }
+    ui_cut_left(&row, m->padding);
+    b32 apply = 0;
+    app_button(ui, &row, "Apply", ui_id(ui, STR("rename apply")), &apply);
+    ui_cut_left(&row, m->padding);
+    UiRect close_rect = ui_cut_right(&row, ui_height(row));
+    UiResponse close_resp = ui_interact(ui, ui_id(ui, STR("rename close")), close_rect, 0);
+    if (close_resp.hovered) ui_fill(ui, close_rect, c->hover);
+    ui_icon(ui, close_rect, UI_ICON_CLOSE, c->text);
+    // What will change, or why nothing did.
+    char status[160];
+    int n = 0;
+    if (g_app.rename_problem) {
+        n = snprintf(status, sizeof(status), "%s", g_app.rename_problem);
+    } else if (strcmp(g_app.refs.query, g_app.rename_from) == 0) {
+        const SearchReferenceInfo* info = &g_app.refs.ref_info;
+        if (g_app.refs.searching || g_app.rename_waiting) {
+            n = snprintf(status, sizeof(status), "%s%u reference%s so far", g_app.rename_waiting ? "Waiting for the index: " : "",
+                         info->total, info->total == 1 ? "" : "s");
+        } else {
+            n = snprintf(status, sizeof(status), "%u reference%s in %u file%s", info->total, info->total == 1 ? "" : "s",
+                         info->files, info->files == 1 ? "" : "s");
+        }
+    }
+    ui_set_clip(ui, row);
+    ui_text(ui, UI_FONT_UI, row, str_make(status, (u32)MAX(MIN(n, (int)sizeof(status) - 1), 0)), c->text_dim,
+            UI_ALIGN_LEFT);
+    ui_reset_clip(ui);
+    if (close_resp.clicked) {
+        app_close_rename();
+        return;
+    }
+    if ((result & UI_TEXT_SUBMITTED) || apply) {
+        app_rename_submit();
+        return;
+    }
+    // Enter waits for the references: rename as soon as they are final.
+    if (g_app.rename_waiting && app_rename_references_final()) app_rename_submit();
+}
+
+// Runs on the renamer's thread when its report changed.
+static void app_rename_notify(void* user) {
+    (void)user;
+    HWND hwnd = g_app.window.hwnd;
+    if (hwnd) PostMessageW(hwnd, APP_WM_RENAME, 0, 0);
+}
+
+static const char* app_rename_failure_text(u32 failure) {
+    switch (failure) {
+    case RENAMER_FAILED_READ: return "it could not be read";
+    case RENAMER_FAILED_TEXT: return "it is not UTF-8 text";
+    case RENAMER_FAILED_TOO_LARGE: return "it is too large";
+    case RENAMER_FAILED_TOO_MANY: return "it has too many references";
+    case RENAMER_FAILED_WRITE: return "it could not be written";
+    case RENAMER_FAILED_JOB_FULL: return "the rename had too many files";
+    default: return "";
+    }
+}
+
+// Takes the renamer's newest report; a finished job with failures says so.
+static void app_rename_poll(void) {
+    if (!g_app.renamer_ready) return;
+    renamer_report(&g_app.renamer, &g_app.rename_report);
+    const RenamerReport* rep = &g_app.rename_report;
+    app_dirty();
+    if (!rep->job || rep->running || rep->job == g_app.rename_reported) return;
+    g_app.rename_reported = rep->job;
+    if (!rep->files_failed) return;
+    char first[160];
+    snprintf(first, sizeof(first), "%u file%s could not be renamed. The first one, because %s:\n", rep->files_failed,
+             rep->files_failed == 1 ? "" : "s", app_rename_failure_text(rep->failure));
+    app_show_error(first, str_cstr(rep->failed_path));
+}
+
+// The status bar's account of the newest Rename: progress, then the result
+// until clicked.
+static int app_rename_status(char* out, u32 capacity) {
+    if (!g_app.rename_status) return 0;
+    const RenamerReport* rep = &g_app.rename_report;
+    if (rep->running) {
+        return snprintf(out, capacity, "Renaming %s to %s: %u of %u files", rep->from, rep->to, rep->files_done,
+                        rep->files);
+    }
+    u32 refs = g_app.rename_open_refs + rep->references;
+    u32 files = g_app.rename_open_files + rep->files_renamed;
+    if (g_app.rename_skipped) {
+        return snprintf(out, capacity, "Renamed %u references in %u files; %u past the results limit were not", refs,
+                        files, g_app.rename_skipped);
+    }
+    return snprintf(out, capacity, "Renamed %u reference%s in %u file%s", refs, refs == 1 ? "" : "s", files,
+                    files == 1 ? "" : "s");
+}
+
 // View > Renderer Statistics: shows the panel along the right edge, or
 // closes it.
 static void app_toggle_statistics(void) {
@@ -4608,6 +4924,7 @@ static void app_execute(u32 command) {
         app_show_references(app_caret_word(word, sizeof(word)) ? word : 0);
         break;
     }
+    case APP_CMD_RENAME: app_open_rename(); break;
     case APP_CMD_GO_TO_DEFINITION: app_go_to_definition(); break;
     case APP_CMD_TOGGLE_HEADER_SOURCE: app_toggle_header_source(); break;
     case APP_CMD_BUILD_START: app_build_run(BUILD_ACTION_RUN); break;
@@ -4707,6 +5024,7 @@ static void app_stats_panel(Ui* ui, UiRect r) {
 static const UiMenuItem g_document_context[] = {
     { STR("&Go To Definition"), STR("F12"), APP_CMD_GO_TO_DEFINITION, 0, 0, 0 },
     { STR("Find All &References"), STR("Alt+Shift+F"), APP_CMD_FIND_REFERENCES_AT, 0, 0, 0 },
+    { STR("Rena&me..."), STR("Alt+Shift+R"), APP_CMD_RENAME, 0, 0, 0 },
     { STR("Toggle &Header/Source File"), STR("Alt+O"), APP_CMD_TOGGLE_HEADER_SOURCE, 0, 0, 0 },
     { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
     { STR("&Undo"), STR("Ctrl+Z"), APP_CMD_UNDO, 0, 0, 0 },
@@ -4875,7 +5193,12 @@ static u32 app_document_view(Ui* ui, UiRect r, AppDocument* doc) {
     }
     // Find works on the active document.
     b32 find = g_app.find_open && active;
-    if (find) app_find_bar(ui, ui_cut_top(&r, ui->m.button_height + ui->m.padding), doc);
+    if (g_app.rename_open && doc == g_app.rename_doc) {
+        app_rename_bar(ui, ui_cut_top(&r, ui->m.button_height + ui->m.padding));
+        find = 0;
+    } else if (find) {
+        app_find_bar(ui, ui_cut_top(&r, ui->m.button_height + ui->m.padding), doc);
+    }
     // The build's output is plain text that changes while it streams in.
     const AppKinds* kinds = doc == &g_app.output ? 0 : app_classify(doc);
     doc->view.find = find ? ui_text_field_string(&g_app.find_field) : str_make("", 0);
@@ -4903,9 +5226,10 @@ static u32 app_document_view(Ui* ui, UiRect r, AppDocument* doc) {
     b32 has_word = app_caret_word(word, sizeof(word));
     if (!has_word || !app_can_go_to_definition(doc)) items[0].flags = UI_MENU_DISABLED;
     if (read_only || !workspace_ready(&g_app.workspace) || !has_word) items[1].flags = UI_MENU_DISABLED;
-    if (read_only || !tree_counterpart_kind(str_cstr(doc->path))) items[2].flags = UI_MENU_DISABLED;
+    if (!app_can_rename()) items[2].flags = UI_MENU_DISABLED;
+    if (read_only || !tree_counterpart_kind(str_cstr(doc->path))) items[3].flags = UI_MENU_DISABLED;
     if (read_only) {
-        for (u32 i = 4; i < ARRAY_COUNT(items); ++i) {
+        for (u32 i = 5; i < ARRAY_COUNT(items); ++i) {
             u32 command = items[i].command;
             if (command && command != APP_CMD_COPY && command != APP_CMD_SELECT_ALL) items[i].flags = UI_MENU_DISABLED;
         }
@@ -5863,6 +6187,26 @@ static u32 app_status(Ui* ui, UiRect r) {
         if (resp.clicked) command = update_command;
     }
 
+    // Rename's progress and result, left of the updates; a click dismisses the result.
+    char rename_text[RENAME_MAX_NAME * 2 + 96];
+    int rename_n = app_rename_status(rename_text, sizeof(rename_text));
+    if (rename_n > 0) {
+        const UiMetrics* m = &ui->m;
+        const UiColors* c = &ui->colors;
+        String label = str_make(rename_text, (u32)MIN(rename_n, (int)sizeof(rename_text) - 1));
+        f32 width = MIN(ui_text_width(ui, UI_FONT_UI, label) + 4.0f * m->padding, ui_width(r) * 0.4f);
+        UiRect segment = ui_cut_right(&r, width);
+        UiResponse resp = ui_interact(ui, ui_id(ui, STR("rename status")), segment, 0);
+        ui_fill(ui, segment, resp.hovered ? c->hover : c->status_bar);
+        ui_set_clip(ui, segment);
+        ui_text(ui, UI_FONT_UI, segment, label, resp.hovered ? c->text : c->status_text, UI_ALIGN_CENTER);
+        ui_reset_clip(ui);
+        if (resp.clicked && !g_app.rename_report.running) {
+            g_app.rename_status = 0;
+            app_dirty();
+        }
+    }
+
     char left[APP_STATUS_BYTES];
     u32 left_length = workspace_status(&g_app.workspace, left, sizeof(left));
     char right[160];
@@ -5978,6 +6322,7 @@ static u32 app_build_ui(Ui* ui, UiRect screen) {
         { STR("Find Pre&vious"), STR("Shift+F3"), APP_CMD_FIND_PREVIOUS, unless_tab, 0, 0 },
         { STR("Find in F&iles..."), STR("Ctrl+Shift+F"), APP_CMD_FIND_IN_FILES, unless_search, 0, 0 },
         { STR("Find All Re&ferences"), STR("Alt+Shift+F"), APP_CMD_FIND_REFERENCES_AT, unless_search, 0, 0 },
+        { STR("Rena&me..."), STR("Alt+Shift+R"), APP_CMD_RENAME, app_can_rename() ? 0u : (u32)UI_MENU_DISABLED, 0, 0 },
         { STR("&Go To Definition"), STR("F12"), APP_CMD_GO_TO_DEFINITION, unless_definition, 0, 0 },
         { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
         { STR("I&ntelliSense"), STR(""), 0, 0, intellisense_items, ARRAY_COUNT(intellisense_items) },
@@ -6237,6 +6582,7 @@ static u32 app_shortcuts(Ui* ui) {
     if (ui_key(ui, 'S', UI_MOD_ALT | UI_MOD_SHIFT)) command = APP_CMD_GOTO_SYMBOL;
     if (ui_key(ui, 'F', UI_MOD_CTRL | UI_MOD_SHIFT)) command = APP_CMD_FIND_IN_FILES;
     if (ui_key(ui, 'F', UI_MOD_ALT | UI_MOD_SHIFT)) command = APP_CMD_FIND_REFERENCES_AT;
+    if (ui_key(ui, 'R', UI_MOD_ALT | UI_MOD_SHIFT)) command = APP_CMD_RENAME;
     // F12 as in Visual Studio (Alt+G opens the Git menu, as there).
     if (ui_key(ui, UI_KEY_F1 + 11, 0)) command = APP_CMD_GO_TO_DEFINITION;
     if (ui_key(ui, 'S', UI_MOD_CTRL)) command = APP_CMD_SAVE;
@@ -6398,6 +6744,10 @@ static b32 app_hook(Win32Window* window, UINT message, WPARAM wparam, LPARAM lpa
         return 1;
     case APP_WM_REVEAL:
         app_reveal_poll();
+        *result = 0;
+        return 1;
+    case APP_WM_RENAME:
+        app_rename_poll();
         *result = 0;
         return 1;
     case APP_WM_JUMP_LIST:
@@ -6620,10 +6970,12 @@ static b32 app_init_documents(void) {
     ui_text_field_init(&g_app.refs_field, g_app.refs_text, sizeof(g_app.refs_text));
     ui_list_view_init(&g_app.refs_list);
     ui_text_field_init(&g_app.find_field, g_app.find_text, sizeof(g_app.find_text));
+    ui_text_field_init(&g_app.rename_field, g_app.rename_text, sizeof(g_app.rename_text));
+    g_app.rename_offsets = ARENA_PUSH_ARRAY_NOZERO(arena, u32, RENAMER_MAX_REFERENCES);
     ui_list_view_init(&g_app.finder_list);
     return kinds_ok && g_app.layout_text && g_app.kinds_wide && g_app.kinds_scratch && g_app.details && g_app.wide && g_app.pending_path &&
            g_app.create_solution && g_app.create_project && g_app.create_item &&
-           g_app.defender_text && finder_init(&g_app.finder, arena) && finder_init(&g_app.refs, arena);
+           g_app.defender_text && g_app.rename_offsets && finder_init(&g_app.finder, arena) && finder_init(&g_app.refs, arena);
 }
 
 // Creates the window and everything it draws with. `path` may name a
@@ -6709,6 +7061,8 @@ static b32 app_init(HINSTANCE instance, b32 force_software, const wchar_t* path,
     g_app.item_names_ready = item_name_finder_init(&g_app.item_names, app_item_names_notify, 0);
     app_folder_picker_init();
     g_app.revealer_ready = revealer_init(&g_app.revealer, app_reveal_notify, 0);
+    g_app.renamer_ready = renamer_memory_required() <= arena_remaining(&g_app.memory.permanent) &&
+                          renamer_init(&g_app.renamer, &g_app.memory.permanent, app_rename_notify, 0);
     g_app.watch_ready = watch_init(&g_app.watch, &g_app.memory.permanent, WATCH_INTERVAL_MS, app_watch_notify, 0);
     // Git: `git` on PATH, or the command in JOOBALLIN_GIT.
     temp_mark = arena_mark(&g_app.ui_memory.temp);

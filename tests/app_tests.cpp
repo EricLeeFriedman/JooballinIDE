@@ -613,6 +613,11 @@ static void test_shell_solution(void) {
     CHECK(shell_write_file(dir, L"Widget.cpp", "#include \"Widget.h\"\n"));
     CHECK(shell_write_file(dir, L"notes.txt", "notes\n"));
     CHECK(shell_write_file(dir, L"logo.png", "not really a png"));
+    // The one project source file that exists, for Rename.
+    wchar_t src_dir[MAX_PATH];
+    swprintf(src_dir, MAX_PATH, L"%ls\\src", dir);
+    require(CreateDirectoryW(src_dir, 0) != 0, "src directory");
+    CHECK(shell_write_file(dir, L"src\\file_000.cpp", "int rename_me = 0;\nint twice() { return rename_me + rename_me; }\n"));
     wchar_t sln[MAX_PATH];
     swprintf(sln, MAX_PATH, L"%ls\\Game.slnx", dir);
 
@@ -1231,6 +1236,74 @@ static void test_shell_solution(void) {
         CHECK(GetFileAttributesW(list) == INVALID_FILE_ATTRIBUTES);
     }
 
+    printf("shell: rename\n");
+    // Alt+Shift+R on an identifier renames it in the open document (as one
+    // undo step) and in the solution's files that are not open (on disk).
+    for (u32 i = 0; i < 2000; ++i) {
+        SearchProgress progress;
+        memset(&progress, 0, sizeof(progress));
+        search_progress(&g_app.search, &progress);
+        if (progress.state == SEARCH_STATE_READY) break;
+        Sleep(10);
+    }
+    {
+        const char* rename_source = "int x = rename_me;\n";
+        const char* rename_error = 0;
+        CHECK(app_open_text(STR("C:\\rename_use.cpp"), INVALID_INDEX, str_cstr(rename_source), &rename_error));
+        AppDocument* renaming = app_active_document();
+        CHECK(renaming != 0);
+        if (renaming) {
+            ui_set_focus(&g_app.ui, app_document_id(renaming));
+            editor_set_caret(&renaming->editor, 10, 10);   // in "rename_me"
+            set_key_down(VK_MENU, 1);
+            set_key_down(VK_SHIFT, 1);
+            SendMessageW(hwnd, WM_SYSKEYDOWN, 'R', 0);
+            set_key_down(VK_SHIFT, 0);
+            set_key_down(VK_MENU, 0);
+            settle_shell();
+            CHECK(g_app.last_command == APP_CMD_RENAME && g_app.rename_open && g_app.rename_doc == renaming);
+            CHECK(ui_has_focus(&g_app.ui, app_rename_field_id()));
+            CHECK(ui_text_field_string(&g_app.rename_field) == STR("rename_me"));
+            // The Find Results panel shows the references that will change.
+            CHECK(ui_text_field_string(&g_app.refs_field) == STR("rename_me"));
+            CHECK(shell_wait_results(&g_app.refs, 2) && g_app.refs.count == 2);
+            // A name that is not an identifier is refused and the bar stays.
+            shell_type("2bad");
+            shell_key(VK_RETURN);
+            CHECK(g_app.rename_open && g_app.rename_problem != 0 && editor_text(&renaming->editor) == str_cstr(rename_source));
+            set_key_down(VK_CONTROL, 1);
+            SendMessageW(hwnd, WM_KEYDOWN, 'A', 0);
+            set_key_down(VK_CONTROL, 0);
+            settle_shell();
+            shell_type("renamed");
+            shell_key(VK_RETURN);
+            CHECK(!g_app.rename_open && ui_has_focus(&g_app.ui, app_document_id(renaming)));
+            CHECK(editor_text(&renaming->editor) == STR("int x = renamed;\n") && editor_dirty(&renaming->editor));
+            // The file that is not open is rewritten on the renamer's thread.
+            for (u32 i = 0; i < 1000; ++i) {
+                pump_messages();
+                settle_shell();
+                if (g_app.rename_report.job && !g_app.rename_report.running &&
+                    g_app.rename_reported == g_app.rename_report.job) {
+                    break;
+                }
+                Sleep(10);
+            }
+            CHECK(!g_app.rename_report.running && g_app.rename_report.files_renamed == 1);
+            CHECK(g_app.rename_report.references == 2 && g_app.rename_report.files_failed == 0 && !g_app.error_open);
+            char renamed[256];
+            CHECK(shell_read_file(dir, L"src\\file_000.cpp", renamed, sizeof(renamed)) &&
+                  strcmp(renamed, "int renamed = 0;\nint twice() { return renamed + renamed; }\n") == 0);
+            char status_text[128];
+            CHECK(app_rename_status(status_text, sizeof(status_text)) > 0 &&
+                  strcmp(status_text, "Renamed 3 references in 2 files") == 0);
+            // One undo step puts the document back.
+            CHECK(editor_undo(&renaming->editor) && editor_text(&renaming->editor) == str_cstr(rename_source));
+            app_close_document(renaming);
+            settle_shell();
+        }
+    }
+
     printf("shell: failed load\n");
     // A solution that cannot be loaded says so in a dialog.
     app_open_path(L"C:\\definitely\\missing\\Nothing.slnx");
@@ -1273,7 +1346,8 @@ static void test_shell_solution(void) {
     ui_set_focus(&g_app.ui, focus);
     settle_shell();
 
-    const wchar_t* files[] = { L"Game.vcxproj", L"Game.slnx", L"Widget.h", L"Widget.cpp", L"notes.txt", L"logo.png" };
+    const wchar_t* files[] = { L"Game.vcxproj", L"Game.slnx", L"Widget.h", L"Widget.cpp", L"notes.txt", L"logo.png",
+                               L"src\\file_000.cpp" };
     for (u32 i = 0; i < ARRAY_COUNT(files); ++i) {
         wchar_t path[MAX_PATH];
         swprintf(path, MAX_PATH, L"%ls\\%ls", dir, files[i]);
@@ -1289,6 +1363,7 @@ static void test_shell_solution(void) {
     DeleteFileW(cache);
     swprintf(cache, MAX_PATH, L"%ls\\.jooballin", dir);
     RemoveDirectoryW(cache);
+    RemoveDirectoryW(src_dir);
     RemoveDirectoryW(dir);
     DeleteFileW(g_app.recent_file);
 }

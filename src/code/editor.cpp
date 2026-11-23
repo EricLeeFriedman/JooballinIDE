@@ -541,41 +541,61 @@ static b32 editor_undo_room(EditorBuffer* e, u32 records, u32 bytes) {
     return 1;
 }
 
-// Maps a caret end through an edit list (ascending, non overlapping).
-static u32 editor_map(const EditorEdit* edits, u32 count, u32 p, b32 selection_end) {
+// An ascending, non-overlapping edit list: either explicit edits, or `count`
+// ranges of `length` bytes at `starts` that all become `text` (Rename).
+struct EditorEditList {
+    const EditorEdit* edits;
+    const u32* starts;
+    u32    length;
+    String text;
+    u32    count;
+};
+
+static inline EditorEdit editor_edit_at(const EditorEditList* list, u32 i) {
+    if (list->edits) return list->edits[i];
+    EditorEdit edit;
+    edit.from = list->starts[i];
+    edit.to = list->starts[i] + list->length;
+    edit.text = list->text;
+    return edit;
+}
+
+// Maps a caret end through an edit list.
+static u32 editor_map(const EditorEditList* list, u32 p, b32 selection_end) {
     s64 delta = 0;
-    for (u32 i = 0; i < count; ++i) {
-        const EditorEdit* edit = &edits[i];
-        if (p < edit->from) break;
-        if (p > edit->to) {
-            delta += (s64)edit->text.len - (s64)(edit->to - edit->from);
+    for (u32 i = 0; i < list->count; ++i) {
+        EditorEdit edit = editor_edit_at(list, i);
+        if (p < edit.from) break;
+        if (p > edit.to) {
+            delta += (s64)edit.text.len - (s64)(edit.to - edit.from);
             continue;
         }
         // Inside the replaced range, or at a pure insertion.
-        if (edit->from == edit->to && p == edit->from && selection_end) return (u32)((s64)p + delta);
-        return (u32)((s64)edit->from + delta + (s64)edit->text.len);
+        if (edit.from == edit.to && p == edit.from && selection_end) return (u32)((s64)p + delta);
+        return (u32)((s64)edit.from + delta + (s64)edit.text.len);
     }
     return (u32)((s64)p + delta);
 }
 
-// Applies an ascending, non-overlapping edit list as one undo group, moving
-// every caret through it. Returns 0 (changing nothing) when it does not fit.
-static b32 editor_apply(EditorBuffer* e, EditorEdit* edits, u32 count, u32 kind) {
+// Applies an edit list as one undo group, moving every caret through it.
+// Returns 0 (changing nothing) when it does not fit.
+static b32 editor_apply_list(EditorBuffer* e, const EditorEditList* list, u32 kind) {
+    u32 count = list->count;
     if (count == 0) return 1;
     // Does it fit?
     s64 growth = 0;
     s64 lines = 0;
-    u32 undo_bytes = 0;
+    u64 undo_bytes = 0;
     b32 any = 0;
     for (u32 i = 0; i < count; ++i) {
-        EditorEdit* edit = &edits[i];
-        growth += (s64)edit->text.len - (s64)(edit->to - edit->from);
-        for (u32 k = 0; k < edit->text.len; ++k) {
-            if (edit->text.data[k] == '\n') ++lines;
+        EditorEdit edit = editor_edit_at(list, i);
+        growth += (s64)edit.text.len - (s64)(edit.to - edit.from);
+        for (u32 k = 0; k < edit.text.len; ++k) {
+            if (edit.text.data[k] == '\n') ++lines;
         }
-        lines -= editor_count_breaks(e, edit->from, edit->to);
-        undo_bytes += (edit->to - edit->from) + edit->text.len;
-        if (edit->to > edit->from || edit->text.len) any = 1;
+        lines -= editor_count_breaks(e, edit.from, edit.to);
+        undo_bytes += (u64)(edit.to - edit.from) + edit.text.len;
+        if (edit.to > edit.from || edit.text.len) any = 1;
     }
     if (!any) return 1;
     if (growth > (s64)editor_gap(e) || (s64)e->line_count + lines > (s64)e->line_capacity) {
@@ -585,39 +605,67 @@ static b32 editor_apply(EditorBuffer* e, EditorEdit* edits, u32 count, u32 kind)
     // Typing joins the previous group while it stays open.
     b32 join = e->group_open && e->group_kind == kind && kind != EDITOR_GROUP_OTHER && e->undo_position == e->undo_count &&
                e->undo_position > 0;
-    b32 logged = e->undo_capacity && editor_undo_room(e, count, undo_bytes);
+    // (A log too small for it ends the history; the edit is still made.)
+    b32 logged = e->undo_capacity && editor_undo_room(e, count, (u32)MIN(undo_bytes, (u64)0xFFFFFFFFu));
     if (join && (!logged || e->undo_count == 0 || e->undo[e->undo_count - 1].group != e->group)) join = 0;
     if (!join) ++e->group;
     // New caret places, computed in the old coordinates.
     for (u32 i = 0; i < e->caret_count; ++i) {
         EditorCaret* c = &e->carets[i];
         b32 selection = editor_has_selection(c);
-        c->head = editor_map(edits, count, c->head, selection);
-        c->anchor = editor_map(edits, count, c->anchor, selection);
+        c->head = editor_map(list, c->head, selection);
+        c->anchor = editor_map(list, c->anchor, selection);
         c->goal_x = -1.0f;
     }
     // Apply from the last edit to the first so earlier positions hold.
     for (u32 i = count; i-- > 0;) {
-        EditorEdit* edit = &edits[i];
-        if (edit->to == edit->from && edit->text.len == 0) continue;
+        EditorEdit edit = editor_edit_at(list, i);
+        if (edit.to == edit.from && edit.text.len == 0) continue;
         if (logged) {
             EditorUndo* record = &e->undo[e->undo_count++];
-            record->position = edit->from;
-            record->removed = edit->to - edit->from;
-            record->inserted = edit->text.len;
+            record->position = edit.from;
+            record->removed = edit.to - edit.from;
+            record->inserted = edit.text.len;
             record->text = e->undo_text_used;
             record->group = e->group;
-            editor_copy(e, edit->from, edit->to, e->undo_text + e->undo_text_used);
-            memcpy(e->undo_text + e->undo_text_used + record->removed, edit->text.data, edit->text.len);
+            editor_copy(e, edit.from, edit.to, e->undo_text + e->undo_text_used);
+            memcpy(e->undo_text + e->undo_text_used + record->removed, edit.text.data, edit.text.len);
             e->undo_text_used += record->removed + record->inserted;
         }
-        editor_replace_raw(e, edit->from, edit->to, edit->text);
+        editor_replace_raw(e, edit.from, edit.to, edit.text);
     }
     if (logged) e->undo_position = e->undo_count;
     e->group_kind = kind;
     e->group_open = kind != EDITOR_GROUP_OTHER;
     editor_normalize(e);
     return 1;
+}
+
+static b32 editor_apply(EditorBuffer* e, EditorEdit* edits, u32 count, u32 kind) {
+    EditorEditList list;
+    memset(&list, 0, sizeof(list));
+    list.edits = edits;
+    list.count = count;
+    return editor_apply_list(e, &list, kind);
+}
+
+b32 editor_replace_ranges(EditorBuffer* e, const u32* starts, u32 count, u32 length, String text) {
+    // Ranges must be ascending, apart and inside the text.
+    u32 end = 0;
+    u32 total = editor_length(e);
+    for (u32 i = 0; i < count; ++i) {
+        if (starts[i] < end || starts[i] > total || length > total - starts[i]) return 0;
+        end = starts[i] + length;
+        if (length == 0) ++end;  // pure insertions must not share a place
+    }
+    EditorEditList list;
+    memset(&list, 0, sizeof(list));
+    list.starts = starts;
+    list.length = length;
+    list.text = text;
+    list.count = count;
+    e->group_open = 0;
+    return editor_apply_list(e, &list, EDITOR_GROUP_OTHER);
 }
 
 // Applies one undo record backwards (undo) or forwards (redo), shifting the

@@ -212,6 +212,12 @@ u32  editor_find(const EditorBuffer* e, String needle, u32 from, b32 forward);
 // Matches of `needle` in the whole document (counting at most `limit`).
 u32  editor_count_matches(const EditorBuffer* e, String needle, u32 limit);
 
+// Replaces `count` ranges of `length` bytes, starting at `starts`
+// (ascending, apart, inside the text), with `text` as one undo group
+// (Rename). Carets inside a range end up after its new text. Returns 0,
+// changing nothing, when the ranges are not valid or the result does not fit.
+b32  editor_replace_ranges(EditorBuffer* e, const u32* starts, u32 count, u32 length, String text);
+
 b32  editor_undo(EditorBuffer* e);
 b32  editor_redo(EditorBuffer* e);
 // Ends typing coalescing (the caret moved, the document was saved, ...).
