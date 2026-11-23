@@ -1278,7 +1278,7 @@ static void test_shell_solution(void) {
             CHECK(ui_text_field_string(&g_app.rename_field) == STR("rename_me"));
             // The Find Results panel shows the references that will change.
             CHECK(ui_text_field_string(&g_app.refs_field) == STR("rename_me"));
-            CHECK(shell_wait_results(&g_app.refs, 2) && g_app.refs.count == 2);
+            CHECK(shell_wait_results(&g_app.refs, 3) && g_app.refs.count == 3);
             // A name that is not an identifier is refused and the bar stays.
             shell_type("2bad");
             shell_key(VK_RETURN);
@@ -1302,13 +1302,13 @@ static void test_shell_solution(void) {
                 Sleep(10);
             }
             CHECK(!g_app.rename_report.running && g_app.rename_report.files_renamed == 1);
-            CHECK(g_app.rename_report.references == 2 && g_app.rename_report.files_failed == 0 && !g_app.error_open);
+            CHECK(g_app.rename_report.references == 3 && g_app.rename_report.files_failed == 0 && !g_app.error_open);
             char renamed[256];
             CHECK(shell_read_file(dir, L"src\\file_000.cpp", renamed, sizeof(renamed)) &&
                   strcmp(renamed, "int renamed = 0;\nint twice() { return renamed + renamed; }\n") == 0);
             char status_text[128];
             CHECK(app_rename_status(status_text, sizeof(status_text)) > 0 &&
-                  strcmp(status_text, "Renamed 3 references in 2 files") == 0);
+                  strcmp(status_text, "Renamed 4 references in 2 files") == 0);
             // One undo step puts the document back.
             CHECK(editor_undo(&renaming->editor) && editor_text(&renaming->editor) == str_cstr(rename_source));
             app_close_document(renaming);

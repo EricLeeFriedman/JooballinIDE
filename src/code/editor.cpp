@@ -658,6 +658,9 @@ b32 editor_replace_ranges(EditorBuffer* e, const u32* starts, u32 count, u32 len
         end = starts[i] + length;
         if (length == 0) ++end;  // pure insertions must not share a place
     }
+    // The whole change must fit the undo log, so one undo puts it back.
+    u64 undo_bytes = (u64)count * ((u64)length + text.len);
+    if (!e->undo_capacity || count > e->undo_capacity || undo_bytes > e->undo_text_capacity) return 0;
     EditorEditList list;
     memset(&list, 0, sizeof(list));
     list.starts = starts;

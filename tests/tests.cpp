@@ -7099,6 +7099,19 @@ static void test_rename_edits_documents_as_one_undo(void) {
     CHECK(!editor_replace_ranges(&e, offsets, n, 3, str_make(huge, sizeof(huge))));
     CHECK(editor_is(&e, "int foo;\nfoo = foo + 1;\n") && e.overflowed);
     CHECK(editor_replace_ranges(&e, offsets, 0, 3, STR("x")));   // nothing to do
+    // A change the undo log cannot hold is refused whole: it could not be put back.
+    EditorBuffer few;
+    CHECK(editor_init(&few, &arena, 256, 32, 2, 4096));   // 2 records, 3 references
+    CHECK(editor_set_text(&few, STR("int foo;\nfoo = foo + 1;\n")));
+    CHECK(!editor_replace_ranges(&few, offsets, n, 3, STR("value")));
+    CHECK(editor_is(&few, "int foo;\nfoo = foo + 1;\n") && !editor_dirty(&few));
+    EditorBuffer small;
+    CHECK(editor_init(&small, &arena, 256, 32, 64, 16));   // 3 * (3 + 5) bytes do not fit 16
+    CHECK(editor_set_text(&small, STR("int foo;\nfoo = foo + 1;\n")));
+    CHECK(!editor_replace_ranges(&small, offsets, n, 3, STR("value")));
+    CHECK(editor_is(&small, "int foo;\nfoo = foo + 1;\n") && !editor_dirty(&small));
+    CHECK(editor_replace_ranges(&small, offsets, 1, 3, STR("value")) && editor_undo(&small));   // one fits
+    CHECK(editor_is(&small, "int foo;\nfoo = foo + 1;\n") && !editor_dirty(&small));
     free(block);
 }
 
