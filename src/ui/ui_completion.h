@@ -7,7 +7,9 @@
 // typing:
 //   * typing the first letter of a word, '.', '->' or '::' opens the list
 //     (after a member access only when the type is known); further letters
-//     filter it, Backspace widens it, other characters close it. Until the
+//     filter it, Backspace widens it, other characters close it. When the
+//     word matches nothing the list hides but keeps following the word, so
+//     Backspace or typing on shows it again once something matches. Until the
 //     worker answers, the newest list is filtered by the word as typed so
 //     far, so what is shown is what the keys act on;
 //   * Up, Down, Page Up and Page Down choose, Enter or Tab inserts the
@@ -42,6 +44,7 @@ struct UiCompletion {
     // The list.
     b32  list_wanted;                      // the list shows, or will when the worker answers
     b32  open;                             // it shows
+    b32  no_match;                         // hidden: nothing matches the word typed so far
     b32  explicit_open;                    // Ctrl+Space / Ctrl+J: open even with nothing typed
     b32  complete_word;                    // Ctrl+Space: insert at once when one item matches
     b32  in_word;                          // since the last list request only the word changed
