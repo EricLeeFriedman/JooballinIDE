@@ -1,6 +1,7 @@
 // git.cpp - the Git repository that holds the open solution, and GitHub sign-in.
 #include "ide/git.h"
 #include "ide/workspace.h"
+#include "base/hash.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -616,14 +617,23 @@ u32 git_find_branch(const GitState* s, String name) {
 // Compare with Remote.
 
 // Packs a file's path; 0 when it does not fit.
-static b32 git_diff_set_path(GitDiffList* d, u32 file, String path) {
-    if (path.len >= 2 && path.data[0] == '"' && path.data[path.len - 1] == '"') path = str_make(path.data + 1, path.len - 2);
-    if (str_starts_with(path, STR("a/")) || str_starts_with(path, STR("b/"))) path = str_skip(path, 2);
+static b32 git_diff_pack(GitDiffList* d, String path, u32* start) {
     if (!path.len || path.len > 0xFFFF || d->paths_used + path.len > sizeof(d->paths)) return 0;
     memcpy(d->paths + d->paths_used, path.data, path.len);
-    d->path_start[file] = d->paths_used;
-    d->path_len[file] = (u16)path.len;
+    *start = d->paths_used;
     d->paths_used += path.len;
+    return 1;
+}
+
+static b32 git_diff_set_path(GitDiffList* d, u32 file, String path) {
+    // Git ends a "---"/"+++" path that has a space with a tab.
+    if (path.len && path.data[path.len - 1] == '\t') --path.len;
+    if (path.len >= 2 && path.data[0] == '"' && path.data[path.len - 1] == '"') path = str_make(path.data + 1, path.len - 2);
+    if (str_starts_with(path, STR("a/")) || str_starts_with(path, STR("b/"))) path = str_skip(path, 2);
+    u32 start = 0;
+    if (!git_diff_pack(d, path, &start)) return 0;
+    d->path_start[file] = start;
+    d->path_len[file] = (u16)path.len;
     return 1;
 }
 
@@ -664,6 +674,8 @@ void git_diff_parse(String text, b32 truncated, GitDiffList* out) {
                 out->text_len[f] = 0;
                 out->adds[f] = out->dels[f] = 0;
                 out->flags[f] = 0;
+                out->orig_start[f] = 0;
+                out->orig_len[f] = 0;
                 if (git_diff_set_path(out, f, path)) {
                     file = f;
                     ++out->file_count;
@@ -694,6 +706,234 @@ void git_diff_parse(String text, b32 truncated, GitDiffList* out) {
     }
     git_diff_close(out, file, text.len);
     if (truncated && file != INVALID_INDEX) out->flags[file] |= GIT_DIFF_CUT;
+}
+
+// ---------------------------------------------------------------------------
+// Git Changes.
+
+// One entry of `git status --porcelain=v1 -z` output: "XY <path>\0", and a
+// rename's or copy's old path in a second field.
+struct GitStatusEntry {
+    char   x;      // the index's status
+    char   y;      // the working tree's
+    String path;
+    String orig;
+};
+
+// The next entry from *at; 0 at the end. An entry without its terminating
+// NUL (output cut short) and garbage are skipped.
+static b32 git_status_next(String text, u32* at, GitStatusEntry* e) {
+    while (*at < text.len) {
+        u32 start = *at;
+        u32 end = start;
+        while (end < text.len && text.data[end] != 0) ++end;
+        if (end == text.len) {
+            *at = end;
+            return 0;
+        }
+        *at = end + 1;
+        String field = str_make(text.data + start, end - start);
+        if (field.len < 4 || field.data[2] != ' ') continue;
+        e->x = field.data[0];
+        e->y = field.data[1];
+        e->path = str_skip(field, 3);
+        e->orig = str_make("", 0);
+        if (e->x == 'R' || e->x == 'C' || e->y == 'R' || e->y == 'C') {
+            u32 orig_end = *at;
+            while (orig_end < text.len && text.data[orig_end] != 0) ++orig_end;
+            if (orig_end == text.len) {
+                *at = orig_end;
+                return 0;
+            }
+            e->orig = str_make(text.data + *at, orig_end - *at);
+            *at = orig_end + 1;
+        }
+        if (e->x == '!') continue;   // ignored files are not asked for
+        return 1;
+    }
+    return 0;
+}
+
+static u16 git_status_flags(const GitStatusEntry* e) {
+    char x = e->x, y = e->y;
+    if (x == '?') return GIT_DIFF_UNTRACKED | GIT_DIFF_UNSTAGED | GIT_DIFF_ADDED;
+    if (x == 'U' || y == 'U' || (x == 'A' && y == 'A') || (x == 'D' && y == 'D')) {
+        return GIT_DIFF_CONFLICT | GIT_DIFF_UNSTAGED;
+    }
+    u16 flags = 0;
+    if (x != ' ') flags |= GIT_DIFF_STAGED;
+    if (y != ' ') flags |= GIT_DIFF_UNSTAGED;
+    if (x == 'A') flags |= GIT_DIFF_ADDED;
+    if (x == 'D' || y == 'D') flags |= GIT_DIFF_DELETED;
+    if (x == 'R' || y == 'R') flags |= GIT_DIFF_RENAMED;
+    return flags;
+}
+
+void git_status_untracked(String status, void (*visit)(void* user, String path), void* user) {
+    u32 at = 0;
+    GitStatusEntry e;
+    while (git_status_next(status, &at, &e)) {
+        if (e.x == '?') visit(user, e.path);
+    }
+}
+
+void git_changes_make(Arena* arena, String status, b32 status_truncated, String diff, b32 diff_truncated,
+                      GitDiffList* out) {
+    git_diff_parse(diff, diff_truncated, out);
+    out->truncated = out->truncated || status_truncated;
+    u32 listed = out->file_count;
+    ArenaMark mark = arena_mark(arena);
+    StrMap map;
+    b32 mapped = strmap_init(&map, arena, listed + 1);
+    for (u32 i = 0; mapped && i < listed; ++i) strmap_insert(&map, git_diff_path(out, i), i);
+    u32 at = 0;
+    GitStatusEntry e;
+    while (git_status_next(status, &at, &e)) {
+        // The table ignores case; a path is the same file only when it matches exactly.
+        // A miss is the answer; only a case-mismatched hit (or no table) scans.
+        u32 file = mapped ? strmap_get(&map, e.path) : INVALID_INDEX;
+        b32 scan = !mapped;
+        if (file != INVALID_INDEX && git_diff_path(out, file) != e.path) {
+            file = INVALID_INDEX;
+            scan = 1;
+        }
+        for (u32 i = 0; scan && file == INVALID_INDEX && i < listed; ++i) {
+            if (git_diff_path(out, i) == e.path) file = i;
+        }
+        u16 flags = git_status_flags(&e);
+        if (file == INVALID_INDEX) {
+            // Not in the diff: listed after its files, with no text.
+            u32 f = out->file_count;
+            if (f >= GIT_DIFF_MAX_FILES || e.path.len > 0xFFFF || !git_diff_pack(out, e.path, &out->path_start[f])) {
+                ++out->dropped;
+                continue;
+            }
+            out->path_len[f] = (u16)e.path.len;
+            out->text_start[f] = 0;
+            out->text_len[f] = 0;
+            out->adds[f] = out->dels[f] = 0;
+            out->flags[f] = 0;
+            out->orig_start[f] = 0;
+            out->orig_len[f] = 0;
+            ++out->file_count;
+            file = f;
+        }
+        out->flags[file] = (u16)((out->flags[file] & (GIT_DIFF_BINARY | GIT_DIFF_CUT)) | flags);
+        if (e.orig.len && e.orig.len <= 0xFFFF && git_diff_pack(out, e.orig, &out->orig_start[file])) {
+            out->orig_len[file] = (u16)e.orig.len;
+        }
+    }
+    arena_restore(mark);
+}
+
+// Appends `text` at *at when it fits (git_untracked_diff measured first).
+static void git_put(char* out, u32* at, String text) {
+    memcpy(out + *at, text.data, text.len);
+    *at += text.len;
+}
+
+u32 git_untracked_diff(String path, String text, b32 readable, char* out, u32 capacity) {
+    if (!path.len) return 0;
+    if (!readable) text = str_make("", 0);
+    u32 lines = 0;
+    for (u32 i = 0; i < text.len; ++i) lines += text.data[i] == '\n';
+    b32 newline_at_end = !text.len || text.data[text.len - 1] == '\n';
+    if (!newline_at_end) ++lines;
+    char hunk[48];
+    int hunk_len = lines == 1 ? snprintf(hunk, sizeof(hunk), "@@ -0,0 +1 @@\n")
+                              : snprintf(hunk, sizeof(hunk), "@@ -0,0 +1,%u @@\n", lines);
+    if (hunk_len <= 0) return 0;
+    static const String no_newline = STR("\n\\ No newline at end of file\n");
+    // "diff --git a/<path> b/<path>\nnew file mode 100644\n", then the
+    // binary line, or "--- /dev/null\n+++ b/<path>\n" and the hunk.
+    u64 need = 13 + 3 + 22 + 2 * (u64)path.len;
+    if (!readable) need += 29 + (u64)path.len + 8;
+    else need += 20 + (u64)path.len + 1;
+    if (readable && lines) need += (u64)hunk_len + lines + text.len + (newline_at_end ? 0 : no_newline.len);
+    if (need > capacity) return 0;
+    u32 at = 0;
+    git_put(out, &at, STR("diff --git a/"));
+    git_put(out, &at, path);
+    git_put(out, &at, STR(" b/"));
+    git_put(out, &at, path);
+    git_put(out, &at, STR("\nnew file mode 100644\n"));
+    if (!readable) {
+        git_put(out, &at, STR("Binary files /dev/null and b/"));
+        git_put(out, &at, path);
+        git_put(out, &at, STR(" differ\n"));
+        return at;
+    }
+    git_put(out, &at, STR("--- /dev/null\n+++ b/"));
+    git_put(out, &at, path);
+    git_put(out, &at, STR("\n"));
+    if (!lines) return at;
+    git_put(out, &at, str_make(hunk, (u32)hunk_len));
+    u32 i = 0;
+    while (i < text.len) {
+        u32 end = i;
+        while (end < text.len && text.data[end] != '\n') ++end;
+        out[at++] = '+';
+        git_put(out, &at, str_make(text.data + i, end - i));
+        if (end < text.len) out[at++] = '\n';
+        i = end + 1;
+    }
+    if (!newline_at_end) git_put(out, &at, no_newline);
+    return at;
+}
+
+// Writes "<kind> <path>" after `at`, a line break before it when not first.
+static b32 git_change_line(char* out, u32* at, u32 capacity, char kind, String path) {
+    u32 need = (*at ? 1u : 0u) + 2 + path.len;
+    if (!path.len || (u64)*at + need >= capacity) return 0;
+    if (*at) out[(*at)++] = '\n';
+    out[(*at)++] = kind;
+    out[(*at)++] = ' ';
+    memcpy(out + *at, path.data, path.len);
+    *at += path.len;
+    return 1;
+}
+
+u32 git_change_arg(const GitDiffList* d, u32 i, char* out, u32 capacity) {
+    if (i >= d->file_count || !capacity) return 0;
+    char kind = (d->flags[i] & GIT_DIFF_UNTRACKED) ? 'U' : 'T';
+    u32 at = 0;
+    if (!git_change_line(out, &at, capacity, kind, git_diff_path(d, i))) return 0;
+    if (d->orig_len[i] && !git_change_line(out, &at, capacity, kind, git_diff_orig_path(d, i))) return 0;
+    out[at] = 0;
+    return at;
+}
+
+b32 git_changes_any_staged(const GitDiffList* d) {
+    for (u32 i = 0; i < d->file_count; ++i) {
+        if (d->flags[i] & GIT_DIFF_STAGED) return 1;
+    }
+    return 0;
+}
+
+#define GIT_CHANGE_MAX_PATHS 4
+
+// Splits a git_change_arg argument into its tracked and untracked paths.
+// Returns 0 when it is not one: empty lines, an unknown kind, a path with
+// control characters, or more than GIT_CHANGE_MAX_PATHS paths.
+static b32 git_change_paths(String arg, String* tracked, u32* tracked_count, String* untracked, u32* untracked_count) {
+    *tracked_count = *untracked_count = 0;
+    u32 i = 0;
+    while (i < arg.len) {
+        u32 end = i;
+        while (end < arg.len && arg.data[end] != '\n') ++end;
+        String line = str_make(arg.data + i, end - i);
+        i = end + 1;
+        if (line.len < 3 || line.data[1] != ' ' || (line.data[0] != 'T' && line.data[0] != 'U')) return 0;
+        String path = str_skip(line, 2);
+        for (u32 k = 0; k < path.len; ++k) {
+            u8 c = (u8)path.data[k];
+            if (c < 0x20 || c == 0x7f) return 0;
+        }
+        if (*tracked_count + *untracked_count >= GIT_CHANGE_MAX_PATHS) return 0;
+        if (line.data[0] == 'T') tracked[(*tracked_count)++] = path;
+        else untracked[(*untracked_count)++] = path;
+    }
+    return 1;
 }
 
 u32 git_diff_base(const GitState* s) {
@@ -729,6 +969,12 @@ const char* git_op_progress(u32 op) {
     case GIT_OP_SIGN_OUT: return "Signing out of GitHub";
     case GIT_OP_DIFF: return "Comparing with the remote branch";
     case GIT_OP_CLONE: return "Cloning";
+    case GIT_OP_CHANGES: return "Listing the changes";
+    case GIT_OP_STAGE: return "Staging";
+    case GIT_OP_UNSTAGE: return "Unstaging";
+    case GIT_OP_UNDO: return "Undoing changes";
+    case GIT_OP_COMMIT:
+    case GIT_OP_COMMIT_ALL: return "Committing";
     default: return "";
     }
 }
@@ -764,6 +1010,29 @@ const char* git_op_check(u32 op, const GitState* s, String arg) {
         return git_diff_base(s) != INVALID_INDEX ? 0
                                                  : "The current branch has no remote branch to compare with yet: push "
                                                    "it, or fetch.";
+    case GIT_OP_CHANGES: return 0;
+    case GIT_OP_STAGE:
+    case GIT_OP_UNSTAGE:
+    case GIT_OP_UNDO: {
+        String tracked[GIT_CHANGE_MAX_PATHS], untracked[GIT_CHANGE_MAX_PATHS];
+        u32 tracked_count = 0, untracked_count = 0;
+        if (op == GIT_OP_UNDO && !arg.len) return "Choose the file whose changes to undo.";
+        if (!git_change_paths(arg, tracked, &tracked_count, untracked, &untracked_count)) {
+            return "That file cannot be passed to Git.";
+        }
+        if (op == GIT_OP_UNDO && tracked_count && !s->head_commit_len) {
+            return "The branch has no commit yet, so there is nothing to undo the changes to.";
+        }
+        return 0;
+    }
+    case GIT_OP_COMMIT:
+    case GIT_OP_COMMIT_ALL:
+        if (!str_trim(arg).len) return "Enter a commit message.";
+        if (arg.len >= GIT_COMMIT_MESSAGE_CAPACITY) return "The commit message is too long.";
+        for (u32 i = 0; i < arg.len; ++i) {
+            if (arg.data[i] == 0) return "The commit message cannot be passed to Git.";
+        }
+        return 0;
     case GIT_OP_SWITCH: {
         u32 b = git_branch_name_usable(arg) ? git_find_branch(s, arg) : INVALID_INDEX;
         if (b == INVALID_INDEX) return "That branch is not in the repository any more.";
@@ -787,6 +1056,87 @@ u32 git_op_arguments(u32 op, u32 step, const GitState* s, String arg, String* ar
         else if (step == (upstream ? 1u : 0u)) op = GIT_OP_PUSH;
         else return 0;
         step = 0;
+    }
+    // Git Changes' ops, some in steps.
+    String tracked[GIT_CHANGE_MAX_PATHS], untracked[GIT_CHANGE_MAX_PATHS];
+    u32 tracked_count = 0, untracked_count = 0;
+    switch (op) {
+    case GIT_OP_CHANGES:
+        if (step == 0) {
+            args[n++] = STR("--no-optional-locks");
+            args[n++] = STR("-c");
+            args[n++] = STR("core.quotepath=false");
+            args[n++] = STR("status");
+            args[n++] = STR("--porcelain=v1");
+            args[n++] = STR("-z");
+            args[n++] = STR("--untracked-files=all");
+        } else if (step == 1 && s->head_commit_len) {
+            args[n++] = STR("-c");
+            args[n++] = STR("core.quotepath=false");
+            args[n++] = STR("-c");
+            args[n++] = STR("core.safecrlf=false");
+            args[n++] = STR("diff");
+            args[n++] = STR("--no-color");
+            args[n++] = STR("--no-ext-diff");
+            args[n++] = STR("--no-textconv");
+            args[n++] = STR("-M");
+            args[n++] = STR("HEAD");
+            args[n++] = STR("--");
+        }
+        return n;
+    case GIT_OP_STAGE:
+    case GIT_OP_UNSTAGE:
+    case GIT_OP_UNDO: {
+        git_change_paths(arg, tracked, &tracked_count, untracked, &untracked_count);
+        args[n++] = STR("--literal-pathspecs");
+        if (op == GIT_OP_STAGE || op == GIT_OP_UNSTAGE) {
+            if (step != 0) return 0;
+            if (op == GIT_OP_STAGE) {
+                args[n++] = STR("add");
+                args[n++] = STR("--all");
+            } else {
+                args[n++] = STR("reset");
+                args[n++] = STR("-q");
+            }
+            args[n++] = STR("--");
+            for (u32 i = 0; i < tracked_count; ++i) args[n++] = tracked[i];
+            for (u32 i = 0; i < untracked_count; ++i) args[n++] = untracked[i];
+            return n;
+        }
+        // Undo: the tracked files go back to HEAD, then the untracked ones go.
+        b32 restore = tracked_count && step == 0;
+        b32 clean = untracked_count && step == (tracked_count ? 1u : 0u);
+        if (restore) {
+            args[n++] = STR("restore");
+            args[n++] = STR("--source=HEAD");
+            args[n++] = STR("--staged");
+            args[n++] = STR("--worktree");
+            args[n++] = STR("--");
+            for (u32 i = 0; i < tracked_count; ++i) args[n++] = tracked[i];
+        } else if (clean) {
+            args[n++] = STR("clean");
+            args[n++] = STR("-f");
+            args[n++] = STR("-q");
+            args[n++] = STR("--");
+            for (u32 i = 0; i < untracked_count; ++i) args[n++] = untracked[i];
+        } else {
+            return 0;
+        }
+        return n;
+    }
+    case GIT_OP_COMMIT:
+    case GIT_OP_COMMIT_ALL:
+        if (op == GIT_OP_COMMIT_ALL && step == 0) {
+            args[n++] = STR("add");
+            args[n++] = STR("--all");
+            return n;
+        }
+        if (step != (op == GIT_OP_COMMIT_ALL ? 1u : 0u)) return 0;
+        args[n++] = STR("commit");
+        args[n++] = STR("-m");
+        args[n++] = arg;
+        return n;
+    default: break;
     }
     if (step != 0) return 0;
     switch (op) {
@@ -992,6 +1342,8 @@ enum GitCapture {
     GIT_CAPTURE_ACCOUNTS,   // the GitHub accounts
     GIT_CAPTURE_DIFF,       // Compare with Remote's diff text
     GIT_CAPTURE_CLONE,      // Clone: whole lines shown, progress lines kept for the status bar
+    GIT_CAPTURE_CHANGES,    // Git Changes' git status, then its diff text
+    GIT_CAPTURE_CHANGES_DIFF,
 };
 
 static void git_lock(GitWorker* w) {
@@ -1072,11 +1424,18 @@ static void git_clone_line(GitWorker* w, String line, char end) {
 
 static void git_output(GitWorker* w, const char* data, u32 size) {
     if (w->capture == GIT_CAPTURE_SHOW) git_show(w, str_make(data, size));
-    if (w->capture == GIT_CAPTURE_DIFF) {
-        u32 n = MIN(size, (u32)GIT_DIFF_CAPACITY - w->diff_text_len);
-        memcpy(w->diff_text + w->diff_text_len, data, n);
-        w->diff_text_len += n;
-        if (n < size) w->diff_truncated = 1;
+    if (w->capture == GIT_CAPTURE_DIFF || w->capture == GIT_CAPTURE_CHANGES_DIFF) {
+        GitDiffSlot* slot = &w->diffs[w->capture == GIT_CAPTURE_DIFF ? GIT_DIFF_REMOTE : GIT_DIFF_CHANGES];
+        u32 n = MIN(size, (u32)GIT_DIFF_CAPACITY - slot->text_len);
+        memcpy(slot->text + slot->text_len, data, n);
+        slot->text_len += n;
+        if (n < size) slot->truncated = 1;
+    }
+    if (w->capture == GIT_CAPTURE_CHANGES) {
+        u32 n = MIN(size, (u32)GIT_STATUS_CAPACITY - w->status_len);
+        memcpy(w->status_text + w->status_len, data, n);
+        w->status_len += n;
+        if (n < size) w->status_truncated = 1;
     }
     for (u32 i = 0; i < size; ++i) {
         char c = data[i];
@@ -1225,6 +1584,81 @@ static void git_report_message(GitReport* report, const char* first, String deta
     snprintf(report->message, sizeof(report->message), "%s%.*s", first, (int)MIN(detail.len, 800u), detail.data);
 }
 
+// Git Changes: an untracked file's text joins the diff as all added.
+struct GitUntrackedVisit {
+    GitWorker* w;
+    String     work_tree;
+    b32        full;     // the text is full: the files after get no text
+};
+
+static void git_add_untracked(void* user, String path) {
+    GitUntrackedVisit* v = (GitUntrackedVisit*)user;
+    GitWorker* w = v->w;
+    GitDiffSlot* slot = &w->diffs[GIT_DIFF_CHANGES];
+    if (v->full || git_cancelled(w) || atomic_load_u32(&w->quit)) return;
+    ArenaMark mark = arena_mark(&w->arena);
+    String text = str_make("", 0);
+    const char* error = 0;
+    String file = git_path(&w->arena, v->work_tree, path);
+    b32 readable = file.len && workspace_read_text(&w->arena, &w->scratch, file, GIT_UNTRACKED_MAX_BYTES, &text, &error);
+    u32 n = git_untracked_diff(path, text, readable, slot->text + slot->text_len, GIT_DIFF_CAPACITY - slot->text_len);
+    arena_restore(mark);
+    if (!n) v->full = 1;
+    slot->text_len += n;
+}
+
+// Lists the changes into the Git Changes slot. Returns a GitResult.
+static u32 git_collect_changes(GitWorker* w, String work_tree) {
+    GitDiffSlot* slot = &w->diffs[GIT_DIFF_CHANGES];
+    git_lock(w);
+    atomic_store_u32(&slot->version, 0);   // the UI stops reading the last list
+    git_unlock(w);
+    slot->text_len = 0;
+    slot->truncated = 0;
+    w->status_len = 0;
+    w->status_truncated = 0;
+    for (u32 step = 0;; ++step) {
+        String args[GIT_MAX_ARGUMENTS];
+        u32 count = git_op_arguments(GIT_OP_CHANGES, step, &w->state, STR(""), args, ARRAY_COUNT(args));
+        if (!count) break;
+        s32 exit_code = 1;
+        u32 capture = step == 0 ? (u32)GIT_CAPTURE_CHANGES : (u32)GIT_CAPTURE_CHANGES_DIFF;
+        if (!git_run(w, args, count, work_tree, capture, &exit_code)) return GIT_RESULT_NO_GIT;
+        if (git_cancelled(w)) return GIT_RESULT_CANCELLED;
+        if (exit_code != 0) return GIT_RESULT_FAILED;
+    }
+    String status = str_make(w->status_text, w->status_len);
+    GitUntrackedVisit visit;
+    visit.w = w;
+    visit.work_tree = work_tree;
+    visit.full = 0;
+    git_status_untracked(status, git_add_untracked, &visit);
+    if (git_cancelled(w)) return GIT_RESULT_CANCELLED;
+    // A cut Git diff marks its last file; untracked files that did not fit
+    // are marked after.
+    GitDiffList* d = &slot->list;
+    git_changes_make(&w->arena, status, w->status_truncated, str_make(slot->text, slot->text_len), slot->truncated, d);
+    if (visit.full) {
+        d->truncated = 1;
+        for (u32 i = 0; i < d->file_count; ++i) {
+            if ((d->flags[i] & GIT_DIFF_UNTRACKED) && !d->text_len[i]) {
+                d->flags[i] |= GIT_DIFF_CUT;
+            }
+        }
+    }
+    git_lock(w);
+    if (!++slot->made) ++slot->made;
+    atomic_store_u32(&slot->version, slot->made);
+    git_unlock(w);
+    return GIT_RESULT_OK;
+}
+
+// Whether `op` is one of Git Changes' commands (which list the changes again after).
+static b32 git_changes_command(u32 op) {
+    return op == GIT_OP_STAGE || op == GIT_OP_UNSTAGE || op == GIT_OP_UNDO || op == GIT_OP_COMMIT ||
+           op == GIT_OP_COMMIT_ALL;
+}
+
 static void git_run_op(GitWorker* w, u32 op, String folder, String arg, String target) {
     GitReport report;
     git_lock(w);
@@ -1259,15 +1693,17 @@ static void git_run_op(GitWorker* w, u32 op, String folder, String arg, String t
             git_report_message(&report, refused, STR(""));
         }
         // The UI stops reading the last diff while this one is made.
+        GitDiffSlot* remote = &w->diffs[GIT_DIFF_REMOTE];
         if (op == GIT_OP_DIFF && code == GIT_RESULT_OK) {
             git_lock(w);
-            atomic_store_u32(&w->diff_version, 0);
+            atomic_store_u32(&remote->version, 0);
             git_unlock(w);
-            w->diff_text_len = 0;
-            w->diff_truncated = 0;
+            remote->text_len = 0;
+            remote->truncated = 0;
         }
+        if (op == GIT_OP_CHANGES && code == GIT_RESULT_OK) code = git_collect_changes(w, work_tree);
         u32 capture = op == GIT_OP_DIFF ? (u32)GIT_CAPTURE_DIFF : clone ? (u32)GIT_CAPTURE_CLONE : (u32)GIT_CAPTURE_SHOW;
-        for (u32 step = 0; code == GIT_RESULT_OK; ++step) {
+        for (u32 step = 0; code == GIT_RESULT_OK && op != GIT_OP_CHANGES; ++step) {
             String args[GIT_MAX_ARGUMENTS];
             u32 count = !clone ? git_op_arguments(op, step, s, arg, args, ARRAY_COUNT(args))
                         : step == 0 ? git_clone_arguments(str_make(url, url_len), target, args, ARRAY_COUNT(args))
@@ -1282,7 +1718,17 @@ static void git_run_op(GitWorker* w, u32 op, String folder, String arg, String t
                 code = GIT_RESULT_FAILED;
             }
         }
+        // The last line Git wrote says why it failed.
         String last = str_make(w->out_last, w->out_last_len);
+        char failed[sizeof(w->out_last)];
+        memcpy(failed, last.data, last.len);
+        last = str_make(failed, last.len);
+        // Git Changes' commands list the changes again, whatever came of them.
+        if (git_changes_command(op) && code != GIT_RESULT_NO_GIT && code != GIT_RESULT_CANCELLED &&
+            code != GIT_RESULT_REFUSED) {
+            git_refresh(w, folder, 0);
+            if (s->found) git_collect_changes(w, work_tree);
+        }
         b32 account_op = op == GIT_OP_SIGN_IN || op == GIT_OP_SIGN_OUT;
         if (code == GIT_RESULT_NO_GIT) {
             git_report_message(&report, "Git was not found. Install Git for Windows, or set JOOBALLIN_GIT to the "
@@ -1314,26 +1760,46 @@ static void git_run_op(GitWorker* w, u32 op, String folder, String arg, String t
                 break;
             }
             case GIT_OP_DIFF: {
-                GitDiffList* d = &w->diff;
+                GitDiffList* d = &remote->list;
                 String base = git_branch_name(s, git_diff_base(s));
                 git_set(d->base, &d->base_len, sizeof(d->base), base);
-                git_diff_parse(str_make(w->diff_text, w->diff_text_len), w->diff_truncated, d);
+                git_diff_parse(str_make(remote->text, remote->text_len), remote->truncated, d);
                 snprintf(report.message, sizeof(report.message), "%u file%s differ%s from %.*s.", d->file_count,
                          d->file_count == 1 ? "" : "s", d->file_count == 1 ? "s" : "", (int)base.len, base.data);
                 git_lock(w);
-                if (!++w->diff_made) ++w->diff_made;
-                atomic_store_u32(&w->diff_version, w->diff_made);
+                if (!++remote->made) ++remote->made;
+                atomic_store_u32(&remote->version, remote->made);
                 git_unlock(w);
                 break;
             }
+            case GIT_OP_CHANGES: {
+                u32 files = w->diffs[GIT_DIFF_CHANGES].list.file_count;
+                snprintf(report.message, sizeof(report.message), "%u changed file%s.", files, files == 1 ? "" : "s");
+                break;
+            }
+            case GIT_OP_STAGE: git_report_message(&report, "Staged.", STR("")); break;
+            case GIT_OP_UNSTAGE: git_report_message(&report, "Unstaged.", STR("")); break;
+            case GIT_OP_UNDO: git_report_message(&report, "Undid the changes.", STR("")); break;
+            case GIT_OP_COMMIT:
+            case GIT_OP_COMMIT_ALL: git_report_message(&report, "Committed.", STR("")); break;
             default: break;
             }
         }
         if (account_op) w->accounts_tried = 0;
     }
     if (!atomic_load_u32(&w->quit)) {
-        // A refresh read the files above already.
-        if (op != GIT_OP_REFRESH) git_refresh(w, folder, 1);
+        // A refresh read the files above already; listing the changes keeps
+        // what git status said (it runs Git enough), with the new count.
+        if (op == GIT_OP_CHANGES) {
+            if (code == GIT_RESULT_OK && s->status_known) {
+                const GitDiffList* d = &w->diffs[GIT_DIFF_CHANGES].list;
+                u32 tracked = 0;
+                for (u32 i = 0; i < d->file_count; ++i) tracked += (d->flags[i] & GIT_DIFF_UNTRACKED) ? 0u : 1u;
+                s->changes = tracked;
+            }
+        } else if (op != GIT_OP_REFRESH) {
+            git_refresh(w, folder, 1);
+        }
         if (!w->accounts_tried) git_read_accounts(w, work_tree, &report);
     }
     w->state_valid = 1;
@@ -1344,6 +1810,8 @@ static void git_run_op(GitWorker* w, u32 op, String folder, String arg, String t
             ++report.tree_changes;
         }
     }
+    // Undo changes files without moving HEAD: the open documents are read again.
+    if (op == GIT_OP_UNDO && code == GIT_RESULT_OK) ++report.tree_changes;
     report.op = op;
     report.code = code;
     git_lock(w);
@@ -1413,7 +1881,7 @@ static void git_thread(void* data) {
 }
 
 u64 git_worker_memory_required(void) {
-    return (u64)GIT_ARENA_SIZE + GIT_READ_MAX_BYTES + GIT_DIFF_CAPACITY + 3 * 64;
+    return (u64)GIT_WORKER_MEMORY;
 }
 
 b32 git_worker_init(GitWorker* w, Arena* arena, String git, void (*notify)(void* user), void* user) {
@@ -1426,8 +1894,12 @@ b32 git_worker_init(GitWorker* w, Arena* arena, String git, void (*notify)(void*
     w->git_len = git.len;
     void* block = arena_push(arena, GIT_ARENA_SIZE, 64);
     w->read_text = (char*)arena_push(arena, GIT_READ_MAX_BYTES, 64);
-    w->diff_text = (char*)arena_push(arena, GIT_DIFF_CAPACITY, 64);
-    if (!block || !w->read_text || !w->diff_text) return 0;
+    for (u32 i = 0; i < GIT_DIFF_SLOTS; ++i) {
+        w->diffs[i].text = (char*)arena_push(arena, GIT_DIFF_CAPACITY, 64);
+        if (!w->diffs[i].text) return 0;
+    }
+    w->status_text = (char*)arena_push(arena, GIT_STATUS_CAPACITY, 64);
+    if (!block || !w->read_text || !w->status_text) return 0;
     arena_init(&w->arena, block, GIT_ARENA_SIZE, "git");
     arena_init(&w->scratch, w->scratch_block, sizeof(w->scratch_block), "git scratch");
     if (!platform_semaphore_init(&w->wake)) return 0;
@@ -1457,10 +1929,13 @@ static b32 git_worker_post_request(GitWorker* w, u32 op, String folder, String a
     }
     git_lock(w);
     // A refresh does not replace a command the user chose for the same folder
-    // (which reads the repository when it is done anyway).
+    // (which reads the repository when it is done anyway), and listing the
+    // changes replaces only a refresh (or a listing).
     b32 waiting = atomic_load_u32(&w->posted) != atomic_load_u32(&w->taken);
-    b32 keep = op == GIT_OP_REFRESH && waiting && w->request_op != GIT_OP_REFRESH &&
-               str_make(w->request_folder, w->request_folder_len) == folder;
+    u32 waiting_op = w->request_op;
+    b32 keep = waiting && str_make(w->request_folder, w->request_folder_len) == folder &&
+               ((op == GIT_OP_REFRESH && waiting_op != GIT_OP_REFRESH) ||
+                (op == GIT_OP_CHANGES && waiting_op != GIT_OP_REFRESH && waiting_op != GIT_OP_CHANGES));
     if (!keep) {
         w->request_op = op;
         memcpy(w->request_folder, folder.data, folder.len);
@@ -1564,14 +2039,15 @@ b32 git_worker_take_read(GitWorker* w, u32 request, void (*take)(void* user, Str
     return answered;
 }
 
-b32 git_worker_take_diff(GitWorker* w, u32* version, GitDiffList* out) {
-    if (!w->started) return 0;
+b32 git_worker_take_diff(GitWorker* w, u32 slot, u32* version, GitDiffList* out) {
+    if (!w->started || slot >= GIT_DIFF_SLOTS) return 0;
     git_lock(w);
-    u32 now = atomic_load_u32(&w->diff_version);
+    GitDiffSlot* from = &w->diffs[slot];
+    u32 now = atomic_load_u32(&from->version);
     b32 changed = now != 0 && now != *version;
     if (changed) {
         // Only what is in use: the header, the used rows and the used paths.
-        GitDiffList* d = &w->diff;
+        GitDiffList* d = &from->list;
         memcpy(out->base, d->base, sizeof(out->base));
         out->base_len = d->base_len;
         out->file_count = d->file_count;
@@ -1587,6 +2063,8 @@ b32 git_worker_take_diff(GitWorker* w, u32* version, GitDiffList* out) {
         memcpy(out->adds, d->adds, n * sizeof(d->adds[0]));
         memcpy(out->dels, d->dels, n * sizeof(d->dels[0]));
         memcpy(out->flags, d->flags, n * sizeof(d->flags[0]));
+        memcpy(out->orig_start, d->orig_start, n * sizeof(d->orig_start[0]));
+        memcpy(out->orig_len, d->orig_len, n * sizeof(d->orig_len[0]));
         memcpy(out->paths, d->paths, d->paths_used);
         out->paths_used = d->paths_used;
         *version = now;
@@ -1595,13 +2073,15 @@ b32 git_worker_take_diff(GitWorker* w, u32* version, GitDiffList* out) {
     return changed;
 }
 
-b32 git_worker_diff_text(GitWorker* w, u32 version, u32 file, void (*take)(void* user, String text), void* user) {
-    if (!w->started || !version) return 0;
+b32 git_worker_diff_text(GitWorker* w, u32 slot, u32 version, u32 file, void (*take)(void* user, String text),
+                         void* user) {
+    if (!w->started || !version || slot >= GIT_DIFF_SLOTS) return 0;
     git_lock(w);
-    const GitDiffList* d = &w->diff;
-    b32 ok = atomic_load_u32(&w->diff_version) == version && file < d->file_count &&
-             (u64)d->text_start[file] + d->text_len[file] <= w->diff_text_len;
-    if (ok) take(user, str_make(w->diff_text + d->text_start[file], d->text_len[file]));
+    GitDiffSlot* from = &w->diffs[slot];
+    const GitDiffList* d = &from->list;
+    b32 ok = atomic_load_u32(&from->version) == version && file < d->file_count &&
+             (u64)d->text_start[file] + d->text_len[file] <= from->text_len;
+    if (ok) take(user, str_make(from->text + d->text_start[file], d->text_len[file]));
     git_unlock(w);
     return ok;
 }

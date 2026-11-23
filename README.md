@@ -550,6 +550,30 @@ software rasterizer.
     the panel is open; the list keeps the chosen file. A diff larger than
     4 MB (or with more than 4096 files) lists what fits and says the rest
     is not shown. `.diff` and `.patch` files open with the same colors.
+  * **Git > Git Changes** (also **View > Git Changes**) opens Visual
+    Studio's window of that name, docked with the Output panel: what differs
+    from the last commit, staged or not. On the left it lists each file with
+    its status (`M`, `A`, `D`, `R`, `!` for a conflict), whether it is
+    staged (`Staged`, `Partly`, `Untracked`) and the lines added and
+    removed; choosing one shows its change on the right, colored as a diff
+    (`git diff HEAD`; a file Git does not track yet shows its whole text as
+    added, read by the IDE). **Stage** and **Unstage** act on the chosen
+    file, **Stage All** and **Unstage All** on every file. **Undo
+    Changes...** asks first, then puts the chosen file back as it is in the
+    last commit, staged and on disk (`git restore --source=HEAD --staged
+    --worktree`); for a file Git does not track it says **Delete...** and
+    deletes it (`git clean`). Type a message and press Enter (or the
+    button) to commit: **Commit Staged** commits what is staged, and with
+    nothing staged **Commit All** stages every change first (`git add
+    --all`). Staging and committing ask you to save the open documents
+    first, since Git works with the files on disk, and Undo Changes asks you
+    to save the file's tab if it has unsaved edits; undone files open in
+    tabs are read again. Each command lists the changes again when
+    it is done, and so do saving documents (once the saves pause), coming back to the IDE and the
+    Git menu's commands while the window is open. The list holds 4096
+    files and 4 MB of diff text and says when more did not fit. File names
+    go to Git as literal paths after `--`, so none is taken for an option
+    or a pattern.
   * When a command (or another program) moves `HEAD`, the solution loads
     again, keeping the open documents and your place as Reload Solution
     does, and the open documents without unsaved changes are read again (on
