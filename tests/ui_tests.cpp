@@ -2051,6 +2051,43 @@ static void test_completion_view(void) {
     build_completion(&rig, &view);
     CHECK(!g_completion.open && caret_line() == STR("    alpha_other = "));
 
+    // A typo that matches nothing hides the list; Backspace back to a word
+    // that matches shows it again, and typing on keeps filtering it.
+    type_text(&rig, "alpha_vq");
+    build_completion(&rig, &view);
+    CHECK(!g_completion.open);
+    rig_key(&rig, UI_KEY_BACKSPACE, 0);
+    build_completion(&rig, &view);
+    CHECK(g_completion.open && g_completion.count == 1 && completion_choice() == STR("alpha_value"));
+    rig_key(&rig, UI_KEY_BACKSPACE, 0);
+    type_text(&rig, "qq");
+    build_completion(&rig, &view);
+    CHECK(!g_completion.open);
+    rig_key(&rig, UI_KEY_BACKSPACE, 0);
+    rig_key(&rig, UI_KEY_BACKSPACE, 0);
+    build_completion(&rig, &view);
+    CHECK(g_completion.open && g_completion.count == 2);
+    type_text(&rig, "o");
+    build_completion(&rig, &view);
+    CHECK(g_completion.open && g_completion.count == 1 && completion_choice() == STR("alpha_other"));
+    // Typing on after the typo, without Backspace, keeps it hidden; Escape
+    // on a hidden list is not used up by it.
+    type_text(&rig, "q");
+    build_completion(&rig, &view);
+    CHECK(!g_completion.open);
+    rig_key(&rig, UI_KEY_ESCAPE, 0);
+    ui = rig_begin(&rig);
+    ui_editor(ui, ui_id(ui, STR("editor")), ui_rect(0.0f, 0.0f, rig.vp.width, rig.vp.height), &g_editor, &view, 0, 0, &r);
+    ui_completion_frame(&g_completion, ui, &g_editor, &r);
+    CHECK(ui_key(ui, UI_KEY_ESCAPE, 0) && !g_completion.open && !g_completion.list_wanted);
+    rig_end(&rig);
+    rig_key(&rig, UI_KEY_BACKSPACE, 0);
+    build_completion(&rig, &view);
+    CHECK(!g_completion.open && caret_line() == STR("    alpha_other = alpha_o"));
+    rig_key(&rig, UI_KEY_BACKSPACE, UI_MOD_CTRL);
+    build_completion(&rig, &view);
+    CHECK(!g_completion.open && caret_line() == STR("    alpha_other = "));
+
     // A word typed out in full: Enter breaks the line as usual.
     type_text(&rig, "alpha_value");
     build_completion(&rig, &view);

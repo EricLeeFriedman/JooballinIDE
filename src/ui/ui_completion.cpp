@@ -37,6 +37,7 @@ void ui_completion_init(UiCompletion* c, CompletionWorker* worker) {
 static void ucp_close_list(UiCompletion* c) {
     c->list_wanted = 0;
     c->open = 0;
+    c->no_match = 0;
     c->explicit_open = 0;
     c->complete_word = 0;
     c->in_word = 0;
@@ -205,7 +206,19 @@ static void ucp_update_list(UiCompletion* c, EditorBuffer* e) {
             // Opened by typing: a word, or a member access whose type is known.
             keep = r->access != COMPLETION_ACCESS_NONE ? (r->resolved || r->prefix_len > 0) : r->prefix_len > 0;
         }
-        if (keep && !r->count && !r->searching) keep = 0;
+        if (keep && !r->count && !r->searching) {
+            if (r->prefix_len > 0) {
+                // Nothing matches the word typed so far: hide the list but
+                // keep following the word, so that Backspace or typing on
+                // shows it again once something matches.
+                c->no_match = 1;
+                c->complete_word = 0;
+                c->open = 0;
+                return;
+            }
+            keep = 0;
+        }
+        c->no_match = 0;
         if (!keep) {
             ucp_close_list(c);
             return;
@@ -227,6 +240,7 @@ static void ucp_start(UiCompletion* c, EditorBuffer* e, b32 explicit_open) {
     c->pending = 1;
     c->in_word = 0;
     c->navigated = 0;
+    c->no_match = 0;
     c->explicit_open = explicit_open;
 }
 
@@ -314,9 +328,11 @@ b32 ui_completion_key(UiCompletion* c, Ui* ui, EditorBuffer* e, const UiKeyEvent
         return 0;
     }
     if (c->list_wanted && mods == 0 && (k->key == UI_KEY_ESCAPE || k->key == UI_KEY_ENTER || k->key == UI_KEY_TAB)) {
-        // Nothing shows yet: the key does its usual work.
+        // Nothing shows yet: the key does its usual work. Escape is used up
+        // by a list still on its way, not by one hidden for matching nothing.
+        b32 hidden = c->no_match;
         ucp_close_list(c);
-        if (k->key == UI_KEY_ESCAPE && !c->signature_open) return 1;
+        if (k->key == UI_KEY_ESCAPE && !c->signature_open && !hidden) return 1;
     }
     if (c->signature_open && mods == 0) {
         const CompletionSignature* sig = &c->result->signature;
