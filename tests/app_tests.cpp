@@ -2421,13 +2421,15 @@ static void test_shell_window(void) {
     s32 item = (s32)m->popup_item_height;
     s32 sep = (s32)m->separator_height;
     // Solution Explorer, New Solution Explorer View, Output, Terminal, Find
-    // Results | Expand All, Collapse All | Zoom In, Zoom Out, Reset Zoom |
-    // Renderer Statistics, Dark Mode | Reset Layout.
+    // Results | Navigate Backward, Navigate Forward | Expand All, Collapse
+    // All | Zoom In, Zoom Out, Reset Zoom | Renderer Statistics, Dark Mode |
+    // Reset Layout.
     const u32 view_heights[] = { (u32)item, (u32)item, (u32)item, (u32)item, (u32)item, (u32)sep,
-                                 (u32)item, (u32)item, (u32)sep, (u32)item, (u32)item, (u32)item,
-                                 (u32)sep, (u32)item, (u32)item, (u32)sep, (u32)item };
+                                 (u32)item, (u32)item, (u32)sep, (u32)item, (u32)item, (u32)sep,
+                                 (u32)item, (u32)item, (u32)item, (u32)sep, (u32)item, (u32)item,
+                                 (u32)sep, (u32)item };
     s32 ix, iy;
-    shell_popup_item(0, view_heights, 14, &ix, &iy);
+    shell_popup_item(0, view_heights, 17, &ix, &iy);
     CHECK(!g_app.ui.light);
     shell_click(ix, iy);
     CHECK(g_app.ui.light && g_app.last_command == APP_CMD_DARK_MODE);
