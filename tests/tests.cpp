@@ -1602,7 +1602,8 @@ static void test_search_index_finds_files_and_symbols(void) {
         // Queries before any solution is indexed answer immediately.
         CHECK(search_now(index, SEARCH_SYMBOLS, "widget", r, ARRAY_COUNT(r)) == 0);
 
-        PlatformMemoryCounters before, after;
+        PlatformMemoryCounters before = {};
+        PlatformMemoryCounters after = {};
         platform_memory_counters(&before);
         search_index_begin(index, &s.tree, &s.sol, platform_absolute_path(&s.memory.permanent, &s.memory.scratch, str_cstr(fx.cache)));
         // A query posted while indexing runs is answered once the data is in.
@@ -2031,7 +2032,8 @@ static void test_content_search_streams_cancels_and_reuses_workers(void) {
         }
         CHECK(participating > 1 && scanned == x->file_count);
 
-        PlatformMemoryCounters before, after;
+        PlatformMemoryCounters before = {};
+        PlatformMemoryCounters after = {};
         platform_memory_counters(&before);
         for (u32 pass = 0; pass < 3; ++pass) {
             search_find_query(x, SEARCH_FIND_ALL, INVALID_INDEX, STR("StreamNeedle"));
@@ -3183,7 +3185,8 @@ static void test_find_all_references(void) {
         CHECK(progress.references > 0 && !progress.truncated);
         references_now(index, "Widget", &info); // warm up the workers
         u64 search_used = s.memory.search.used;
-        PlatformMemoryCounters before, after;
+        PlatformMemoryCounters before = {};
+        PlatformMemoryCounters after = {};
         platform_memory_counters(&before);
         u32 n = references_now(index, "Widget", &info);
         CHECK(n == 3 && info.total == 3 && info.files == 3 && info.generation != 0);
@@ -4761,11 +4764,146 @@ static void test_editor_braces(void) {
     CHECK(editor_type(&e, STR("}")) && editor_is(&e, "a {\n}\n}\n  b {\n  }\n  }") && editor_lines_ok(&e));
     CHECK(e.caret_count == 2 && e.carets[0].head == 5 && e.carets[1].head == 17);
 
+    // Inside a block comment nothing indents or dedents.
+    CHECK(editor_set_text(&e, STR("void f() {\n    /**\n     * see {")));
+    editor_set_caret(&e, editor_length(&e), editor_length(&e));
+    CHECK(editor_newline(&e) && editor_line(&e, 3) == STR("     "));
+    CHECK(editor_type(&e, STR("}")) && editor_line(&e, 3) == STR("     }"));
+    CHECK(editor_set_text(&e, STR("{\n    /* open {\n    ")));
+    editor_set_caret(&e, editor_length(&e), editor_length(&e));
+    CHECK(editor_type(&e, STR(")")) && editor_line(&e, 2) == STR("    )"));
+    // A dereference at the start of a line is code.
+    CHECK(editor_set_text(&e, STR("if (p) {\n    *p = 0;\n    ")));
+    editor_set_caret(&e, editor_length(&e), editor_length(&e));
+    CHECK(editor_type(&e, STR("}")) && editor_line(&e, 2) == STR("}"));
+    // Only closers, or a line of nothing but brackets, find no opener.
+    CHECK(editor_set_text(&e, STR("}}}\n)))]]]\n  ")));
+    editor_set_caret(&e, editor_length(&e), editor_length(&e));
+    CHECK(editor_type(&e, STR("}")) && editor_line(&e, 2) == STR("  }"));
+    {
+        static char brackets[4000];
+        brackets[0] = '{';
+        for (u32 i = 1; i < sizeof(brackets) - 1; ++i) brackets[i] = (i & 1) ? '{' : '(';
+        brackets[sizeof(brackets) - 1] = '\n';
+        CHECK(editor_set_text(&e, str_make(brackets, sizeof(brackets))));
+        editor_set_caret(&e, editor_length(&e), editor_length(&e));
+        CHECK(editor_insert(&e, STR("  ")));
+        CHECK(editor_type(&e, STR("}")) && editor_line(&e, 1) == STR("}"));   // the last '{' of many matches
+    }
+
+    {
+        // The opener comes before more matched pairs on its line than the
+        // scan keeps track of at once.
+        static char pairs[2 + 2 * 100 + 6];
+        u32 n = 0;
+        pairs[n++] = ' ';
+        pairs[n++] = '{';
+        for (u32 i = 0; i < 100; ++i) {
+            pairs[n++] = '{';
+            pairs[n++] = '}';
+        }
+        memcpy(pairs + n, "\n     ", 6);
+        n += 6;
+        CHECK(editor_set_text(&e, str_make(pairs, n)));
+        editor_set_caret(&e, n, n);
+        CHECK(editor_type(&e, STR("}")) && editor_line(&e, 1) == STR(" }"));
+    }
+
     // An edit that does not fit is refused whole.
     CHECK(editor_init(&e, &arena, 16, 16, 16, 64));
     CHECK(editor_set_text(&e, STR("{}0123456789abc")));
     editor_set_caret(&e, 1, 1);
     CHECK(!editor_newline(&e) && e.overflowed && editor_is(&e, "{}0123456789abc"));
+    free(block);
+}
+
+// A typed closing bracket looks back at most EDITOR_BRACKET_SCAN bytes, for
+// all carets together, and reads the text in place.
+static void test_editor_bracket_budget(void) {
+    u64 size = MB(8);
+    u8* block = (u8*)malloc(size);
+    Arena arena;
+    arena_init(&arena, block, size, "editor");
+    EditorBuffer e;
+    u32 capacity = EDITOR_BRACKET_SCAN * 3;
+    CHECK(editor_init(&e, &arena, capacity, capacity / 8, 64, 4096));
+    char* text = (char*)malloc(capacity);
+    const char filler[] = "    x = y;\n";   // 11 bytes, 10 of them scanned
+    u32 filler_len = (u32)sizeof(filler) - 1;
+    u32 budget_lines = EDITOR_BRACKET_SCAN / (filler_len - 1);   // filler lines the budget covers
+    u32 sixty = budget_lines * 6 / 10;
+    u32 fifty = budget_lines * 5 / 10;
+
+    // An opener just past the budget is not found; just inside it is.
+    for (u32 inside = 0; inside < 2; ++inside) {
+        u32 n = 0;
+        memcpy(text + n, "{\n", 2);
+        n += 2;
+        u32 lines = inside ? budget_lines - 1 : budget_lines + 1;
+        for (u32 i = 0; i < lines; ++i) {
+            memcpy(text + n, filler, filler_len);
+            n += filler_len;
+        }
+        memcpy(text + n, "    ", 4);
+        n += 4;
+        CHECK(editor_set_text(&e, str_make(text, n)));
+        editor_set_caret(&e, n, n);
+        CHECK(editor_type(&e, STR("}")));
+        String last = editor_line(&e, e.line_count - 1);
+        CHECK(inside ? last == STR("}") : last == STR("    }"));
+    }
+
+    // One line longer than the budget ends the scan.
+    {
+        u32 n = 0;
+        memcpy(text + n, "{\n", 2);
+        n += 2;
+        for (u32 i = 0; i < EDITOR_BRACKET_SCAN + 1; ++i) text[n++] = 'x';
+        memcpy(text + n, "\n  ", 3);
+        n += 3;
+        CHECK(editor_set_text(&e, str_make(text, n)));
+        editor_set_caret(&e, n, n);
+        CHECK(editor_type(&e, STR("}")) && editor_line(&e, 2) == STR("  }"));
+    }
+
+    // Carets share the budget: each alone finds its opener, together the
+    // second runs out.
+    {
+        u32 n = 0;
+        memcpy(text + n, "{\n", 2);
+        n += 2;
+        for (u32 i = 0; i < sixty; ++i) {
+            memcpy(text + n, filler, filler_len);
+            n += filler_len;
+        }
+        memcpy(text + n, "    \n{\n", 7);
+        u32 first = n + 4;
+        n += 7;
+        for (u32 i = 0; i < fifty; ++i) {
+            memcpy(text + n, filler, filler_len);
+            n += filler_len;
+        }
+        memcpy(text + n, "    ", 4);
+        n += 4;
+        u32 second = n;
+        CHECK(editor_set_text(&e, str_make(text, n)));
+        editor_set_caret(&e, second, second);
+        CHECK(editor_type(&e, STR("}")) && editor_line(&e, e.line_count - 1) == STR("}"));
+        CHECK(editor_set_text(&e, str_make(text, n)));
+        editor_set_caret(&e, first, first);
+        CHECK(editor_add_caret(&e, second, second));
+        // The scan reads in place and never touches the heap.
+        PlatformMemoryCounters before = {};
+        PlatformMemoryCounters after = {};
+        platform_memory_counters(&before);
+        CHECK(editor_type(&e, STR("}")));
+        platform_memory_counters(&after);
+        CHECK(after.heap_bytes == before.heap_bytes && after.private_bytes == before.private_bytes);
+        CHECK(editor_line(&e, sixty + 1) == STR("}"));
+        CHECK(editor_line(&e, e.line_count - 1) == STR("    }"));
+        CHECK(editor_lines_ok(&e));
+    }
+    free(text);
     free(block);
 }
 
@@ -14020,6 +14158,7 @@ int main(int argc, char** argv) {
     test_editor_multi_caret();
     test_editor_lines_cut_indent();
     test_editor_braces();
+    test_editor_bracket_budget();
     test_editor_undo_limits();
     test_editor_append_log();
     test_syntax_utf8();
