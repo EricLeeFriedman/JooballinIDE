@@ -2228,6 +2228,127 @@ static void test_completion_view(void) {
     arena_restore(mark);
 }
 
+// Where the Use Explicit Type popup is on screen (from the last frame's hits).
+static b32 explicit_type_point(Rig* rig, f32* x, f32* y) {
+    UiId want = ui_part_id(ui_id(&rig->ui, STR("explicit type")), 1);
+    for (f32 py = 0.5f; py < rig->vp.height; py += 1.0f) {
+        for (f32 px = 0.5f; px < rig->vp.width; px += 4.0f) {
+            u8 flags, layer;
+            if (ui_hit_test(&rig->vp, px, py, &flags, &layer) == want) {
+                *x = px + 4.0f;
+                *y = py + 2.0f;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static void caret_at(const char* find, u32 offset) {
+    String text = editor_text(&g_editor);
+    u32 n = (u32)strlen(find);
+    for (u32 i = 0; i + n <= text.len; ++i) {
+        if (memcmp(text.data + i, find, n) == 0) {
+            editor_set_caret(&g_editor, i + offset, i + offset);
+            return;
+        }
+    }
+    CHECK(!"caret_at: text not found");
+}
+
+static void test_explicit_type_view(void) {
+    ArenaMark mark = arena_mark(&g_arena);
+    Rig rig;
+    rig_init(&rig, 480.0f, 240.0f);
+    CHECK(editor_init(&g_editor, &g_arena, 65536, 4096, 1024, 65536));
+    CHECK(editor_set_text(&g_editor, STR("class P {\n"
+                                         "    void F() {\n"
+                                         "        var list = new List<string>();\n"
+                                         "        var count = 5;\n"
+                                         "        var u = Unknown();\n"
+                                         "        F();\n"
+                                         "    }\n"
+                                         "}\n")));
+    UiEditorView view;
+    ui_editor_view_init(&view);
+    ui_completion_init(&g_completion, &g_worker);
+    view.completion = &g_completion;
+    g_completion.enabled = 1;
+    g_completion.language = SOURCE_CSHARP;
+    ui_set_focus(&rig.ui, ui_id(&rig.ui, STR("editor")));
+    build_completion(&rig, &view);
+
+    // Ctrl+Shift+Space on a var offers its type; Enter writes it, and one
+    // undo brings the var back.
+    caret_at("var list", 1);
+    rig_key(&rig, UI_KEY_SPACE, UI_MOD_CTRL | UI_MOD_SHIFT);
+    ui_input_char(&rig.vp.input, ' ');
+    build_completion(&rig, &view);
+    CHECK(g_completion.action_open && strcmp(g_completion.action.text, "List<string>") == 0);
+    CHECK(caret_line() == STR("        var list = new List<string>();"));   // no space typed
+    f32 x = 0.0f, y = 0.0f;
+    CHECK(explicit_type_point(&rig, &x, &y));
+    rig_key(&rig, UI_KEY_ENTER, 0);
+    build_completion(&rig, &view);
+    CHECK(!g_completion.action_open && caret_line() == STR("        List<string> list = new List<string>();"));
+    CHECK(editor_undo(&g_editor) && caret_line() == STR("        var list = new List<string>();"));
+    build_completion(&rig, &view);
+
+    // Escape closes it, and so does any other key, which does its usual work.
+    caret_at("var count", 0);
+    rig_key(&rig, UI_KEY_SPACE, UI_MOD_CTRL | UI_MOD_SHIFT);
+    build_completion(&rig, &view);
+    CHECK(g_completion.action_open && strcmp(g_completion.action.text, "int") == 0);
+    rig_key(&rig, UI_KEY_ESCAPE, 0);
+    build_completion(&rig, &view);
+    CHECK(!g_completion.action_open && caret_line() == STR("        var count = 5;"));
+    rig_key(&rig, UI_KEY_SPACE, UI_MOD_CTRL | UI_MOD_SHIFT);
+    build_completion(&rig, &view);
+    CHECK(g_completion.action_open);
+    rig_key(&rig, UI_KEY_END, 0);
+    build_completion(&rig, &view);
+    CHECK(!g_completion.action_open && caret_line() == STR("        var count = 5;"));
+
+    // A click writes it.
+    caret_at("var count", 3);
+    rig_key(&rig, UI_KEY_SPACE, UI_MOD_CTRL | UI_MOD_SHIFT);
+    build_completion(&rig, &view);
+    build_completion(&rig, &view);
+    CHECK(g_completion.action_open && explicit_type_point(&rig, &x, &y));
+    rig_move(&rig, x, y);
+    rig_press(&rig, UI_BUTTON_LEFT);
+    rig_release(&rig, UI_BUTTON_LEFT);
+    build_completion(&rig, &view);
+    CHECK(!g_completion.action_open && caret_line() == STR("        int count = 5;"));
+
+    // A type that is not known is said to be; Enter then writes nothing.
+    caret_at("var u", 1);
+    rig_key(&rig, UI_KEY_SPACE, UI_MOD_CTRL | UI_MOD_SHIFT);
+    build_completion(&rig, &view);
+    CHECK(g_completion.action_open && g_completion.action.len == 0);
+    rig_key(&rig, UI_KEY_ENTER, 0);
+    build_completion(&rig, &view);
+    CHECK(!g_completion.action_open && caret_line() == STR("        var u = Unknown();"));
+
+    // Anywhere else Ctrl+Shift+Space is parameter info, as before.
+    caret_at("F();", 2);
+    rig_key(&rig, UI_KEY_SPACE, UI_MOD_CTRL | UI_MOD_SHIFT);
+    build_completion(&rig, &view);
+    CHECK(!g_completion.action_open);
+
+    // A document changed between the question and the click is left alone.
+    caret_at("var u", 1);
+    rig_key(&rig, UI_KEY_SPACE, UI_MOD_CTRL | UI_MOD_SHIFT);
+    build_completion(&rig, &view);
+    CHECK(g_completion.action_open);
+    g_completion.action.var_start += 1;   // as if the text moved under it
+    g_completion.action.len = 3;
+    rig_key(&rig, UI_KEY_ENTER, 0);
+    build_completion(&rig, &view);
+    CHECK(!g_completion.action_open && caret_line() == STR("        var u = Unknown();"));
+    arena_restore(mark);
+}
+
 static void test_completion_golden(void) {
     ArenaMark mark = arena_mark(&g_arena);
     Rig rig;
@@ -3034,6 +3155,7 @@ int main(void) {
         CHECK(dotnet_colors_memory_required() < MB(4));
     }
     test_completion_view();
+    test_explicit_type_view();
     test_completion_golden();
     completion_worker_shutdown(&g_worker);
     test_dock_view();

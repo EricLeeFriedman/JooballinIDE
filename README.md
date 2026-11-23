@@ -259,6 +259,14 @@ software rasterizer.
   at once when only one name matches). Class bodies the document declares
   are used before the index has them (unsaved, or no solution open); other
   text files complete the document's own words.
+  * On the `var` of a C# local, `Ctrl+Shift+Space` offers **Use explicit
+    type** instead of parameter info: `Enter`, `Tab` or a click writes the
+    type in place of `var` (`var list = new List<string>();` becomes
+    `List<string> list = ...`), as one undo step. It works for literals,
+    `new`, casts, `as`, `await` of a `Task<T>`, `foreach` over arrays and
+    collections, and chains of locals, members and calls whose declared
+    type is known; when the type is not known for certain it says so
+    rather than guess.
   * In a C# `using` directive (`using`, `global using`, `using static`,
     `using Alias =`) the list holds namespaces, one part at a time:
     `using System.` lists `Collections`, `IO`, `Text`, ... They come from
@@ -336,6 +344,21 @@ software rasterizer.
   selected, and `Escape` returns to the document. When the index ran out of
   room, the status line says how many source files have no references
   indexed.
+* **Edit > Rename...** (`Alt+Shift+R`, Visual Studio's `Ctrl+R, Ctrl+R`, or
+  the editor's context menu) renames the identifier at the caret and every
+  reference to it in the solution's C/C++ and C# files, by the same lexical
+  rules as Find All References. A bar over the document takes the new name
+  (it must be an identifier, not a keyword) while the Find Results panel
+  shows what will change; `Enter` renames and `Escape` cancels. If the index
+  is still being built, `Enter` waits for it without blocking. Open documents
+  are edited in place, unsaved, and one `Ctrl+Z` puts each back; if one of
+  them cannot take the rename, nothing is renamed. Every other file that
+  references the name is rewritten on disk on a background thread (through a
+  temporary file, a UTF-8 byte order mark kept). The status bar shows the
+  progress and the result; files that could not be renamed (not UTF-8,
+  larger than 2 MB, or unreadable) are listed in a message. The live index
+  (below) picks up both the edited documents and the rewritten files, so a
+  second rename or Find All References sees the new name.
 * The first three open a search box over the window that opens instantly,
   even while the solution is still loading or being indexed; results appear
   and improve as the index fills in. Arrows choose a result, `Enter` (or a

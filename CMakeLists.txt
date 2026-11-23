@@ -93,6 +93,8 @@ set(JOOBALLIN_CORE_SOURCES
     src/code/finder.cpp
     src/code/editor.h
     src/code/editor.cpp
+    src/code/rename.h
+    src/code/rename.cpp
     # ide/ - what the IDE does, without UI: workspace, build, debug, create, terminal, Git, updates.
     src/ide/workspace.h
     src/ide/workspace.cpp
@@ -113,6 +115,8 @@ set(JOOBALLIN_CORE_SOURCES
     src/ide/exclusions.cpp
     src/ide/reveal.h
     src/ide/reveal.cpp
+    src/ide/rename_files.h
+    src/ide/rename_files.cpp
     src/ide/jumplist.h
     src/ide/jumplist.cpp
     src/ide/terminal.h
