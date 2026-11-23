@@ -5895,6 +5895,201 @@ static void test_completion_worker(void) {
     completion_fixture_destroy(&f);
 }
 
+// Use Explicit Type at the '|' of `marked` (C#): the type, "" when the
+// caret is on a var whose type is not known, "-" when it is on no var.
+static CompletionExplicitType g_explicit;
+static const char* explicit_type(const char* marked, SearchIndex* index = 0, u32 file = INVALID_INDEX,
+                                 CompletionFiles* files = 0) {
+    CompletionSource src;
+    memset(&src, 0, sizeof(src));
+    src.language = SOURCE_CSHARP;
+    src.text = g_completion_text;
+    src.caret = caret_text(marked, g_completion_text, sizeof(g_completion_text));
+    src.length = (u32)strlen(g_completion_text);
+    src.file = file;
+    src.files = files;
+    b32 found = completion_explicit_type(index, &src, &g_context, &g_explicit);
+    if (found != (g_explicit.len > 0)) return "mismatch";
+    if (!g_explicit.var_len) return "-";
+    if (str_make(g_completion_text + g_explicit.var_start, g_explicit.var_len) != STR("var")) return "bad range";
+    return g_explicit.len ? g_explicit.text : "";
+}
+
+static void test_completion_explicit_type(void) {
+    // Literals.
+    CHECK(strcmp(explicit_type("void F() { |var a = 5; }"), "int") == 0);
+    CHECK(strcmp(explicit_type("void F() { va|r a = 5; }"), "int") == 0);
+    CHECK(strcmp(explicit_type("void F() { var| a = 5; }"), "int") == 0);
+    CHECK(strcmp(explicit_type("var a = -2147483648;|"), "-") == 0);         // not on the var
+    CHECK(strcmp(explicit_type("|var a = -2147483648;"), "int") == 0);
+    CHECK(strcmp(explicit_type("|var a = 3000000000;"), "uint") == 0);
+    CHECK(strcmp(explicit_type("|var a = -3000000000;"), "long") == 0);
+    CHECK(strcmp(explicit_type("|var a = -9223372036854775808;"), "long") == 0);
+    CHECK(strcmp(explicit_type("|var a = -9223372036854775809;"), "") == 0);
+    // Hex and binary literals have their own type before the minus.
+    CHECK(strcmp(explicit_type("|var a = -0x7FFFFFFF;"), "int") == 0);
+    CHECK(strcmp(explicit_type("|var a = -0x80000000;"), "long") == 0);
+    CHECK(strcmp(explicit_type("|var a = -0b10000000000000000000000000000000;"), "long") == 0);
+    CHECK(strcmp(explicit_type("|var a = -0x7FFFFFFFFFFFFFFF;"), "long") == 0);
+    CHECK(strcmp(explicit_type("|var a = -0x8000000000000000;"), "") == 0);
+    CHECK(strcmp(explicit_type("|var a = -0x5L;"), "long") == 0);
+    CHECK(strcmp(explicit_type("|var a = 0x7FFFFFFFFFFFFFFF;"), "long") == 0);
+    CHECK(strcmp(explicit_type("|var a = 0xFFFFFFFFFFFFFFFF;"), "ulong") == 0);
+    CHECK(strcmp(explicit_type("|var a = 5L;"), "long") == 0);
+    CHECK(strcmp(explicit_type("|var a = 5u;"), "uint") == 0);
+    CHECK(strcmp(explicit_type("|var a = 5UL;"), "ulong") == 0);
+    CHECK(strcmp(explicit_type("|var a = 1_000;"), "int") == 0);
+    CHECK(strcmp(explicit_type("|var a = 2.5;"), "double") == 0);
+    CHECK(strcmp(explicit_type("|var a = 1e3;"), "double") == 0);
+    CHECK(strcmp(explicit_type("|var a = 2.5f;"), "float") == 0);
+    CHECK(strcmp(explicit_type("|var a = 2m;"), "decimal") == 0);
+    CHECK(strcmp(explicit_type("|var a = 0x1F;"), "int") == 0);              // F is a hex digit
+    CHECK(strcmp(explicit_type("|var a = \"text\";"), "string") == 0);
+    CHECK(strcmp(explicit_type("|var a = $\"{x} {y}\";"), "string") == 0);
+    CHECK(strcmp(explicit_type("|var a = @\"c:\\dir\";"), "string") == 0);
+    CHECK(strcmp(explicit_type("|var a = 'c';"), "char") == 0);
+    CHECK(strcmp(explicit_type("|var a = true;"), "bool") == 0);
+    // Creation, casts and operators that name their type.
+    CHECK(strcmp(explicit_type("|var list = new List<string>();"), "List<string>") == 0);
+    CHECK(strcmp(explicit_type("|var map = new Dictionary< string ,List<int> >();"),
+                 "Dictionary<string, List<int>>") == 0);
+    CHECK(strcmp(explicit_type("|var o = new Options { Size = 3, Name = \"n\" };"), "Options") == 0);
+    CHECK(strcmp(explicit_type("|var o = new Ns.Options(1) { Size = 3 };"), "Ns.Options") == 0);
+    CHECK(strcmp(explicit_type("|var a = new int[10];"), "int[]") == 0);
+    CHECK(strcmp(explicit_type("|var a = new int[3, f(1, 2)];"), "int[,]") == 0);
+    CHECK(strcmp(explicit_type("|var a = new string[] { \"a\", \"b\" };"), "string[]") == 0);
+    CHECK(strcmp(explicit_type("|var a = new int[3][];"), "int[][]") == 0);
+    CHECK(strcmp(explicit_type("|var a = (long)count;"), "long") == 0);
+    CHECK(strcmp(explicit_type("|var a = (IList<int>)items.Values;"), "IList<int>") == 0);
+    CHECK(strcmp(explicit_type("|var a = item as Circle;"), "Circle") == 0);
+    CHECK(strcmp(explicit_type("|var a = item is Circle;"), "bool") == 0);
+    CHECK(strcmp(explicit_type("|var a = typeof(int);"), "Type") == 0);
+    CHECK(strcmp(explicit_type("|var a = nameof(Foo);"), "string") == 0);
+    CHECK(strcmp(explicit_type("|var a = default(KeyValuePair<int, string>);"), "KeyValuePair<int, string>") == 0);
+    // What is not known is not guessed.
+    CHECK(strcmp(explicit_type("|var a = new();"), "") == 0);
+    CHECK(strcmp(explicit_type("|var a = new { X = 1 };"), "") == 0);
+    CHECK(strcmp(explicit_type("|var a = new[] { 1, 2 };"), "") == 0);
+    CHECK(strcmp(explicit_type("|var a = new Foo().Bar();"), "") == 0);
+    CHECK(strcmp(explicit_type("|var a = 1 + 2.0;"), "") == 0);
+    CHECK(strcmp(explicit_type("|var a = (a) - b;"), "") == 0);
+    CHECK(strcmp(explicit_type("|var a = (1 + 2);"), "") == 0);
+    CHECK(strcmp(explicit_type("|var a = x => x + 1;"), "") == 0);
+    CHECK(strcmp(explicit_type("|var a = null;"), "") == 0);
+    CHECK(strcmp(explicit_type("|var a = Unknown();"), "") == 0);
+    CHECK(strcmp(explicit_type("|var a = 5"), "") == 0);                    // unfinished
+    CHECK(strcmp(explicit_type("|var a = 99999999999999999999;"), "") == 0);
+    CHECK(strcmp(explicit_type("|var a = -5u;"), "") == 0);
+    CHECK(strcmp(explicit_type("|var a = \"x\"u8;"), "") == 0);
+    CHECK(strcmp(explicit_type("|var a = 1, b = 2;"), "") == 0);
+    // Damaged declarations: brackets that do not pair are not a type.
+    CHECK(strcmp(explicit_type("Task<(a]> Foo(); void F() { foreach (|var x in await Foo()) { } }"), "") == 0);
+    CHECK(strcmp(explicit_type("Task<a]> Foo(); void F() { foreach (|var x in await Foo()) { } }"), "") == 0);
+    CHECK(strcmp(explicit_type("List<(a]> Foo(); void F() { foreach (|var x in Foo()) { } }"), "") == 0);
+    CHECK(strcmp(explicit_type("(a] Foo(); void F() { |var x = Foo(); }"), "") == 0);
+    CHECK(strcmp(explicit_type("|var x = (List<(a]>)y;"), "") == 0);
+    // Not a local's var.
+    CHECK(strcmp(explicit_type("|var (a, b) = (1, 2);"), "-") == 0);
+    CHECK(strcmp(explicit_type("// |var a = 5;\n"), "-") == 0);
+    CHECK(strcmp(explicit_type("string s = \"|var a = 5;\";"), "-") == 0);
+    CHECK(strcmp(explicit_type("int |variable = 5;"), "-") == 0);
+    CHECK(strcmp(explicit_type("x.|var = 5;"), "-") == 0);
+    CHECK(strcmp(explicit_type("int @|var = 5;"), "-") == 0);
+    CHECK(strcmp(explicit_type("|var == 5;"), "-") == 0);
+
+    // The document's own declarations, as completion resolves them.
+    static const char* const document =
+        "class Shape {\n"
+        "    public string? Name { get; set; }\n"
+        "    public Dictionary<string, List<int>> Groups;\n"
+        "    public int[] Sizes;\n"
+        "    public Task<Shape> LoadAsync() { return null; }\n"
+        "    public ValueTask<int> CountAsync() { return default; }\n"
+        "    public Task SaveAsync() { return null; }\n"
+        "    public T Get<T>() { return default; }\n"
+        "}\n"
+        "class Program {\n"
+        "    Shape _shape;\n"
+        "    async Task Run(Shape shape, List<Shape> shapes) {\n"
+        "        %s\n"
+        "    }\n"
+        "}\n";
+    static const char* const cases[][2] = {
+        { "|var n = shape.Name;", "string?" },
+        { "|var g = shape.Groups;", "Dictionary<string, List<int>>" },
+        { "|var g = _shape.Groups;", "Dictionary<string, List<int>>" },
+        { "|var s = shape;", "Shape" },
+        { "|var s = shapes;", "List<Shape>" },
+        { "var copy = shape; |var again = copy;", "Shape" },
+        { "|var t = shape.LoadAsync();", "Task<Shape>" },
+        { "|var t = await shape.LoadAsync();", "Shape" },
+        { "|var t = await shape.CountAsync();", "int" },
+        { "|var t = await shape.SaveAsync();", "" },                 // nothing comes of it
+        { "|var t = shape.Get<int>();", "" },
+        { "|var t = shape.Sizes[0];", "" },
+        { "|var t = shape?.Name;", "" },
+        { "foreach (|var s in shapes) { }", "Shape" },
+        { "foreach (|var size in shape.Sizes) { }", "int" },
+        { "foreach (|var pair in shape.Groups) { }", "KeyValuePair<string, List<int>>" },
+        { "foreach (|var c in shape.Name) { }", "" },              // string? may be null
+        { "foreach (|var c in \"abc\") { }", "char" },
+        { "foreach (|var s in shape) { }", "" },                   // not a known collection
+        { "for (|var i = 0; i < 10; ++i) { }", "int" },
+        { "using (|var s = new Shape()) { }", "Shape" },
+        { "foreach (|var s = shapes) { }", "" },
+    };
+    for (u32 i = 0; i < ARRAY_COUNT(cases); ++i) {
+        char marked[2048];
+        snprintf(marked, sizeof(marked), document, cases[i][0]);
+        const char* got = explicit_type(marked);
+        if (strcmp(got, cases[i][1]) != 0) printf("  explicit type of `%s`: `%s`\n", cases[i][0], got);
+        CHECK(strcmp(got, cases[i][1]) == 0);
+    }
+
+    // Declarations of other files, from the index.
+    CompletionFixture f;
+    CHECK(completion_fixture_create(&f));
+    if (f.s.ok) {
+        u32 file = completion_file(&f, "Tools.cs");
+        static const char* const indexed[][2] = {
+            { "using Tools;\nclass P { void F() { |var r = Runner.Make(); } }", "Runner" },
+            { "using Tools;\nclass P { void F() { |var j = Runner.Make().Current; } }", "Job" },
+            { "using Tools;\nclass P { void F() { |var id = Runner.Make().Current.Id; } }", "int" },
+            { "using Tools;\nclass P { void F(Runner r) { |var j = r.Current; } }", "Job" },
+            { "using Tools;\nclass P { void F(Job j) { |var n = j.Start(1); } }", "" },   // void
+        };
+        for (u32 i = 0; i < ARRAY_COUNT(indexed); ++i) {
+            const char* got = explicit_type(indexed[i][0], &f.s.index, file, &f.files);
+            if (strcmp(got, indexed[i][1]) != 0) printf("  explicit type of `%s`: `%s`\n", indexed[i][0], got);
+            CHECK(strcmp(got, indexed[i][1]) == 0);
+        }
+    }
+    completion_fixture_destroy(&f);
+
+    // Every caret of every case, and damaged text, answers without reading
+    // outside the document.
+    for (u32 i = 0; i < ARRAY_COUNT(cases); ++i) {
+        char marked[2048];
+        snprintf(marked, sizeof(marked), document, cases[i][0]);
+        static char text[2048];
+        u32 bar = caret_text(marked, text, sizeof(text));
+        u32 len = (u32)strlen(text);
+        for (u32 cut = bar; cut <= len; cut += 7) {
+            for (u32 caret = 0; caret <= cut; ++caret) {
+                CompletionSource src;
+                memset(&src, 0, sizeof(src));
+                src.language = SOURCE_CSHARP;
+                src.text = text;
+                src.length = cut;
+                src.caret = caret;
+                completion_explicit_type(0, &src, &g_context, &g_explicit);
+                CHECK(g_explicit.len < sizeof(g_explicit.text) &&
+                      (!g_explicit.var_len || g_explicit.var_start + g_explicit.var_len <= cut));
+            }
+        }
+    }
+}
+
 static void test_completion_parameter_info(void) {
     CompletionFixture f;
     CHECK(completion_fixture_create(&f));
@@ -14344,6 +14539,7 @@ int main(int argc, char** argv) {
     test_completion_ranks_members_and_locals();
     test_completion_member_lists();
     test_completion_parameter_info();
+    test_completion_explicit_type();
     test_completion_document_classes();
     test_completion_survives_every_caret();
     test_completion_worker();
