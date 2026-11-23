@@ -17,6 +17,11 @@
 // group of the main window stays when its last panel leaves, so documents
 // always have a place to open; every other group disappears when it empties
 // and its sibling takes the space.
+//
+// The tab history is the order documents were activated in, like a browser's:
+// activating a document other than the current entry drops the entries ahead
+// of it and adds it; stepping back and forward moves along the entries
+// without changing them. A closed document leaves the history.
 #pragma once
 
 #include "ui/ui.h"
@@ -25,6 +30,7 @@
 #define DOCK_MAX_NODES 512
 #define DOCK_MAX_WINDOWS 16
 #define DOCK_RATIO_MIN 0.05f
+#define DOCK_HISTORY 64          // tab history entries; the oldest go first
 
 enum DockNodeKind {
     DOCK_NODE_FREE = 0,
@@ -91,6 +97,11 @@ struct Dock {
     u32    flyout;             // the auto-hidden panel shown, or INVALID_INDEX
     u32    hidden_groups;      // counter for panel_hidden_group
     u32    version;            // changes whenever the layout changes
+
+    // Tab history: document panels, oldest first, no two neighbors equal.
+    u32    history[DOCK_HISTORY];
+    u32    history_count;
+    u32    history_position;   // the current entry (below history_count when there is one)
 };
 
 void dock_init(Dock* d);
@@ -116,6 +127,13 @@ b32  dock_panel_shown(const Dock* d, u32 panel);
 // Makes the panel its group's shown tab and the active panel. An auto-hidden
 // panel slides out.
 void dock_activate(Dock* d, u32 panel);
+
+// The document `step` entries back (negative) or forward (positive) in the
+// tab history, made the current entry; INVALID_INDEX (and nothing changes)
+// when the history does not go that far. The caller activates it.
+u32  dock_history_step(Dock* d, s32 step);
+// Whether the tab history goes back (step < 0) or forward (step > 0) by one.
+b32  dock_history_can_step(const Dock* d, s32 step);
 
 // ---------------------------------------------------------------------------
 // Placing panels. Each moves the panel from wherever it is; returns 0 (and

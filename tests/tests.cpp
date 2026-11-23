@@ -6650,6 +6650,78 @@ static void test_dock_layout_and_moves(void) {
     CHECK(d->node_count == 5 && dock_validate(d));
 }
 
+// The mouse's back and forward buttons walk the tab history like a browser's.
+static void test_dock_tab_history(void) {
+    Dock* d = &g_dock;
+    u32 explorer, documents;
+    test_dock_default(d, &explorer, &documents);
+    CHECK(!dock_history_can_step(d, -1) && !dock_history_can_step(d, 1));
+    CHECK(dock_history_step(d, -1) == INVALID_INDEX && dock_history_step(d, 1) == INVALID_INDEX);
+    u32 a = dock_panel_add(d, TEST_PANEL_DOCUMENT, 1, DOCK_PANEL_DOCUMENT);
+    u32 b = dock_panel_add(d, TEST_PANEL_DOCUMENT, 2, DOCK_PANEL_DOCUMENT);
+    u32 c = dock_panel_add(d, TEST_PANEL_DOCUMENT, 3, DOCK_PANEL_DOCUMENT);
+    // Opening documents and clicking tabs adds to the history.
+    CHECK(dock_place_document(d, a) && dock_place_document(d, b) && dock_place_document(d, c));
+    dock_activate(d, a);
+    // Tool windows and activating the current document again add nothing.
+    dock_activate(d, explorer);
+    dock_activate(d, a);
+    CHECK(d->history_count == 4 && dock_validate(d));
+    // Back: c, b, a; then the history ends.
+    CHECK(dock_history_step(d, -1) == c);
+    dock_activate(d, c);
+    CHECK(dock_history_step(d, -1) == b);
+    dock_activate(d, b);
+    CHECK(dock_history_step(d, -1) == a);
+    dock_activate(d, a);
+    CHECK(!dock_history_can_step(d, -1) && dock_history_step(d, -1) == INVALID_INDEX);
+    CHECK(d->history_count == 4 && d->active_document == a && dock_validate(d));
+    // Forward again.
+    CHECK(dock_history_can_step(d, 1) && dock_history_step(d, 1) == b);
+    dock_activate(d, b);
+    CHECK(d->history_count == 4);
+    // Activating another document drops the entries ahead: b, then c, is now
+    // the end.
+    dock_activate(d, c);
+    CHECK(d->history_count == 3 && !dock_history_can_step(d, 1));
+    CHECK(dock_history_step(d, -1) == b);
+    dock_activate(d, b);
+
+    // A closed document leaves the history, and neighbors left equal join.
+    // History a b c with b current; closing b leaves a c.
+    dock_panel_remove(d, b);
+    CHECK(dock_validate(d) && d->history_count == 2);
+    CHECK(d->history[d->history_position] == d->active_document);
+    for (u32 i = 0; i < d->history_count; ++i) CHECK(d->history[i] != b);
+    // A new document can reuse b's handle without inheriting its entries.
+    u32 e = dock_panel_add(d, TEST_PANEL_DOCUMENT, 4, DOCK_PANEL_DOCUMENT);
+    CHECK(dock_place_document(d, e) && d->history[d->history_position] == e && dock_validate(d));
+    // a e a e: closing e joins the two a entries into one.
+    dock_activate(d, a);
+    dock_activate(d, e);
+    dock_activate(d, a);
+    dock_activate(d, e);
+    dock_panel_remove(d, e);
+    CHECK(dock_validate(d));
+    CHECK(d->history[d->history_position] == d->active_document);
+    // Closing every document empties it.
+    dock_panel_remove(d, a);
+    dock_panel_remove(d, c);
+    CHECK(d->history_count == 0 && dock_validate(d) && !dock_history_can_step(d, -1));
+
+    // Full is not fatal: the oldest entries go first.
+    u32 x = dock_panel_add(d, TEST_PANEL_DOCUMENT, 5, DOCK_PANEL_DOCUMENT);
+    u32 y = dock_panel_add(d, TEST_PANEL_DOCUMENT, 6, DOCK_PANEL_DOCUMENT);
+    CHECK(dock_place_document(d, x) && dock_place_document(d, y));
+    for (u32 i = 0; i < DOCK_HISTORY * 2; ++i) dock_activate(d, (i & 1) ? y : x);
+    CHECK(d->history_count == DOCK_HISTORY && d->history_position == DOCK_HISTORY - 1 && dock_validate(d));
+    CHECK(d->history[DOCK_HISTORY - 1] == y && d->history[0] == x);
+    u32 steps = 0;
+    while (dock_history_step(d, -1) != INVALID_INDEX) ++steps;
+    CHECK(steps == DOCK_HISTORY - 1 && d->history_position == 0);
+    CHECK(dock_history_step(d, DOCK_HISTORY) == INVALID_INDEX && dock_history_step(d, -1000000) == INVALID_INDEX);
+}
+
 static void test_dock_hide_and_float(void) {
     Dock* d = &g_dock;
     u32 explorer, documents;
@@ -15514,6 +15586,7 @@ int main(int argc, char** argv) {
     test_completion_worker_colors();
     test_completion_worker_assembly_reference();
     test_dock_layout_and_moves();
+    test_dock_tab_history();
     test_dock_hide_and_float();
     test_dock_save_load();
     test_build_configurations_sln_unreal();

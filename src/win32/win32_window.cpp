@@ -71,6 +71,8 @@ u16 win32_ui_key(WPARAM vk) {
     case VK_SUBTRACT: return UI_KEY_MINUS;
     case VK_APPS: return UI_KEY_MENU;
     case VK_OEM_3: return UI_KEY_BACKQUOTE;
+    case VK_BROWSER_BACK: return UI_KEY_BACK;
+    case VK_BROWSER_FORWARD: return UI_KEY_FORWARD;
     default: return UI_KEY_NONE;
     }
 }
@@ -330,7 +332,7 @@ static void win32_key(Win32Window* window, WPARAM vk) {
     }
     window->alt_pending = 0;
     if (vk == VK_F10 && !(mods & (UI_MOD_CTRL | UI_MOD_ALT))) key = (u16)((mods & UI_MOD_SHIFT) ? UI_KEY_MENU : UI_KEY_ALT);
-    if (key == UI_KEY_MENU || key == UI_KEY_ALT) mods = 0;
+    if (key == UI_KEY_MENU || key == UI_KEY_ALT || key == UI_KEY_BACK || key == UI_KEY_FORWARD) mods = 0;
     if (key != UI_KEY_NONE) ui_input_key(&window->viewport.input, key, mods);
     window->dirty = 1;
 }
@@ -431,6 +433,26 @@ LRESULT win32_window_message(Win32Window* window, UINT message, WPARAM wparam, L
     case WM_MBUTTONUP:
         win32_mouse_button(window, UI_BUTTON_MIDDLE, 0, 0, lparam);
         return 0;
+    // The mouse's back and forward buttons walk the tab history (as Browser
+    // Back and Forward do on keyboards: win32_ui_key). The button's release
+    // is answered too, so Windows does not turn it into a second press as
+    // WM_APPCOMMAND. Mice whose drivers send only WM_APPCOMMAND come there.
+    case WM_XBUTTONDOWN:
+    case WM_XBUTTONDBLCLK:
+        ui_input_key(input, GET_XBUTTON_WPARAM(wparam) == XBUTTON1 ? (u16)UI_KEY_BACK : (u16)UI_KEY_FORWARD, 0);
+        window->dirty = 1;
+        return TRUE;
+    case WM_XBUTTONUP:
+        return TRUE;
+    case WM_APPCOMMAND: {
+        short app_command = GET_APPCOMMAND_LPARAM(lparam);
+        // Keyboard keys came as WM_KEYDOWN already.
+        if (GET_DEVICE_LPARAM(lparam) == FAPPCOMMAND_KEY) break;
+        if (app_command != APPCOMMAND_BROWSER_BACKWARD && app_command != APPCOMMAND_BROWSER_FORWARD) break;
+        ui_input_key(input, app_command == APPCOMMAND_BROWSER_BACKWARD ? (u16)UI_KEY_BACK : (u16)UI_KEY_FORWARD, 0);
+        window->dirty = 1;
+        return TRUE;
+    }
     case WM_MOUSEWHEEL:
     case WM_MOUSEHWHEEL: {
         POINT pt = win32_client_point(hwnd, lparam);

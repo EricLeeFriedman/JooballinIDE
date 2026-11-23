@@ -190,6 +190,11 @@ software rasterizer.
   its folders, selects it and scrolls to it, like Visual Studio's option of
   that name. Each view has its own, kept between runs. The Folder Explorer
   of an opened folder tracks the active file the same way.
+* **View > Navigate Backward**/**Navigate Forward** (the mouse's back and
+  forward buttons, or a keyboard's Browser Back and Forward keys) walk the
+  tab history: the documents in the order they were activated, like a
+  browser's history. Activating another tab drops the entries ahead; a
+  closed tab leaves the history.
   Right-clicking a file, project or solution (or a document's tab) offers
   **Open Containing Folder in File Explorer** (the file selected) and **Open
   Containing Folder in Terminal** (Windows Terminal, else `cmd.exe`); a

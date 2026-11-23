@@ -747,6 +747,27 @@ static void test_shell_solution(void) {
         u32 head = e->carets[e->primary].head;
         CHECK(editor_line_of(e, head) == 2 && head - editor_line_start(e, 2) == 8);
         CHECK(ui_has_focus(&g_app.ui, app_document_id(doc)));
+        // The mouse's back button returns to the tab F12 left and its
+        // forward button comes back, each with the keyboard focus. Past the
+        // end of the tab history nothing changes.
+        SendMessageW(hwnd, WM_XBUTTONDOWN, MAKEWPARAM(0, XBUTTON1), client_lparam(10, 10));
+        SendMessageW(hwnd, WM_XBUTTONUP, MAKEWPARAM(0, XBUTTON1), client_lparam(10, 10));
+        settle_shell();
+        CHECK(g_app.last_command == APP_CMD_NAVIGATE_BACKWARD && app_active_document() == user);
+        CHECK(ui_has_focus(&g_app.ui, app_document_id(user)) && app_document_count() == 2);
+        SendMessageW(hwnd, WM_XBUTTONDOWN, MAKEWPARAM(0, XBUTTON2), client_lparam(10, 10));
+        SendMessageW(hwnd, WM_XBUTTONUP, MAKEWPARAM(0, XBUTTON2), client_lparam(10, 10));
+        settle_shell();
+        CHECK(g_app.last_command == APP_CMD_NAVIGATE_FORWARD && app_active_document() == doc);
+        CHECK(ui_has_focus(&g_app.ui, app_document_id(doc)));
+        SendMessageW(hwnd, WM_XBUTTONDOWN, MAKEWPARAM(0, XBUTTON2), client_lparam(10, 10));
+        SendMessageW(hwnd, WM_XBUTTONUP, MAKEWPARAM(0, XBUTTON2), client_lparam(10, 10));
+        settle_shell();
+        CHECK(app_active_document() == doc && app_document_count() == 2);
+        // Mice whose drivers send WM_APPCOMMAND go back the same way.
+        SendMessageW(hwnd, WM_APPCOMMAND, (WPARAM)hwnd, MAKELPARAM(0, APPCOMMAND_BROWSER_BACKWARD | FAPPCOMMAND_MOUSE));
+        settle_shell();
+        CHECK(app_active_document() == user);
         // Where there is nothing to go to, nothing changes.
         app_activate_panel(user->panel);
         editor_set_caret(&user->editor, 2, 2);   // in "#include"
