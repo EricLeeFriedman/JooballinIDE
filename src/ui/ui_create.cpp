@@ -74,6 +74,7 @@ u32 ui_create_dialog(Ui* ui, UiId id, UiCreateDialog* d, const UiCreateText* tex
     b32 has_option = text->option.len != 0;
     b32 usable[UI_CREATE_CONTROL_COUNT];
     for (u32 i = 0; i < UI_CREATE_CONTROL_COUNT; ++i) usable[i] = 1;
+    usable[UI_CREATE_CHOICES] = choice_count != 0;
     usable[UI_CREATE_LOCATION] = !text->no_location;
     usable[UI_CREATE_OPTION] = has_option && !text->option_disabled;
 
@@ -106,10 +107,11 @@ u32 ui_create_dialog(Ui* ui, UiId id, UiCreateDialog* d, const UiCreateText* tex
     // Layout: labels on the left, controls on the right.
     f32 gap = m->padding;
     f32 line_h = ceilf(ui->font[UI_FONT_UI].line_height);
-    f32 list_h = (f32)MAX(choice_count, 1u) * m->row_height + 2.0f * m->border;
+    f32 list_h = choice_count ? (f32)choice_count * m->row_height + 2.0f * m->border : 0.0f;
+    f32 list_gap = choice_count ? gap : 0.0f;
     f32 width = MIN(floorf(560.0f * m->scale), vp->width - 2.0f * gap);
     f32 rows = has_option ? 3.0f : 2.0f;
-    f32 height = m->title_height + 2.0f * gap + list_h + gap + rows * (m->button_height + gap) + 2.0f * line_h + gap +
+    f32 height = m->title_height + 2.0f * gap + list_h + list_gap + rows * (m->button_height + gap) + 2.0f * line_h + gap +
                  m->button_height + 2.0f * gap;
     f32 x = floorf((vp->width - width) * 0.5f);
     f32 y = floorf(MAX(0.0f, (vp->height - height) * 0.5f));
@@ -124,7 +126,7 @@ u32 ui_create_dialog(Ui* ui, UiId id, UiCreateDialog* d, const UiCreateText* tex
     UiRect body = ui_shrink(inner, 2.0f * gap);
     const String labels[] = { text->name_label.len ? text->name_label : STR("Name"),
                               text->location_label.len ? text->location_label : STR("Location") };
-    f32 label_w = ui_text_width(ui, UI_FONT_UI, text->choice_label);
+    f32 label_w = choice_count ? ui_text_width(ui, UI_FONT_UI, text->choice_label) : 0.0f;
     for (u32 i = 0; i < ARRAY_COUNT(labels); ++i) label_w = MAX(label_w, ui_text_width(ui, UI_FONT_UI, labels[i]));
     label_w = ceilf(label_w + 2.0f * gap);
 
@@ -133,13 +135,16 @@ u32 ui_create_dialog(Ui* ui, UiId id, UiCreateDialog* d, const UiCreateText* tex
 
     // The choices.
     UiRect row = ui_cut_top(&body, list_h);
-    UiRect label = ui_cut_left(&row, label_w);
-    label.y1 = label.y0 + m->row_height + 2.0f * m->border;   // beside the first choice
-    ui_text(ui, UI_FONT_UI, label, text->choice_label, c->text, UI_ALIGN_LEFT);
+    UiRect list = row;
     b32 list_focused = focus == UI_CREATE_CHOICES;
-    ui_fill(ui, row, list_focused ? c->focus : c->button_border);
-    UiRect list = ui_shrink(row, m->border);
-    ui_fill(ui, list, c->background);
+    if (choice_count) {
+        UiRect label = ui_cut_left(&row, label_w);
+        label.y1 = label.y0 + m->row_height + 2.0f * m->border;   // beside the first choice
+        ui_text(ui, UI_FONT_UI, label, text->choice_label, c->text, UI_ALIGN_LEFT);
+        ui_fill(ui, row, list_focused ? c->focus : c->button_border);
+        list = ui_shrink(row, m->border);
+        ui_fill(ui, list, c->background);
+    }
     for (u32 i = 0; i < choice_count; ++i) {
         UiRect item = ui_rect(list.x0, list.y0 + (f32)i * m->row_height, list.x1, list.y0 + (f32)(i + 1) * m->row_height);
         UiResponse resp = ui_interact(ui, ui_part_id(id, 200 + i), item, 0);
@@ -155,12 +160,12 @@ u32 ui_create_dialog(Ui* ui, UiId id, UiCreateDialog* d, const UiCreateText* tex
         ui_text(ui, UI_FONT_UI, ui_rect(item.x0 + gap, item.y0, item.x1 - gap, item.y1), text->choices[i], c->text,
                 UI_ALIGN_LEFT);
     }
-    ui_cut_top(&body, gap);
+    ui_cut_top(&body, list_gap);
 
     // Name and location.
     row = ui_cut_top(&body, m->button_height);
     ui_text(ui, UI_FONT_UI, ui_cut_left(&row, label_w), labels[0], c->text, UI_ALIGN_LEFT);
-    u32 name_result = ui_text_field(ui, ids[UI_CREATE_NAME], row, &d->name, STR(""));
+    u32 name_result = ui_text_field(ui, ids[UI_CREATE_NAME], row, &d->name, text->name_hint);
     ui_cut_top(&body, gap);
     row = ui_cut_top(&body, m->button_height);
     u32 location_result = 0;
@@ -194,7 +199,7 @@ u32 ui_create_dialog(Ui* ui, UiId id, UiCreateDialog* d, const UiCreateText* tex
     ui_reset_clip(ui);
 
     // Buttons: Create and Cancel on the right, in that order.
-    static const String create = STR("Create");
+    const String create = text->button.len ? text->button : STR("Create");
     static const String cancel = STR("Cancel");
     UiRect buttons = ui_cut_bottom(&body, m->button_height);
     UiRect cancel_rect = ui_cut_right(&buttons, ui_create_button_width(ui, cancel));

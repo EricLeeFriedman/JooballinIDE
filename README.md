@@ -508,6 +508,18 @@ software rasterizer.
     again, keeping the open documents and your place as Reload Solution
     does, and the open documents without unsaved changes are read again (on
     the background thread) so they show the files of the new branch.
+  * **Git > Clone Repository...** (also on the File menu) clones a
+    repository into a folder you name, as Visual Studio's does: enter its
+    URL (`https://github.com/owner/name`, an SSH URL such as
+    `git@github.com:owner/name.git`, or just `owner/name` for GitHub) and
+    the path, which starts as `%USERPROFILE%\source\repos\<name>` (then
+    beside the last clone) and follows the URL until you edit it. Clone
+    runs `git clone --progress --recurse-submodules -- <url> <path>` on the
+    Git thread: Git's messages go to the Output panel, its progress
+    (`Receiving objects: 45% ...`) to the status bar, and **Git > Cancel**
+    ends it (which can leave part of the repository in the folder). When
+    it is done the folder opens, unless you unchecked that in the dialog.
+    A private repository signs in through Git Credential Manager.
   * **Git > Sign In to GitHub...** runs Git Credential Manager
     (`git credential-manager github login`, which comes with Git for
     Windows): it offers the browser, a device code or a token, and keeps

@@ -45,6 +45,14 @@
 // the list, and one file's text at a time. A diff larger than the buffer
 // keeps the files that fit and says so; a file cut short is marked.
 //
+// Clone Repository: the worker runs `git clone` of a URL (a GitHub
+// repository's address, or "owner/name" for one on github.com) into a
+// folder the user names, which Git makes (with the folders above it) unless
+// it is there and empty. Like every command it runs without a terminal and
+// can be cancelled; a cancelled clone can leave part of the repository in
+// the folder. Git's progress lines (the ones it rewrites in place) are not
+// sent to the Output panel: the newest one is kept for the status bar.
+//
 // The worker also reads files for the UI (the open documents, again, after
 // a command changed the working tree), so the UI never touches the disk.
 //
@@ -62,12 +70,14 @@
 #define GIT_MAX_REFS 8192              // refs read before branches are chosen
 #define GIT_MAX_ACCOUNTS 8
 #define GIT_MESSAGE_CAPACITY 1024
+#define GIT_URL_CAPACITY 1024          // a repository's URL (and every op's argument)
+#define GIT_PROGRESS_CAPACITY 128      // Git's newest progress line (Clone)
 #define GIT_OUTPUT_CAPACITY KB(64)     // output waiting for the UI
 #define GIT_MAX_ARGUMENTS 12
 #define GIT_DIFF_CAPACITY MB(4)        // the text of a Compare with Remote diff
 #define GIT_DIFF_MAX_FILES 4096
 #define GIT_DIFF_PATHS_CAPACITY KB(256)
-#define GIT_COMMAND_CAPACITY (GIT_PATH_CAPACITY + 2 * GIT_NAME_CAPACITY + 256)
+#define GIT_COMMAND_CAPACITY (2 * GIT_PATH_CAPACITY + GIT_URL_CAPACITY + 256)   // git, a URL and a folder
 #define GIT_ARENA_SIZE MB(2)           // the worker's: refs (about 1.5 MB at GIT_MAX_REFS), then a file read for the UI
 #define GIT_READ_MAX_BYTES MB(1)       // the largest file read for the UI
 #define GIT_SCRATCH_SIZE KB(256)       // the worker's paths and directory listings (64 KB each on Windows)
@@ -181,6 +191,7 @@ enum GitOp {
     GIT_OP_SIGN_IN,      // GitHub, through Git Credential Manager
     GIT_OP_SIGN_OUT,     // the account named by the argument
     GIT_OP_DIFF,         // Compare with Remote: the working tree against the remote branch
+    GIT_OP_CLONE,        // the repository at the argument (a URL) into the target folder (git_worker_post_clone)
     GIT_OP_COUNT,
 };
 
@@ -204,7 +215,32 @@ const char* git_op_check(u32 op, const GitState* s, String arg);
 //   Sign out: credential-manager github logout <account>
 //   Diff:     -c core.quotepath=false -c core.safecrlf=false diff
 //             --no-color --no-ext-diff --no-textconv -M <remote branch> --
+//   Clone:    none here (it needs its folder): git_clone_arguments
 u32  git_op_arguments(u32 op, u32 step, const GitState* s, String arg, String* args, u32 capacity);
+
+// ---------------------------------------------------------------------------
+// Clone Repository.
+
+// The URL Git is given for what the user typed (trimmed): an https, http,
+// ssh, git or file URL, or an scp-like "user@host:path", as it is;
+// "github.com/owner/name..." with https:// in front; "owner/name" as
+// https://github.com/owner/name. Writes it, terminated, to `out` and returns
+// its length; 0 when the text is none of those (or has spaces or control
+// characters, starts with '-' so it could be taken for an option, or does
+// not fit `capacity`).
+u32  git_clone_url(String text, char* out, u32 capacity);
+// The folder a clone of `url` goes into by default, like Git's own: the
+// last part of its path without ".git" ("https://github.com/o/Game.git" is
+// "Game"). Empty when that is not a usable folder name.
+String git_clone_folder_name(String url);
+// Why `url` (as typed) cannot be cloned into `target`, as a sentence for
+// the user; null when it can. `target` must be an absolute path.
+const char* git_clone_check(String url, String target);
+// The arguments (after the git command) that clone `url` (a git_clone_url
+// result) into `target`, as slices of static text and the two:
+//   clone --progress --recurse-submodules -- <url> <target>
+// Returns their count; 0 when git_clone_check refuses them.
+u32  git_clone_arguments(String url, String target, String* args, u32 capacity);
 
 // The git status command a refresh runs (no optional locks, so it never
 // competes with the user's own Git for the index lock).
@@ -279,6 +315,8 @@ struct GitReport {
     char accounts[GIT_MAX_ACCOUNTS][GIT_NAME_CAPACITY];   // signed in GitHub accounts
     u32  account_count;
     b32  accounts_known;     // Git Credential Manager answered
+    u32  clones;             // counts the clones that succeeded
+    char cloned[GIT_PATH_CAPACITY];   // the folder the last of them went into
 };
 
 struct GitWorker {
@@ -295,8 +333,10 @@ struct GitWorker {
     u32   request_op;
     char  request_folder[GIT_PATH_CAPACITY];
     u32   request_folder_len;
-    char  request_arg[GIT_NAME_CAPACITY];
+    char  request_arg[GIT_URL_CAPACITY];
     u32   request_arg_len;
+    char  request_target[GIT_PATH_CAPACITY];   // Clone's folder
+    u32   request_target_len;
     volatile u32 posted;     // the newest request's number (written under `lock`, read without it)
     volatile u32 taken;      // the number of the last request the thread took
     // Under `lock`: the newest file read request and its answer.
@@ -316,6 +356,7 @@ struct GitWorker {
     char  output[GIT_OUTPUT_CAPACITY];
     u32   output_len;
     u32   output_dropped;    // bytes that did not fit since the UI last took the output
+    char  progress[GIT_PROGRESS_CAPACITY];   // Git's newest progress line while Clone runs ("" otherwise)
 
     volatile u32 running_op; // GIT_OP_NONE while idle
     volatile u32 cancelled;  // requests up to this number are cancelled (waiting or running)
@@ -346,8 +387,10 @@ struct GitWorker {
     char  line[GIT_COMMAND_CAPACITY];
     char  out_line[512];     // the output line being parsed
     u32   out_line_len;
+    b32   out_cr;            // the last output byte was a carriage return
     char  folder[GIT_PATH_CAPACITY];
-    char  arg[GIT_NAME_CAPACITY];
+    char  arg[GIT_URL_CAPACITY];
+    char  target[GIT_PATH_CAPACITY];
     Arena arena;             // GIT_ARENA_SIZE
     u8    scratch_block[GIT_SCRATCH_SIZE];
     Arena scratch;
@@ -363,8 +406,15 @@ b32  git_worker_init(GitWorker* w, Arena* arena, String git, void (*notify)(void
 void git_worker_shutdown(GitWorker* w);
 // Posts an op on the repository holding `folder` (the solution's; empty
 // for none: the state becomes "no repository"). GIT_OP_REFRESH does not
-// replace a waiting op of another kind for the same folder. Returns 0 when it cannot be posted.
+// replace a waiting op of another kind for the same folder. Returns 0 when it cannot be posted
+// (GIT_OP_CLONE goes through git_worker_post_clone).
 b32  git_worker_post(GitWorker* w, u32 op, String folder, String arg);
+// Posts Clone: `url` (as typed) into `target` (absolute). `folder` is the
+// solution's, as for git_worker_post: its repository is read again after.
+b32  git_worker_post_clone(GitWorker* w, String folder, String url, String target);
+// Copies Git's newest progress line (terminated) while Clone runs; returns
+// its length, 0 when there is none.
+u32  git_worker_take_progress(GitWorker* w, char* out, u32 capacity);
 // Cancels the op that runs (ending its command and the rest of its steps)
 // and the one waiting, which then does not run. Never waits for a process
 // to start.

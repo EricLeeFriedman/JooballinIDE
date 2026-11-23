@@ -1,12 +1,14 @@
 // ui_create.h - the dialog that names something new: File > New > Blank
-// Solution, Add > New Project, Add > New Item and Add > Reference.
+// Solution, Add > New Project, Add > New Item, Add > Reference and Git >
+// Clone Repository.
 //
 // A modal dialog drawn by the IDE's own UI, laid out like Visual Studio's
 // "Configure your new project" page: a list of choices (the project template
 // or the solution format), the name, the location (each field's label can
 // change, and the location can be left out), an optional check box, a line
 // saying what will be created, a line for what is wrong with the fields, and
-// Create and Cancel. The location is typed or pasted: there is no Browse...
+// Create (or another verb, such as Clone) and Cancel. Without choices the
+// list is left out. The location is typed or pasted: there is no Browse...
 // button, because the native folder picker is a modal dialog the UI thread
 // would wait on.
 //
@@ -22,6 +24,7 @@
 #include "ide/scaffold.h"
 #include "ui/ui.h"
 
+#define UI_CREATE_NAME_CAPACITY 1024   // a name, a path or a repository's URL
 #define UI_CREATE_LOCATION_CAPACITY 4096
 #define UI_CREATE_MAX_CHOICES 8
 
@@ -48,14 +51,16 @@ struct UiCreateText {
     String        title;          // "Add New Project"
     String        choice_label;   // "Template"
     const String* choices;        // at most UI_CREATE_MAX_CHOICES
-    u32           choice_count;
+    u32           choice_count;   // 0: no list (and no choice_label)
     String        detail;         // what Create makes ("Creates C:\src\Game\Game.slnx"), may be empty
     String        name_label;     // "" for "Name"
+    String        name_hint;      // shown in the empty name field, may be empty
     String        location_label; // "" for "Location"
     String        location_hint;  // shown in the empty location field, may be empty
     b32           no_location;    // the location is not asked for (its row stays, empty)
     String        option;         // a check box's label, "" for none
     b32           option_disabled; // the check box is dimmed and cannot change
+    String        button;         // "" for "Create"
 };
 
 struct UiCreateDialog {
@@ -64,7 +69,7 @@ struct UiCreateDialog {
     u32         choice;          // index into the choices
     UiTextField name;
     UiTextField location;
-    char        name_text[SCAFFOLD_NAME_MAX + 1];
+    char        name_text[UI_CREATE_NAME_CAPACITY];
     char        location_text[UI_CREATE_LOCATION_CAPACITY];
     char        error[512];      // shown in the dialog until a field changes; empty for none
     UiId        return_focus;    // the focus before it was shown, given back when it closes

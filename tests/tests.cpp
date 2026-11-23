@@ -11882,6 +11882,104 @@ static void test_git_command_lines(void) {
     CHECK(git_op_check(GIT_OP_STATUS, &s, STR("")) == 0);
 }
 
+// Clone Repository: what the user types becomes the URL Git is given (or is
+// refused with a reason), the folder it goes into by default is the
+// repository's name, and the command line never lets the URL be an option.
+static void test_git_clone_lines(void) {
+    char url[GIT_URL_CAPACITY];
+    // URLs Git knows are kept as typed (trimmed).
+    CHECK(git_clone_url(STR("  https://github.com/octo/Game.git "), url, sizeof(url)) == 32);
+    CHECK_STR(str_cstr(url), "https://github.com/octo/Game.git");
+    CHECK(git_clone_url(STR("HTTPS://github.com/octo/Game"), url, sizeof(url)) != 0);
+    CHECK(git_clone_url(STR("http://example.com/r.git"), url, sizeof(url)) != 0);
+    CHECK(git_clone_url(STR("ssh://git@github.com/octo/Game.git"), url, sizeof(url)) != 0);
+    CHECK(git_clone_url(STR("git://example.com/r"), url, sizeof(url)) != 0);
+    CHECK(git_clone_url(STR("file:///C:/src/Game"), url, sizeof(url)) != 0);
+    CHECK(git_clone_url(STR("git@github.com:octo/Game.git"), url, sizeof(url)) != 0);
+    CHECK_STR(str_cstr(url), "git@github.com:octo/Game.git");
+    // GitHub's short forms.
+    CHECK(git_clone_url(STR("octo/Game"), url, sizeof(url)) != 0);
+    CHECK_STR(str_cstr(url), "https://github.com/octo/Game");
+    CHECK(git_clone_url(STR("github.com/octo/Game.git"), url, sizeof(url)) != 0);
+    CHECK_STR(str_cstr(url), "https://github.com/octo/Game.git");
+    CHECK(git_clone_url(STR("my-org/my_repo.js"), url, sizeof(url)) != 0);
+    // Refused: options, spaces, quotes, control characters, other transports,
+    // local paths, half a URL, and what does not fit.
+    CHECK(git_clone_url(STR(""), url, sizeof(url)) == 0);
+    CHECK(git_clone_url(STR("   "), url, sizeof(url)) == 0);
+    CHECK(git_clone_url(STR("--upload-pack=calc"), url, sizeof(url)) == 0);
+    CHECK(git_clone_url(STR("-u/x"), url, sizeof(url)) == 0);
+    CHECK(git_clone_url(STR("https://github.com/octo/My Game"), url, sizeof(url)) == 0);
+    CHECK(git_clone_url(STR("https://github.com/octo/\"Game"), url, sizeof(url)) == 0);
+    CHECK(git_clone_url(STR("https://github.com/octo/\x01Game"), url, sizeof(url)) == 0);
+    CHECK(git_clone_url(STR("ext::sh -c calc"), url, sizeof(url)) == 0);
+    CHECK(git_clone_url(STR("ext::sh"), url, sizeof(url)) == 0);
+    CHECK(git_clone_url(STR("C:\\src\\Game"), url, sizeof(url)) == 0);
+    CHECK(git_clone_url(STR("C:/src/Game"), url, sizeof(url)) == 0);
+    CHECK(git_clone_url(STR("https://"), url, sizeof(url)) == 0);
+    CHECK(git_clone_url(STR("Game"), url, sizeof(url)) == 0);
+    CHECK(git_clone_url(STR("a/b/c"), url, sizeof(url)) == 0);
+    CHECK(git_clone_url(STR("octo/.."), url, sizeof(url)) == 0);
+    CHECK(git_clone_url(STR("@host:path"), url, sizeof(url)) == 0);
+    CHECK(git_clone_url(STR("user@host:"), url, sizeof(url)) == 0);
+    CHECK(git_clone_url(STR("octo/Game"), url, 10) == 0);                 // https://github.com/ does not fit
+    CHECK(git_clone_url(STR("https://a/b"), url, 11) == 0);               // no room for the terminator
+    CHECK(git_clone_url(STR("https://a/b"), url, 12) == 11);
+
+    // The default folder: the last part of the path, without .git.
+    CHECK_STR(git_clone_folder_name(STR("https://github.com/octo/Game.git")), "Game");
+    CHECK_STR(git_clone_folder_name(STR("https://github.com/octo/Game/")), "Game");
+    CHECK_STR(git_clone_folder_name(STR("https://github.com/octo/Game.GIT/")), "Game");
+    CHECK_STR(git_clone_folder_name(STR("git@github.com:octo/engine.git")), "engine");
+    CHECK_STR(git_clone_folder_name(STR("git@example.com:engine.git")), "engine");
+    CHECK_STR(git_clone_folder_name(STR("octo/UnrealEngine")), "UnrealEngine");
+    CHECK_STR(git_clone_folder_name(STR("")), "");
+    CHECK_STR(git_clone_folder_name(STR("https://github.com/")), "github.com");
+    CHECK_STR(git_clone_folder_name(STR("https://github.com/octo/..")), "");
+    CHECK_STR(git_clone_folder_name(STR("https://github.com/octo/.git")), "octo");   // as Git names it
+    CHECK_STR(git_clone_folder_name(STR("https://github.com/octo/a*b")), "");
+    CHECK_STR(git_clone_folder_name(STR("https://github.com/octo/name.")), "");
+
+    // What the dialog says is wrong.
+#ifdef _WIN32
+    String target = STR("C:\\src\\Game");
+#else
+    String target = STR("/src/Game");
+#endif
+    CHECK(git_clone_check(STR("octo/Game"), target) == 0);
+    CHECK(git_clone_check(STR(""), target) != 0);
+    CHECK(git_clone_check(STR("not a url"), target) != 0);
+    CHECK(git_clone_check(STR("octo/Game"), STR("")) != 0);
+    CHECK(git_clone_check(STR("octo/Game"), STR("relative\\Game")) != 0);
+    char long_path[GIT_PATH_CAPACITY + 8];
+    memset(long_path, 'a', sizeof(long_path));
+    memcpy(long_path, target.data, target.len);
+    CHECK(git_clone_check(STR("octo/Game"), str_make(long_path, sizeof(long_path))) != 0);
+
+    // The command line: the URL and the folder come after "--".
+    String args[GIT_MAX_ARGUMENTS];
+    u32 n = git_clone_arguments(STR("https://github.com/octo/Game"), target, args, ARRAY_COUNT(args));
+    CHECK(n == 6);
+    CHECK_STR(args[0], "clone");
+    CHECK_STR(args[1], "--progress");
+    CHECK_STR(args[2], "--recurse-submodules");
+    CHECK_STR(args[3], "--");
+    CHECK_STR(args[4], "https://github.com/octo/Game");
+    CHECK(args[5] == target);
+    CHECK(git_clone_arguments(STR("--help"), target, args, ARRAY_COUNT(args)) == 0);
+    CHECK(git_clone_arguments(STR("octo/Game"), STR(""), args, ARRAY_COUNT(args)) == 0);
+    CHECK(git_clone_arguments(STR("https://github.com/octo/Game"), target, args, 2) == 0);   // too little room
+
+    // As an op: it needs no repository, only a URL, and git_op_arguments
+    // leaves it to git_clone_arguments.
+    static GitState s;
+    memset(&s, 0, sizeof(s));
+    CHECK(git_op_check(GIT_OP_CLONE, &s, STR("octo/Game")) == 0);
+    CHECK(git_op_check(GIT_OP_CLONE, &s, STR("-x")) != 0);
+    CHECK(git_op_arguments(GIT_OP_CLONE, 0, &s, STR("octo/Game"), args, ARRAY_COUNT(args)) == 0);
+    CHECK(git_op_progress(GIT_OP_CLONE)[0] != 0);
+}
+
 static void test_git_diff(void) {
     // Colors: added lines green (COMMENT), removed red (STRING), hunk
     // headers PREPROCESSOR, file headers KEYWORD; "---"/"+++" inside a hunk
@@ -12238,6 +12336,55 @@ static void test_git_worker(void) {
     // The diff shows nothing in the Output panel.
     got = git_worker_take_output(&w, output, sizeof(output), &dropped);
     CHECK(str_find(str_make(output, got), STR("> git diff"), 0) == INVALID_INDEX);
+
+    // Clone Repository: the repository (by a file:// URL) into a folder that
+    // does not exist yet, below one that does not either. The repository the
+    // solution is in stays the one followed.
+    CHECK(!git_worker_post(&w, GIT_OP_CLONE, folder, STR("octo/Game")));   // only with a folder
+    char url[GIT_URL_CAPACITY];
+    u32 url_len = 0;
+    {
+        int k = snprintf(url, sizeof(url), "file://%s%.*s", root.len && root.data[0] == '/' ? "" : "/", (int)root.len,
+                         root.data);
+        CHECK(k > 0 && k < (int)sizeof(url));
+        url_len = (u32)MAX(k, 0);
+        for (u32 i = 0; i < url_len; ++i) {
+            if (url[i] == '\\') url[i] = '/';
+        }
+    }
+    String target = path_join_normalize(&root_arena, root, STR("Clones/Copy"), PATH_SEP);
+    u32 clones = report.clones;
+    git_worker_take_output(&w, output, sizeof(output), &dropped);
+    CHECK(git_worker_post_clone(&w, folder, str_make(url, url_len), target));
+    CHECK(test_git_wait(&w));
+    CHECK(git_worker_take(&w, &version, &state, &report));
+    CHECK(report.op == GIT_OP_CLONE && report.code == GIT_RESULT_OK);
+    CHECK(report.clones == clones + 1 && str_cstr(report.cloned) == target);
+    CHECK(state.found && str_make(state.repo.work_tree, state.repo.work_tree_len) == root);
+    {
+        ArenaMark mark = arena_mark(&scratch);
+        static GitRepository cloned;
+        CHECK(git_find_repository(&scratch, target, &cloned));
+        CHECK(str_make(cloned.work_tree, cloned.work_tree_len) == target);
+        CHECK(platform_file_exists(&scratch, path_join_normalize(&scratch, target, STR("Source/a.cpp"), PATH_SEP)));
+        arena_restore(mark);
+    }
+    got = git_worker_take_output(&w, output, sizeof(output), &dropped);
+    CHECK(str_find(str_make(output, got), STR("> git clone --progress"), 0) != INVALID_INDEX);
+    CHECK(str_find(str_make(output, got), STR("\r"), 0) == INVALID_INDEX);   // progress is not shown
+    char progress[GIT_PROGRESS_CAPACITY];
+    CHECK(git_worker_take_progress(&w, progress, sizeof(progress)) == 0);   // none once it is done
+    // Into a folder that is not empty: Git refuses, and says why.
+    CHECK(git_worker_post_clone(&w, folder, str_make(url, url_len), target));
+    CHECK(test_git_wait(&w));
+    CHECK(git_worker_take(&w, &version, &state, &report));
+    CHECK(report.op == GIT_OP_CLONE && report.code == GIT_RESULT_FAILED && report.clones == clones + 1);
+    CHECK(str_starts_with(str_cstr(report.message), STR("Git failed: ")));
+    // What is not a URL is refused without running Git.
+    CHECK(git_worker_post_clone(&w, folder, STR("not a url"), target));
+    CHECK(test_git_wait(&w));
+    CHECK(git_worker_take(&w, &version, &state, &report));
+    CHECK(report.op == GIT_OP_CLONE && report.code == GIT_RESULT_REFUSED && report.message[0]);
 
     git_worker_shutdown(&w);
 
@@ -13826,6 +13973,7 @@ int main(int argc, char** argv) {
     test_git_parsers();
     test_git_reads_repository_files();
     test_git_command_lines();
+    test_git_clone_lines();
     test_git_diff();
     test_sha256();
     test_update_manifest();

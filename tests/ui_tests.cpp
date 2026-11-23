@@ -1392,6 +1392,62 @@ static void test_create_dialog(void) {
     arena_restore(mark);
 }
 
+static u32 build_clone(Rig* rig, UiCreateDialog* d) {
+    UiCreateText text;
+    memset(&text, 0, sizeof(text));
+    text.title = STR("Clone a Repository");
+    text.name_label = STR("Repository location");
+    text.name_hint = STR("https://github.com/owner/name");
+    text.location_label = STR("Path");
+    text.option = STR("Open the folder when the clone is done");
+    text.button = STR("Clone");
+    Ui* ui = rig_begin(rig);
+    u32 action = d->open ? ui_create_dialog(ui, ui_id(ui, STR("create")), d, &text) : 0u;
+    rig_end(rig);
+    return action;
+}
+
+// Without choices (Clone Repository) the dialog has no list: Tab and the
+// mouse never reach one, and the name takes a whole URL.
+static void test_create_dialog_without_choices(void) {
+    ArenaMark mark = arena_mark(&g_arena);
+    Rig rig;
+    rig_init(&rig, 700.0f, 420.0f);
+    static UiCreateDialog d;
+    ui_create_dialog_open(&d, STR(""), STR("C:\\src"), 0);
+    CHECK(build_clone(&rig, &d) == UI_CREATE_NONE && d.open);
+    CHECK(ui_has_focus(&rig.ui, create_part(&rig, 1 + UI_CREATE_NAME)));
+    f32 x, y;
+    CHECK(!find_hit(&rig, create_part(&rig, 200), &x, &y));
+    CHECK(find_hit(&rig, create_part(&rig, 1 + UI_CREATE_CREATE_BUTTON), &x, &y));
+    // Shift+Tab from the name wraps to Cancel, past where the list would be.
+    rig_key(&rig, UI_KEY_TAB, UI_MOD_SHIFT);
+    build_clone(&rig, &d);
+    CHECK(ui_has_focus(&rig.ui, create_part(&rig, 1 + UI_CREATE_CANCEL_BUTTON)));
+    rig_key(&rig, UI_KEY_TAB, 0);
+    build_clone(&rig, &d);
+    CHECK(ui_has_focus(&rig.ui, create_part(&rig, 1 + UI_CREATE_NAME)));
+    // A URL longer than any project name fits.
+    char url[300];
+    int n = snprintf(url, sizeof(url), "https://github.com/octo/");
+    while (n + 1 < (int)sizeof(url)) url[n++] = 'a';
+    url[n] = 0;
+    for (int at = 0; at < n; at += 32) {   // a frame takes UI_MAX_TEXT characters
+        char piece[33];
+        snprintf(piece, sizeof(piece), "%.32s", url + at);
+        type_text(&rig, piece);
+        build_clone(&rig, &d);
+    }
+    CHECK(ui_text_field_string(&d.name) == str_make(url, (u32)n));
+    // The check box starts checked; Enter asks to clone.
+    CHECK(d.option);
+    rig_key(&rig, UI_KEY_ENTER, 0);
+    CHECK(build_clone(&rig, &d) == UI_CREATE_OK && d.open);
+    rig_key(&rig, UI_KEY_ESCAPE, 0);
+    CHECK(build_clone(&rig, &d) == UI_CREATE_CANCEL && !d.open);
+    arena_restore(mark);
+}
+
 static String test_cell(void* user, u32 row, u32 column, char* buffer, u32 capacity) {
     u32* calls = (u32*)user;
     ++*calls;
@@ -2925,6 +2981,7 @@ int main(void) {
     test_splitter_and_tabs();
     test_text_field();
     test_create_dialog();
+    test_create_dialog_without_choices();
     test_list_view();
     test_combo();
     test_editor_view();
