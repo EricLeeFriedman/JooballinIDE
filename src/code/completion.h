@@ -178,6 +178,17 @@ struct CompletionContext {
     CompletionClass classes[COMPLETION_MAX_CLASSES];
     u32 member_count;
     CompletionDecl members[COMPLETION_MAX_MEMBERS];
+    // C# code: the reference assemblies' types complete in the namespaces
+    // the document imports (its using directives, the namespaces it
+    // declares and the SDK's implicit usings), names back to back; `using
+    // static` types' static members complete too. Read after the analysis
+    // when they are needed.
+    u32  import_count;
+    u32  import_start[COMPLETION_MAX_IMPORTS];
+    u16  import_len[COMPLETION_MAX_IMPORTS];
+    u8   import_static[COMPLETION_MAX_IMPORTS];
+    u32  import_used;
+    char import_chars[COMPLETION_IMPORT_BYTES];
     // Scratch for resolving types: the tokens of the expressions being
     // read, nested (an initializer names a local whose initializer is read
     // next), so deep resolutions use this, not the worker's small stack.
@@ -237,16 +248,6 @@ struct CompletionSession {
     b32  using_keywords;         // `static` can still come (right after `using`)
     char qualifier[COMPLETION_NAME_CAP];
     u32  qualifier_len;
-    // C# code: the reference assemblies' types complete in the namespaces
-    // the document imports (its using directives, the namespaces it
-    // declares and the SDK's implicit usings), names back to back; `using
-    // static` types' static members complete too.
-    u32  import_count;
-    u32  import_start[COMPLETION_MAX_IMPORTS];
-    u16  import_len[COMPLETION_MAX_IMPORTS];
-    u8   import_static[COMPLETION_MAX_IMPORTS];
-    u32  import_used;
-    char import_chars[COMPLETION_IMPORT_BYTES];
     b32  namespace_access;       // `System.Collections.`: the qualifier's namespaces and types
     u32  dotnet_members;         // which members of the scopes that are assembly types:
                                  // CompletionDotnetMembers

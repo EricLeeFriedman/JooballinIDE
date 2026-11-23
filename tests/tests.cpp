@@ -5899,10 +5899,13 @@ static void test_completion_worker(void) {
 // caret is on a var whose type is not known, "-" when it is on no var.
 static CompletionExplicitType g_explicit;
 static const char* explicit_type(const char* marked, SearchIndex* index = 0, u32 file = INVALID_INDEX,
-                                 CompletionFiles* files = 0) {
+                                 CompletionFiles* files = 0, const DotnetNamespaces* namespaces = 0,
+                                 const DotnetTypes* types = 0) {
     CompletionSource src;
     memset(&src, 0, sizeof(src));
     src.language = SOURCE_CSHARP;
+    src.namespaces = namespaces;
+    src.types = types;
     src.text = g_completion_text;
     src.caret = caret_text(marked, g_completion_text, sizeof(g_completion_text));
     src.length = (u32)strlen(g_completion_text);
@@ -11316,6 +11319,23 @@ static void test_go_to_definition_through_assemblies(void) {
     }
     char tiny[4];
     CHECK(dotnet_ref_spell(types, 0, 0, 0, tiny, sizeof(tiny)) == 0 || strlen(tiny) < sizeof(tiny));
+    // Use Explicit Type writes what an assembly member's signature says.
+    struct Explicit {
+        const char* marked;
+        const char* type;
+    };
+    const Explicit explicit_cases[] = {
+        { "using Anthropic;\nvar c = new AnthropicClient();\n|var s = c.Messages;", "IMessageService" },
+        { "using Anthropic;\nAnthropicClient c = new();\n|var m = c.Messages.Create(null);", "Task<Message>" },
+        { "using Anthropic;\nAnthropicClient c = new();\nvar m = await c.Messages.Create(null);\n|var u = m.Usage;",
+          "Usage" },
+        { "using Anthropic;\nvar c = new AnthropicClient();\n|var s = c.Nothing;", "" },
+    };
+    for (u32 i = 0; i < ARRAY_COUNT(explicit_cases); ++i) {
+        const char* got = explicit_type(explicit_cases[i].marked, 0, INVALID_INDEX, 0, &g_using_namespaces, types);
+        CHECK(strcmp(got, explicit_cases[i].type) == 0);
+        if (strcmp(got, explicit_cases[i].type) != 0) printf("  explicit `%s`: `%s`\n", explicit_cases[i].marked, got);
+    }
 
     // The program Visual Studio users write against the SDK.
     static const char* const program =
