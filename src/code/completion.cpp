@@ -4110,7 +4110,15 @@ static u32 cpl_explicit_number(CompletionExplicitType* out, const char* s, u32 l
     b32 l = suffix_len && (suffix[0] == 'l' || suffix[1] == 'l');
     if (suffix_len == 2 && !(u && l)) return 0;
     const char* name;
-    if (negative) {
+    if (negative && (hex || binary)) {
+        // The literal's own type, negated: -int is int, -uint and -long
+        // are long, -ulong does not compile. (Only decimal 2147483648 and
+        // 9223372036854775808 have a rule of their own after a minus.)
+        if (u) return 0;
+        if (!l && value <= 0x7FFFFFFFull) name = "int";
+        else if (value <= 0x7FFFFFFFFFFFFFFFull) name = "long";
+        else return 0;
+    } else if (negative) {
         if (u) return 0;
         if (!l && value <= 0x80000000ull) name = "int";
         else if (value <= 0x8000000000000000ull) name = "long";

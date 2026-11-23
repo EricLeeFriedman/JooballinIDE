@@ -5736,6 +5736,16 @@ static void test_completion_explicit_type(void) {
     CHECK(strcmp(explicit_type("var a = -2147483648;|"), "-") == 0);         // not on the var
     CHECK(strcmp(explicit_type("|var a = -2147483648;"), "int") == 0);
     CHECK(strcmp(explicit_type("|var a = 3000000000;"), "uint") == 0);
+    CHECK(strcmp(explicit_type("|var a = -3000000000;"), "long") == 0);
+    CHECK(strcmp(explicit_type("|var a = -9223372036854775808;"), "long") == 0);
+    CHECK(strcmp(explicit_type("|var a = -9223372036854775809;"), "") == 0);
+    // Hex and binary literals have their own type before the minus.
+    CHECK(strcmp(explicit_type("|var a = -0x7FFFFFFF;"), "int") == 0);
+    CHECK(strcmp(explicit_type("|var a = -0x80000000;"), "long") == 0);
+    CHECK(strcmp(explicit_type("|var a = -0b10000000000000000000000000000000;"), "long") == 0);
+    CHECK(strcmp(explicit_type("|var a = -0x7FFFFFFFFFFFFFFF;"), "long") == 0);
+    CHECK(strcmp(explicit_type("|var a = -0x8000000000000000;"), "") == 0);
+    CHECK(strcmp(explicit_type("|var a = -0x5L;"), "long") == 0);
     CHECK(strcmp(explicit_type("|var a = 0x7FFFFFFFFFFFFFFF;"), "long") == 0);
     CHECK(strcmp(explicit_type("|var a = 0xFFFFFFFFFFFFFFFF;"), "ulong") == 0);
     CHECK(strcmp(explicit_type("|var a = 5L;"), "long") == 0);
