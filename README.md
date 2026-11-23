@@ -259,6 +259,14 @@ software rasterizer.
   at once when only one name matches). Class bodies the document declares
   are used before the index has them (unsaved, or no solution open); other
   text files complete the document's own words.
+  * On the `var` of a C# local, `Ctrl+Shift+Space` offers **Use explicit
+    type** instead of parameter info: `Enter`, `Tab` or a click writes the
+    type in place of `var` (`var list = new List<string>();` becomes
+    `List<string> list = ...`), as one undo step. It works for literals,
+    `new`, casts, `as`, `await` of a `Task<T>`, `foreach` over arrays and
+    collections, and chains of locals, members and calls whose declared
+    type is known; when the type is not known for certain it says so
+    rather than guess.
   * In a C# `using` directive (`using`, `global using`, `using static`,
     `using Alias =`) the list holds namespaces, one part at a time:
     `using System.` lists `Collections`, `IO`, `Text`, ... They come from

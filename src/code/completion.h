@@ -107,6 +107,8 @@ struct CompletionDecl {
     u32 name_start, name_len;
     u32 type_start, type_len;   // the type's name (last identifier, no template arguments); 0 for auto/var
     u32 arg_start, arg_len;     // its first template argument's name, or 0
+    u32 full_start, full_len;   // the type as written, qualified name, template arguments and
+                                // declarators (`List<string>`, `int[]`, `Foo?`); 0 when unknown
     u32 init_start, init_len;   // the initializer (auto/var) or the range of a range-based for
     u32 decl_start;             // the start of the declaration (its first token)
     u32 line;
@@ -318,6 +320,36 @@ void completion_signature_select(SearchIndex* index, const CompletionSource* sou
                                  s32 delta);
 
 // ---------------------------------------------------------------------------
+// Use Explicit Type: with the caret on the `var` of a C# local
+// (`var x = ...;`, `for (var i = 0; ...)`, `using (var s = ...)`,
+// `foreach (var x in e)`), the type it stands for, so that it can be
+// written instead, as Visual Studio's quick action does.
+//
+// Lexical like the rest: only a type known for certain is offered. The
+// initializer is one literal (`5` int, `5L` long, `2.0` double, `"s"`
+// string, ...), `new T(...)` or `new T[n]`, a cast `(T)x`, `x as T`,
+// `x is T` (bool), typeof/nameof/sizeof/default(T), or one chain of names,
+// member accesses and calls (`a.b.C(x)`) whose last link's declared type
+// is spelled in full: a local, parameter or member of the document or a
+// declaration the index finds, as completion resolves it. `await e`
+// unwraps e's Task<T> or ValueTask<T>; a foreach variable is the element
+// of an array, a string (char) or a known collection (List<T>,
+// IEnumerable<T>, Dictionary<K, V> as KeyValuePair<K, V>, ...). Anything
+// else (operators, lambdas, `?.`, generic methods' T) is not known.
+
+struct CompletionExplicitType {
+    u32  var_start;   // the `var` keyword the caret is on
+    u32  var_len;     // 3; 0 when the caret is not on the var of a C# local
+    u32  len;         // the type that replaces it, 0 when it is not known
+    char text[COMPLETION_NAME_CAP];
+};
+
+// Returns 1 when the caret is on such a var and its type is known.
+// `scratch` holds the analysis.
+b32  completion_explicit_type(SearchIndex* index, const CompletionSource* source, CompletionContext* scratch,
+                              CompletionExplicitType* out);
+
+// ---------------------------------------------------------------------------
 // Go To Definition (F12): where the identifier at the caret is declared.
 //
 // The code around the caret is read as completion reads it, so the name is
@@ -438,6 +470,7 @@ enum CompletionRequestFlags {
     COMPLETION_REQUEST_SIGNATURE = 2,  // parameter info at the caret
     COMPLETION_REQUEST_INDEX = 4,      // the solution's index may be read
     COMPLETION_REQUEST_DEFINITION = 8, // Go To Definition at the caret
+    COMPLETION_REQUEST_EXPLICIT_TYPE = 16, // Use Explicit Type at the caret
 };
 
 #define COMPLETION_BUFFERS 3
@@ -480,6 +513,8 @@ struct CompletionResult {
     char note[COMPLETION_NOTE_CAP];
     u32  definition_seq;  // the text request Go To Definition answers (0: none yet)
     CompletionDefinition definition;
+    u32  explicit_seq;    // the text request Use Explicit Type answers (0: none)
+    CompletionExplicitType explicit_type;
 };
 
 struct CompletionWorker {

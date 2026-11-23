@@ -1602,7 +1602,8 @@ static void test_search_index_finds_files_and_symbols(void) {
         // Queries before any solution is indexed answer immediately.
         CHECK(search_now(index, SEARCH_SYMBOLS, "widget", r, ARRAY_COUNT(r)) == 0);
 
-        PlatformMemoryCounters before, after;
+        PlatformMemoryCounters before = {};
+        PlatformMemoryCounters after = {};
         platform_memory_counters(&before);
         search_index_begin(index, &s.tree, &s.sol, platform_absolute_path(&s.memory.permanent, &s.memory.scratch, str_cstr(fx.cache)));
         // A query posted while indexing runs is answered once the data is in.
@@ -2031,7 +2032,8 @@ static void test_content_search_streams_cancels_and_reuses_workers(void) {
         }
         CHECK(participating > 1 && scanned == x->file_count);
 
-        PlatformMemoryCounters before, after;
+        PlatformMemoryCounters before = {};
+        PlatformMemoryCounters after = {};
         platform_memory_counters(&before);
         for (u32 pass = 0; pass < 3; ++pass) {
             search_find_query(x, SEARCH_FIND_ALL, INVALID_INDEX, STR("StreamNeedle"));
@@ -3183,7 +3185,8 @@ static void test_find_all_references(void) {
         CHECK(progress.references > 0 && !progress.truncated);
         references_now(index, "Widget", &info); // warm up the workers
         u64 search_used = s.memory.search.used;
-        PlatformMemoryCounters before, after;
+        PlatformMemoryCounters before = {};
+        PlatformMemoryCounters after = {};
         platform_memory_counters(&before);
         u32 n = references_now(index, "Widget", &info);
         CHECK(n == 3 && info.total == 3 && info.files == 3 && info.generation != 0);
@@ -4761,11 +4764,195 @@ static void test_editor_braces(void) {
     CHECK(editor_type(&e, STR("}")) && editor_is(&e, "a {\n}\n}\n  b {\n  }\n  }") && editor_lines_ok(&e));
     CHECK(e.caret_count == 2 && e.carets[0].head == 5 && e.carets[1].head == 17);
 
+    // Inside a block comment nothing indents or dedents.
+    CHECK(editor_set_text(&e, STR("void f() {\n    /**\n     * see {")));
+    editor_set_caret(&e, editor_length(&e), editor_length(&e));
+    CHECK(editor_newline(&e) && editor_line(&e, 3) == STR("     "));
+    CHECK(editor_type(&e, STR("}")) && editor_line(&e, 3) == STR("     }"));
+    CHECK(editor_set_text(&e, STR("{\n    /* open {\n    ")));
+    editor_set_caret(&e, editor_length(&e), editor_length(&e));
+    CHECK(editor_type(&e, STR(")")) && editor_line(&e, 2) == STR("    )"));
+    // So is an operator that continues an expression, even before " * ".
+    CHECK(editor_set_text(&e, STR("if (x) {\n    y = a\n      * b;\n    ")));
+    editor_set_caret(&e, editor_length(&e), editor_length(&e));
+    CHECK(editor_type(&e, STR("}")) && editor_line(&e, 3) == STR("}"));
+    CHECK(editor_set_text(&e, STR("    y = a\n      * b {")));
+    editor_set_caret(&e, editor_length(&e), editor_length(&e));
+    CHECK(editor_newline(&e) && editor_line(&e, 2) == STR("          "));
+    // A comment's " * " lines after a closed comment are code again.
+    CHECK(editor_set_text(&e, STR("{\n    /* a */\n    * p = 0;\n    ")));
+    editor_set_caret(&e, editor_length(&e), editor_length(&e));
+    CHECK(editor_type(&e, STR("}")) && editor_line(&e, 3) == STR("}"));
+    // A dereference at the start of a line is code.
+    CHECK(editor_set_text(&e, STR("if (p) {\n    *p = 0;\n    ")));
+    editor_set_caret(&e, editor_length(&e), editor_length(&e));
+    CHECK(editor_type(&e, STR("}")) && editor_line(&e, 2) == STR("}"));
+    // Only closers, or a line of nothing but brackets, find no opener.
+    CHECK(editor_set_text(&e, STR("}}}\n)))]]]\n  ")));
+    editor_set_caret(&e, editor_length(&e), editor_length(&e));
+    CHECK(editor_type(&e, STR("}")) && editor_line(&e, 2) == STR("  }"));
+    {
+        static char brackets[4000];
+        brackets[0] = '{';
+        for (u32 i = 1; i < sizeof(brackets) - 1; ++i) brackets[i] = (i & 1) ? '{' : '(';
+        brackets[sizeof(brackets) - 1] = '\n';
+        CHECK(editor_set_text(&e, str_make(brackets, sizeof(brackets))));
+        editor_set_caret(&e, editor_length(&e), editor_length(&e));
+        CHECK(editor_insert(&e, STR("  ")));
+        CHECK(editor_type(&e, STR("}")) && editor_line(&e, 1) == STR("}"));   // the last '{' of many matches
+    }
+
+    {
+        // The opener comes before more matched pairs on its line than the
+        // scan keeps track of at once.
+        static char pairs[2 + 2 * 100 + 6];
+        u32 n = 0;
+        pairs[n++] = ' ';
+        pairs[n++] = '{';
+        for (u32 i = 0; i < 100; ++i) {
+            pairs[n++] = '{';
+            pairs[n++] = '}';
+        }
+        memcpy(pairs + n, "\n     ", 6);
+        n += 6;
+        CHECK(editor_set_text(&e, str_make(pairs, n)));
+        editor_set_caret(&e, n, n);
+        CHECK(editor_type(&e, STR("}")) && editor_line(&e, 1) == STR(" }"));
+    }
+
     // An edit that does not fit is refused whole.
     CHECK(editor_init(&e, &arena, 16, 16, 16, 64));
     CHECK(editor_set_text(&e, STR("{}0123456789abc")));
     editor_set_caret(&e, 1, 1);
     CHECK(!editor_newline(&e) && e.overflowed && editor_is(&e, "{}0123456789abc"));
+    free(block);
+}
+
+// A typed closing bracket looks back at most EDITOR_BRACKET_SCAN bytes, for
+// all carets together, and reads the text in place.
+static void test_editor_bracket_budget(void) {
+    u64 size = MB(8);
+    u8* block = (u8*)malloc(size);
+    Arena arena;
+    arena_init(&arena, block, size, "editor");
+    EditorBuffer e;
+    u32 capacity = EDITOR_BRACKET_SCAN * 3;
+    CHECK(editor_init(&e, &arena, capacity, capacity / 8, 64, 4096));
+    char* text = (char*)malloc(capacity);
+    const char filler[] = "    x = y;\n";   // 11 bytes, 10 of them scanned
+    u32 filler_len = (u32)sizeof(filler) - 1;
+    u32 budget_lines = EDITOR_BRACKET_SCAN / (filler_len - 1);   // filler lines the budget covers
+    u32 sixty = budget_lines * 6 / 10;
+    u32 fifty = budget_lines * 5 / 10;
+
+    // An opener just past the budget is not found; just inside it is.
+    for (u32 inside = 0; inside < 2; ++inside) {
+        u32 n = 0;
+        memcpy(text + n, "{\n", 2);
+        n += 2;
+        u32 lines = inside ? budget_lines - 1 : budget_lines + 1;
+        for (u32 i = 0; i < lines; ++i) {
+            memcpy(text + n, filler, filler_len);
+            n += filler_len;
+        }
+        memcpy(text + n, "    ", 4);
+        n += 4;
+        CHECK(editor_set_text(&e, str_make(text, n)));
+        editor_set_caret(&e, n, n);
+        CHECK(editor_type(&e, STR("}")));
+        String last = editor_line(&e, e.line_count - 1);
+        CHECK(inside ? last == STR("}") : last == STR("    }"));
+    }
+
+    // One line longer than the budget ends the scan.
+    {
+        u32 n = 0;
+        memcpy(text + n, "{\n", 2);
+        n += 2;
+        for (u32 i = 0; i < EDITOR_BRACKET_SCAN + 1; ++i) text[n++] = 'x';
+        memcpy(text + n, "\n  ", 3);
+        n += 3;
+        CHECK(editor_set_text(&e, str_make(text, n)));
+        editor_set_caret(&e, n, n);
+        CHECK(editor_type(&e, STR("}")) && editor_line(&e, 2) == STR("  }"));
+    }
+
+    // Carets share the budget: each alone finds its opener, together the
+    // second runs out.
+    {
+        u32 n = 0;
+        memcpy(text + n, "{\n", 2);
+        n += 2;
+        for (u32 i = 0; i < sixty; ++i) {
+            memcpy(text + n, filler, filler_len);
+            n += filler_len;
+        }
+        memcpy(text + n, "    \n{\n", 7);
+        u32 first = n + 4;
+        n += 7;
+        for (u32 i = 0; i < fifty; ++i) {
+            memcpy(text + n, filler, filler_len);
+            n += filler_len;
+        }
+        memcpy(text + n, "    ", 4);
+        n += 4;
+        u32 second = n;
+        CHECK(editor_set_text(&e, str_make(text, n)));
+        editor_set_caret(&e, second, second);
+        CHECK(editor_type(&e, STR("}")) && editor_line(&e, e.line_count - 1) == STR("}"));
+        CHECK(editor_set_text(&e, str_make(text, n)));
+        editor_set_caret(&e, first, first);
+        CHECK(editor_add_caret(&e, second, second));
+        // The scan reads in place and never touches the heap.
+        PlatformMemoryCounters before = {};
+        PlatformMemoryCounters after = {};
+        platform_memory_counters(&before);
+        CHECK(editor_type(&e, STR("}")));
+        platform_memory_counters(&after);
+        CHECK(after.heap_bytes == before.heap_bytes && after.private_bytes == before.private_bytes);
+        CHECK(editor_line(&e, sixty + 1) == STR("}"));
+        CHECK(editor_line(&e, e.line_count - 1) == STR("    }"));
+        CHECK(editor_lines_ok(&e));
+    }
+    // Following " * " lines up to their "/*" spends the budget too: when it
+    // runs out the text is left alone.
+    for (u32 enter = 0; enter < 2; ++enter) {
+        u32 n = 0;
+        memcpy(text + n, "{\n", 2);
+        n += 2;
+        u32 star_len = 2000;
+        // Enter: more than the budget; a closer: 60% of it, read once to
+        // follow the " * " lines and again to look for the opener.
+        u32 stars = enter ? EDITOR_BRACKET_SCAN / star_len + 8 : EDITOR_BRACKET_SCAN / star_len * 6 / 10;
+        for (u32 i = 0; i < stars; ++i) {
+            memcpy(text + n, " * ", 3);
+            n += 3;
+            for (u32 k = 3; k < star_len; ++k) text[n++] = 'x';
+            text[n++] = '\n';
+        }
+        const char* tail = enter ? " * y {" : " * a\n    ";
+        u32 tail_len = (u32)strlen(tail);
+        memcpy(text + n, tail, tail_len);
+        n += tail_len;
+        CHECK(editor_set_text(&e, str_make(text, n)));
+        editor_set_caret(&e, n, n);
+        if (enter) {
+            CHECK(editor_newline(&e) && editor_line(&e, e.line_count - 1) == STR(" "));
+        } else {
+            CHECK(editor_type(&e, STR("}")) && editor_line(&e, e.line_count - 1) == STR("    }"));
+        }
+    }
+    // Enter after a line longer than the budget keeps its indentation.
+    {
+        u32 n = 0;
+        text[n++] = ' ';
+        for (u32 i = 0; i < EDITOR_BRACKET_SCAN; ++i) text[n++] = 'x';
+        text[n++] = '{';
+        CHECK(editor_set_text(&e, str_make(text, n)));
+        editor_set_caret(&e, n, n);
+        CHECK(editor_newline(&e) && editor_line(&e, 1) == STR(" "));
+    }
+    free(text);
     free(block);
 }
 
@@ -5708,6 +5895,201 @@ static void test_completion_worker(void) {
     completion_fixture_destroy(&f);
 }
 
+// Use Explicit Type at the '|' of `marked` (C#): the type, "" when the
+// caret is on a var whose type is not known, "-" when it is on no var.
+static CompletionExplicitType g_explicit;
+static const char* explicit_type(const char* marked, SearchIndex* index = 0, u32 file = INVALID_INDEX,
+                                 CompletionFiles* files = 0) {
+    CompletionSource src;
+    memset(&src, 0, sizeof(src));
+    src.language = SOURCE_CSHARP;
+    src.text = g_completion_text;
+    src.caret = caret_text(marked, g_completion_text, sizeof(g_completion_text));
+    src.length = (u32)strlen(g_completion_text);
+    src.file = file;
+    src.files = files;
+    b32 found = completion_explicit_type(index, &src, &g_context, &g_explicit);
+    if (found != (g_explicit.len > 0)) return "mismatch";
+    if (!g_explicit.var_len) return "-";
+    if (str_make(g_completion_text + g_explicit.var_start, g_explicit.var_len) != STR("var")) return "bad range";
+    return g_explicit.len ? g_explicit.text : "";
+}
+
+static void test_completion_explicit_type(void) {
+    // Literals.
+    CHECK(strcmp(explicit_type("void F() { |var a = 5; }"), "int") == 0);
+    CHECK(strcmp(explicit_type("void F() { va|r a = 5; }"), "int") == 0);
+    CHECK(strcmp(explicit_type("void F() { var| a = 5; }"), "int") == 0);
+    CHECK(strcmp(explicit_type("var a = -2147483648;|"), "-") == 0);         // not on the var
+    CHECK(strcmp(explicit_type("|var a = -2147483648;"), "int") == 0);
+    CHECK(strcmp(explicit_type("|var a = 3000000000;"), "uint") == 0);
+    CHECK(strcmp(explicit_type("|var a = -3000000000;"), "long") == 0);
+    CHECK(strcmp(explicit_type("|var a = -9223372036854775808;"), "long") == 0);
+    CHECK(strcmp(explicit_type("|var a = -9223372036854775809;"), "") == 0);
+    // Hex and binary literals have their own type before the minus.
+    CHECK(strcmp(explicit_type("|var a = -0x7FFFFFFF;"), "int") == 0);
+    CHECK(strcmp(explicit_type("|var a = -0x80000000;"), "long") == 0);
+    CHECK(strcmp(explicit_type("|var a = -0b10000000000000000000000000000000;"), "long") == 0);
+    CHECK(strcmp(explicit_type("|var a = -0x7FFFFFFFFFFFFFFF;"), "long") == 0);
+    CHECK(strcmp(explicit_type("|var a = -0x8000000000000000;"), "") == 0);
+    CHECK(strcmp(explicit_type("|var a = -0x5L;"), "long") == 0);
+    CHECK(strcmp(explicit_type("|var a = 0x7FFFFFFFFFFFFFFF;"), "long") == 0);
+    CHECK(strcmp(explicit_type("|var a = 0xFFFFFFFFFFFFFFFF;"), "ulong") == 0);
+    CHECK(strcmp(explicit_type("|var a = 5L;"), "long") == 0);
+    CHECK(strcmp(explicit_type("|var a = 5u;"), "uint") == 0);
+    CHECK(strcmp(explicit_type("|var a = 5UL;"), "ulong") == 0);
+    CHECK(strcmp(explicit_type("|var a = 1_000;"), "int") == 0);
+    CHECK(strcmp(explicit_type("|var a = 2.5;"), "double") == 0);
+    CHECK(strcmp(explicit_type("|var a = 1e3;"), "double") == 0);
+    CHECK(strcmp(explicit_type("|var a = 2.5f;"), "float") == 0);
+    CHECK(strcmp(explicit_type("|var a = 2m;"), "decimal") == 0);
+    CHECK(strcmp(explicit_type("|var a = 0x1F;"), "int") == 0);              // F is a hex digit
+    CHECK(strcmp(explicit_type("|var a = \"text\";"), "string") == 0);
+    CHECK(strcmp(explicit_type("|var a = $\"{x} {y}\";"), "string") == 0);
+    CHECK(strcmp(explicit_type("|var a = @\"c:\\dir\";"), "string") == 0);
+    CHECK(strcmp(explicit_type("|var a = 'c';"), "char") == 0);
+    CHECK(strcmp(explicit_type("|var a = true;"), "bool") == 0);
+    // Creation, casts and operators that name their type.
+    CHECK(strcmp(explicit_type("|var list = new List<string>();"), "List<string>") == 0);
+    CHECK(strcmp(explicit_type("|var map = new Dictionary< string ,List<int> >();"),
+                 "Dictionary<string, List<int>>") == 0);
+    CHECK(strcmp(explicit_type("|var o = new Options { Size = 3, Name = \"n\" };"), "Options") == 0);
+    CHECK(strcmp(explicit_type("|var o = new Ns.Options(1) { Size = 3 };"), "Ns.Options") == 0);
+    CHECK(strcmp(explicit_type("|var a = new int[10];"), "int[]") == 0);
+    CHECK(strcmp(explicit_type("|var a = new int[3, f(1, 2)];"), "int[,]") == 0);
+    CHECK(strcmp(explicit_type("|var a = new string[] { \"a\", \"b\" };"), "string[]") == 0);
+    CHECK(strcmp(explicit_type("|var a = new int[3][];"), "int[][]") == 0);
+    CHECK(strcmp(explicit_type("|var a = (long)count;"), "long") == 0);
+    CHECK(strcmp(explicit_type("|var a = (IList<int>)items.Values;"), "IList<int>") == 0);
+    CHECK(strcmp(explicit_type("|var a = item as Circle;"), "Circle") == 0);
+    CHECK(strcmp(explicit_type("|var a = item is Circle;"), "bool") == 0);
+    CHECK(strcmp(explicit_type("|var a = typeof(int);"), "Type") == 0);
+    CHECK(strcmp(explicit_type("|var a = nameof(Foo);"), "string") == 0);
+    CHECK(strcmp(explicit_type("|var a = default(KeyValuePair<int, string>);"), "KeyValuePair<int, string>") == 0);
+    // What is not known is not guessed.
+    CHECK(strcmp(explicit_type("|var a = new();"), "") == 0);
+    CHECK(strcmp(explicit_type("|var a = new { X = 1 };"), "") == 0);
+    CHECK(strcmp(explicit_type("|var a = new[] { 1, 2 };"), "") == 0);
+    CHECK(strcmp(explicit_type("|var a = new Foo().Bar();"), "") == 0);
+    CHECK(strcmp(explicit_type("|var a = 1 + 2.0;"), "") == 0);
+    CHECK(strcmp(explicit_type("|var a = (a) - b;"), "") == 0);
+    CHECK(strcmp(explicit_type("|var a = (1 + 2);"), "") == 0);
+    CHECK(strcmp(explicit_type("|var a = x => x + 1;"), "") == 0);
+    CHECK(strcmp(explicit_type("|var a = null;"), "") == 0);
+    CHECK(strcmp(explicit_type("|var a = Unknown();"), "") == 0);
+    CHECK(strcmp(explicit_type("|var a = 5"), "") == 0);                    // unfinished
+    CHECK(strcmp(explicit_type("|var a = 99999999999999999999;"), "") == 0);
+    CHECK(strcmp(explicit_type("|var a = -5u;"), "") == 0);
+    CHECK(strcmp(explicit_type("|var a = \"x\"u8;"), "") == 0);
+    CHECK(strcmp(explicit_type("|var a = 1, b = 2;"), "") == 0);
+    // Damaged declarations: brackets that do not pair are not a type.
+    CHECK(strcmp(explicit_type("Task<(a]> Foo(); void F() { foreach (|var x in await Foo()) { } }"), "") == 0);
+    CHECK(strcmp(explicit_type("Task<a]> Foo(); void F() { foreach (|var x in await Foo()) { } }"), "") == 0);
+    CHECK(strcmp(explicit_type("List<(a]> Foo(); void F() { foreach (|var x in Foo()) { } }"), "") == 0);
+    CHECK(strcmp(explicit_type("(a] Foo(); void F() { |var x = Foo(); }"), "") == 0);
+    CHECK(strcmp(explicit_type("|var x = (List<(a]>)y;"), "") == 0);
+    // Not a local's var.
+    CHECK(strcmp(explicit_type("|var (a, b) = (1, 2);"), "-") == 0);
+    CHECK(strcmp(explicit_type("// |var a = 5;\n"), "-") == 0);
+    CHECK(strcmp(explicit_type("string s = \"|var a = 5;\";"), "-") == 0);
+    CHECK(strcmp(explicit_type("int |variable = 5;"), "-") == 0);
+    CHECK(strcmp(explicit_type("x.|var = 5;"), "-") == 0);
+    CHECK(strcmp(explicit_type("int @|var = 5;"), "-") == 0);
+    CHECK(strcmp(explicit_type("|var == 5;"), "-") == 0);
+
+    // The document's own declarations, as completion resolves them.
+    static const char* const document =
+        "class Shape {\n"
+        "    public string? Name { get; set; }\n"
+        "    public Dictionary<string, List<int>> Groups;\n"
+        "    public int[] Sizes;\n"
+        "    public Task<Shape> LoadAsync() { return null; }\n"
+        "    public ValueTask<int> CountAsync() { return default; }\n"
+        "    public Task SaveAsync() { return null; }\n"
+        "    public T Get<T>() { return default; }\n"
+        "}\n"
+        "class Program {\n"
+        "    Shape _shape;\n"
+        "    async Task Run(Shape shape, List<Shape> shapes) {\n"
+        "        %s\n"
+        "    }\n"
+        "}\n";
+    static const char* const cases[][2] = {
+        { "|var n = shape.Name;", "string?" },
+        { "|var g = shape.Groups;", "Dictionary<string, List<int>>" },
+        { "|var g = _shape.Groups;", "Dictionary<string, List<int>>" },
+        { "|var s = shape;", "Shape" },
+        { "|var s = shapes;", "List<Shape>" },
+        { "var copy = shape; |var again = copy;", "Shape" },
+        { "|var t = shape.LoadAsync();", "Task<Shape>" },
+        { "|var t = await shape.LoadAsync();", "Shape" },
+        { "|var t = await shape.CountAsync();", "int" },
+        { "|var t = await shape.SaveAsync();", "" },                 // nothing comes of it
+        { "|var t = shape.Get<int>();", "" },
+        { "|var t = shape.Sizes[0];", "" },
+        { "|var t = shape?.Name;", "" },
+        { "foreach (|var s in shapes) { }", "Shape" },
+        { "foreach (|var size in shape.Sizes) { }", "int" },
+        { "foreach (|var pair in shape.Groups) { }", "KeyValuePair<string, List<int>>" },
+        { "foreach (|var c in shape.Name) { }", "" },              // string? may be null
+        { "foreach (|var c in \"abc\") { }", "char" },
+        { "foreach (|var s in shape) { }", "" },                   // not a known collection
+        { "for (|var i = 0; i < 10; ++i) { }", "int" },
+        { "using (|var s = new Shape()) { }", "Shape" },
+        { "foreach (|var s = shapes) { }", "" },
+    };
+    for (u32 i = 0; i < ARRAY_COUNT(cases); ++i) {
+        char marked[2048];
+        snprintf(marked, sizeof(marked), document, cases[i][0]);
+        const char* got = explicit_type(marked);
+        if (strcmp(got, cases[i][1]) != 0) printf("  explicit type of `%s`: `%s`\n", cases[i][0], got);
+        CHECK(strcmp(got, cases[i][1]) == 0);
+    }
+
+    // Declarations of other files, from the index.
+    CompletionFixture f;
+    CHECK(completion_fixture_create(&f));
+    if (f.s.ok) {
+        u32 file = completion_file(&f, "Tools.cs");
+        static const char* const indexed[][2] = {
+            { "using Tools;\nclass P { void F() { |var r = Runner.Make(); } }", "Runner" },
+            { "using Tools;\nclass P { void F() { |var j = Runner.Make().Current; } }", "Job" },
+            { "using Tools;\nclass P { void F() { |var id = Runner.Make().Current.Id; } }", "int" },
+            { "using Tools;\nclass P { void F(Runner r) { |var j = r.Current; } }", "Job" },
+            { "using Tools;\nclass P { void F(Job j) { |var n = j.Start(1); } }", "" },   // void
+        };
+        for (u32 i = 0; i < ARRAY_COUNT(indexed); ++i) {
+            const char* got = explicit_type(indexed[i][0], &f.s.index, file, &f.files);
+            if (strcmp(got, indexed[i][1]) != 0) printf("  explicit type of `%s`: `%s`\n", indexed[i][0], got);
+            CHECK(strcmp(got, indexed[i][1]) == 0);
+        }
+    }
+    completion_fixture_destroy(&f);
+
+    // Every caret of every case, and damaged text, answers without reading
+    // outside the document.
+    for (u32 i = 0; i < ARRAY_COUNT(cases); ++i) {
+        char marked[2048];
+        snprintf(marked, sizeof(marked), document, cases[i][0]);
+        static char text[2048];
+        u32 bar = caret_text(marked, text, sizeof(text));
+        u32 len = (u32)strlen(text);
+        for (u32 cut = bar; cut <= len; cut += 7) {
+            for (u32 caret = 0; caret <= cut; ++caret) {
+                CompletionSource src;
+                memset(&src, 0, sizeof(src));
+                src.language = SOURCE_CSHARP;
+                src.text = text;
+                src.length = cut;
+                src.caret = caret;
+                completion_explicit_type(0, &src, &g_context, &g_explicit);
+                CHECK(g_explicit.len < sizeof(g_explicit.text) &&
+                      (!g_explicit.var_len || g_explicit.var_start + g_explicit.var_len <= cut));
+            }
+        }
+    }
+}
+
 static void test_completion_parameter_info(void) {
     CompletionFixture f;
     CHECK(completion_fixture_create(&f));
@@ -5846,6 +6228,13 @@ static void test_completion_parameter_info(void) {
             for (u32 i = 0; i < 100; ++i) n += (u32)snprintf(hostile + n, sizeof(hostile) - n, "int a%u, ", i);
             n += (u32)snprintf(hostile + n, sizeof(hostile) - n, "int last);\nvoid g() { wide(|");
             src.text = g_completion_text;
+            src.caret = caret_text(hostile, g_completion_text, sizeof(g_completion_text));
+            src.length = (u32)strlen(g_completion_text);
+            CHECK(!completion_signature(0, &src, &g_context, &sig));
+            // So is one whose last token read closes a nested pair, not the list.
+            n = (u32)snprintf(hostile, sizeof(hostile), "int deep(f(");
+            for (u32 i = 0; i < 126; ++i) n += (u32)snprintf(hostile + n, sizeof(hostile) - n, "a ");
+            n += (u32)snprintf(hostile + n, sizeof(hostile) - n, ") int b) {}\nvoid g() { deep(|");
             src.caret = caret_text(hostile, g_completion_text, sizeof(g_completion_text));
             src.length = (u32)strlen(g_completion_text);
             CHECK(!completion_signature(0, &src, &g_context, &sig));
@@ -14500,6 +14889,7 @@ int main(int argc, char** argv) {
     test_editor_multi_caret();
     test_editor_lines_cut_indent();
     test_editor_braces();
+    test_editor_bracket_budget();
     test_editor_undo_limits();
     test_editor_append_log();
     test_syntax_utf8();
@@ -14510,6 +14900,7 @@ int main(int argc, char** argv) {
     test_completion_ranks_members_and_locals();
     test_completion_member_lists();
     test_completion_parameter_info();
+    test_completion_explicit_type();
     test_completion_document_classes();
     test_completion_survives_every_caret();
     test_completion_worker();
