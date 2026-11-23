@@ -47,6 +47,7 @@
 #include "code/dotnet.h"
 #include "render/draw.h"
 #include "ide/reveal.h"
+#include "ide/source_watch.h"
 #include "ide/jumplist.h"
 #include "ide/terminal.h"
 #include "ide/watch.h"
@@ -3537,6 +3538,121 @@ static void test_search_live_updates_follow_edits_and_the_disk(void) {
         CHECK(search_live_generation(index) != generation);
         CHECK(live_has_symbol(index, "OnDisk"));
         CHECK(write_test_file(fx.dir, "WidgetManager.h", "class WidgetManager {};\n"));
+    }
+    search_session_close(&s);
+    search_fixture_destroy(&fx);
+}
+
+static void test_source_watch_covers_folders_with_few_trees(void) {
+    SourceRoots* r = (SourceRoots*)malloc(sizeof(SourceRoots));
+    source_roots_clear(r);
+    CHECK(source_roots_add(r, STR("C:\\UE\\Engine\\Source\\Runtime\\Core")));
+    CHECK(source_roots_add(r, STR("C:\\UE\\Engine\\Source\\Runtime\\Core\\Private")));   // under it
+    CHECK(r->count == 1);
+    // A parent folder replaces the roots under it; case and separators do not matter.
+    CHECK(source_roots_add(r, STR("C:\\UE\\Engine\\Source\\Runtime\\Engine")));
+    CHECK(r->count == 2);
+    CHECK(source_roots_add(r, STR("c:/ue/engine/source")));
+    CHECK(r->count == 1 && str_make(r->root[0], r->length[0]) == STR("c:/ue/engine/source"));
+    CHECK(source_roots_add(r, STR("C:\\UE\\Engine\\Source\\Developer")));
+    CHECK(source_roots_add(r, STR("D:\\Game\\Source")));
+    CHECK(r->count == 2 && r->dropped == 0);
+    CHECK(source_roots_find(r, STR("C:\\UE\\Engine\\Source\\Runtime\\Core\\Public\\Core.h")) == 0);
+    CHECK(source_roots_find(r, STR("D:\\Game\\Source\\Game.cpp")) == 1);
+    CHECK(source_roots_find(r, STR("D:\\Game\\SourceCode\\Other.cpp")) == INVALID_INDEX);   // a sibling, not under it
+    CHECK(source_roots_find(r, STR("E:\\Other.cpp")) == INVALID_INDEX);
+
+    // With every root taken, the root sharing the deepest folder widens to it.
+    source_roots_clear(r);
+    char dir[64];
+    for (u32 i = 0; i < SOURCE_WATCH_ROOTS; ++i) {
+        snprintf(dir, sizeof(dir), "E:\\Plugins\\P%02u\\Source", i);
+        CHECK(source_roots_add(r, str_cstr(dir)));
+    }
+    CHECK(r->count == SOURCE_WATCH_ROOTS);
+    CHECK(source_roots_add(r, STR("E:\\Plugins\\P07\\Shaders")));
+    CHECK(r->count == SOURCE_WATCH_ROOTS && source_roots_find(r, STR("E:\\Plugins\\P07\\Shaders\\a.h")) != INVALID_INDEX);
+    CHECK(source_roots_find(r, STR("E:\\Plugins\\P07\\Source\\a.cpp")) != INVALID_INDEX);
+    CHECK(source_roots_add(r, STR("E:\\Docs")));   // only the drive is shared: one tree for it all
+    CHECK(r->count == 1 && str_make(r->root[0], r->length[0]) == STR("E:\\"));
+    CHECK(source_roots_find(r, STR("E:\\Plugins\\P31\\Source\\x.cpp")) == 0);
+    // Folders on other drives than the full roots' are dropped, and counted.
+    source_roots_clear(r);
+    for (u32 i = 0; i < SOURCE_WATCH_ROOTS; ++i) {
+        snprintf(dir, sizeof(dir), "%c:\\Src", 'A' + (char)(i % 26));
+        if (i >= 26) snprintf(dir, sizeof(dir), "%c:\\Other%u", 'A' + (char)(i - 26), i);
+        CHECK(source_roots_add(r, str_cstr(dir)));
+    }
+    CHECK(r->count == SOURCE_WATCH_ROOTS);
+    CHECK(source_roots_add(r, STR("A:\\Src2")));   // A's two roots become the drive's
+    CHECK(r->count == SOURCE_WATCH_ROOTS - 1 && source_roots_find(r, STR("A:\\Other26\\x.c")) != INVALID_INDEX);
+    CHECK(source_roots_add(r, STR("\\\\server\\share\\src")));   // the free root
+    CHECK(!source_roots_add(r, STR("\\\\other\\share\\src")) && r->dropped == 1);   // shares only "\\"
+    // POSIX paths share "/" at least.
+    source_roots_clear(r);
+    CHECK(source_roots_add(r, STR("/home/a/src")) && source_roots_add(r, STR("/home/a/include")));
+    CHECK(r->count == 2);
+    // Damaged input: empty, or longer than a root may be.
+    CHECK(!source_roots_add(r, str_make("", 0)));
+    char* longest = (char*)malloc(SOURCE_WATCH_PATH + 8);
+    memset(longest, 'a', SOURCE_WATCH_PATH + 8);
+    longest[0] = '/';
+    CHECK(!source_roots_add(r, str_make(longest, SOURCE_WATCH_PATH + 8)));
+    CHECK(r->dropped == 2 && r->count == 2);
+    free(longest);
+    free(r);
+}
+
+static void test_source_watch_posts_changed_files(void) {
+    SearchFixture fx;
+    CHECK(search_fixture_create(&fx));
+    SearchSession s;
+    search_session_open(&s, &fx);
+    if (s.ok) {
+        SearchIndex* index = &s.index;
+        search_index_begin(index, &s.tree, &s.sol, str_cstr(fx.cache));
+        search_index_wait(index);
+        String source = live_path(index, "Widget.cpp");
+        CHECK(source.len != 0);
+        u32 sep = source.len;
+        while (sep > 0 && source.data[sep - 1] != '/' && source.data[sep - 1] != '\\') --sep;
+        CHECK(sep > 1);
+        String folder = str_make(source.data, sep - 1);
+        String name = str_make(source.data + sep, source.len - sep);
+
+        // The thread works out the folders to watch after an update.
+        u8* block = (u8*)malloc(MB(4));
+        Arena arena;
+        arena_init(&arena, block, MB(4), "source watch");
+        SourceWatcher* w = (SourceWatcher*)malloc(sizeof(SourceWatcher));
+        CHECK(source_watch_memory_required() <= MB(4));
+        CHECK(source_watch_init(w, &arena, index));
+        source_watch_update(w);
+        u64 start = platform_ticks();
+        while (atomic_load_u32(&w->updates) == 0 && platform_ticks_to_ms(platform_ticks() - start) < 10000) {
+            platform_sleep_ms(1);
+        }
+        CHECK(atomic_load_u32(&w->updates) == 1);
+        CHECK(source_roots_find(&w->roots, source) != INVALID_INDEX);
+        CHECK(atomic_load_u32(&w->unwatched) == w->roots.count - atomic_load_u32(&w->watched));
+        source_watch_shutdown(w);
+
+        // A reported change reads the file again; lost notifications check every file.
+        source_roots_clear(&w->roots);
+        CHECK(source_roots_add(&w->roots, folder));
+        CHECK(write_test_file(fx.dir, "Widget.cpp", "int watched_global = 1;\nint watched_too = 2;\n"));
+        source_watch_changed(w, 0, name);
+        search_live_wait(index);
+        CHECK(atomic_load_u32(&w->changes) == 1 && references_now(index, "watched_global", 0) == 1);
+        source_watch_changed(w, 0, STR("not_indexed.cpp"));
+        source_watch_changed(w, 7, name);   // no such root
+        CHECK(atomic_load_u32(&w->changes) == 1);
+        CHECK(write_test_file(fx.dir, "Tools.cs", "namespace Tools { public class SeenByChecking {} }\n"));
+        source_watch_changed(w, 0, str_make("", 0));
+        search_live_wait(index);
+        CHECK(atomic_load_u32(&w->overflows) == 1 && live_has_symbol(index, "SeenByChecking"));
+        free(w);
+        free(block);
     }
     search_session_close(&s);
     search_fixture_destroy(&fx);
@@ -14450,6 +14566,8 @@ int main(int argc, char** argv) {
     test_search_index_cache_is_reused_and_invalidated();
     test_search_live_updates_follow_edits_and_the_disk();
     test_search_live_updates_start_over_when_full();
+    test_source_watch_covers_folders_with_few_trees();
+    test_source_watch_posts_changed_files();
     test_search_index_cache_is_not_rewritten_without_changes();
     test_find_all_references();
     test_find_all_references_when_full();

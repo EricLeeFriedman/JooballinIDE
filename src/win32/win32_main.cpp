@@ -63,6 +63,7 @@
 #include "ui/ui_terminal.h"
 #include "ui/ui_update.h"
 #include "ide/watch.h"
+#include "ide/source_watch.h"
 #include "win32/version.h"
 #include "win32/win32_icons.h"
 #include "win32/win32_window.h"
@@ -105,6 +106,8 @@
 #define APP_BUILD_CONFIGS 1024                            // configuration names and platforms listed
 #define APP_TIMER_COMPLETION 5
 #define APP_TIMER_EXIT 6
+#define APP_TIMER_LIVE 7
+#define APP_LIVE_TIMER_MS 300                             // edits reach the symbol index this long after typing
 #define APP_EXIT_TIMEOUT_MS 2000                          // closing waits this long at most for the tabs to be saved
 #define APP_COMPLETION_TIMER_MS 16                        // polls the completion worker while it works
 #define APP_TERMINAL_COLUMNS 256                          // the widest terminal
@@ -303,6 +306,10 @@ struct AppDocument {
     char  label[COMPLETION_NAME_CAP + 32];
     EditorBuffer editor;
     UiEditorView view;
+    // Live symbols: the text version the index has (posted, or read from the
+    // disk), and whether the index holds this document's text instead of the file's.
+    u32   live_version;
+    b32   live_text;
 };
 
 struct App {
@@ -326,6 +333,12 @@ struct App {
     Workspace   workspace;
     SearchIndex search;
     b32         search_ready;
+    // Live symbols: open documents' edits go to the index (search_live_text)
+    // on a timer, and files changed on disk come from the source watcher.
+    u32         live_generation;     // search_live_generation when the documents were last posted
+    b32         live_timer;          // APP_TIMER_LIVE runs
+    SourceWatcher source_watch;
+    b32         source_watch_ready;
     Win32Icons  icons;
     RecentList  recent;
     wchar_t*    recent_file;     // %LOCALAPPDATA%\JooballinIDE\recent.ini, or empty
@@ -1034,6 +1047,8 @@ static void app_close_document(AppDocument* doc) {
         return;
     }
     dock_panel_remove(&g_app.dock, doc->panel);
+    if (doc->live_text && g_app.search_ready) search_live_close(&g_app.search, str_cstr(doc->path));
+    doc->live_text = 0;
     doc->used = 0;
     doc->panel = INVALID_INDEX;
     doc->metadata[0] = 0;
@@ -1115,6 +1130,8 @@ static b32 app_open_text(String path, u32 node, String text, const char** error)
     doc->label[0] = 0;
     ui_editor_view_init(&doc->view);
     doc->icon = app_file_icon(path);
+    doc->live_version = doc->editor.version;
+    doc->live_text = 0;
     doc->used = 1;
     doc->panel = panel;
     app_activate_panel(panel);
@@ -6263,6 +6280,79 @@ static u32 app_shortcuts(Ui* ui) {
     return command;
 }
 
+// ---------------------------------------------------------------------------
+// Live symbols: what an open source document says goes to the symbol index
+// a moment after typing (APP_TIMER_LIVE), so symbols, Find All References,
+// colors and completion follow edits without a save. Files other programs
+// change come from the source watcher's thread straight to the index.
+
+// Whether the index should get a newer text of `doc`.
+static b32 app_live_wanted(const AppDocument* doc) {
+    return doc->used && doc->path[0] && !app_read_only(doc) && doc->live_version != doc->editor.version;
+}
+
+// Posts the documents the index is behind on. Runs on the timer until every
+// one was taken and the index has scanned them.
+static void app_live_post(void) {
+    b32 pending = 0;
+    if (g_app.search_ready && workspace_ready(&g_app.workspace)) {
+        SearchIndex* index = &g_app.search;
+        for (u32 i = 0; i < APP_DOCUMENT_SLOTS; ++i) {
+            AppDocument* doc = &g_app.documents[i];
+            if (!app_live_wanted(doc)) continue;
+            String path = str_cstr(doc->path);
+            String text = editor_text(&doc->editor);
+            if (search_file_index(index, path) == INVALID_INDEX ||
+                source_language_from_path(path) == SOURCE_NONE || text.len > SEARCH_LIVE_TEXT_BYTES) {
+                // Not a source file of the index, or too large to follow while it is edited.
+                doc->live_version = doc->editor.version;
+                continue;
+            }
+            if (search_live_text(index, path, text)) {
+                doc->live_version = doc->editor.version;
+                doc->live_text = 1;
+            } else {
+                pending = 1;   // every text slot is taken, or indexing runs: the next tick tries again
+            }
+        }
+        SearchProgress progress;
+        memset(&progress, 0, sizeof(progress));
+        search_progress(index, &progress);
+        if (progress.live_pending) pending = 1;
+        // Colors follow the names the live thread published.
+        if (atomic_load_u32(&index->names_version) != g_app.names_seen) app_dirty();
+    }
+    if (!pending && g_app.live_timer && g_app.window.hwnd) {
+        KillTimer(g_app.window.hwnd, APP_TIMER_LIVE);
+        g_app.live_timer = 0;
+    }
+}
+
+// Every frame: starts the timer when a document changed, and posts every
+// edited document again when the index dropped the texts it had (a new
+// solution, or the index started over).
+static void app_live_poll(void) {
+    if (!g_app.search_ready) return;
+    u32 generation = search_live_generation(&g_app.search);
+    if (generation != g_app.live_generation) {
+        g_app.live_generation = generation;
+        for (u32 i = 0; i < APP_DOCUMENT_SLOTS; ++i) {
+            AppDocument* doc = &g_app.documents[i];
+            if (!doc->used || (!doc->live_text && !editor_dirty(&doc->editor))) continue;
+            doc->live_text = 0;
+            doc->live_version = doc->editor.version + 1;
+        }
+        // The index's files may be others: watch their folders.
+        if (g_app.source_watch_ready) source_watch_update(&g_app.source_watch);
+    }
+    if (g_app.live_timer || !g_app.window.hwnd) return;
+    for (u32 i = 0; i < APP_DOCUMENT_SLOTS; ++i) {
+        if (!app_live_wanted(&g_app.documents[i])) continue;
+        g_app.live_timer = SetTimer(g_app.window.hwnd, APP_TIMER_LIVE, APP_LIVE_TIMER_MS, 0) != 0;
+        break;
+    }
+}
+
 static void app_frame(Win32Window* window, void* user) {
     u32 index = (u32)(uintptr_t)user;
     u64 start = platform_ticks();
@@ -6275,6 +6365,7 @@ static void app_frame(Win32Window* window, void* user) {
     // Index threads enter declared names as they publish them (the index
     // timer keeps frames coming while they do); documents color again when
     // the names changed.
+    app_live_poll();
     if (g_app.search_ready) {
         u32 names = atomic_load_u32(&g_app.search.names_version);
         if (names != g_app.names_seen) {
@@ -6445,6 +6536,11 @@ static b32 app_hook(Win32Window* window, UINT message, WPARAM wparam, LPARAM lpa
         if (wparam == APP_TIMER_EXIT) {
             // The tabs were not saved in time; the process ends anyway.
             if (g_app.exit_pending) app_exit_now();
+            *result = 0;
+            return 1;
+        }
+        if (wparam == APP_TIMER_LIVE) {
+            app_live_post();
             *result = 0;
             return 1;
         }
@@ -6656,7 +6752,7 @@ static b32 app_init(HINSTANCE instance, b32 force_software, const wchar_t* path,
                         2 * ((u64)SEARCH_MAX_RESULTS * sizeof(SearchResult) + (u64)SEARCH_MAX_REFERENCES * sizeof(u64)) +
                         APP_DEFENDER_BYTES + completion_worker_memory_required((u32)APP_EDITOR_TEXT) +
                         session_worker_memory_required(APP_DOCUMENT_BYTES) + WORKSPACE_PATH_CAPACITY +
-                        SESSION_TEXT_CAPACITY + MB(1);
+                        SESSION_TEXT_CAPACITY + source_watch_memory_required() + MB(1);
     if (!memory_init(&g_app.memory, budget) || !ui_memory_init(&g_app.ui_memory, &g_app.memory.ui, ui_budget) ||
         !glyph_atlas_init(&g_app.atlas, &g_app.ui_memory.glyphs, APP_ATLAS_SIZE, APP_ATLAS_SIZE, APP_GLYPH_SLOTS) ||
         !glyph_atlas_init_images(&g_app.atlas, &g_app.ui_memory.glyphs, APP_IMAGE_PAGE_SIZE, APP_IMAGE_PAGE_SIZE) ||
@@ -6710,6 +6806,9 @@ static b32 app_init(HINSTANCE instance, b32 force_software, const wchar_t* path,
     app_folder_picker_init();
     g_app.revealer_ready = revealer_init(&g_app.revealer, app_reveal_notify, 0);
     g_app.watch_ready = watch_init(&g_app.watch, &g_app.memory.permanent, WATCH_INTERVAL_MS, app_watch_notify, 0);
+    g_app.source_watch_ready = g_app.search_ready &&
+                               source_watch_memory_required() <= arena_remaining(&g_app.memory.permanent) &&
+                               source_watch_init(&g_app.source_watch, &g_app.memory.permanent, &g_app.search);
     // Git: `git` on PATH, or the command in JOOBALLIN_GIT.
     temp_mark = arena_mark(&g_app.ui_memory.temp);
     String git = str_make("", 0);

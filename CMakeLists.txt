@@ -100,6 +100,7 @@ set(JOOBALLIN_CORE_SOURCES
     src/ide/explorer.cpp
     src/ide/watch.h
     src/ide/watch.cpp
+    src/ide/source_watch.cpp
     src/ide/build.h
     src/ide/build.cpp
     src/ide/build_eval.cpp
