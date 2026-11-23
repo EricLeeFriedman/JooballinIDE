@@ -728,6 +728,7 @@ const char* git_op_progress(u32 op) {
     case GIT_OP_SIGN_IN: return "Signing in to GitHub";
     case GIT_OP_SIGN_OUT: return "Signing out of GitHub";
     case GIT_OP_DIFF: return "Comparing with the remote branch";
+    case GIT_OP_CLONE: return "Cloning";
     default: return "";
     }
 }
@@ -743,6 +744,10 @@ const char* git_op_check(u32 op, const GitState* s, String arg) {
     if (op == GIT_OP_SIGN_IN) return 0;
     if (op == GIT_OP_SIGN_OUT) return git_account_usable(arg) ? 0 : "There is no GitHub account to sign out of.";
     if (op == GIT_OP_REFRESH || op == GIT_OP_STATUS) return 0;
+    if (op == GIT_OP_CLONE) {
+        char url[GIT_URL_CAPACITY];
+        return git_clone_url(arg, url, sizeof(url)) ? 0 : "That is not the URL of a repository.";
+    }
     if (!s->found) return "The solution is not in a Git repository.";
     b32 upstream = s->upstream_remote_len && s->upstream_branch_len;
     switch (op) {
@@ -849,6 +854,115 @@ u32 git_op_arguments(u32 op, u32 step, const GitState* s, String arg, String* ar
     return n;
 }
 
+// ---------------------------------------------------------------------------
+// Clone Repository.
+
+// A character a URL can have here: no spaces, control characters or quotes.
+static b32 git_url_char(char c) {
+    u8 u = (u8)c;
+    return u > 0x20 && u != 0x7f && c != '"';
+}
+
+// owner/name on github.com: letters, digits, '-', '_' and '.' (not "." or "..").
+static b32 git_github_part(String s) {
+    if (!s.len || s == STR(".") || s == STR("..")) return 0;
+    for (u32 i = 0; i < s.len; ++i) {
+        char c = s.data[i];
+        b32 ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' ||
+                 c == '.';
+        if (!ok) return 0;
+    }
+    return 1;
+}
+
+u32 git_clone_url(String text, char* out, u32 capacity) {
+    text = str_trim(text);
+    if (!text.len || text.data[0] == '-' || !capacity) return 0;
+    for (u32 i = 0; i < text.len; ++i) {
+        if (!git_url_char(text.data[i])) return 0;
+    }
+    static const String schemes[] = { STR("https://"), STR("http://"), STR("ssh://"), STR("git://"), STR("file://") };
+    String prefix = str_make("", 0);
+    b32 usable = 0;
+    for (u32 i = 0; i < ARRAY_COUNT(schemes) && !usable; ++i) {
+        usable = text.len > schemes[i].len && str_starts_with_nocase(text, schemes[i]);
+    }
+    u32 colon = str_find_char(text, ':', 0);
+    if (!usable && colon != INVALID_INDEX) {
+        // scp-like: user@host:path (a colon before any slash, after a user).
+        u32 at = str_find_char(text, '@', 0);
+        u32 slash = str_find_char(text, '/', 0);
+        usable = at != INVALID_INDEX && at > 0 && at + 1 < colon && colon + 1 < text.len &&
+                 (slash == INVALID_INDEX || slash > colon);
+    } else if (!usable) {
+        u32 slash = str_find_char(text, '/', 0);
+        if (str_starts_with_nocase(text, STR("github.com/")) && text.len > 11) {
+            prefix = STR("https://");
+            usable = 1;
+        } else if (slash != INVALID_INDEX && str_find_char(text, '/', slash + 1) == INVALID_INDEX &&
+                   git_github_part(str_prefix(text, slash)) && git_github_part(str_skip(text, slash + 1))) {
+            prefix = STR("https://github.com/");
+            usable = 1;
+        }
+    }
+    if (!usable || (u64)prefix.len + text.len >= capacity) return 0;
+    memcpy(out, prefix.data, prefix.len);
+    memcpy(out + prefix.len, text.data, text.len);
+    out[prefix.len + text.len] = 0;
+    return prefix.len + text.len;
+}
+
+String git_clone_folder_name(String url) {
+    String s = str_trim(url);
+    while (s.len && char_is_sep(s.data[s.len - 1])) --s.len;
+    if (str_ends_with_nocase(s, STR(".git"))) s.len -= 4;
+    while (s.len && char_is_sep(s.data[s.len - 1])) --s.len;
+    u32 start = 0;
+    for (u32 i = 0; i < s.len; ++i) {
+        if (char_is_sep(s.data[i]) || s.data[i] == ':') start = i + 1;
+    }
+    String name = str_skip(s, start);
+    if (!name.len || name == STR(".") || name == STR("..")) return str_make("", 0);
+    // What Windows does not allow in a folder's name.
+    for (u32 i = 0; i < name.len; ++i) {
+        u8 c = (u8)name.data[i];
+        if (c < 0x20 || c == 0x7f || c == '<' || c == '>' || c == '"' || c == '|' || c == '?' || c == '*') {
+            return str_make("", 0);
+        }
+    }
+    char last = name.data[name.len - 1];
+    if (last == '.' || last == ' ') return str_make("", 0);
+    return name;
+}
+
+const char* git_clone_check(String url, String target) {
+    char normalized[GIT_URL_CAPACITY];
+    if (!str_trim(url).len) return "Enter the URL of the repository to clone.";
+    if (!git_clone_url(url, normalized, sizeof(normalized))) {
+        return "That is not the URL of a repository: enter one like https://github.com/owner/name, or owner/name.";
+    }
+    if (!target.len) return "Enter the folder to clone into.";
+    if (target.len >= GIT_PATH_CAPACITY) return "The folder's path is too long.";
+    if (!path_is_absolute(target)) return "The folder must be a full path, such as C:\\src\\Game.";
+    for (u32 i = 0; i < target.len; ++i) {
+        u8 c = (u8)target.data[i];
+        if (c < 0x20 || c == 0x7f || c == '"') return "The folder's path has characters a folder cannot have.";
+    }
+    return 0;
+}
+
+u32 git_clone_arguments(String url, String target, String* args, u32 capacity) {
+    if (capacity < GIT_MAX_ARGUMENTS || git_clone_check(url, target)) return 0;
+    u32 n = 0;
+    args[n++] = STR("clone");
+    args[n++] = STR("--progress");             // Git's progress, though its output is not a terminal
+    args[n++] = STR("--recurse-submodules");   // like Visual Studio's clone
+    args[n++] = STR("--");                     // what follows is never an option
+    args[n++] = str_trim(url);
+    args[n++] = target;
+    return n;
+}
+
 u32 git_status_arguments(String* args, u32 capacity) {
     if (capacity < GIT_MAX_ARGUMENTS) return 0;
     u32 n = 0;
@@ -877,6 +991,7 @@ enum GitCapture {
     GIT_CAPTURE_STATUS,     // git status
     GIT_CAPTURE_ACCOUNTS,   // the GitHub accounts
     GIT_CAPTURE_DIFF,       // Compare with Remote's diff text
+    GIT_CAPTURE_CLONE,      // Clone: whole lines shown, progress lines kept for the status bar
 };
 
 static void git_lock(GitWorker* w) {
@@ -925,6 +1040,36 @@ static void git_output_line(GitWorker* w, String line) {
     }
 }
 
+static void git_set_progress(GitWorker* w, String line) {
+    line = str_trim(line);
+    git_lock(w);
+    u32 n = MIN(line.len, (u32)sizeof(w->progress) - 1);
+    memcpy(w->progress, line.data, n);
+    w->progress[n] = 0;
+    git_unlock(w);
+}
+
+// Clone's output, a line at a time: one ended by a carriage return is
+// progress Git rewrites in place, kept for the status bar; the others are
+// shown. A line ended by "\r\n" is shown when its "\n" comes.
+static void git_clone_line(GitWorker* w, String line, char end) {
+    if (end == '\r') {
+        git_set_progress(w, line);
+        return;
+    }
+    if (!line.len && w->out_cr) {
+        char kept[GIT_PROGRESS_CAPACITY];
+        git_lock(w);
+        u32 n = (u32)strlen(w->progress);
+        memcpy(kept, w->progress, n);
+        git_unlock(w);
+        git_show(w, str_make(kept, n));
+    } else {
+        git_show(w, line);
+    }
+    git_show(w, STR("\n"));
+}
+
 static void git_output(GitWorker* w, const char* data, u32 size) {
     if (w->capture == GIT_CAPTURE_SHOW) git_show(w, str_make(data, size));
     if (w->capture == GIT_CAPTURE_DIFF) {
@@ -936,10 +1081,14 @@ static void git_output(GitWorker* w, const char* data, u32 size) {
     for (u32 i = 0; i < size; ++i) {
         char c = data[i];
         if (c == '\n' || c == '\r') {
-            git_output_line(w, str_make(w->out_line, w->out_line_len));
+            String line = str_make(w->out_line, w->out_line_len);
+            if (w->capture == GIT_CAPTURE_CLONE) git_clone_line(w, line, c);
+            git_output_line(w, line);
             w->out_line_len = 0;
-        } else if (w->out_line_len < sizeof(w->out_line)) {
-            w->out_line[w->out_line_len++] = c;
+            w->out_cr = c == '\r';
+        } else {
+            w->out_cr = 0;
+            if (w->out_line_len < sizeof(w->out_line)) w->out_line[w->out_line_len++] = c;
         }
     }
 }
@@ -961,7 +1110,10 @@ static b32 git_run(GitWorker* w, const String* args, u32 count, String dir, u32 
     w->capture = capture;
     w->out_line_len = 0;
     w->out_last_len = 0;
-    if (capture == GIT_CAPTURE_SHOW) {
+    w->out_cr = 0;
+    b32 shown_live = capture == GIT_CAPTURE_SHOW || capture == GIT_CAPTURE_CLONE;
+    if (capture == GIT_CAPTURE_CLONE) git_set_progress(w, STR(""));
+    if (shown_live) {
         char shown[GIT_COMMAND_CAPACITY];
         u32 n = 0;
         const char* prefix = "> git";
@@ -995,15 +1147,18 @@ static b32 git_run(GitWorker* w, const String* args, u32 count, String dir, u32 
         u32 got = platform_process_read(&w->process, buffer, sizeof(buffer), 50, &finished);
         if (got) {
             git_output(w, buffer, got);
-            if (capture == GIT_CAPTURE_SHOW) git_notify(w);
+            if (shown_live) git_notify(w);
         }
         if (finished) break;
         if (atomic_load_u32(&w->quit)) platform_process_kill(&w->process);
     }
     if (w->out_line_len) {
-        git_output_line(w, str_make(w->out_line, w->out_line_len));
+        String line = str_make(w->out_line, w->out_line_len);
+        if (capture == GIT_CAPTURE_CLONE) git_clone_line(w, line, '\n');
+        git_output_line(w, line);
         w->out_line_len = 0;
     }
+    if (capture == GIT_CAPTURE_CLONE) git_set_progress(w, STR(""));
     s32 code = 1;
     platform_process_wait(&w->process, 0xFFFFFFFFu, &code);
     git_process_lock(w);
@@ -1070,7 +1225,7 @@ static void git_report_message(GitReport* report, const char* first, String deta
     snprintf(report->message, sizeof(report->message), "%s%.*s", first, (int)MIN(detail.len, 800u), detail.data);
 }
 
-static void git_run_op(GitWorker* w, u32 op, String folder, String arg) {
+static void git_run_op(GitWorker* w, u32 op, String folder, String arg, String target) {
     GitReport report;
     git_lock(w);
     report = w->report;
@@ -1091,6 +1246,12 @@ static void git_run_op(GitWorker* w, u32 op, String folder, String arg) {
     report.message[0] = 0;
     if (op != GIT_OP_REFRESH && op != GIT_OP_STATUS) {
         const char* refused = git_op_check(op, s, arg);
+        b32 clone = op == GIT_OP_CLONE;
+        if (clone && !refused) refused = git_clone_check(arg, target);
+        // Clone runs in no repository: its folder is a full path.
+        char url[GIT_URL_CAPACITY];
+        url[0] = 0;
+        u32 url_len = clone && !refused ? git_clone_url(arg, url, sizeof(url)) : 0;
         if (git_cancelled(w)) {
             code = GIT_RESULT_CANCELLED;   // cancelled while it waited
         } else if (refused) {
@@ -1105,13 +1266,15 @@ static void git_run_op(GitWorker* w, u32 op, String folder, String arg) {
             w->diff_text_len = 0;
             w->diff_truncated = 0;
         }
-        u32 capture = op == GIT_OP_DIFF ? (u32)GIT_CAPTURE_DIFF : (u32)GIT_CAPTURE_SHOW;
+        u32 capture = op == GIT_OP_DIFF ? (u32)GIT_CAPTURE_DIFF : clone ? (u32)GIT_CAPTURE_CLONE : (u32)GIT_CAPTURE_SHOW;
         for (u32 step = 0; code == GIT_RESULT_OK; ++step) {
             String args[GIT_MAX_ARGUMENTS];
-            u32 count = git_op_arguments(op, step, s, arg, args, ARRAY_COUNT(args));
+            u32 count = !clone ? git_op_arguments(op, step, s, arg, args, ARRAY_COUNT(args))
+                        : step == 0 ? git_clone_arguments(str_make(url, url_len), target, args, ARRAY_COUNT(args))
+                                    : 0u;
             if (!count) break;
             s32 exit_code = 1;
-            if (!git_run(w, args, count, work_tree, capture, &exit_code)) {
+            if (!git_run(w, args, count, clone ? str_make("", 0) : work_tree, capture, &exit_code)) {
                 code = GIT_RESULT_NO_GIT;
             } else if (git_cancelled(w)) {
                 code = GIT_RESULT_CANCELLED;
@@ -1124,6 +1287,8 @@ static void git_run_op(GitWorker* w, u32 op, String folder, String arg) {
         if (code == GIT_RESULT_NO_GIT) {
             git_report_message(&report, "Git was not found. Install Git for Windows, or set JOOBALLIN_GIT to the "
                                         "command that runs Git.", STR(""));
+        } else if (code == GIT_RESULT_CANCELLED && clone) {
+            git_report_message(&report, "Cancelled. Part of the repository may be left in ", target);
         } else if (code == GIT_RESULT_CANCELLED) {
             git_report_message(&report, "Cancelled.", STR(""));
         } else if (code == GIT_RESULT_FAILED) {
@@ -1140,6 +1305,14 @@ static void git_run_op(GitWorker* w, u32 op, String folder, String arg) {
             case GIT_OP_SWITCH: git_report_message(&report, "Switched to ", arg); break;
             case GIT_OP_SIGN_IN: git_report_message(&report, "Signed in to GitHub.", STR("")); break;
             case GIT_OP_SIGN_OUT: git_report_message(&report, "Signed out of GitHub as ", arg); break;
+            case GIT_OP_CLONE: {
+                snprintf(report.message, sizeof(report.message), "Cloned %.*s into %.*s.", (int)MIN(url_len, 400u), url,
+                         (int)MIN(target.len, 500u), target.data);
+                u32 cloned_len = 0;
+                git_set(report.cloned, &cloned_len, sizeof(report.cloned), target);
+                if (!++report.clones) ++report.clones;
+                break;
+            }
             case GIT_OP_DIFF: {
                 GitDiffList* d = &w->diff;
                 String base = git_branch_name(s, git_diff_base(s));
@@ -1222,8 +1395,10 @@ static void git_thread(void* data) {
         u32 op = w->request_op;
         u32 folder_len = w->request_folder_len;
         u32 arg_len = w->request_arg_len;
+        u32 target_len = w->request_target_len;
         memcpy(w->folder, w->request_folder, folder_len);
         memcpy(w->arg, w->request_arg, arg_len);
+        memcpy(w->target, w->request_target, target_len);
         // running_op first: git_worker_busy reads taken, then running_op.
         if (fresh) atomic_store_u32(&w->running_op, op);
         atomic_store_u32(&w->taken, request);
@@ -1231,7 +1406,7 @@ static void git_thread(void* data) {
         git_unlock(w);
         if (!fresh) continue;
         git_notify(w);
-        git_run_op(w, op, str_make(w->folder, folder_len), str_make(w->arg, arg_len));
+        git_run_op(w, op, str_make(w->folder, folder_len), str_make(w->arg, arg_len), str_make(w->target, target_len));
         atomic_store_u32(&w->running_op, GIT_OP_NONE);
         git_notify(w);
     }
@@ -1274,9 +1449,12 @@ void git_worker_shutdown(GitWorker* w) {
     w->started = 0;
 }
 
-b32 git_worker_post(GitWorker* w, u32 op, String folder, String arg) {
+static b32 git_worker_post_request(GitWorker* w, u32 op, String folder, String arg, String target) {
     if (!w->started || op == GIT_OP_NONE || op >= GIT_OP_COUNT) return 0;
-    if (folder.len >= sizeof(w->request_folder) || arg.len >= sizeof(w->request_arg)) return 0;
+    if (folder.len >= sizeof(w->request_folder) || arg.len >= sizeof(w->request_arg) ||
+        target.len >= sizeof(w->request_target)) {
+        return 0;
+    }
     git_lock(w);
     // A refresh does not replace a command the user chose for the same folder
     // (which reads the repository when it is done anyway).
@@ -1289,12 +1467,35 @@ b32 git_worker_post(GitWorker* w, u32 op, String folder, String arg) {
         w->request_folder_len = folder.len;
         memcpy(w->request_arg, arg.data, arg.len);
         w->request_arg_len = arg.len;
+        memcpy(w->request_target, target.data, target.len);
+        w->request_target_len = target.len;
         u32 posted = atomic_load_u32(&w->posted) + 1;
         atomic_store_u32(&w->posted, posted ? posted : 1);   // 0 means "none taken yet"
     }
     git_unlock(w);
     if (!keep) platform_semaphore_signal(&w->wake, 1);
     return 1;
+}
+
+b32 git_worker_post(GitWorker* w, u32 op, String folder, String arg) {
+    if (op == GIT_OP_CLONE) return 0;
+    return git_worker_post_request(w, op, folder, arg, str_make("", 0));
+}
+
+b32 git_worker_post_clone(GitWorker* w, String folder, String url, String target) {
+    return git_worker_post_request(w, GIT_OP_CLONE, folder, url, target);
+}
+
+u32 git_worker_take_progress(GitWorker* w, char* out, u32 capacity) {
+    if (!capacity) return 0;
+    out[0] = 0;
+    if (!w->started) return 0;
+    git_lock(w);
+    u32 n = MIN((u32)strlen(w->progress), capacity - 1);
+    memcpy(out, w->progress, n);
+    out[n] = 0;
+    git_unlock(w);
+    return n;
 }
 
 void git_worker_cancel(GitWorker* w) {

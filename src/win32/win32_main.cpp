@@ -225,6 +225,7 @@ enum AppCommand {
     APP_CMD_GIT_REFRESH,          // read the repository again, with git status
     APP_CMD_GIT_CANCEL,           // end the Git command that runs
     APP_CMD_GIT_SIGN_IN,          // GitHub, through Git Credential Manager
+    APP_CMD_GIT_CLONE,            // Git > Clone Repository (and File's): a URL into a folder
     APP_CMD_GIT_COMPARE,          // Compare with Remote: show its panel and compare again
     APP_CMD_UPDATE_CHECK,         // Help > Check for Updates
     APP_CMD_UPDATE_SIGN_IN,       // Help > Sign In to GitHub for Updates (the dialog)
@@ -426,6 +427,16 @@ struct App {
     u32         item_request;
     char        item_folder[UI_CREATE_LOCATION_CAPACITY];
     u32         create_template; // the template chosen last
+    // Clone Repository: the folder its path starts in (the one above the
+    // last clone, else %USERPROFILE%\source\repos), the path the dialog
+    // filled in (it follows the URL until it is edited), the URL that path
+    // was made for, and whether the clone opens when it is done.
+    char        clone_base[UI_CREATE_LOCATION_CAPACITY];
+    char        clone_auto[UI_CREATE_LOCATION_CAPACITY];
+    char        clone_url[UI_CREATE_NAME_CAPACITY];
+    char        clone_location[UI_CREATE_LOCATION_CAPACITY];   // the folder above the last clone
+    b32         clone_open;
+    u32         git_clones;      // the report's clone count already acted on
     char        create_location[UI_CREATE_LOCATION_CAPACITY];   // where the last solution went
     u32         create_flags;    // ScaffoldFlags of the project created
     char        create_version[WORKSPACE_VERSION_CAPACITY];     // the package's version (Add Reference)
@@ -593,6 +604,7 @@ static const char g_welcome_text[] =
     "  File > Open Solution (Ctrl+O), or drop a .sln/.slnx on the window\n"
     "  File > Open Folder (Ctrl+Shift+Alt+O)          a folder, with the targets of its CMakeLists.txt\n"
     "  File > New > Blank Solution (Ctrl+Shift+N), File > Add > New Project\n"
+    "  Git > Clone Repository                         a repository from GitHub, into the folder you name\n"
     "  Alt+Shift+O, Alt+Shift+S, Ctrl+Shift+F         open any file, go to symbol, find in files\n"
     "  Alt+O                                          toggle between a C/C++ header and its source file\n"
     "  F5, Ctrl+F5, Ctrl+Shift+B                      debug, start or build the toolbar's startup project\n"
@@ -2993,6 +3005,8 @@ static void app_git_diff_taken(void) {
     app_git_diff_show(file);
 }
 
+static void app_open_cloned(String folder);
+
 // Takes what the Git worker has: output for the Output panel, the newest
 // state and how the last command went, and documents read again.
 static void app_git_poll(void) {
@@ -3022,6 +3036,12 @@ static void app_git_poll(void) {
         const GitReport* r = &g_app.git_report;
         // Compare with Remote says how it went in its panel.
         b32 chosen = r->op != GIT_OP_NONE && r->op != GIT_OP_REFRESH && r->op != GIT_OP_STATUS && r->op != GIT_OP_DIFF;
+        // A clone that succeeded opens (once, even when another op's report
+        // came after it).
+        if (r->clones != g_app.git_clones) {
+            g_app.git_clones = r->clones;
+            if (g_app.clone_open) app_open_cloned(str_cstr(r->cloned));
+        }
         if (chosen && r->code == GIT_RESULT_FAILED) app_show_output(0);
         if (chosen && (r->code == GIT_RESULT_REFUSED || r->code == GIT_RESULT_NO_GIT || r->code == GIT_RESULT_FAILED)) {
             app_show_error("", str_cstr(r->message));
@@ -3034,7 +3054,8 @@ static void app_git_poll(void) {
         app_git_branch_menu();
         // What Compare with Remote shows changes with HEAD and the remote
         // branches: it compares again while its panel is open.
-        b32 remote_moved = chosen && r->code == GIT_RESULT_OK && r->op != GIT_OP_SIGN_IN && r->op != GIT_OP_SIGN_OUT;
+        b32 remote_moved = chosen && r->code == GIT_RESULT_OK && r->op != GIT_OP_SIGN_IN && r->op != GIT_OP_SIGN_OUT &&
+                           r->op != GIT_OP_CLONE;
         if ((moved || remote_moved) && g_app.git_state.found &&
             dock_find(&g_app.dock, APP_PANEL_GIT_DIFF, 0) != INVALID_INDEX) {
             git_worker_post(&g_app.git, GIT_OP_DIFF, str_cstr(g_app.git_folder), STR(""));
@@ -4120,6 +4141,119 @@ static u32 app_create_frame(Ui* ui) {
     return command;
 }
 
+// ---------------------------------------------------------------------------
+// Clone Repository.
+
+// The create dialog's kind while it asks what to clone.
+#define APP_CREATE_CLONE ((u32)SCAFFOLD_KIND_COUNT)
+
+static void app_set_text(char* dest, u32 capacity, String text) {
+    u32 n = MIN(text.len, capacity - 1);
+    memcpy(dest, text.data, n);
+    dest[n] = 0;
+}
+
+// Git > Clone Repository: like Visual Studio's, it asks for the repository's
+// URL and the path to clone into, which starts as the folder above the last
+// clone (else %USERPROFILE%\source\repos) and follows the URL's name until
+// it is edited.
+static void app_show_clone(void) {
+    if (g_app.create.open) return;
+    app_close_finder();
+    ArenaMark mark = arena_mark(&g_app.ui_memory.temp);
+    String base = str_cstr(g_app.clone_location);
+    if (!base.len) {
+        wchar_t profile[1024];
+        DWORD length = GetEnvironmentVariableW(L"USERPROFILE", profile, ARRAY_COUNT(profile));
+        if (length != 0 && length + 16 < ARRAY_COUNT(profile)) {
+            swprintf(profile + length, ARRAY_COUNT(profile) - length, L"\\source\\repos");
+            base = app_to_utf8(&g_app.ui_memory.temp, profile);
+        }
+    }
+    app_set_text(g_app.clone_base, sizeof(g_app.clone_base), base);
+    app_set_text(g_app.clone_auto, sizeof(g_app.clone_auto), base);
+    g_app.clone_url[0] = 0;
+    g_app.create_kind = APP_CREATE_CLONE;
+    ui_create_dialog_open(&g_app.create, STR(""), str_cstr(g_app.clone_base), 0);
+    arena_restore(mark);
+    app_dirty();
+}
+
+// Clone Repository's frame: draws the dialog; when Clone is chosen with
+// usable fields, closes it and posts the clone to the Git worker (which
+// never makes the UI wait). Returns no command.
+static u32 app_clone_frame(Ui* ui) {
+    UiCreateDialog* d = &g_app.create;
+    Arena* temp = &g_app.ui_memory.temp;
+    ArenaMark mark = arena_mark(temp);
+    String url = str_trim(ui_text_field_string(&d->name));
+    // A new URL: the path follows it while it is the one filled in.
+    if (url != str_cstr(g_app.clone_url)) {
+        app_set_text(g_app.clone_url, sizeof(g_app.clone_url), url);
+        if (ui_text_field_string(&d->location) == str_cstr(g_app.clone_auto)) {
+            String base = str_cstr(g_app.clone_base);
+            String name = git_clone_folder_name(url);
+            String path = name.len && base.len ? path_join_normalize(temp, base, name, PATH_SEP) : base;
+            if (path.len < sizeof(g_app.clone_auto)) {
+                app_set_text(g_app.clone_auto, sizeof(g_app.clone_auto), path);
+                ui_text_field_set(&d->location, path);
+            }
+        }
+    }
+    String location = str_trim(ui_text_field_string(&d->location));
+    String target = location.len && path_is_absolute(location) ? path_join_normalize(temp, location, STR(""), PATH_SEP)
+                                                                : location;
+    const char* error = git_clone_check(url, target);
+    char normalized[GIT_URL_CAPACITY];
+    normalized[0] = 0;
+    u32 normalized_len = error ? 0 : git_clone_url(url, normalized, sizeof(normalized));
+    char detail[1024];
+    int detail_length = 0;
+    if (!error) {
+        detail_length = snprintf(detail, sizeof(detail), "Clones %.*s into %.*s", (int)MIN(normalized_len, 400u),
+                                 normalized, (int)MIN(target.len, 500u), target.data);
+    }
+    UiCreateText text;
+    memset(&text, 0, sizeof(text));
+    text.title = STR("Clone a Repository");
+    text.name_label = STR("Repository location");
+    text.name_hint = STR("https://github.com/owner/name, or owner/name");
+    text.location_label = STR("Path");
+    text.detail = str_make(detail, (u32)MIN(MAX(detail_length, 0), (int)sizeof(detail) - 1));
+    text.option = STR("Open the folder when the clone is done");
+    text.button = STR("Clone");
+    if (ui_create_dialog(ui, ui_id(ui, STR("create")), d, &text) == UI_CREATE_OK) {
+        if (!error && !g_app.git_ready) error = "Git cannot be used: its thread did not start.";
+        if (!error && !git_worker_post_clone(&g_app.git, str_cstr(g_app.git_folder), url, target)) {
+            error = "The URL or the path is too long.";
+        }
+        if (error) {
+            snprintf(d->error, sizeof(d->error), "%s", error);
+        } else {
+            // The next clone starts beside this one.
+            app_set_text(g_app.clone_location, sizeof(g_app.clone_location), path_directory(target));
+            g_app.clone_open = d->option;
+            ui_create_dialog_close(ui, d);
+            // Git's messages go to the Output panel; its progress to the status bar.
+            app_show_output(0);
+        }
+    }
+    arena_restore(mark);
+    return 0;
+}
+
+// A clone is done: its folder opens (asking about unsaved changes first),
+// like Visual Studio's, which shows the folder after cloning.
+static void app_open_cloned(String folder) {
+    u32 n = app_to_wide(folder, g_app.wide, WORKSPACE_PATH_CAPACITY - 1);
+    if (!n) return;
+    if (g_app.wide[n - 1] != L'\\') {
+        g_app.wide[n++] = L'\\';
+        g_app.wide[n] = 0;
+    }
+    app_open_path(g_app.wide);
+}
+
 // Creates what the dialog asked for on the workspace's loader thread, then
 // shows the solution.
 static void app_create_run(void) {
@@ -4309,6 +4443,7 @@ static void app_execute(u32 command) {
     case APP_CMD_GIT_SYNC: app_git_command(GIT_OP_SYNC, STR("")); break;
     case APP_CMD_GIT_REFRESH: app_git_command(GIT_OP_STATUS, STR("")); break;
     case APP_CMD_GIT_SIGN_IN: app_git_command(GIT_OP_SIGN_IN, STR("")); break;
+    case APP_CMD_GIT_CLONE: app_show_clone(); break;
     case APP_CMD_UPDATE_CHECK:
         g_app.update_check_asked = g_app.update_ready;
         g_app.update_check_ops = g_app.update_report.op_count;
@@ -5638,14 +5773,19 @@ static u32 app_status(Ui* ui, UiRect r) {
     u32 command = 0;
     const GitState* git = &g_app.git_state;
     UiId branch_id = ui_id(ui, STR("git branch"));
-    if (git->found) {
+    u32 op = g_app.git_ready ? atomic_load_u32(&g_app.git.running_op) : (u32)GIT_OP_NONE;
+    // A clone shows Git's progress there too, with or without a repository.
+    if (git->found || op == GIT_OP_CLONE) {
         const UiMetrics* m = &ui->m;
         const UiColors* c = &ui->colors;
-        u32 op = g_app.git_ready ? atomic_load_u32(&g_app.git.running_op) : (u32)GIT_OP_NONE;
         const char* head = git->head_len ? git->head : "(no branch)";
         char text[GIT_NAME_CAPACITY + 128];
         int n;
-        if (op != GIT_OP_NONE && op != GIT_OP_REFRESH) {
+        if (op == GIT_OP_CLONE) {
+            char progress[GIT_PROGRESS_CAPACITY];
+            git_worker_take_progress(&g_app.git, progress, sizeof(progress));
+            n = snprintf(text, sizeof(text), "%s...   %s", git_op_progress(op), progress);
+        } else if (op != GIT_OP_NONE && op != GIT_OP_REFRESH) {
             n = snprintf(text, sizeof(text), "%s...   %s", git_op_progress(op), head);
         } else if (git->detached) {
             n = snprintf(text, sizeof(text), "HEAD detached at %s", head);
@@ -5799,6 +5939,7 @@ static u32 app_build_ui(Ui* ui, UiRect screen) {
         { STR("Open F&older..."), STR("Ctrl+Shift+Alt+O"), APP_CMD_OPEN_FOLDER, 0, 0, 0 },
         { STR("Open &File..."), STR(""), APP_CMD_OPEN_FILE, 0, 0, 0 },
         { STR("Open &Recent"), STR(""), 0, 0, recent_items, recent_count },
+        { STR("Clone Re&pository..."), STR(""), APP_CMD_GIT_CLONE, g_app.git_ready ? 0u : (u32)UI_MENU_DISABLED, 0, 0 },
         { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
         { folder ? STR("&Reload Folder") : STR("&Reload Solution"), STR(""), APP_CMD_RELOAD, unless_solution, 0, 0 },
         { STR("Re&build Symbol Index"), STR(""), APP_CMD_REBUILD_INDEX, unless_solution, 0, 0 },
@@ -5906,8 +6047,10 @@ static u32 app_build_ui(Ui* ui, UiRect screen) {
     int account_n = git_report->account_count
                         ? snprintf(account_label, sizeof(account_label), "Signed In to GitHub as %s", git_report->accounts[0])
                         : 0;
-    UiMenuItem git_items[16];
+    UiMenuItem git_items[20];
     u32 git_count = 0;
+    app_menu_item(&git_items[git_count++], STR("Clo&ne Repository..."), APP_CMD_GIT_CLONE, unless_git);
+    app_menu_item(&git_items[git_count++], STR(""), 0, UI_MENU_SEPARATOR);
     app_menu_item(&git_items[git_count++], STR("&Fetch"), APP_CMD_GIT_FETCH, unless_fetch);
     app_menu_item(&git_items[git_count++], STR("&Pull"), APP_CMD_GIT_PULL, unless_pull);
     app_menu_item(&git_items[git_count++], STR("P&ush"), APP_CMD_GIT_PUSH, unless_push);
@@ -6008,7 +6151,8 @@ static u32 app_build_ui(Ui* ui, UiRect screen) {
 
     static const String ok[] = { STR("OK") };
     if (g_app.create.open) {
-        u32 create_command = g_app.create_kind == SCAFFOLD_ITEM                ? app_add_item_frame(ui)
+        u32 create_command = g_app.create_kind == APP_CREATE_CLONE             ? app_clone_frame(ui)
+                             : g_app.create_kind == SCAFFOLD_ITEM              ? app_add_item_frame(ui)
                              : g_app.create_kind == SCAFFOLD_PACKAGE_REFERENCE ? app_add_reference_frame(ui)
                                                                                : app_create_frame(ui);
         if (create_command) command = create_command;

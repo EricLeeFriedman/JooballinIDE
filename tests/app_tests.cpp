@@ -1517,6 +1517,37 @@ static void test_shell_git(void) {
     app_request_close_panel(panel);
     settle_shell();
     CHECK(dock_find(&g_app.dock, APP_PANEL_GIT_DIFF, 0) == INVALID_INDEX);
+
+    printf("shell: clone repository\n");
+    // Git > Clone Repository asks for a URL and a path; the path follows the
+    // repository's name until it is edited, and what is not a URL keeps the
+    // dialog open with the reason. Nothing waits: the clone is posted.
+    app_execute(APP_CMD_GIT_CLONE);
+    settle_shell();
+    UiCreateDialog* d = &g_app.create;
+    CHECK(d->open && g_app.create_kind == APP_CREATE_CLONE && g_app.window.viewport.modal != 0 && d->option);
+    String base = str_cstr(g_app.clone_base);
+    CHECK(ui_text_field_string(&d->name).len == 0 && ui_text_field_string(&d->location) == base);
+    shell_type("octo/Game");
+    if (base.len) {
+        CHECK(str_ends_with_nocase(ui_text_field_string(&d->location), STR("\\Game")));
+        CHECK(str_starts_with_nocase(ui_text_field_string(&d->location), base));
+    }
+    ui_text_field_set(&d->location, STR("C:\\Elsewhere\\Mine"));
+    app_dirty();
+    settle_shell();
+    ui_text_field_set(&d->name, STR("https://github.com/octo/Other.git"));
+    app_dirty();
+    settle_shell();
+    CHECK(ui_text_field_string(&d->location) == STR("C:\\Elsewhere\\Mine"));
+    ui_text_field_set(&d->name, STR("not a url"));
+    app_dirty();
+    settle_shell();
+    u32 git_posted = atomic_load_u32(&g_app.git.posted);
+    shell_key(VK_RETURN);
+    CHECK(d->open && d->error[0] != 0 && atomic_load_u32(&g_app.git.posted) == git_posted);
+    shell_key(VK_ESCAPE);
+    CHECK(!d->open && g_app.window.viewport.modal == 0);
 }
 
 static void test_shell_create(void) {
