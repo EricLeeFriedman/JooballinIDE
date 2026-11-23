@@ -75,4 +75,4 @@ void source_watch_shutdown(SourceWatcher* w);
 // The index's files changed: watch the folders of the new ones. Never waits.
 void source_watch_update(SourceWatcher* w);
 // The thread's handling of one reported change (tests drive it directly).
-void source_watch_changed(SourceWatcher* w, u32 root, String name);
+void source_watch_changed(void* watcher, u32 root, String name);

@@ -3653,6 +3653,12 @@ static void test_source_watch_posts_changed_files(void) {
         source_watch_changed(w, 0, str_make("", 0));
         search_live_wait(index);
         CHECK(atomic_load_u32(&w->overflows) == 1 && live_has_symbol(index, "SeenByChecking"));
+        // A name too long to follow counts as a lost notification; checks
+        // that close together wait for the gap.
+        static char long_name[sizeof(w->path) + 16];
+        memset(long_name, 'a', sizeof(long_name));
+        source_watch_changed(w, 0, str_make(long_name, (u32)sizeof(long_name)));
+        CHECK(w->check_pending && atomic_load_u32(&w->overflows) == 1);
         free(w);
         free(block);
     }

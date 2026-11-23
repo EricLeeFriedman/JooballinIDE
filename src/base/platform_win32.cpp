@@ -1352,17 +1352,26 @@ static void win32_dir_watch_report(PlatformDirWatch* w, u32 i, Arena* scratch, P
         DWORD next = 0, name_bytes = 0;
         memcpy(&next, buffer + at, 4);
         memcpy(&name_bytes, buffer + at + 8, 4);
-        if (name_bytes && at + 12 + name_bytes <= size && name_bytes / 2 < 32768) {
-            ArenaMark mark = arena_mark(scratch);
-            int wlen = (int)(name_bytes / 2);
-            WCHAR* wide = ARENA_PUSH_ARRAY_NOZERO(scratch, WCHAR, (u32)wlen);
-            char* utf8 = (char*)arena_push(scratch, (u64)wlen * 3 + 1, 1);
-            if (wide && utf8) {
-                memcpy(wide, buffer + at + 12, (u64)wlen * 2);
-                int len = WideCharToMultiByte(CP_UTF8, 0, wide, wlen, utf8, wlen * 3, 0, 0);
-                if (len > 0) fn(user, i, str_make(utf8, (u32)len));
+        if (name_bytes && at + 12 + name_bytes <= size) {
+            // A name that can't be passed on is reported like a lost
+            // notification: the caller doesn't know which file changed.
+            b32 reported = 0;
+            if (name_bytes / 2 < 32768) {
+                ArenaMark mark = arena_mark(scratch);
+                int wlen = (int)(name_bytes / 2);
+                WCHAR* wide = ARENA_PUSH_ARRAY_NOZERO(scratch, WCHAR, (u32)wlen);
+                char* utf8 = (char*)arena_push(scratch, (u64)wlen * 3 + 1, 1);
+                if (wide && utf8) {
+                    memcpy(wide, buffer + at + 12, (u64)wlen * 2);
+                    int len = WideCharToMultiByte(CP_UTF8, 0, wide, wlen, utf8, wlen * 3, 0, 0);
+                    if (len > 0) {
+                        fn(user, i, str_make(utf8, (u32)len));
+                        reported = 1;
+                    }
+                }
+                arena_restore(mark);
             }
-            arena_restore(mark);
+            if (!reported) fn(user, i, str_make("", 0));
         }
         if (next == 0 || next % 4 != 0) break;
         at += next;

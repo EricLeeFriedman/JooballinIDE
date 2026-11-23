@@ -147,25 +147,23 @@ static u32 source_watch_check(SourceWatcher* w) {
     return PLATFORM_WAIT_FOREVER;
 }
 
-void source_watch_changed(SourceWatcher* w, u32 root, String name) {
+void source_watch_changed(void* user, u32 root, String name) {
+    SourceWatcher* w = (SourceWatcher*)user;
     if (root >= w->roots.count) return;
-    if (!name.len) {
+    u32 root_len = w->roots.length[root];
+    b32 sep = root_len > 0 && !source_is_sep(w->roots.root[root][root_len - 1]);
+    u32 total = root_len + (sep ? 1 : 0) + name.len;
+    if (!name.len || total > sizeof(w->path)) {
+        // Which file changed is unknown (lost notifications, or a name too
+        // long to follow): every file is checked.
         w->check_pending = 1;
         source_watch_check(w);
         return;
     }
-    u32 root_len = w->roots.length[root];
-    b32 sep = root_len > 0 && !source_is_sep(w->roots.root[root][root_len - 1]);
-    u32 total = root_len + (sep ? 1 : 0) + name.len;
-    if (total > sizeof(w->path)) return;
     memcpy(w->path, w->roots.root[root], root_len);
     if (sep) w->path[root_len] = PATH_SEP;
     memcpy(w->path + root_len + (sep ? 1 : 0), name.data, name.len);
     if (search_live_disk(w->index, str_make(w->path, total))) atomic_add_u32(&w->changes, 1);
-}
-
-static void source_watch_report(void* user, u32 dir, String name) {
-    source_watch_changed((SourceWatcher*)user, dir, name);
 }
 
 // Works out the folders of the index's source files and watches them.
@@ -224,7 +222,7 @@ static void source_watch_thread(void* data) {
             atomic_add_u32(&w->updates, 1);
             atomic_store_u32(&w->armed, posted);
         }
-        platform_dir_watch_wait(&w->dirs, &w->scratch, source_watch_report, w, source_watch_check(w));
+        platform_dir_watch_wait(&w->dirs, &w->scratch, source_watch_changed, w, source_watch_check(w));
     }
 }
 

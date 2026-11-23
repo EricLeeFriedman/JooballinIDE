@@ -1591,6 +1591,8 @@ static b32 live_restart(SearchIndex* x) {
     atomic_store_u32(&x->truncated, 0);
     atomic_store_u32(&x->files_without_references, 0);
     atomic_store_u32(&x->cancel, 0);
+    // The run rebuilds the stem table: Toggle Header/Source waits for it.
+    atomic_store_u32(&x->stems_ready, 0);
     for (u32 f = 0; f < x->file_count; ++f) {
         x->file_state[f] = SEARCH_FILE_PENDING;
         x->file_incomplete[f] = 0;
@@ -1739,6 +1741,9 @@ static b32 live_step(SearchIndex* x, ScanMemory* m, Arena* path_arena) {
     spin_unlock(&x->live_lock);
     if (text) {
         u32 f = text->file;
+        // A text longer than this thread's buffer is scanned as far as it
+        // fits and the file is marked incomplete (the app's sizes never cut).
+        b32 cut = (u64)text->length > m->content_cap;
         u32 length = (u32)MIN((u64)text->length, m->content_cap);
         memcpy(m->content, text->text, length);
         spin_lock(&x->live_lock);
@@ -1750,6 +1755,10 @@ static b32 live_step(SearchIndex* x, ScanMemory* m, Arena* path_arena) {
                 x->file_size[f] = 0;
                 x->file_modified[f] = 0;
                 x->file_live_text[f] = 1;
+                if (cut) {
+                    x->file_incomplete[f] = 1;
+                    atomic_store_u32(&x->truncated, 1);
+                }
                 atomic_store_u32(&x->file_state[f], SEARCH_FILE_DONE);
             } else {
                 // The index starts over; the poster sends its texts again.

@@ -73,7 +73,7 @@
 #define SEARCH_MAX_REFERENCES 32768  // reference results kept per query
 #define SEARCH_REFERENCE_PREVIEW 160 // bytes per reference preview, NUL terminated
 #define SEARCH_LIVE_TEXTS      8        // open documents' texts waiting to be scanned
-#define SEARCH_LIVE_TEXT_BYTES MB(1)    // largest live text (an open document's limit)
+#define SEARCH_LIVE_TEXT_BYTES MB(1)    // largest text followed while it is edited; larger documents reach the index when saved
 #define SEARCH_LIVE_QUEUE      4096     // files on disk waiting to be scanned again
 
 enum SearchMode {
