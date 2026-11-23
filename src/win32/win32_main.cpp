@@ -340,9 +340,6 @@ struct App {
     // on a timer, and files changed on disk come from the source watcher.
     u32         live_generation;     // search_live_generation when the documents were last posted
     b32         live_timer;          // APP_TIMER_LIVE runs
-    u32         live_posted;         // texts the index took (tests)
-    u32         live_skipped;        // documents it does not follow (tests)
-    u32         live_refused;        // posts it refused for now (tests)
     SourceWatcher source_watch;
     b32         source_watch_ready;
     Win32Icons  icons;
@@ -6714,16 +6711,13 @@ static void app_live_post(void) {
                 source_language_from_path(path) == SOURCE_NONE || text.len > SEARCH_LIVE_TEXT_BYTES) {
                 // Not a source file of the index, or too large to follow while it is edited.
                 doc->live_version = doc->editor.version;
-                ++g_app.live_skipped;
                 continue;
             }
             if (search_live_text(index, path, text)) {
                 doc->live_version = doc->editor.version;
                 doc->live_text = 1;
-                ++g_app.live_posted;
             } else {
                 pending = 1;   // every text slot is taken, or indexing runs: the next tick tries again
-                ++g_app.live_refused;
             }
         }
         SearchProgress progress;
@@ -6751,7 +6745,8 @@ static void app_live_poll(void) {
             AppDocument* doc = &g_app.documents[i];
             if (!doc->used || (!doc->live_text && !editor_dirty(&doc->editor))) continue;
             doc->live_text = 0;
-            doc->live_version = doc->editor.version + 1;
+            // A version the text already had (versions only grow), so the next edit cannot match it.
+            doc->live_version = doc->editor.version - 1;
         }
         // The index's files may be others: watch their folders.
         if (g_app.source_watch_ready) source_watch_update(&g_app.source_watch);
