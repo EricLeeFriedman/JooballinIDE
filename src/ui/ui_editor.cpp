@@ -213,7 +213,7 @@ static b32 ued_key(Ui* ui, EditorBuffer* e, UiEditorView* view, const EditorLayo
         return 1;
     case UI_KEY_TAB:
         if (ctrl) return 0;
-        editor_indent(e, shift, 4);
+        editor_indent(e, shift, EDITOR_INDENT_WIDTH);
         return 1;
     case UI_KEY_ESCAPE:
         if (k->modifiers || e->caret_count == 1) return 0;
@@ -381,7 +381,7 @@ void ui_editor(Ui* ui, UiId id, UiRect r, EditorBuffer* e, UiEditorView* view, c
                 u32 n;
                 ued_utf8(cp, utf8, &n);
                 view->column_keys = 0;
-                editor_insert(e, str_make(utf8, n));
+                editor_type(e, str_make(utf8, n));
                 if (completion) ui_completion_edited(completion, e, 0, cp);
                 acted = 1;
             }

@@ -24,6 +24,8 @@
 
 #define EDITOR_MAX_CARETS 1024
 #define EDITOR_SCRATCH 64
+#define EDITOR_INDENT_WIDTH 4     // spaces in one level of indentation
+#define EDITOR_BRACKET_SCAN MB(1)  // bytes a typed closing bracket looks back for its opener
 
 struct EditorCaret {
     u32 head;      // where the caret is drawn
@@ -177,7 +179,17 @@ b32  editor_insert(EditorBuffer* e, String text);
 // gets its own line; otherwise every caret gets all of it. Line breaks in
 // `text` should already be the document's (editor_line_break).
 b32  editor_paste(EditorBuffer* e, String text);
-// Inserts a line break that keeps the current line's indentation.
+// Types `text` at every caret (editor_insert). A closing bracket (`}`, `)`
+// or `]`) typed where only blanks precede it on its line also replaces those
+// blanks with the indentation of the line holding its opening bracket.
+// Literals and comments are skipped while matching; an opener further back
+// than EDITOR_BRACKET_SCAN bytes (for all carets together) is not looked for.
+b32  editor_type(EditorBuffer* e, String text);
+// Inserts a line break that keeps the current line's indentation. After an
+// opening brace (the last code character before the caret) the new line is
+// indented one level deeper (a tab when the line is indented with tabs,
+// otherwise EDITOR_INDENT_WIDTH spaces), and a closing brace right after the
+// caret moves to its own line below at the original indentation.
 b32  editor_newline(EditorBuffer* e);
 // Backspace / Delete (a word with `word`). A selection is deleted instead.
 b32  editor_delete(EditorBuffer* e, b32 forward, b32 word);
