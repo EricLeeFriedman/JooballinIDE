@@ -1726,15 +1726,15 @@ static void test_shell_git(void) {
     // Undo Changes asks first, with Cancel the default: Enter keeps the file
     // and runs no Git.
     {
-        GitDiffList* changes = &g_app.git_changes;
-        memcpy(changes->paths, "Game.cpp", 8);
-        changes->paths_used = 8;
-        changes->path_start[0] = 0;
-        changes->path_len[0] = 8;
-        changes->orig_len[0] = 0;
-        changes->text_len[0] = 0;
-        changes->flags[0] = GIT_DIFF_UNSTAGED;
-        changes->file_count = 1;
+        GitDiffList* list = &g_app.git_changes;
+        memcpy(list->paths, "Game.cpp", 8);
+        list->paths_used = 8;
+        list->path_start[0] = 0;
+        list->path_len[0] = 8;
+        list->orig_len[0] = 0;
+        list->text_len[0] = 0;
+        list->flags[0] = GIT_DIFF_UNSTAGED;
+        list->file_count = 1;
     }
     u32 git_version = g_app.git_version;
     app_git_undo_ask(0);
