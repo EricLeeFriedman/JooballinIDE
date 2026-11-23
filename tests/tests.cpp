@@ -5901,10 +5901,13 @@ static void test_completion_worker(void) {
 // caret is on a var whose type is not known, "-" when it is on no var.
 static CompletionExplicitType g_explicit;
 static const char* explicit_type(const char* marked, SearchIndex* index = 0, u32 file = INVALID_INDEX,
-                                 CompletionFiles* files = 0) {
+                                 CompletionFiles* files = 0, const DotnetNamespaces* namespaces = 0,
+                                 const DotnetTypes* types = 0) {
     CompletionSource src;
     memset(&src, 0, sizeof(src));
     src.language = SOURCE_CSHARP;
+    src.namespaces = namespaces;
+    src.types = types;
     src.text = g_completion_text;
     src.caret = caret_text(marked, g_completion_text, sizeof(g_completion_text));
     src.length = (u32)strlen(g_completion_text);
@@ -9428,7 +9431,7 @@ static void test_dotnet_reads_assemblies(void) {
 static void test_dotnet_reads_types(void) {
     Memory memory;
     MemoryBudget budget = test_budget();
-    budget.permanent = MB(16);   // the types
+    budget.permanent = MB(24);   // the types
     CHECK(memory_init(&memory, budget));
     DotnetNamespaces ns = {};
     DotnetTypes types = {};
@@ -9678,6 +9681,103 @@ static u32 test_shapes_library(u8* out, u32 capacity) {
     tt_row(&tt, 0x2A, "2222", 0u, 0x14u, 2u << 1, test_heap_string(strings, &used, "T"));
     u64 sorted = (1ull << 0x09) | (1ull << 0x0B) | (1ull << 0x0C) | (1ull << 0x12) | (1ull << 0x15) |
                  (1ull << 0x18) | (1ull << 0x2A);
+    static u8 tables[8192];
+    u32 t = tt_build(&tt, sorted, tables, sizeof(tables));
+    return t ? test_image(out, capacity, tables, t, strings, used, blob, bused) : 0;
+}
+
+// A library shaped like the Anthropic SDK, with real signatures:
+//   namespace Anthropic { public class AnthropicClient { public IMessageService Messages { get; } }
+//       public class Box<T> { public T Value; public IReadOnlyList<T> Items { get; } } }
+//   namespace Anthropic.Services { public interface IMessageService {
+//       Task<Message> Create(MessageCreateParams p, CancellationToken c); } }
+//   namespace Anthropic.Models.Messages {
+//       public class Message { public IReadOnlyList<ContentBlock> Content { get; }
+//           public Usage Usage { get; }  public Box<TextBlock> Boxed { get; } }
+//       public class ContentBlock { public bool TryPickText(out TextBlock value); }
+//       public class TextBlock { public string Text { get; } }
+//       public class Usage { public long InputTokens { get; } }
+//       public class MessageCreateParams { } }
+static u32 test_sdk_library(u8* out, u32 capacity) {
+    static TestTables tt;
+    memset(&tt, 0, sizeof(tt));
+    u8 strings[1024];
+    memset(strings, 0, sizeof(strings));
+    u32 used = 1;
+    u8 blob[512];
+    memset(blob, 0, sizeof(blob));
+    u32 bused = 1;
+    u32 s_module = test_heap_string(strings, &used, "<Module>");
+    u32 s_anthropic = test_heap_string(strings, &used, "Anthropic");
+    u32 s_services = test_heap_string(strings, &used, "Anthropic.Services");
+    u32 s_messages = test_heap_string(strings, &used, "Anthropic.Models.Messages");
+    // TypeRef: ResolutionScope, Name, Namespace. 1 Object, 2 Task`1, 3 IReadOnlyList`1, 4 CancellationToken.
+    tt_row(&tt, 0x01, "222", 0u, test_heap_string(strings, &used, "Object"), test_heap_string(strings, &used, "System"));
+    tt_row(&tt, 0x01, "222", 0u, test_heap_string(strings, &used, "Task`1"),
+           test_heap_string(strings, &used, "System.Threading.Tasks"));
+    tt_row(&tt, 0x01, "222", 0u, test_heap_string(strings, &used, "IReadOnlyList`1"),
+           test_heap_string(strings, &used, "System.Collections.Generic"));
+    tt_row(&tt, 0x01, "222", 0u, test_heap_string(strings, &used, "CancellationToken"),
+           test_heap_string(strings, &used, "System.Threading"));
+    tt_row(&tt, 0x00, "22222", 0u, s_module, 0u, 0u, 0u);   // Module
+    // TypeDef: Flags, Name, Namespace, Extends, FieldList, MethodList. Rows:
+    // 2 AnthropicClient, 3 IMessageService, 4 Message, 5 ContentBlock,
+    // 6 TextBlock, 7 Usage, 8 MessageCreateParams, 9 Box`1.
+    const u32 object = (1u << 2) | 1;
+    tt_row(&tt, 0x02, "422222", 0u, s_module, 0u, 0u, 1u, 1u);
+    tt_row(&tt, 0x02, "422222", 0x100001u, test_heap_string(strings, &used, "AnthropicClient"), s_anthropic, object, 1u, 1u);
+    tt_row(&tt, 0x02, "422222", 0xA1u, test_heap_string(strings, &used, "IMessageService"), s_services, 0u, 1u, 2u);
+    tt_row(&tt, 0x02, "422222", 0x100001u, test_heap_string(strings, &used, "Message"), s_messages, object, 1u, 3u);
+    tt_row(&tt, 0x02, "422222", 0x100001u, test_heap_string(strings, &used, "ContentBlock"), s_messages, object, 1u, 6u);
+    tt_row(&tt, 0x02, "422222", 0x100001u, test_heap_string(strings, &used, "TextBlock"), s_messages, object, 1u, 7u);
+    tt_row(&tt, 0x02, "422222", 0x100001u, test_heap_string(strings, &used, "Usage"), s_messages, object, 1u, 8u);
+    tt_row(&tt, 0x02, "422222", 0x100001u, test_heap_string(strings, &used, "MessageCreateParams"), s_messages, object,
+           1u, 9u);
+    tt_row(&tt, 0x02, "422222", 0x100001u, test_heap_string(strings, &used, "Box`1"), s_anthropic, object, 1u, 9u);
+    // Field: Flags, Name, Signature. Box<T>.Value is a T.
+    tt_row(&tt, 0x04, "222", 0x06u, test_heap_string(strings, &used, "Value"), TEST_BLOB(blob, &bused, "\x06\x13\x00"));
+    // MethodDef: RVA, ImplFlags, Flags, Name, Signature, ParamList. Coded
+    // TypeDefOrRef: TypeDef n is n << 2, TypeRef n is n << 2 | 1.
+    tt_row(&tt, 0x06, "422222", 0u, 0u, 0x0886u, test_heap_string(strings, &used, "get_Messages"),
+           TEST_BLOB(blob, &bused, "\x20\x00\x12\x0C"), 1u);
+    tt_row(&tt, 0x06, "422222", 0u, 0u, 0x05C6u, test_heap_string(strings, &used, "Create"),
+           TEST_BLOB(blob, &bused, "\x20\x02\x15\x12\x09\x01\x12\x10\x12\x20\x11\x11"), 1u);
+    tt_row(&tt, 0x06, "422222", 0u, 0u, 0x0886u, test_heap_string(strings, &used, "get_Content"),
+           TEST_BLOB(blob, &bused, "\x20\x00\x15\x12\x0D\x01\x12\x14"), 1u);
+    tt_row(&tt, 0x06, "422222", 0u, 0u, 0x0886u, test_heap_string(strings, &used, "get_Usage"),
+           TEST_BLOB(blob, &bused, "\x20\x00\x12\x1C"), 1u);
+    tt_row(&tt, 0x06, "422222", 0u, 0u, 0x0886u, test_heap_string(strings, &used, "get_Boxed"),
+           TEST_BLOB(blob, &bused, "\x20\x00\x15\x12\x24\x01\x12\x18"), 1u);
+    tt_row(&tt, 0x06, "422222", 0u, 0u, 0x0086u, test_heap_string(strings, &used, "TryPickText"),
+           TEST_BLOB(blob, &bused, "\x20\x01\x02\x10\x12\x18"), 1u);
+    tt_row(&tt, 0x06, "422222", 0u, 0u, 0x0886u, test_heap_string(strings, &used, "get_Text"),
+           TEST_BLOB(blob, &bused, "\x20\x00\x0E"), 2u);
+    tt_row(&tt, 0x06, "422222", 0u, 0u, 0x0886u, test_heap_string(strings, &used, "get_InputTokens"),
+           TEST_BLOB(blob, &bused, "\x20\x00\x0A"), 2u);
+    tt_row(&tt, 0x06, "422222", 0u, 0u, 0x0886u, test_heap_string(strings, &used, "get_Items"),
+           TEST_BLOB(blob, &bused, "\x20\x00\x15\x12\x0D\x01\x13\x00"), 2u);
+    // Param: Flags, Sequence, Name. TryPickText's `out TextBlock value`.
+    tt_row(&tt, 0x08, "222", 0x0002u, 1u, test_heap_string(strings, &used, "value"));
+    // PropertyMap: Parent, PropertyList; Property: Flags, Name, Type.
+    tt_row(&tt, 0x15, "22", 2u, 1u);
+    tt_row(&tt, 0x15, "22", 4u, 2u);
+    tt_row(&tt, 0x15, "22", 6u, 5u);
+    tt_row(&tt, 0x15, "22", 7u, 6u);
+    tt_row(&tt, 0x15, "22", 9u, 7u);
+    tt_row(&tt, 0x17, "222", 0u, test_heap_string(strings, &used, "Messages"), TEST_BLOB(blob, &bused, "\x28\x00\x12\x0C"));
+    tt_row(&tt, 0x17, "222", 0u, test_heap_string(strings, &used, "Content"),
+           TEST_BLOB(blob, &bused, "\x28\x00\x15\x12\x0D\x01\x12\x14"));
+    tt_row(&tt, 0x17, "222", 0u, test_heap_string(strings, &used, "Usage"), TEST_BLOB(blob, &bused, "\x28\x00\x12\x1C"));
+    tt_row(&tt, 0x17, "222", 0u, test_heap_string(strings, &used, "Boxed"),
+           TEST_BLOB(blob, &bused, "\x28\x00\x15\x12\x24\x01\x12\x18"));
+    tt_row(&tt, 0x17, "222", 0u, test_heap_string(strings, &used, "Text"), TEST_BLOB(blob, &bused, "\x28\x00\x0E"));
+    tt_row(&tt, 0x17, "222", 0u, test_heap_string(strings, &used, "InputTokens"), TEST_BLOB(blob, &bused, "\x28\x00\x0A"));
+    tt_row(&tt, 0x17, "222", 0u, test_heap_string(strings, &used, "Items"),
+           TEST_BLOB(blob, &bused, "\x28\x00\x15\x12\x0D\x01\x13\x00"));
+    // MethodSemantics: Semantics (getter), Method, Association (property n is n << 1 | 1).
+    static const u32 getters[][2] = { { 1, 1 }, { 3, 2 }, { 4, 3 }, { 5, 4 }, { 7, 5 }, { 8, 6 }, { 9, 7 } };
+    for (u32 i = 0; i < ARRAY_COUNT(getters); ++i) tt_row(&tt, 0x18, "222", 2u, getters[i][0], (getters[i][1] << 1) | 1);
+    u64 sorted = (1ull << 0x15) | (1ull << 0x18);
     static u8 tables[8192];
     u32 t = tt_build(&tt, sorted, tables, sizeof(tables));
     return t ? test_image(out, capacity, tables, t, strings, used, blob, bused) : 0;
@@ -11108,7 +11208,7 @@ static CompletionSession* complete_types(const char* marked) {
 static void test_completion_assembly_types(void) {
     Memory memory;
     MemoryBudget budget = test_budget();
-    budget.permanent = MB(16);   // the types
+    budget.permanent = MB(24);   // the types
     CHECK(memory_init(&memory, budget));
     CHECK(dotnet_namespaces_init(&g_using_namespaces, &memory.permanent) &&
           dotnet_types_init(&g_using_types, &memory.permanent));
@@ -11320,7 +11420,7 @@ static void test_go_to_definition(void) {
 static void test_go_to_definition_assemblies(void) {
     Memory memory;
     MemoryBudget budget = test_budget();
-    budget.permanent = MB(16);   // the types
+    budget.permanent = MB(24);   // the types
     CHECK(memory_init(&memory, budget));
     CHECK(dotnet_namespaces_init(&g_using_namespaces, &memory.permanent) &&
           dotnet_types_init(&g_using_types, &memory.permanent));
@@ -11367,6 +11467,287 @@ static void test_go_to_definition_assemblies(void) {
     d = define(0, 0, "using Acme.Widgets;\nclass Gadget { }\nclass C { void M() { Gad|get g = null; } }",
                SOURCE_CSHARP);
     CHECK(defined_here(d, "Gadget", 0));
+    memory_shutdown(&memory);
+    memset(&g_using_namespaces, 0, sizeof(g_using_namespaces));
+    memset(&g_using_types, 0, sizeof(g_using_types));
+}
+
+// Runs `fn` on a thread with a stack the size of a worker's
+// (platform_thread_start's on Windows; 128 KB elsewhere), and waits.
+#if !defined(_WIN32)
+#include <pthread.h>
+static void* deep_thread_main(void* data) {
+    PlatformThread* t = (PlatformThread*)data;
+    t->fn(t->data);
+    return 0;
+}
+#endif
+
+static void deep_run(PlatformThreadFn fn, void* data) {
+#if defined(_WIN32)
+    PlatformThread thread;
+    memset(&thread, 0, sizeof(thread));
+    if (platform_thread_start(&thread, fn, data)) platform_thread_join(&thread);
+#else
+    PlatformThread thread;
+    memset(&thread, 0, sizeof(thread));
+    thread.fn = fn;
+    thread.data = data;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, KB(128));
+    pthread_t handle;
+    if (pthread_create(&handle, &attr, deep_thread_main, &thread) == 0) pthread_join(handle, 0);
+    pthread_attr_destroy(&attr);
+#endif
+}
+
+static volatile u32 g_deep_ok;
+
+// Resolutions as deep as the document makes them, on a worker-sized stack.
+static void deep_chain_job(void*) {
+    static char program[4096];
+    u32 n = (u32)snprintf(program, sizeof(program), "using Anthropic;\nAnthropicClient a0 = new();\n");
+    for (u32 i = 1; i <= 60 && n < sizeof(program) - 256; ++i) {
+        n += (u32)snprintf(program + n, sizeof(program) - n, "var a%u = a%u;\n", i, i - 1);
+    }
+    // A few hops resolve; sixty stop cleanly.
+    static char marked[8192];
+    snprintf(marked, sizeof(marked), "%svar near = a3.Mess|ages;\n", program);
+    const CompletionDefinition* d = define(0, 0, marked, SOURCE_CSHARP);
+    if (d->kind == COMPLETION_DEFINITION_METADATA && d->dotnet_member) ++g_deep_ok;
+    snprintf(marked, sizeof(marked), "%svar far = a60.Messages.Cre|ate(null);\n", program);
+    d = define(0, 0, marked, SOURCE_CSHARP);
+    if (d->kind == COMPLETION_DEFINITION_NONE) ++g_deep_ok;
+    // Locals that name themselves and each other, and a long chain.
+    static const char* const cycle_body =
+        "using Anthropic;\nclass C { void M() {\n    var x = y.Messages;\n    var y = x.Messages;\n"
+        "    var z = z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z;\n    ";
+    snprintf(marked, sizeof(marked), "%s%s", cycle_body, "x.Messages.Cre|ate(null); } }");
+    d = define(0, 0, marked, SOURCE_CSHARP);
+    b32 cycle = d->kind == COMPLETION_DEFINITION_NONE;
+    snprintf(marked, sizeof(marked), "%s%s", cycle_body, "z.Mess|ages; } }");
+    d = define(0, 0, marked, SOURCE_CSHARP);
+    if (cycle && d->kind == COMPLETION_DEFINITION_NONE) ++g_deep_ok;
+}
+
+// Go To Definition follows an expression through the reference assemblies'
+// signatures: a member's type, a method's return type, `await`, foreach
+// and `out var`, so every member of a chain like
+// `(await client.Messages.Create(p)).Content` goes to its declaration, as
+// in Visual Studio, even when its namespace is not imported.
+static void test_go_to_definition_through_assemblies(void) {
+    Memory memory;
+    MemoryBudget budget = test_budget();
+    budget.permanent = MB(24);   // the types
+    CHECK(memory_init(&memory, budget));
+    CHECK(dotnet_namespaces_init(&g_using_namespaces, &memory.permanent) &&
+          dotnet_types_init(&g_using_types, &memory.permanent));
+    static u8 image[16384];
+    u32 size = test_sdk_library(image, sizeof(image));
+    CHECK(size && dotnet_read_assembly(str_make((const char*)image, size), &g_using_namespaces, &g_using_types));
+    const DotnetTypes* types = &g_using_types;
+    u32 anthropic = dotnet_namespaces_find(&g_using_namespaces, STR("Anthropic"));
+    u32 messages = dotnet_namespaces_find(&g_using_namespaces, STR("Anthropic.Models.Messages"));
+    u32 client = dotnet_types_find(types, anthropic, STR("AnthropicClient"));
+    u32 service = dotnet_types_find(types, dotnet_namespaces_find(&g_using_namespaces, STR("Anthropic.Services")),
+                                    STR("IMessageService"));
+    u32 message = dotnet_types_find(types, messages, STR("Message"));
+    u32 block = dotnet_types_find(types, messages, STR("ContentBlock"));
+    u32 text_block = dotnet_types_find(types, messages, STR("TextBlock"));
+    u32 usage = dotnet_types_find(types, messages, STR("Usage"));
+    u32 box = dotnet_types_find(types, anthropic, STR("Box"));
+    CHECK(client != INVALID_INDEX && service != INVALID_INDEX && message != INVALID_INDEX && block != INVALID_INDEX &&
+          text_block != INVALID_INDEX && usage != INVALID_INDEX && box != INVALID_INDEX && !types->truncated);
+    if (client == INVALID_INDEX || service == INVALID_INDEX || message == INVALID_INDEX || box == INVALID_INDEX) {
+        memory_shutdown(&memory);
+        return;
+    }
+    // Members keep their types, spelled as C# writes them.
+    struct Typed {
+        u32 type;
+        const char* member;
+        const char* spelled;
+        b32 out;
+    };
+    const Typed typed[] = {
+        { client, "Messages", "IMessageService", 0 },
+        { service, "Create", "Task<Message>", 0 },
+        { message, "Content", "IReadOnlyList<ContentBlock>", 0 },
+        { message, "Boxed", "Box<TextBlock>", 0 },
+        { block, "TryPickText", "bool", 0 },
+        { block, "TryPickText", "TextBlock", 1 },
+        { text_block, "Text", "string", 0 },
+        { usage, "InputTokens", "long", 0 },
+        { box, "Value", "T", 0 },
+        { box, "Items", "IReadOnlyList<T>", 0 },
+    };
+    for (u32 i = 0; i < ARRAY_COUNT(typed); ++i) {
+        const Typed* e = &typed[i];
+        char spelled[128];
+        spelled[0] = 0;
+        u32 first = types->type_first[e->type];
+        for (u32 m = first; m < first + types->type_member_count[e->type]; ++m) {
+            if (dotnet_name(types, types->member_name[m]) != str_cstr(e->member)) continue;
+            dotnet_ref_spell(types, e->out ? types->member_out[m] : types->member_type[m], 0, 0, spelled,
+                             sizeof(spelled));
+        }
+        CHECK(str_cstr(spelled) == str_cstr(e->spelled));
+        if (str_cstr(spelled) != str_cstr(e->spelled)) printf("  %s: \"%s\"\n", e->member, spelled);
+    }
+    char tiny[4];
+    CHECK(dotnet_ref_spell(types, 0, 0, 0, tiny, sizeof(tiny)) == 0 || strlen(tiny) < sizeof(tiny));
+    // Use Explicit Type writes what an assembly member's signature says.
+    struct Explicit {
+        const char* marked;
+        const char* type;
+    };
+    const Explicit explicit_cases[] = {
+        { "using Anthropic;\nvar c = new AnthropicClient();\n|var s = c.Messages;", "IMessageService" },
+        { "using Anthropic;\nAnthropicClient c = new();\n|var m = c.Messages.Create(null);", "Task<Message>" },
+        { "using Anthropic;\nAnthropicClient c = new();\nvar m = await c.Messages.Create(null);\n|var u = m.Usage;",
+          "Usage" },
+        { "using Anthropic;\nvar c = new AnthropicClient();\n|var s = c.Nothing;", "" },
+    };
+    for (u32 i = 0; i < ARRAY_COUNT(explicit_cases); ++i) {
+        const char* got = explicit_type(explicit_cases[i].marked, 0, INVALID_INDEX, 0, &g_using_namespaces, types);
+        CHECK(strcmp(got, explicit_cases[i].type) == 0);
+        if (strcmp(got, explicit_cases[i].type) != 0) printf("  explicit `%s`: `%s`\n", explicit_cases[i].marked, got);
+    }
+
+    // The program Visual Studio users write against the SDK.
+    static const char* const program =
+        "using Anthropic;\n"
+        "using Anthropic.Models.Messages;\n"
+        "\n"
+        "AnthropicClient client = new();\n"
+        "List<MessageParam> messages = [];\n"
+        "int messageCount = 0;\n"
+        "while (messageCount < 10)\n"
+        "{\n"
+        "    MessageCreateParams createParams = new()\n"
+        "    {\n"
+        "        MaxTokens = 1024,\n"
+        "        Messages = messages.AsReadOnly(),\n"
+        "    };\n"
+        "\n"
+        "    var message = await client.Mess@ages.Cre@ate(createParams);\n"
+        "\n"
+        "    string messageResponseText = \"\";\n"
+        "    foreach (var block in message.Con@tent)\n"
+        "    {\n"
+        "        if (block.TryPick@Text(out var textBlock))\n"
+        "        {\n"
+        "            messageResponseText += textBlock.Te@xt;\n"
+        "        }\n"
+        "    }\n"
+        "    Console.WriteLine(message.Us@age.Input@Tokens);\n"
+        "    foreach (var boxed in message.Boxed.It@ems) { var n = boxed.Te@xt; }\n"
+        "    var first = message.Content[0].TryPick@Text(out TextBlock typed);\n"
+        "    var value = message.Boxed.Va@lue.Te@xt;\n"
+        "    ++messageCount;\n"
+        "}\n";
+    struct Expect {
+        u32 type;
+        const char* name;
+    };
+    const Expect expected[] = {
+        { client, "Messages" }, { service, "Create" }, { message, "Content" }, { block, "TryPickText" },
+        { text_block, "Text" }, { message, "Usage" },  { usage, "InputTokens" }, { box, "Items" },
+        { text_block, "Text" }, { block, "TryPickText" }, { box, "Value" }, { text_block, "Text" },
+    };
+    // Each `@` in turn is the caret.
+    u32 marks = 0;
+    for (const char* p = program; *p; ++p) marks += *p == '@';
+    CHECK(marks == ARRAY_COUNT(expected));
+    static char marked[4096];
+    for (u32 k = 0; k < marks && k < ARRAY_COUNT(expected); ++k) {
+        u32 n = 0, seen = 0;
+        for (const char* p = program; *p && n + 1 < sizeof(marked); ++p) {
+            if (*p != '@') marked[n++] = *p;
+            else if (seen++ == k) marked[n++] = '|';
+        }
+        marked[n] = 0;
+        const CompletionDefinition* d = define(0, 0, marked, SOURCE_CSHARP);
+        b32 ok = d->kind == COMPLETION_DEFINITION_METADATA && d->dotnet_type == expected[k].type && d->dotnet_member &&
+                 str_cstr(d->name) == str_cstr(expected[k].name);
+        CHECK(ok);
+        if (!ok) printf("  mark %u (%s): kind %u type %u\n", k, expected[k].name, d->kind, d->dotnet_type);
+    }
+    // The out variable is a local of the statement's scope.
+    const CompletionDefinition* d =
+        define(0, 0, "using Anthropic.Models.Messages;\nclass C { void M(ContentBlock b) {\n"
+                     "    if (b.TryPickText(out var tb)) { var s = t|b.Text; } } }", SOURCE_CSHARP);
+    CHECK(defined_here(d, "tb"));
+    // Completion lists the members of what an assembly member returns.
+    CompletionSession* s = complete_types("using Anthropic;\nAnthropicClient c = new();\nc.Messages.|");
+    CHECK(s->resolved && has_item(s, "Create"));
+    s = complete_types("using Anthropic;\nAnthropicClient c = new();\nvar m = await c.Messages.Create(null);\nm.|");
+    CHECK(s->resolved && has_item(s, "Content") && has_item(s, "Usage") && !has_item(s, "Create"));
+    // Nothing more is guessed: a Task not awaited has no Content, a member
+    // that is not there resolves nothing.
+    s = complete_types("using Anthropic;\nAnthropicClient c = new();\nvar m = c.Messages.Create(null);\nm.|");
+    CHECK(!has_item(s, "Content"));
+    CHECK(define(0, 0, "using Anthropic;\nclass C { void M(AnthropicClient c) { c.Messages.Nothing.Cre|ate(); } }",
+                 SOURCE_CSHARP)->kind == COMPLETION_DEFINITION_NONE);
+    CHECK(define(0, 0, "using Anthropic;\nclass C { void M(AnthropicClient c) { var m = c.Messages.Create(null);\n"
+                       "    m.Con|tent; } }", SOURCE_CSHARP)->kind == COMPLETION_DEFINITION_NONE);
+
+    // A long chain of locals, each naming the one before, and locals that
+    // name themselves: resolution stops cleanly, on a stack the size of a
+    // worker's.
+    g_deep_ok = 0;
+    deep_run(deep_chain_job, 0);
+    CHECK(g_deep_ok == 3);
+
+    // Full is not fatal: with room for only a few refs, every type is still
+    // read, the members whose types did not fit have none, and Go To
+    // Definition still finds the members it can reach.
+    dotnet_namespaces_clear(&g_using_namespaces);
+    dotnet_types_clear(&g_using_types);
+    g_using_types.ref_capacity = 3;
+    CHECK(dotnet_read_assembly(str_make((const char*)image, size), &g_using_namespaces, &g_using_types));
+    CHECK(types->truncated && types->ref_count == 3 && types->type_count == 8);
+    u32 untyped = 0;
+    for (u32 m = 0; m < types->member_count; ++m) {
+        CHECK(types->member_type[m] == INVALID_INDEX || types->member_type[m] < 3);
+        untyped += types->member_type[m] == INVALID_INDEX;
+    }
+    CHECK(untyped > 0 && types->member_count == 10);
+    client = dotnet_types_find(types, dotnet_namespaces_find(&g_using_namespaces, STR("Anthropic")),
+                               STR("AnthropicClient"));
+    d = define(0, 0, "using Anthropic;\nclass C { void M(AnthropicClient c) { c.Mess|ages.Create(null); } }",
+               SOURCE_CSHARP);
+    CHECK(d->kind == COMPLETION_DEFINITION_METADATA && d->dotnet_type == client && d->dotnet_member);
+    define(0, 0, marked, SOURCE_CSHARP);   // whatever resolves, nothing breaks
+    g_using_types.ref_capacity = DOTNET_MAX_REFS;
+
+    // Every input is hostile: damaged copies are read or refused, and every
+    // ref and member type stays in bounds.
+    static u8 copy[16384];
+    u32 seed = 777;
+    for (u32 round = 0; round < 3000; ++round) {
+        memcpy(copy, image, size);
+        for (u32 k = 0; k < 4; ++k) {
+            seed = seed * 1103515245u + 12345u;
+            u32 at = 0x248 + (seed >> 8) % (size - 0x248);
+            seed = seed * 1103515245u + 12345u;
+            copy[at] = (u8)(seed >> 16);
+        }
+        dotnet_namespaces_clear(&g_using_namespaces);
+        dotnet_types_clear(&g_using_types);
+        dotnet_read_assembly(str_make((const char*)copy, size), &g_using_namespaces, &g_using_types);
+        for (u32 m = 0; m < types->member_count; ++m) {
+            CHECK((types->member_type[m] == INVALID_INDEX || types->member_type[m] < types->ref_count) &&
+                  (types->member_out[m] == INVALID_INDEX || types->member_out[m] < types->ref_count));
+        }
+        for (u32 r = 0; r < types->ref_count; ++r) {
+            char spelled[64];
+            dotnet_ref_spell(types, r, 0, 0, spelled, sizeof(spelled));
+            CHECK(strlen(spelled) < sizeof(spelled));
+        }
+        if (round % 100 == 0) define(0, 0, marked, SOURCE_CSHARP);
+    }
     memory_shutdown(&memory);
     memset(&g_using_namespaces, 0, sizeof(g_using_namespaces));
     memset(&g_using_types, 0, sizeof(g_using_types));
@@ -14830,6 +15211,7 @@ int main(int argc, char** argv) {
     test_completion_assembly_types();
     test_go_to_definition();
     test_go_to_definition_assemblies();
+    test_go_to_definition_through_assemblies();
     test_completion_worker_namespaces();
     test_completion_worker_colors();
     test_completion_worker_assembly_reference();

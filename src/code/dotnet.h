@@ -22,7 +22,8 @@
 //   * the assembly files they reference (Reference with a HintPath).
 //
 // Besides namespaces, an assembly's public types and their public members
-// are read by name (DotnetTypes), so completion can offer them.
+// are read (DotnetTypes), with the type each member's signature names, so
+// completion can offer them and follow an expression through them.
 //
 // dotnet_solution_spec writes what the project files say (no disk work, so
 // the loader can do it with the solution in hand); dotnet_resolve turns that
@@ -77,17 +78,33 @@ inline String dotnet_namespace(const DotnetNamespaces* ns, u32 i) {
     return str_make(ns->chars + ns->start[i], ns->len[i]);
 }
 
-// The public top-level types of the assemblies and their public members,
-// by name only (what completion lists after `using Ns;`, `Ns.`, `Type.`
-// and `value.`): no signatures, so the type of an expression is not
-// followed through an assembly member.
+// The public top-level types of the assemblies and their public members
+// (what completion lists after `using Ns;`, `Ns.`, `Type.` and `value.`),
+// with the type of each member as its signature names it: a field's or
+// property's type, a method's return type and the type of its last `out`
+// parameter (`TryGetValue(key, out T value)`), so the type of an expression
+// is followed through assembly members (`client.Messages.Create(...)`).
+// Overloads are one member: the first one's types are kept.
 #define DOTNET_MAX_TYPES 65536
 #define DOTNET_MAX_MEMBERS (1u << 19)
 #define DOTNET_MAX_NAMES (1u << 17)     // distinct names (types, members, base namespaces)
 #define DOTNET_NAME_BYTES MB(2)
+// Distinct types that signatures name (DotnetRef). A signature whose type
+// does not fit has none, and `truncated` says so.
+#define DOTNET_MAX_REFS (1u << 16)
 
 enum DotnetMemberFlags {
     DOTNET_MEMBER_STATIC = 1,   // static (or const / an enum's value)
+};
+
+// A type as a signature names it. Refs are interned: the same type is the
+// same ref. A generic instance's arguments are a list: `ref_arg` is the
+// first, and each argument's `ref_next` the one after it.
+enum DotnetRefKind {
+    DOTNET_REF_TYPE = 0,   // ref_namespace.ref_name, with type arguments
+    DOTNET_REF_ARRAY,      // an array of ref_arg
+    DOTNET_REF_VAR,        // the declaring type's generic parameter number ref_name
+    DOTNET_REF_MVAR,       // the method's generic parameter number ref_name
 };
 
 struct DotnetTypes {
@@ -116,8 +133,19 @@ struct DotnetTypes {
     u32*  member_name;
     u8*   member_kind;         // SymbolKind: function, variable, property or enumerator
     u8*   member_flags;        // DotnetMemberFlags
+    u32*  member_type;         // DotnetRef: its type, a method's return type (INVALID_INDEX: none, void)
+    u32*  member_out;          // DotnetRef: a method's last out parameter's type, or INVALID_INDEX
     u32   member_count;
-    b32   truncated;           // a type or member did not fit
+    // The types signatures name (DotnetRefKind).
+    u8*   ref_kind;
+    u32*  ref_name;            // TYPE: a name ("List" for List`1); VAR, MVAR: the parameter's number
+    u32*  ref_namespace;       // TYPE: its namespace's name, INVALID_INDEX for none (a nested type)
+    u32*  ref_arg;             // TYPE: its first type argument; ARRAY: the element; else INVALID_INDEX
+    u32*  ref_next;            // the next type argument of the type this one is an argument of
+    u32*  ref_slots;           // hash table: ref + 1
+    u32   ref_count;
+    u32   ref_capacity;        // DOTNET_MAX_REFS (lower only to test a full table)
+    b32   truncated;           // a type, member or ref did not fit
 };
 
 u64  dotnet_types_memory_required(void);
@@ -128,6 +156,18 @@ inline String dotnet_name(const DotnetTypes* t, u32 name) {
 }
 // The type `name` of namespace `ns` (a DotnetNamespaces index), or INVALID_INDEX.
 u32  dotnet_types_find(const DotnetTypes* t, u32 ns, String name);
+
+// The type ref `ref` (DOTNET_REF_TYPE) names, or INVALID_INDEX when the
+// assemblies do not have it.
+u32  dotnet_ref_type(const DotnetTypes* t, const DotnetNamespaces* ns, u32 ref);
+// Type argument `n` (0-based) of `ref`, or INVALID_INDEX.
+u32  dotnet_ref_argument(const DotnetTypes* t, u32 ref, u32 n);
+// Writes `ref` as C# spells it: short names, keywords for the built-in
+// types (`string`, `int`), `T?` for Nullable<T>, `T[]`, `List<int>`.
+// Generic parameter n is written as `subst[n]` (a ref) when n < subst_count
+// and that is not INVALID_INDEX, else as "T", "T1", ... (or "TMethod").
+// Returns the length written (zero terminated); 0 when it does not fit.
+u32  dotnet_ref_spell(const DotnetTypes* t, u32 ref, const u32* subst, u32 subst_count, char* out, u32 capacity);
 
 // The usings Microsoft.NET.Sdk adds to a project with ImplicitUsings.
 #define DOTNET_IMPLICIT_USINGS 7

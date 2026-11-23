@@ -29,7 +29,10 @@
 //     namespaces the document imports, `Ns.` lists a namespace's namespaces
 //     and types, and `Type.` and `value.` (a value whose declared type is
 //     an assembly type) list the type's public members and its bases'.
-//     Assembly members have names only: nothing after them resolves.
+//     An assembly member's type comes from its signature, so chains go on
+//     through it (`client.Messages.Create(p).`), and so do `await` (a
+//     Task<T> gives a T), `foreach (var x in e)` (an element of e) and
+//     `f(out var x)` (f's out parameter). Top-level statements are code.
 //   * completion_step scans the index for symbols in budgeted slices; items
 //     improve while it runs and while the index grows.
 //   * The completion worker (at the end of this file) runs all of this on
@@ -112,6 +115,7 @@ struct CompletionDecl {
     u16 depth;                  // brace depth of the scope that declares it
     u8  kind;                   // COMPLETION_KIND_LOCAL / _PARAMETER, SYMBOL_VARIABLE or SYMBOL_FUNCTION (members)
     u8  range_for;              // `for (Type x : range)`: x is an element of init
+    u8  out_param;              // C# `f(out var x)`: x is f's out parameter; init is `f`
 };
 
 // A class body the document declares before the caret, and its members.
@@ -124,6 +128,7 @@ struct CompletionClass {
 };
 
 #define COMPLETION_MAX_CHAIN 8
+#define COMPLETION_RESOLVE_TOKENS 4096 // CompletionContext::resolve_tokens, 24 bytes each
 
 // A postfix expression like `a.b->c()[i]::d`: its identifiers, in order.
 struct CompletionChain {
@@ -173,6 +178,23 @@ struct CompletionContext {
     CompletionClass classes[COMPLETION_MAX_CLASSES];
     u32 member_count;
     CompletionDecl members[COMPLETION_MAX_MEMBERS];
+    // C# code: the reference assemblies' types complete in the namespaces
+    // the document imports (its using directives, the namespaces it
+    // declares and the SDK's implicit usings), names back to back; `using
+    // static` types' static members complete too. Read after the analysis
+    // when they are needed.
+    u32  import_count;
+    u32  import_start[COMPLETION_MAX_IMPORTS];
+    u16  import_len[COMPLETION_MAX_IMPORTS];
+    u8   import_static[COMPLETION_MAX_IMPORTS];
+    u32  import_used;
+    char import_chars[COMPLETION_IMPORT_BYTES];
+    // Scratch for resolving types: the tokens of the expressions being
+    // read, nested (an initializer names a local whose initializer is read
+    // next), so deep resolutions use this, not the worker's small stack.
+    // completion_analyze does not clear it. A resolution that would need
+    // more stops and finds nothing.
+    u64 resolve_tokens[COMPLETION_RESOLVE_TOKENS * 3];
 };
 
 #define COMPLETION_FILE_SLOTS 4
@@ -226,16 +248,6 @@ struct CompletionSession {
     b32  using_keywords;         // `static` can still come (right after `using`)
     char qualifier[COMPLETION_NAME_CAP];
     u32  qualifier_len;
-    // C# code: the reference assemblies' types complete in the namespaces
-    // the document imports (its using directives, the namespaces it
-    // declares and the SDK's implicit usings), names back to back; `using
-    // static` types' static members complete too.
-    u32  import_count;
-    u32  import_start[COMPLETION_MAX_IMPORTS];
-    u16  import_len[COMPLETION_MAX_IMPORTS];
-    u8   import_static[COMPLETION_MAX_IMPORTS];
-    u32  import_used;
-    char import_chars[COMPLETION_IMPORT_BYTES];
     b32  namespace_access;       // `System.Collections.`: the qualifier's namespaces and types
     u32  dotnet_members;         // which members of the scopes that are assembly types:
                                  // CompletionDotnetMembers
@@ -361,7 +373,9 @@ b32  completion_explicit_type(SearchIndex* index, const CompletionSource* source
 //
 // In C# the reference assemblies' types and members count too (dotnet.h):
 // `Ns.Type`, a type the document imports, a `using static` type's
-// members, members of an assembly type a value or `Type.` resolves to, and
+// members, members of an assembly type a value or `Type.` resolves to
+// (through assembly members' types, imported or not: the type of
+// `client.Messages` need not be in a namespace the document uses), and
 // the assembly bases of the enclosing class. A solution declaration that
 // is a member of the resolved scope, or outside any class, is preferred to
 // them; the assemblies to a member of an unrelated class.

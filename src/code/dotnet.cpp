@@ -117,12 +117,14 @@ b32 dotnet_namespaces_add(DotnetNamespaces* ns, String name) {
 
 #define DOTNET_NAME_SLOTS (DOTNET_MAX_NAMES * 2)   // powers of two
 #define DOTNET_TYPE_SLOTS (DOTNET_MAX_TYPES * 2)
+#define DOTNET_REF_SLOTS (DOTNET_MAX_REFS * 2)
 
 u64 dotnet_types_memory_required(void) {
     return DOTNET_NAME_BYTES + (u64)DOTNET_MAX_NAMES * (2 * sizeof(u32) + sizeof(u8)) +
            (u64)DOTNET_NAME_SLOTS * sizeof(u32) +
            (u64)DOTNET_MAX_TYPES * (6 * sizeof(u32) + 2 * sizeof(u16) + sizeof(u8)) +
-           (u64)DOTNET_TYPE_SLOTS * sizeof(u32) + (u64)DOTNET_MAX_MEMBERS * (sizeof(u32) + 2 * sizeof(u8)) + 18 * 64;
+           (u64)DOTNET_TYPE_SLOTS * sizeof(u32) + (u64)DOTNET_MAX_MEMBERS * (3 * sizeof(u32) + 2 * sizeof(u8)) +
+           (u64)DOTNET_MAX_REFS * (4 * sizeof(u32) + sizeof(u8)) + (u64)DOTNET_REF_SLOTS * sizeof(u32) + 26 * 64;
 }
 
 b32 dotnet_types_init(DotnetTypes* t, Arena* arena) {
@@ -145,16 +147,28 @@ b32 dotnet_types_init(DotnetTypes* t, Arena* arena) {
     t->member_name = (u32*)arena_push(arena, (u64)DOTNET_MAX_MEMBERS * sizeof(u32), 64);
     t->member_kind = (u8*)arena_push(arena, (u64)DOTNET_MAX_MEMBERS * sizeof(u8), 64);
     t->member_flags = (u8*)arena_push(arena, (u64)DOTNET_MAX_MEMBERS * sizeof(u8), 64);
+    t->member_type = (u32*)arena_push(arena, (u64)DOTNET_MAX_MEMBERS * sizeof(u32), 64);
+    t->member_out = (u32*)arena_push(arena, (u64)DOTNET_MAX_MEMBERS * sizeof(u32), 64);
+    t->ref_kind = (u8*)arena_push(arena, (u64)DOTNET_MAX_REFS * sizeof(u8), 64);
+    t->ref_name = (u32*)arena_push(arena, (u64)DOTNET_MAX_REFS * sizeof(u32), 64);
+    t->ref_namespace = (u32*)arena_push(arena, (u64)DOTNET_MAX_REFS * sizeof(u32), 64);
+    t->ref_arg = (u32*)arena_push(arena, (u64)DOTNET_MAX_REFS * sizeof(u32), 64);
+    t->ref_next = (u32*)arena_push(arena, (u64)DOTNET_MAX_REFS * sizeof(u32), 64);
+    t->ref_slots = (u32*)arena_push_zero(arena, (u64)DOTNET_REF_SLOTS * sizeof(u32), 64);
+    t->ref_capacity = DOTNET_MAX_REFS;
     return t->chars && t->name_start && t->name_len && t->name_mask && t->name_slots && t->type_name &&
            t->type_namespace && t->type_kind && t->type_base_name && t->type_base_namespace && t->type_first &&
            t->type_member_count && t->type_assembly && t->type_row && t->type_slots && t->member_name &&
-           t->member_kind && t->member_flags;
+           t->member_kind && t->member_flags && t->member_type && t->member_out && t->ref_kind && t->ref_name &&
+           t->ref_namespace && t->ref_arg && t->ref_next && t->ref_slots;
 }
 
 void dotnet_types_clear(DotnetTypes* t) {
     if (!t->chars) return;
     if (t->name_count) memset(t->name_slots, 0, (u64)DOTNET_NAME_SLOTS * sizeof(u32));
     if (t->type_count) memset(t->type_slots, 0, (u64)DOTNET_TYPE_SLOTS * sizeof(u32));
+    if (t->ref_count) memset(t->ref_slots, 0, (u64)DOTNET_REF_SLOTS * sizeof(u32));
+    t->ref_count = 0;
     t->name_count = 0;
     t->chars_used = 0;
     t->type_count = 0;
@@ -205,6 +219,148 @@ u32 dotnet_types_find(const DotnetTypes* t, u32 ns, String name) {
 static String dn_type_name(String name) {
     u32 tick = str_find_char(name, '`', 0);
     return tick == INVALID_INDEX ? name : str_prefix(name, tick);
+}
+
+// The ref (kind, name, namespace, arg, next), added when new; INVALID_INDEX
+// when it does not fit.
+static u32 dn_ref(DotnetTypes* t, u32 kind, u32 name, u32 space, u32 arg, u32 next) {
+    u32 h = (kind * 0x9E3779B1u) ^ (name * 0x85EBCA77u) ^ (space * 0xC2B2AE3Du) ^ (arg * 0x27D4EB2Fu) ^
+            (next * 0x165667B1u);
+    h ^= h >> 15;
+    u32 at = h & (DOTNET_REF_SLOTS - 1);
+    for (;;) {
+        u32 v = t->ref_slots[at];
+        if (!v) break;
+        u32 i = v - 1;
+        if (t->ref_kind[i] == kind && t->ref_name[i] == name && t->ref_namespace[i] == space &&
+            t->ref_arg[i] == arg && t->ref_next[i] == next) {
+            return i;
+        }
+        at = (at + 1) & (DOTNET_REF_SLOTS - 1);
+    }
+    if (t->ref_count >= MIN(t->ref_capacity, (u32)DOTNET_MAX_REFS)) {
+        t->truncated = 1;
+        return INVALID_INDEX;
+    }
+    u32 i = t->ref_count++;
+    t->ref_kind[i] = (u8)kind;
+    t->ref_name[i] = name;
+    t->ref_namespace[i] = space;
+    t->ref_arg[i] = arg;
+    t->ref_next[i] = next;
+    t->ref_slots[at] = i + 1;
+    return i;
+}
+
+u32 dotnet_ref_type(const DotnetTypes* t, const DotnetNamespaces* ns, u32 ref) {
+    if (!t || !ns || ref >= t->ref_count || t->ref_kind[ref] != DOTNET_REF_TYPE) return INVALID_INDEX;
+    u32 name = t->ref_name[ref], space = t->ref_namespace[ref];
+    if (name >= t->name_count || space >= t->name_count) return INVALID_INDEX;
+    return dotnet_types_find(t, dotnet_namespaces_find(ns, dotnet_name(t, space)), dotnet_name(t, name));
+}
+
+u32 dotnet_ref_argument(const DotnetTypes* t, u32 ref, u32 n) {
+    if (!t || ref >= t->ref_count || t->ref_kind[ref] != DOTNET_REF_TYPE) return INVALID_INDEX;
+    u32 a = t->ref_arg[ref];
+    for (u32 i = 0; i < n && a < t->ref_count; ++i) a = t->ref_next[a];
+    return a < t->ref_count ? a : INVALID_INDEX;
+}
+
+// C#'s keyword for a System type ("int" for Int32), or "".
+static String dn_keyword(String ns, String name) {
+    static const char* const k_names[][2] = {
+        { "Boolean", "bool" }, { "Char", "char" },     { "SByte", "sbyte" },   { "Byte", "byte" },
+        { "Int16", "short" },  { "UInt16", "ushort" }, { "Int32", "int" },     { "UInt32", "uint" },
+        { "Int64", "long" },   { "UInt64", "ulong" },  { "Single", "float" },  { "Double", "double" },
+        { "String", "string" }, { "Object", "object" }, { "Decimal", "decimal" }, { "Void", "void" },
+        { "IntPtr", "nint" },  { "UIntPtr", "nuint" },
+    };
+    if (ns != STR("System")) return str_make("", 0);
+    for (u32 i = 0; i < ARRAY_COUNT(k_names); ++i) {
+        if (name == str_cstr(k_names[i][0])) return str_cstr(k_names[i][1]);
+    }
+    return str_make("", 0);
+}
+
+struct DnSpell {
+    const DotnetTypes* t;
+    const u32* subst;
+    u32   subst_count;
+    char* out;
+    u32   len;
+    u32   capacity;
+    b32   full;
+};
+
+static void dn_spell_put(DnSpell* s, String text) {
+    if (s->full || text.len >= s->capacity - s->len) {
+        s->full = 1;
+        return;
+    }
+    memcpy(s->out + s->len, text.data, text.len);
+    s->len += text.len;
+}
+
+static void dn_spell(DnSpell* s, u32 ref, b32 substituted, u32 depth) {
+    const DotnetTypes* t = s->t;
+    if (ref >= t->ref_count || depth > 16) {
+        dn_spell_put(s, STR("?"));
+        return;
+    }
+    u32 kind = t->ref_kind[ref];
+    if (kind == DOTNET_REF_ARRAY) {
+        dn_spell(s, t->ref_arg[ref], substituted, depth + 1);
+        dn_spell_put(s, STR("[]"));
+        return;
+    }
+    if (kind == DOTNET_REF_VAR || kind == DOTNET_REF_MVAR) {
+        u32 n = t->ref_name[ref];
+        if (kind == DOTNET_REF_VAR && !substituted && n < s->subst_count && s->subst[n] < t->ref_count) {
+            dn_spell(s, s->subst[n], 1, depth + 1);
+            return;
+        }
+        // "T", "T1", "TMethod2": the parameter's name is not kept.
+        dn_spell_put(s, kind == DOTNET_REF_MVAR ? STR("TMethod") : STR("T"));
+        if (n) {
+            char digits[10];
+            u32 d = sizeof(digits);
+            for (; n && d; n /= 10) digits[--d] = (char)('0' + n % 10);
+            dn_spell_put(s, str_make(digits + d, (u32)sizeof(digits) - d));
+        }
+        return;
+    }
+    u32 name = t->ref_name[ref], space = t->ref_namespace[ref];
+    String n = name < t->name_count ? dotnet_name(t, name) : STR("?");
+    String ns = space < t->name_count ? dotnet_name(t, space) : str_make("", 0);
+    u32 arg = t->ref_arg[ref];
+    if (ns == STR("System") && n == STR("Nullable") && arg < t->ref_count) {
+        dn_spell(s, arg, substituted, depth + 1);
+        dn_spell_put(s, STR("?"));
+        return;
+    }
+    String keyword = dn_keyword(ns, n);
+    dn_spell_put(s, keyword.len ? keyword : n);
+    if (arg >= t->ref_count) return;
+    dn_spell_put(s, STR("<"));
+    for (u32 i = 0; arg < t->ref_count && i < 64; ++i, arg = t->ref_next[arg]) {
+        if (i) dn_spell_put(s, STR(", "));
+        dn_spell(s, arg, substituted, depth + 1);
+    }
+    dn_spell_put(s, STR(">"));
+}
+
+u32 dotnet_ref_spell(const DotnetTypes* t, u32 ref, const u32* subst, u32 subst_count, char* out, u32 capacity) {
+    if (!out || !capacity) return 0;
+    out[0] = 0;
+    if (!t || ref >= t->ref_count) return 0;
+    DnSpell s = { t, subst, subst ? subst_count : 0, out, 0, capacity, 0 };
+    dn_spell(&s, ref, 0, 0);
+    if (s.full) {
+        out[0] = 0;
+        return 0;
+    }
+    out[s.len] = 0;
+    return s.len;
 }
 
 // ---------------------------------------------------------------------------
@@ -698,23 +854,269 @@ static u32 dn_map_row(const DnMeta* m, u32 table, u32 type) {
     return r <= m->info.rows[table] && dn_cell(m, table, r, 0) == type ? r : 0;
 }
 
-static void dn_add_member(DotnetTypes* out, String name, u8 kind, u8 flags) {
-    if (!name.len || !dn_ident_char(name.data[0]) || (name.data[0] >= '0' && name.data[0] <= '9')) return;
+// A signature or value in the #Blob heap, read with bounds checks.
+struct DnBlob {
+    const u8* p;
+    u32 len;
+    u32 at;
+    b32 bad;
+};
+
+static b32 dn_blob(const DnMeta* m, u32 index, DnBlob* out) {
+    memset(out, 0, sizeof(*out));
+    out->bad = 1;
+    if (index >= m->blob.len) return 0;
+    const u8* p = (const u8*)m->blob.data + index;
+    u32 avail = m->blob.len - index;
+    u32 len, head;
+    if (!(p[0] & 0x80)) {
+        len = p[0];
+        head = 1;
+    } else if ((p[0] & 0xC0) == 0x80 && avail >= 2) {
+        len = ((u32)(p[0] & 0x3F) << 8) | p[1];
+        head = 2;
+    } else if ((p[0] & 0xE0) == 0xC0 && avail >= 4) {
+        len = ((u32)(p[0] & 0x1F) << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3];
+        head = 4;
+    } else {
+        return 0;
+    }
+    if (len > avail - head) return 0;
+    out->p = p + head;
+    out->len = len;
+    out->bad = 0;
+    return 1;
+}
+
+static u32 dn_blob_byte(DnBlob* b) {
+    if (b->bad || b->at >= b->len) {
+        b->bad = 1;
+        return 0;
+    }
+    return b->p[b->at++];
+}
+
+static u32 dn_blob_peek(const DnBlob* b) {
+    return !b->bad && b->at < b->len ? b->p[b->at] : 0;
+}
+
+// A compressed unsigned integer (ECMA-335 II.23.2).
+static u32 dn_blob_uint(DnBlob* b) {
+    u32 first = dn_blob_byte(b);
+    if (!(first & 0x80)) return first;
+    if ((first & 0xC0) == 0x80) return ((first & 0x3F) << 8) | dn_blob_byte(b);
+    if ((first & 0xE0) == 0xC0) {
+        u32 v = (first & 0x1F) << 24;
+        v |= dn_blob_byte(b) << 16;
+        v |= dn_blob_byte(b) << 8;
+        return v | dn_blob_byte(b);
+    }
+    b->bad = 1;
+    return 0;
+}
+
+// The ref a TypeDef or TypeRef row names (by namespace and name; a nested
+// type has no namespace), or INVALID_INDEX.
+static u32 dn_row_ref(const DnMeta* m, DotnetTypes* out, u32 table, u32 row, u32 arg) {
+    if (!row || row > m->info.rows[table] || !(m->ok & (1ull << table))) return INVALID_INDEX;
+    String name = dn_type_name(dn_cell_string(m, table, row, 1));
+    String space = dn_cell_string(m, table, row, 2);
+    u32 n = dn_name(out, name);
+    if (n == INVALID_INDEX) return INVALID_INDEX;
+    u32 ns = space.len ? dn_name(out, space) : INVALID_INDEX;
+    if (space.len && ns == INVALID_INDEX) return INVALID_INDEX;
+    return dn_ref(out, DOTNET_REF_TYPE, n, ns, arg, INVALID_INDEX);
+}
+
+static u32 dn_system_ref(DotnetTypes* out, const char* name) {
+    u32 n = dn_name(out, str_cstr(name));
+    u32 ns = dn_name(out, STR("System"));
+    return n == INVALID_INDEX || ns == INVALID_INDEX ? INVALID_INDEX
+                                                     : dn_ref(out, DOTNET_REF_TYPE, n, ns, INVALID_INDEX, INVALID_INDEX);
+}
+
+// The same ref with `next` as the argument after it.
+static u32 dn_ref_with_next(DotnetTypes* out, u32 ref, u32 next) {
+    if (ref == INVALID_INDEX) return INVALID_INDEX;
+    return dn_ref(out, out->ref_kind[ref], out->ref_name[ref], out->ref_namespace[ref], out->ref_arg[ref], next);
+}
+
+#define DN_REF_ARGS 16   // type arguments kept (more are read past)
+
+// Reads a Type of a signature (II.23.2.12) and returns its ref; with
+// `out` null only reads past it. INVALID_INDEX for types not kept
+// (pointers, function pointers) and for what does not fit or is damaged.
+static u32 dn_read_ref(const DnMeta* m, DnBlob* b, DotnetTypes* out, u32 depth) {
+    static const char* const k_elements[] = {
+        0, "Void", "Boolean", "Char", "SByte", "Byte", "Int16", "UInt16", "Int32", "UInt32", "Int64", "UInt64",
+        "Single", "Double", "String",
+    };
+    if (depth > 32) b->bad = 1;
+    while (!b->bad && (dn_blob_peek(b) == 0x1F || dn_blob_peek(b) == 0x20)) {   // custom modifiers
+        dn_blob_byte(b);
+        dn_blob_uint(b);
+    }
+    u32 e = dn_blob_byte(b);
+    if (b->bad) return INVALID_INDEX;
+    if (e >= 0x01 && e <= 0x0E) return out && e != 0x01 ? dn_system_ref(out, k_elements[e]) : INVALID_INDEX;
+    switch (e) {
+    case 0x0F:   // PTR
+        dn_read_ref(m, b, 0, depth + 1);
+        return INVALID_INDEX;
+    case 0x10:   // BYREF
+    case 0x41:   // SENTINEL
+    case 0x45:   // PINNED
+        return dn_read_ref(m, b, out, depth + 1);
+    case 0x11:   // VALUETYPE
+    case 0x12: { // CLASS
+        u32 coded = dn_blob_uint(b);
+        if (!out || b->bad) return INVALID_INDEX;
+        u32 tag = coded & 3;
+        return tag > 1 ? INVALID_INDEX : dn_row_ref(m, out, tag == 0 ? T_TYPEDEF : T_TYPEREF, coded >> 2, INVALID_INDEX);
+    }
+    case 0x13:   // VAR
+    case 0x1E: { // MVAR
+        u32 n = dn_blob_uint(b);
+        if (!out || b->bad) return INVALID_INDEX;
+        return dn_ref(out, e == 0x13 ? DOTNET_REF_VAR : DOTNET_REF_MVAR, n, INVALID_INDEX, INVALID_INDEX, INVALID_INDEX);
+    }
+    case 0x14: {   // ARRAY: type rank sizes lower bounds
+        u32 element = dn_read_ref(m, b, out, depth + 1);
+        dn_blob_uint(b);
+        u32 sizes = dn_blob_uint(b);
+        for (u32 i = 0; i < sizes && !b->bad; ++i) dn_blob_uint(b);
+        u32 bounds = dn_blob_uint(b);
+        for (u32 i = 0; i < bounds && !b->bad; ++i) dn_blob_uint(b);
+        if (!out || b->bad || element == INVALID_INDEX) return INVALID_INDEX;
+        return dn_ref(out, DOTNET_REF_ARRAY, 0, INVALID_INDEX, element, INVALID_INDEX);
+    }
+    case 0x1D: {   // SZARRAY
+        u32 element = dn_read_ref(m, b, out, depth + 1);
+        if (!out || b->bad || element == INVALID_INDEX) return INVALID_INDEX;
+        return dn_ref(out, DOTNET_REF_ARRAY, 0, INVALID_INDEX, element, INVALID_INDEX);
+    }
+    case 0x15: {   // GENERICINST: (CLASS | VALUETYPE) type count args
+        dn_blob_byte(b);
+        u32 coded = dn_blob_uint(b);
+        u32 count = dn_blob_uint(b);
+        u32 args[DN_REF_ARGS];
+        u32 kept = 0;
+        b32 complete = 1;
+        for (u32 i = 0; i < count && !b->bad; ++i) {
+            u32 a = dn_read_ref(m, b, out, depth + 1);
+            if (a == INVALID_INDEX) complete = 0;
+            if (kept < DN_REF_ARGS) args[kept++] = a;
+            else complete = 0;
+        }
+        // An argument that did not fit (or could not be read) leaves the
+        // whole type unknown rather than wrong.
+        if (!out || b->bad || (coded & 3) > 1 || !complete) return INVALID_INDEX;
+        // The arguments as a list, built from the last.
+        u32 first = INVALID_INDEX;
+        for (u32 i = kept; i-- > 0;) {
+            first = dn_ref_with_next(out, args[i], first);
+            if (first == INVALID_INDEX) return INVALID_INDEX;
+        }
+        return dn_row_ref(m, out, (coded & 3) == 0 ? T_TYPEDEF : T_TYPEREF, coded >> 2, first);
+    }
+    case 0x16: return out ? dn_system_ref(out, "TypedReference") : INVALID_INDEX;
+    case 0x18: return out ? dn_system_ref(out, "IntPtr") : INVALID_INDEX;
+    case 0x19: return out ? dn_system_ref(out, "UIntPtr") : INVALID_INDEX;
+    case 0x1B: {   // FNPTR: a method signature
+        u32 conv = dn_blob_byte(b);
+        if (conv & 0x10) dn_blob_uint(b);
+        u32 count = dn_blob_uint(b);
+        for (u32 i = 0; i <= count && i <= 256 && !b->bad; ++i) dn_read_ref(m, b, 0, depth + 1);
+        return INVALID_INDEX;
+    }
+    case 0x1C: return out ? dn_system_ref(out, "Object") : INVALID_INDEX;
+    default:
+        b->bad = 1;
+        return INVALID_INDEX;
+    }
+}
+
+// The ref of a TypeDefOrRef(OrSpec) coded index (an event's type).
+static u32 dn_coded_ref(const DnMeta* m, DotnetTypes* out, u32 coded) {
+    u32 tag = coded & 3, row = coded >> 2;
+    if (tag == 0) return dn_row_ref(m, out, T_TYPEDEF, row, INVALID_INDEX);
+    if (tag == 1) return dn_row_ref(m, out, T_TYPEREF, row, INVALID_INDEX);
+    if (tag != 2 || !(m->ok & (1ull << T_TYPESPEC)) || !row || row > m->info.rows[T_TYPESPEC]) return INVALID_INDEX;
+    DnBlob b;
+    if (!dn_blob(m, dn_cell(m, T_TYPESPEC, row, 0), &b)) return INVALID_INDEX;
+    return dn_read_ref(m, &b, out, 0);
+}
+
+// A field's type, from its signature.
+static u32 dn_field_ref(const DnMeta* m, DotnetTypes* out, u32 field) {
+    DnBlob b;
+    if (!dn_blob(m, dn_cell(m, T_FIELD, field, 2), &b) || dn_blob_byte(&b) != 0x06) return INVALID_INDEX;
+    return dn_read_ref(m, &b, out, 0);
+}
+
+// A property's type, from its signature.
+static u32 dn_property_ref(const DnMeta* m, DotnetTypes* out, u32 property) {
+    DnBlob b;
+    if (!dn_blob(m, dn_cell(m, T_PROPERTY, property, 2), &b) || (dn_blob_byte(&b) & 0x0F) != 0x08) return INVALID_INDEX;
+    dn_blob_uint(&b);   // parameters (an indexer's)
+    return dn_read_ref(m, &b, out, 0);
+}
+
+static u32 dn_param(const DnMeta* m, u32 method, u32 sequence);
+
+// A method's return type, and the type of its last out parameter.
+static void dn_method_refs(const DnMeta* m, DotnetTypes* out, u32 method, u32* ret, u32* out_param) {
+    *ret = *out_param = INVALID_INDEX;
+    DnBlob b;
+    if (!dn_blob(m, dn_cell(m, T_METHOD, method, 4), &b)) return;
+    u32 conv = dn_blob_byte(&b);
+    if (conv & 0x10) dn_blob_uint(&b);   // generic parameters
+    u32 count = dn_blob_uint(&b);
+    *ret = dn_read_ref(m, &b, out, 0);
+    b32 params = (m->ok & (1ull << T_PARAM)) != 0;
+    for (u32 i = 0; i < count && i < 256 && !b.bad; ++i) {
+        // Only a by-ref parameter marked [Out] is read as a type.
+        u32 at = b.at;
+        while (at < b.len && (b.p[at] == 0x1F || b.p[at] == 0x20)) {
+            DnBlob skip = b;
+            skip.at = at + 1;
+            dn_blob_uint(&skip);
+            if (skip.bad) break;
+            at = skip.at;
+        }
+        b32 by_ref = at < b.len && b.p[at] == 0x10;
+        u32 p = by_ref && params ? dn_param(m, method, i + 1) : 0;
+        b32 is_out = p && (dn_cell(m, T_PARAM, p, 0) & 0x2) && !(dn_cell(m, T_PARAM, p, 0) & 0x1);
+        u32 r = dn_read_ref(m, &b, is_out ? out : 0, 0);
+        if (is_out && r != INVALID_INDEX) *out_param = r;
+    }
+}
+
+// Adds a member; returns its index, or INVALID_INDEX when it is not added
+// (an overload of the member before it, a name that is not an identifier,
+// or no room).
+static u32 dn_add_member(DotnetTypes* out, String name, u8 kind, u8 flags) {
+    if (!name.len || !dn_ident_char(name.data[0]) || (name.data[0] >= '0' && name.data[0] <= '9')) {
+        return INVALID_INDEX;
+    }
     for (u32 i = 0; i < name.len; ++i) {
-        if (!dn_ident_char(name.data[i])) return;   // explicit implementations, compiler names
+        if (!dn_ident_char(name.data[i])) return INVALID_INDEX;   // explicit implementations, compiler names
     }
     u32 n = dn_name(out, name);
-    if (n == INVALID_INDEX) return;
+    if (n == INVALID_INDEX) return INVALID_INDEX;
     // Overloads are next to each other: one item.
-    if (out->member_count && out->member_name[out->member_count - 1] == n) return;
+    if (out->member_count && out->member_name[out->member_count - 1] == n) return INVALID_INDEX;
     if (out->member_count >= DOTNET_MAX_MEMBERS) {
         out->truncated = 1;
-        return;
+        return INVALID_INDEX;
     }
     u32 i = out->member_count++;
     out->member_name[i] = n;
     out->member_kind[i] = kind;
     out->member_flags[i] = flags;
+    out->member_type[i] = INVALID_INDEX;
+    out->member_out[i] = INVALID_INDEX;
+    return i;
 }
 
 // TypeDef row `type`'s public fields, methods, properties and events.
@@ -726,14 +1128,16 @@ static void dn_read_members(const DnMeta* m, u32 type, b32 is_enum, DotnetTypes*
         if ((flags & 7) != 6 || (flags & 0x600)) continue;   // public, not special (an enum's value__)
         b32 is_static = (flags & (0x10 | 0x40)) != 0;
         u8 kind = is_enum && is_static ? (u8)SYMBOL_ENUMERATOR : (u8)SYMBOL_VARIABLE;
-        dn_add_member(out, dn_cell_string(m, T_FIELD, f, 1), kind, is_static ? DOTNET_MEMBER_STATIC : 0);
+        u32 i = dn_add_member(out, dn_cell_string(m, T_FIELD, f, 1), kind, is_static ? DOTNET_MEMBER_STATIC : 0);
+        if (i != INVALID_INDEX) out->member_type[i] = dn_field_ref(m, out, f);
     }
     dn_list_range(m, T_TYPEDEF, type, 5, T_METHOD, &first, &end);
     for (u32 f = first; f < end; ++f) {
         u32 flags = dn_cell(m, T_METHOD, f, 2);
         if ((flags & 7) != 6 || (flags & 0x800)) continue;   // public, not accessors, operators or constructors
-        dn_add_member(out, dn_cell_string(m, T_METHOD, f, 3), SYMBOL_FUNCTION,
-                      (flags & 0x10) ? DOTNET_MEMBER_STATIC : 0);
+        u32 i = dn_add_member(out, dn_cell_string(m, T_METHOD, f, 3), SYMBOL_FUNCTION,
+                              (flags & 0x10) ? DOTNET_MEMBER_STATIC : 0);
+        if (i != INVALID_INDEX) dn_method_refs(m, out, f, &out->member_type[i], &out->member_out[i]);
     }
     static const u32 maps[2][3] = { { T_PROPERTYMAP, T_PROPERTY, SYMBOL_PROPERTY },
                                     { T_EVENTMAP, T_EVENT, SYMBOL_VARIABLE } };
@@ -744,9 +1148,12 @@ static void dn_read_members(const DnMeta* m, u32 type, b32 is_enum, DotnetTypes*
         for (u32 p = first; p < end; ++p) {
             b32 is_static = 0;
             // HasSemantics: an event is tag 0, a property tag 1.
-            if (!dn_accessor_public(m, (p << 1) | (maps[k][1] == T_PROPERTY ? 1u : 0u), &is_static)) continue;
-            dn_add_member(out, dn_cell_string(m, maps[k][1], p, 1), (u8)maps[k][2],
-                          is_static ? DOTNET_MEMBER_STATIC : 0);
+            b32 property = maps[k][1] == T_PROPERTY;
+            if (!dn_accessor_public(m, (p << 1) | (property ? 1u : 0u), &is_static)) continue;
+            u32 i = dn_add_member(out, dn_cell_string(m, maps[k][1], p, 1), (u8)maps[k][2],
+                                  is_static ? DOTNET_MEMBER_STATIC : 0);
+            if (i == INVALID_INDEX) continue;
+            out->member_type[i] = property ? dn_property_ref(m, out, p) : dn_coded_ref(m, out, dn_cell(m, T_EVENT, p, 2));
         }
     }
 }
@@ -942,67 +1349,6 @@ static u32 dn_rows_next(const DnMeta* m, DnRows* it) {
         if (it->sorted) break;
     }
     it->next = rows + 1;
-    return 0;
-}
-
-// A signature or value in the #Blob heap, read with bounds checks.
-struct DnBlob {
-    const u8* p;
-    u32 len;
-    u32 at;
-    b32 bad;
-};
-
-static b32 dn_blob(const DnMeta* m, u32 index, DnBlob* out) {
-    memset(out, 0, sizeof(*out));
-    out->bad = 1;
-    if (index >= m->blob.len) return 0;
-    const u8* p = (const u8*)m->blob.data + index;
-    u32 avail = m->blob.len - index;
-    u32 len, head;
-    if (!(p[0] & 0x80)) {
-        len = p[0];
-        head = 1;
-    } else if ((p[0] & 0xC0) == 0x80 && avail >= 2) {
-        len = ((u32)(p[0] & 0x3F) << 8) | p[1];
-        head = 2;
-    } else if ((p[0] & 0xE0) == 0xC0 && avail >= 4) {
-        len = ((u32)(p[0] & 0x1F) << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3];
-        head = 4;
-    } else {
-        return 0;
-    }
-    if (len > avail - head) return 0;
-    out->p = p + head;
-    out->len = len;
-    out->bad = 0;
-    return 1;
-}
-
-static u32 dn_blob_byte(DnBlob* b) {
-    if (b->bad || b->at >= b->len) {
-        b->bad = 1;
-        return 0;
-    }
-    return b->p[b->at++];
-}
-
-static u32 dn_blob_peek(const DnBlob* b) {
-    return !b->bad && b->at < b->len ? b->p[b->at] : 0;
-}
-
-// A compressed unsigned integer (ECMA-335 II.23.2).
-static u32 dn_blob_uint(DnBlob* b) {
-    u32 first = dn_blob_byte(b);
-    if (!(first & 0x80)) return first;
-    if ((first & 0xC0) == 0x80) return ((first & 0x3F) << 8) | dn_blob_byte(b);
-    if ((first & 0xE0) == 0xC0) {
-        u32 v = (first & 0x1F) << 24;
-        v |= dn_blob_byte(b) << 16;
-        v |= dn_blob_byte(b) << 8;
-        return v | dn_blob_byte(b);
-    }
-    b->bad = 1;
     return 0;
 }
 

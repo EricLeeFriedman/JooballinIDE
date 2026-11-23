@@ -3148,10 +3148,10 @@ int main(void) {
     test_goldens();
     {
         u64 worker_size = completion_worker_memory_required(65536);
-        // Most of it the assemblies' types and members, the metadata of the one being read, and the three
-        // snapshots of the types C# colors.
+        // Most of it the assemblies' types and members (with the types their signatures name), the metadata of
+        // the one being read, and the three snapshots of the types C# colors.
         CHECK(completion_worker_init(&g_worker, &g_arena, 0, 65536, 0, 0, 0) &&
-              worker_size < MB(20) + DOTNET_METADATA_BYTES + COMPLETION_BUFFERS * dotnet_colors_memory_required());
+              worker_size < MB(27) + DOTNET_METADATA_BYTES + COMPLETION_BUFFERS * dotnet_colors_memory_required());
         CHECK(dotnet_colors_memory_required() < MB(4));
     }
     test_completion_view();
