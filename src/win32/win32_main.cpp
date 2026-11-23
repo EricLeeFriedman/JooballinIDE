@@ -3609,6 +3609,8 @@ static void app_find_step(b32 forward) {
 // place (unsaved, one undo step each) and hands the other files that
 // reference the name to the renamer's thread, which rewrites them on disk.
 
+static f32 app_button(Ui* ui, UiRect* row, const char* label, UiId id, b32* clicked);
+
 static UiId app_rename_field_id(void) {
     return ui_id(&g_app.ui, STR("rename field"));
 }
