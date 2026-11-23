@@ -5705,7 +5705,7 @@ static void test_completion_parameter_info(void) {
         // variables of the same name are not declarations.
         src.caret = caret_text("static int helper(int a);\n"
                                "int helper(int a, int b) {\n    return helper(a) + helper(b, 2);\n}\n"
-                               "Foo helper(x, y);\n"
+                               "Foo helper(x, y);\nFoo helper(x);\n"
                                "void g() {\n    helper(1, |",
                                g_completion_text, sizeof(g_completion_text));
         src.length = (u32)strlen(g_completion_text);
@@ -5732,6 +5732,39 @@ static void test_completion_parameter_info(void) {
         src.caret = caret_text("void f() { area(|", g_completion_text, sizeof(g_completion_text));
         src.length = (u32)strlen(g_completion_text);
         CHECK(!completion_signature(0, &src, &g_context, &sig));
+        // Damaged documents: parameter lists that never end, longer than
+        // anything read, and nothing but `name(` over and over cost little
+        // and find nothing (a hostile document cannot make this slow).
+        {
+            static char hostile[MB(1)];
+            const char* const k_units[] = { "int f(", "f(", "int f(int a, ", "f(f(f(\"" };
+            for (u32 u = 0; u < ARRAY_COUNT(k_units); ++u) {
+                u32 unit = (u32)strlen(k_units[u]);
+                u32 n = 0;
+                while (n + unit < sizeof(hostile) - 1) {
+                    memcpy(hostile + n, k_units[u], unit);
+                    n += unit;
+                }
+                hostile[n] = 0;
+                src.language = SOURCE_C_FAMILY;
+                src.file = INVALID_INDEX;
+                src.text = hostile;
+                src.length = n;
+                src.caret = n;
+                u64 start = platform_ticks();
+                completion_signature(0, &src, &g_context, &sig);
+                CHECK(sig.length < sizeof(sig.text) && sig.param_start <= sig.param_end && sig.param_end <= sig.length);
+                CHECK(platform_ticks_to_ms(platform_ticks() - start) < 5000.0);
+            }
+            // A list of more parameters than are read is not a declaration.
+            u32 n = (u32)snprintf(hostile, sizeof(hostile), "int wide(");
+            for (u32 i = 0; i < 100; ++i) n += (u32)snprintf(hostile + n, sizeof(hostile) - n, "int a%u, ", i);
+            n += (u32)snprintf(hostile + n, sizeof(hostile) - n, "int last);\nvoid g() { wide(|");
+            src.text = g_completion_text;
+            src.caret = caret_text(hostile, g_completion_text, sizeof(g_completion_text));
+            src.length = (u32)strlen(g_completion_text);
+            CHECK(!completion_signature(0, &src, &g_context, &sig));
+        }
         // C#: access modifiers are left out, as in Visual Studio.
         src.language = SOURCE_CSHARP;
         src.file = completion_file(&f, "Tools.cs");

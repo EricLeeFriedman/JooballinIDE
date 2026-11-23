@@ -3615,8 +3615,8 @@ static void cpl_signature_text(SearchIndex* x, const CompletionSource* source, C
 }
 
 // Whether the tokens of a parenthesized list read like parameters: empty,
-// `void`, or every comma-separated part a type and a name (`Foo x(a, b);`
-// constructs a variable).
+// a built-in type alone, or every comma-separated part a type and a name
+// (`Foo x(a, b);` constructs a variable).
 static b32 cpl_parameter_list(const CplTok* t, u32 count) {
     if (count == 0) return 1;
     u32 part = 0;
@@ -3637,7 +3637,9 @@ static b32 cpl_parameter_list(const CplTok* t, u32 count) {
         }
         ++part;
     }
-    return part >= 2 || count == 1; // `(void)`, `(...)`, or one unnamed type: `(int)`
+    // `(int x)`, `(...)`; one token only when it is a built-in type: `(void)`,
+    // `(int)` (`Foo x(y);` constructs a variable).
+    return part >= 2 || (count == 1 && cpl_tok_in(&t[0], &k_builtin_types_set));
 }
 
 static void cpl_add_overload(CompletionSignature* sig, u32 sym);
@@ -3682,10 +3684,11 @@ static void cpl_document_overloads(const CompletionSource* src, const char* name
             if (q.type == CT_EOF || cpl_punct(&q, ';') || cpl_punct(&q, '{') || cpl_punct(&q, '}')) break;
             if (cpl_punct(&q, '(')) ++depth;
             else if (cpl_punct(&q, ')') && --depth == 0) break;
-            if (count < CPL_DOC_PARAM_TOKENS) params[count] = q;
-            ++count;
+            // Longer lists are not read: each candidate costs at most this many tokens.
+            if (count == CPL_DOC_PARAM_TOKENS) break;
+            params[count++] = q;
         }
-        if (!cpl_punct(&q, ')') || count > CPL_DOC_PARAM_TOKENS) continue;
+        if (!cpl_punct(&q, ')')) continue;
         CplTok after = {};
         cpl_next(&peek, &after);
         b32 body = cpl_punct(&after, '{') || cpl_punct(&after, ':') || cpl_punct(&after, CPL_ARROW) ||
