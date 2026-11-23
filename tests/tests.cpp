@@ -4914,6 +4914,44 @@ static void test_editor_bracket_budget(void) {
         CHECK(editor_line(&e, e.line_count - 1) == STR("    }"));
         CHECK(editor_lines_ok(&e));
     }
+    // Following " * " lines up to their "/*" spends the budget too: when it
+    // runs out the text is left alone.
+    for (u32 enter = 0; enter < 2; ++enter) {
+        u32 n = 0;
+        memcpy(text + n, "{\n", 2);
+        n += 2;
+        u32 star_len = 2000;
+        // Enter: more than the budget; a closer: 60% of it, read once to
+        // follow the " * " lines and again to look for the opener.
+        u32 stars = enter ? EDITOR_BRACKET_SCAN / star_len + 8 : EDITOR_BRACKET_SCAN / star_len * 6 / 10;
+        for (u32 i = 0; i < stars; ++i) {
+            memcpy(text + n, " * ", 3);
+            n += 3;
+            for (u32 k = 3; k < star_len; ++k) text[n++] = 'x';
+            text[n++] = '\n';
+        }
+        const char* tail = enter ? " * y {" : " * a\n    ";
+        u32 tail_len = (u32)strlen(tail);
+        memcpy(text + n, tail, tail_len);
+        n += tail_len;
+        CHECK(editor_set_text(&e, str_make(text, n)));
+        editor_set_caret(&e, n, n);
+        if (enter) {
+            CHECK(editor_newline(&e) && editor_line(&e, e.line_count - 1) == STR(" "));
+        } else {
+            CHECK(editor_type(&e, STR("}")) && editor_line(&e, e.line_count - 1) == STR("    }"));
+        }
+    }
+    // Enter after a line longer than the budget keeps its indentation.
+    {
+        u32 n = 0;
+        text[n++] = ' ';
+        for (u32 i = 0; i < EDITOR_BRACKET_SCAN; ++i) text[n++] = 'x';
+        text[n++] = '{';
+        CHECK(editor_set_text(&e, str_make(text, n)));
+        editor_set_caret(&e, n, n);
+        CHECK(editor_newline(&e) && editor_line(&e, 1) == STR(" "));
+    }
     free(text);
     free(block);
 }

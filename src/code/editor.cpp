@@ -884,7 +884,7 @@ static void editor_scan_brackets(const EditorBuffer* e, u32 from, u32 to, char o
     }
     scan->opens = opens;
     scan->closes = closes;
-    if (opens == 0) return;
+    if (opens == 0 || depth == INVALID_INDEX) return;
     // A backward scan stops at the opener where the brackets after it leave
     // `depth` closers unmatched: depth + (closes after) == (opens after),
     // that is where closes - opens before it is depth + closes - opens + 1.
@@ -933,8 +933,10 @@ static b32 editor_starts_with_star(const EditorBuffer* e, u32 start, u32 end) {
 // Whether `line` (whose scan is `*scan`) looks like the inside of a block
 // comment: it opens one it does not close, or it starts with a lone '*' and
 // the lines above it lead, through more such lines, to an unclosed "/*". A
-// leading '*' that continues an expression ("  * b;") is code.
-static b32 editor_comment_line(const EditorBuffer* e, u32 line, const EditorBracketScan* scan) {
+// leading '*' that continues an expression ("  * b;") is code. The lines
+// above are charged to `*budget`; when it runs out the answer is 1, which
+// leaves the text alone.
+static b32 editor_comment_line(const EditorBuffer* e, u32 line, const EditorBracketScan* scan, u32* budget) {
     if (scan->ends_in_comment) return 1;
     if (scan->starts_in_comment) return 0;
     if (!editor_starts_with_star(e, editor_line_start(e, line), editor_line_end(e, line))) return 0;
@@ -942,6 +944,11 @@ static b32 editor_comment_line(const EditorBuffer* e, u32 line, const EditorBrac
         --line;
         u32 start = editor_line_start(e, line);
         u32 end = editor_line_end(e, line);
+        if (end - start > *budget) {
+            *budget = 0;
+            return 1;
+        }
+        *budget -= end - start;
         u32 p = start;
         while (p < end && (editor_byte(e, p) == ' ' || editor_byte(e, p) == '\t')) ++p;
         if (p == end) continue;
@@ -988,7 +995,7 @@ static u32 editor_find_open(const EditorBuffer* e, u32 line, char open, char clo
             while (p < limit && (editor_byte(e, p) == ' ' || editor_byte(e, p) == '\t')) ++p;
             if (p < limit) {
                 first = 0;
-                if (!in_comment && editor_comment_line(e, line, &scan)) return INVALID_INDEX;
+                if (!in_comment && editor_comment_line(e, line, &scan, budget)) return INVALID_INDEX;
             }
         }
         if (scan.match != INVALID_INDEX) return scan.match;
@@ -1048,14 +1055,20 @@ b32 editor_type(EditorBuffer* e, String text) {
 
 // Whether the last code character of [start, end) on one line is an
 // opening brace (not one in a comment or a literal, nor on a line that looks
-// like the inside of a block comment).
-static b32 editor_opens_scope(const EditorBuffer* e, u32 line, u32 start, u32 end) {
+// like the inside of a block comment). Spends `*budget` like
+// editor_find_open; when it runs out the answer is 0.
+static b32 editor_opens_scope(const EditorBuffer* e, u32 line, u32 start, u32 end, u32* budget) {
+    if (end - start > *budget) {
+        *budget = 0;
+        return 0;
+    }
+    *budget -= end - start;
     u32 last = end;
     while (last > start && (editor_byte(e, last - 1) == ' ' || editor_byte(e, last - 1) == '\t')) --last;
     if (last == start || editor_byte(e, last - 1) != '{') return 0;
     EditorBracketScan scan = {};
     editor_scan_brackets(e, start, last, '{', '}', 0, &scan);
-    return scan.match == last - 1 && !editor_comment_line(e, line, &scan);
+    return scan.match == last - 1 && !editor_comment_line(e, line, &scan, budget);
 }
 
 b32 editor_newline(EditorBuffer* e) {
@@ -1068,6 +1081,7 @@ b32 editor_newline(EditorBuffer* e) {
     EditorEdit* edits = editor_edits(e);
     String br = editor_line_break(e);
     u32 count = 0;
+    u32 budget = EDITOR_BRACKET_SCAN;   // for all carets together
     for (u32 i = 0; i < e->caret_count; ++i) {
         EditorCaret* c = &e->carets[i];
         u32 from = editor_caret_start(c);
@@ -1086,7 +1100,7 @@ b32 editor_newline(EditorBuffer* e) {
         }
         u32 indent = n - br.len;
         String unit = tabs ? STR("\t") : str_make(spaces, EDITOR_INDENT_WIDTH);
-        b32 deeper = n + unit.len <= EDITOR_SCRATCH && editor_opens_scope(e, line, start, from);
+        b32 deeper = n + unit.len <= EDITOR_SCRATCH && editor_opens_scope(e, line, start, from, &budget);
         u32 close = INVALID_INDEX;
         if (deeper) {
             memcpy(text + n, unit.data, unit.len);

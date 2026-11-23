@@ -192,7 +192,9 @@ b32  editor_type(EditorBuffer* e, String text);
 // indented one level deeper (a tab when the line is indented with tabs,
 // otherwise EDITOR_INDENT_WIDTH spaces), and a closing brace right after the
 // caret moves to its own line below at the original indentation. Lines that
-// look like the inside of a block comment get no extra level.
+// look like the inside of a block comment get no extra level, and neither do
+// lines whose check would read more than EDITOR_BRACKET_SCAN bytes (for all
+// carets together).
 b32  editor_newline(EditorBuffer* e);
 // Backspace / Delete (a word with `word`). A selection is deleted instead.
 b32  editor_delete(EditorBuffer* e, b32 forward, b32 word);
