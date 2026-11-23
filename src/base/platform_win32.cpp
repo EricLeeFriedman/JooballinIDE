@@ -1245,4 +1245,180 @@ void platform_socket_close(PlatformSocket* s) {
     memset(s, 0, sizeof(*s));
 }
 
+// ---------------------------------------------------------------------------
+// Directory change notifications: each watched tree is a directory opened
+// for asynchronous I/O through ntdll (no heap use) with one notification
+// request pending on it at a time, completing into its event.
+
+typedef LONG(NTAPI* Win32NtNotifyChangeDirectoryFileFn)(HANDLE, HANDLE, void*, void*, IO_STATUS_BLOCK*, void*, ULONG,
+                                                        ULONG, BOOLEAN);
+static Win32NtNotifyChangeDirectoryFileFn win32_notify_change;
+
+#define WIN32_STATUS_PENDING 0x00000103L
+#define WIN32_STATUS_NOTIFY_ENUM_DIR 0x0000010CL
+#define WIN32_DIR_WATCH_FILTER (FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE)
+
+static_assert(sizeof(IO_STATUS_BLOCK) <= sizeof(((PlatformDirWatch*)0)->io[0]), "I/O status block does not fit");
+
+u64 platform_dir_watch_memory_required(void) {
+    return (u64)PLATFORM_DIR_WATCH_MAX * PLATFORM_DIR_WATCH_BUFFER + 64;
+}
+
+b32 platform_dir_watch_init(PlatformDirWatch* w, Arena* arena) {
+    memset(w, 0, sizeof(*w));
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (ntdll && !win32_notify_change) {
+        win32_notify_change =
+            (Win32NtNotifyChangeDirectoryFileFn)(void*)GetProcAddress(ntdll, "NtNotifyChangeDirectoryFile");
+    }
+    w->buffers = (u8*)arena_push(arena, (u64)PLATFORM_DIR_WATCH_MAX * PLATFORM_DIR_WATCH_BUFFER, 64);
+    if (!w->buffers || !platform_semaphore_init(&w->wake)) return 0;
+    for (u32 i = 0; i < PLATFORM_DIR_WATCH_MAX; ++i) {
+        HANDLE event = CreateEventW(0, TRUE, FALSE, 0);
+        if (!event) return 0;
+        w->events[i] = (u64)(uintptr_t)event;
+    }
+    return 1;
+}
+
+// Starts the next notification request of slot `i`.
+static b32 win32_dir_watch_arm(PlatformDirWatch* w, u32 i) {
+    if (!win32_notify_change || !w->dirs[i]) return 0;
+    IO_STATUS_BLOCK* io = (IO_STATUS_BLOCK*)(void*)w->io[i];
+    memset(io, 0, sizeof(*io));
+    LONG status = win32_notify_change((HANDLE)(uintptr_t)w->dirs[i], (HANDLE)(uintptr_t)w->events[i], 0, 0, io,
+                                      w->buffers + (u64)i * PLATFORM_DIR_WATCH_BUFFER, PLATFORM_DIR_WATCH_BUFFER,
+                                      WIN32_DIR_WATCH_FILTER, TRUE);
+    return status >= 0;
+}
+
+// Cancels slot `i`'s request, waits until it completed and closes it.
+static void win32_dir_watch_close(PlatformDirWatch* w, u32 i) {
+    if (!w->dirs[i]) return;
+    HANDLE dir = (HANDLE)(uintptr_t)w->dirs[i];
+    // Cancelling completes the request at once; the wait only keeps its buffer
+    // from being reused while the OS could still write it.
+    if (CancelIoEx(dir, 0)) WaitForSingleObject((HANDLE)(uintptr_t)w->events[i], 100);
+    CloseHandle(dir);
+    w->dirs[i] = 0;
+}
+
+u32 platform_dir_watch_set(PlatformDirWatch* w, Arena* scratch, const String* dirs, u32 count) {
+    for (u32 i = 0; i < w->count; ++i) win32_dir_watch_close(w, i);
+    w->count = 0;
+    if (!win32_notify_change || !w->buffers) return 0;
+    count = MIN(count, (u32)PLATFORM_DIR_WATCH_MAX);
+    u32 watched = 0;
+    for (u32 i = 0; i < count; ++i) {
+        ArenaMark mark = arena_mark(scratch);
+        UNICODE_STRING name;
+        memset(&name, 0, sizeof(name));
+        HANDLE dir = 0;
+        if (win32_nt_name(scratch, dirs[i], &name)) {
+            OBJECT_ATTRIBUTES attributes;
+            InitializeObjectAttributes(&attributes, &name, OBJ_CASE_INSENSITIVE, 0, 0);
+            IO_STATUS_BLOCK io;
+            memset(&io, 0, sizeof(io));
+            LONG status = win32_nt.open_file(&dir, FILE_LIST_DIRECTORY, &attributes, &io,
+                                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                             WIN32_FILE_DIRECTORY_FILE | WIN32_FILE_OPEN_FOR_BACKUP_INTENT);
+            if (status < 0) dir = 0;
+        }
+        arena_restore(mark);
+        w->dirs[i] = (u64)(uintptr_t)dir;
+        if (dir && !win32_dir_watch_arm(w, i)) {
+            CloseHandle(dir);
+            w->dirs[i] = 0;
+        }
+        if (w->dirs[i]) ++watched;
+    }
+    w->count = count;
+    return watched;
+}
+
+// Reports the changes slot `i` collected.
+static void win32_dir_watch_report(PlatformDirWatch* w, u32 i, Arena* scratch, PlatformDirChangeFn fn, void* user) {
+    IO_STATUS_BLOCK* io = (IO_STATUS_BLOCK*)(void*)w->io[i];
+    u64 size = MIN((u64)io->Information, (u64)PLATFORM_DIR_WATCH_BUFFER);
+    if (io->Status == WIN32_STATUS_NOTIFY_ENUM_DIR || io->Status < 0 || size == 0) {
+        fn(user, i, str_make("", 0));
+        return;
+    }
+    const u8* buffer = w->buffers + (u64)i * PLATFORM_DIR_WATCH_BUFFER;
+    u64 at = 0;
+    for (;;) {
+        // FILE_NOTIFY_INFORMATION: next offset, action, name bytes, name.
+        if (at + 12 > size) break;
+        DWORD next = 0, name_bytes = 0;
+        memcpy(&next, buffer + at, 4);
+        memcpy(&name_bytes, buffer + at + 8, 4);
+        if (name_bytes && at + 12 + name_bytes <= size) {
+            // A name that can't be passed on is reported like a lost
+            // notification: the caller doesn't know which file changed.
+            b32 reported = 0;
+            if (name_bytes / 2 < 32768) {
+                ArenaMark mark = arena_mark(scratch);
+                int wlen = (int)(name_bytes / 2);
+                WCHAR* wide = ARENA_PUSH_ARRAY_NOZERO(scratch, WCHAR, (u32)wlen);
+                char* utf8 = (char*)arena_push(scratch, (u64)wlen * 3 + 1, 1);
+                if (wide && utf8) {
+                    memcpy(wide, buffer + at + 12, (u64)wlen * 2);
+                    int len = WideCharToMultiByte(CP_UTF8, 0, wide, wlen, utf8, wlen * 3, 0, 0);
+                    if (len > 0) {
+                        fn(user, i, str_make(utf8, (u32)len));
+                        reported = 1;
+                    }
+                }
+                arena_restore(mark);
+            }
+            if (!reported) fn(user, i, str_make("", 0));
+        }
+        if (next == 0 || next % 4 != 0) break;
+        at += next;
+    }
+}
+
+b32 platform_dir_watch_wait(PlatformDirWatch* w, Arena* scratch, PlatformDirChangeFn fn, void* user, u32 timeout_ms) {
+    HANDLE handles[PLATFORM_DIR_WATCH_MAX + 1];
+    u32 slots[PLATFORM_DIR_WATCH_MAX];
+    u32 n = 0;
+    for (u32 i = 0; i < w->count; ++i) {
+        if (!w->dirs[i]) continue;
+        slots[n] = i;
+        handles[n++] = (HANDLE)(uintptr_t)w->events[i];
+    }
+    handles[n] = (HANDLE)(uintptr_t)w->wake.handle;
+    DWORD got = WaitForMultipleObjects(n + 1, handles, FALSE, timeout_ms == PLATFORM_WAIT_FOREVER ? INFINITE : timeout_ms);
+    if (got == WAIT_FAILED) Sleep(100);   // never spin
+    if (got >= WAIT_OBJECT_0 + n) return 0;   // woken, timed out (or the wait failed)
+    // Every slot that completed reports, then asks again.
+    for (u32 k = got - WAIT_OBJECT_0; k < n; ++k) {
+        u32 i = slots[k];
+        if (WaitForSingleObject(handles[k], 0) != WAIT_OBJECT_0) continue;
+        win32_dir_watch_report(w, i, scratch, fn, user);
+        if (!win32_dir_watch_arm(w, i)) {
+            // The tree is gone (deleted or renamed): its files may have changed.
+            ResetEvent(handles[k]);
+            CloseHandle((HANDLE)(uintptr_t)w->dirs[i]);
+            w->dirs[i] = 0;
+            fn(user, i, str_make("", 0));
+        }
+    }
+    return 1;
+}
+
+void platform_dir_watch_wake(PlatformDirWatch* w) {
+    platform_semaphore_signal(&w->wake, 1);
+}
+
+void platform_dir_watch_destroy(PlatformDirWatch* w) {
+    for (u32 i = 0; i < w->count; ++i) win32_dir_watch_close(w, i);
+    w->count = 0;
+    for (u32 i = 0; i < PLATFORM_DIR_WATCH_MAX; ++i) {
+        if (w->events[i]) CloseHandle((HANDLE)(uintptr_t)w->events[i]);
+        w->events[i] = 0;
+    }
+    platform_semaphore_destroy(&w->wake);
+}
+
 #endif // _WIN32

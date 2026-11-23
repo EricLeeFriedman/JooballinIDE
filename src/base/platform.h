@@ -84,6 +84,42 @@ void platform_sleep_ms(u32 ms);
 // Lowers the priority of the calling thread (background content search).
 void platform_thread_lower_priority(void);
 
+// Directory change notifications. One thread owns a PlatformDirWatch: it
+// watches up to PLATFORM_DIR_WATCH_MAX directory trees and sleeps until a
+// file in one of them changes. The events and the notification buffers are
+// made at start-up (platform_dir_watch_init); watching other trees only
+// opens directories. Where notifications are not available
+// (platform_posix.cpp) nothing is watched and the wait only wakes.
+#define PLATFORM_DIR_WATCH_MAX    32
+#define PLATFORM_DIR_WATCH_BUFFER KB(32)   // per tree, DWORD aligned
+struct PlatformDirWatch {
+    u64               dirs[PLATFORM_DIR_WATCH_MAX];     // 0: slot not watching
+    u64               events[PLATFORM_DIR_WATCH_MAX];
+    u64               io[PLATFORM_DIR_WATCH_MAX][2];    // the OS's I/O status of each slot
+    u8*               buffers;                          // PLATFORM_DIR_WATCH_MAX * PLATFORM_DIR_WATCH_BUFFER
+    PlatformSemaphore wake;
+    u32               count;                            // slots in use (some may be 0)
+};
+// A changed file `name` (UTF-8, relative to tree `dir`, valid during the
+// call). An empty name: changes were lost, anything in tree `dir` may have
+// changed.
+typedef void (*PlatformDirChangeFn)(void* user, u32 dir, String name);
+u64  platform_dir_watch_memory_required(void);
+b32  platform_dir_watch_init(PlatformDirWatch* w, Arena* arena);
+// Watches `dirs` (and everything under them) instead of the trees before.
+// Returns how many are watched; a tree that cannot be opened is skipped
+// (its slot stays 0). Owning thread only.
+u32  platform_dir_watch_set(PlatformDirWatch* w, Arena* scratch, const String* dirs, u32 count);
+// Waits until files changed (calls `fn` for each, then returns 1), or
+// platform_dir_watch_wake was called or `timeout_ms` passed (returns 0;
+// PLATFORM_WAIT_FOREVER never times out). Owning thread only.
+#define PLATFORM_WAIT_FOREVER 0xFFFFFFFFu
+b32  platform_dir_watch_wait(PlatformDirWatch* w, Arena* scratch, PlatformDirChangeFn fn, void* user, u32 timeout_ms);
+// Wakes the owning thread's wait (any thread).
+void platform_dir_watch_wake(PlatformDirWatch* w);
+// Stops watching and releases the events (after the owning thread ended).
+void platform_dir_watch_destroy(PlatformDirWatch* w);
+
 // Process memory counters used to verify that loading never asks the OS for
 // memory: committed private bytes and the number of process heap bytes.
 struct PlatformMemoryCounters {

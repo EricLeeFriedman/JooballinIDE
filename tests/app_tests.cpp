@@ -1067,6 +1067,92 @@ static void test_shell_solution(void) {
     settle_shell();
     CHECK(app_document_count() == 1 && app_active_document() == doc);
 
+    printf("shell: live symbols\n");
+    // What is typed reaches the symbol index without a save, and so does a
+    // file another program changes on disk.
+    {
+        for (u32 i = 0; i < 2000; ++i) {
+            pump_messages();
+            SearchProgress progress;
+            memset(&progress, 0, sizeof(progress));
+            search_progress(&g_app.search, &progress);
+            if (progress.state == SEARCH_STATE_READY) break;
+            Sleep(10);
+        }
+        String typed_name = STR("live_typed_symbol");
+        CHECK(search_declared_name(&g_app.search, typed_name.data, typed_name.len) == INVALID_INDEX);
+        u32 before = editor_text(&doc->editor).len;
+        editor_set_caret(&doc->editor, before, before);
+        CHECK(editor_insert(&doc->editor, STR("int live_typed_symbol;\n")));
+        g_app.window.dirty = 1;
+        settle_shell();
+        b32 typed = 0;
+        for (u32 i = 0; i < 500 && !typed; ++i) {
+            pump_messages();
+            settle_shell();
+            typed = search_declared_name(&g_app.search, typed_name.data, typed_name.len) != INVALID_INDEX;
+            if (!typed) Sleep(10);
+        }
+        CHECK(typed && doc->live_text && editor_dirty(&doc->editor));
+        // The folders of the source files are watched once the index is in place.
+        CHECK(g_app.source_watch_ready);
+        SourceWatcher* watcher = &g_app.source_watch;
+        for (u32 i = 0; i < 500; ++i) {
+            pump_messages();
+            settle_shell();
+            if (atomic_load_u32(&watcher->armed) == atomic_load_u32(&watcher->posted)) break;
+            Sleep(10);
+        }
+        CHECK(atomic_load_u32(&watcher->armed) == atomic_load_u32(&watcher->posted));
+        CHECK(atomic_load_u32(&watcher->watched) >= 1 && atomic_load_u32(&watcher->unwatched) == 0);
+        wchar_t live_src_dir[MAX_PATH];
+        swprintf(live_src_dir, MAX_PATH, L"%ls\\src", dir);
+        CreateDirectoryW(live_src_dir, 0);
+        CHECK(shell_write_file(dir, L"src\\file_007.cpp", "int changed_on_disk = 1;\n"));
+        String disk_name = STR("changed_on_disk");
+        b32 seen = 0;
+        for (u32 i = 0; i < 500 && !seen; ++i) {
+            pump_messages();
+            seen = search_declared_name(&g_app.search, disk_name.data, disk_name.len) != INVALID_INDEX;
+            if (!seen) Sleep(10);
+        }
+        CHECK(seen && atomic_load_u32(&watcher->changes) >= 1);
+        // A file another program holds open exclusively can't be read: its
+        // symbols stay until it can be.
+        {
+            wchar_t locked_path[MAX_PATH];
+            swprintf(locked_path, MAX_PATH, L"%ls\\file_007.cpp", live_src_dir);
+            HANDLE locked = CreateFileW(locked_path, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+            CHECK(locked != INVALID_HANDLE_VALUE);
+            if (locked != INVALID_HANDLE_VALUE) {
+                const char locked_text[] = "int changed_again = 2;\n";
+                DWORD wrote = 0;
+                CHECK(WriteFile(locked, locked_text, (DWORD)(sizeof(locked_text) - 1), &wrote, 0));
+                for (u32 i = 0; i < 50; ++i) {
+                    pump_messages();
+                    Sleep(10);
+                }
+                CHECK(search_declared_name(&g_app.search, disk_name.data, disk_name.len) != INVALID_INDEX);
+                CloseHandle(locked);
+            }
+        }
+        // Undoing the edit takes the symbol away again.
+        CHECK(editor_undo(&doc->editor) && editor_text(&doc->editor).len == before);
+        g_app.window.dirty = 1;
+        b32 gone = 0;
+        for (u32 i = 0; i < 500 && !gone; ++i) {
+            pump_messages();
+            settle_shell();
+            gone = search_declared_name(&g_app.search, typed_name.data, typed_name.len) == INVALID_INDEX;
+            if (!gone) Sleep(10);
+        }
+        CHECK(gone);
+        wchar_t written[MAX_PATH];
+        swprintf(written, MAX_PATH, L"%ls\\file_007.cpp", live_src_dir);
+        DeleteFileW(written);
+        RemoveDirectoryW(live_src_dir);
+    }
+
     printf("shell: project changed on disk\n");
     // Another program adds a file to the project: the solution reloads by
     // itself, keeping the tab and its changes. The IDE stops checking in

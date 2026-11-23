@@ -356,8 +356,9 @@ software rasterizer.
   references the name is rewritten on disk on a background thread (through a
   temporary file, a UTF-8 byte order mark kept). The status bar shows the
   progress and the result; files that could not be renamed (not UTF-8,
-  larger than 2 MB, or unreadable) are listed in a message. As with Find All
-  References, the index reflects the files as they were at the last load.
+  larger than 2 MB, or unreadable) are listed in a message. The live index
+  (below) picks up both the edited documents and the rewritten files, so a
+  second rename or Find All References sees the new name.
 * The first three open a search box over the window that opens instantly,
   even while the solution is still loading or being indexed; results appear
   and improve as the index fills in. Arrows choose a result, `Enter` (or a
@@ -367,6 +368,16 @@ software rasterizer.
   logical processor, at least 4 and at most 32, at normal priority) and saved to
   `.jooballin\<solution file name>.index` next to the solution. On the next
   open only files whose size or modification time changed are rescanned.
+* The index stays live between loads. What an open source document says
+  reaches it about 300 ms after typing stops (and while typing goes on,
+  every 300 ms), without a save, so Go To Symbol, Find All References,
+  colors and completion follow edits. Closing the document without saving
+  hands the file back to the disk. Files other programs change (a `git
+  checkout`, another editor, a code generator) are read again as soon as
+  Windows reports the change: the folders holding the solution's source
+  files (the fewest trees that cover them, at most 32) are watched for
+  changes, with no polling. When Windows drops notifications (too many
+  changes at once), every source file is checked against the disk instead.
 * Microsoft Defender scans every file the indexer opens, which can make a
   first-time index of a large solution (an Unreal Engine project, say) wait on
   the scanner: the IDE uses little CPU while `MsMpEng.exe` uses a lot. The IDE
@@ -783,6 +794,20 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
   arena, plus 32 MB of declared-name slots), sized for an Unreal Engine solution. A file whose symbols or
   references no longer fit keeps the other, is counted, and is left out of
   the cache so the next run scans it again.
+  **Live updates** (`search_live_*`, `src/ide/source_watch.h`): the UI posts
+  a changed document's text to one of 8 fixed 1 MB slots (a newer text of a
+  file replaces one not yet taken) and the source watcher posts changed
+  paths to a fixed ring (a full ring checks every file instead). A live
+  thread of the index scans each file into its own scratch memory and
+  publishes it like an index thread, appending its symbols and references
+  and pointing the file's live ranges at them; the old rows are retired, not
+  moved, so readers never see a half-written file. When the room retired
+  rows took runs out, the live thread starts the index over from its cache
+  (only changed files are read again) and bumps `search_live_generation`,
+  which makes the UI post its edited documents again. The source watcher
+  works out its folders on its own thread, reading the index's paths in
+  short read sections, and opens them through ntdll; their events and
+  notification buffers are made at start-up.
 * **Building** (`src/ide/build.h`). One build thread is started with the
   program and takes one request at a time; the request is copied out of the
   solution, so reloading meanwhile is safe. MSBuild runs as a child process
@@ -825,7 +850,8 @@ across `src/`.
 | `src/code/` | reading, indexing, completing and editing source text, without UI |
 | `src/code/symbols.*` | lexical C/C++/C# symbol scanner |
 | `src/code/syntax.*` | allocation-free syntax classification for editor text |
-| `src/code/search.*` | background file/symbol index, on-disk cache and search thread |
+| `src/code/search.*` | background file/symbol index, on-disk cache, search thread and live updates |
+| `src/ide/source_watch.*` | watches the folders of the source files and posts changed files to the index |
 | `src/code/symbol_colors.*` | colors identifiers the index declares (types, functions, macros, enumerators) |
 | `src/code/completion.*` | IntelliSense analysis: context at the caret, type resolution, ranked items, parameter info |
 | `src/code/dotnet.*` | .NET namespaces, types and members from assembly metadata, and the assemblies a solution's C# projects compile against |

@@ -828,3 +828,40 @@ void platform_socket_close(PlatformSocket* s) {
 }
 
 #endif // !_WIN32
+
+// Directory change notifications are a Windows feature here: nothing is
+// watched, and the wait only wakes.
+u64 platform_dir_watch_memory_required(void) {
+    return 0;
+}
+
+b32 platform_dir_watch_init(PlatformDirWatch* w, Arena* arena) {
+    (void)arena;
+    memset(w, 0, sizeof(*w));
+    return platform_semaphore_init(&w->wake);
+}
+
+u32 platform_dir_watch_set(PlatformDirWatch* w, Arena* scratch, const String* dirs, u32 count) {
+    (void)scratch;
+    (void)dirs;
+    (void)count;
+    w->count = 0;
+    return 0;
+}
+
+b32 platform_dir_watch_wait(PlatformDirWatch* w, Arena* scratch, PlatformDirChangeFn fn, void* user, u32 timeout_ms) {
+    (void)scratch;
+    (void)fn;
+    (void)user;
+    if (timeout_ms == PLATFORM_WAIT_FOREVER) platform_semaphore_wait(&w->wake);
+    else platform_semaphore_wait_ms(&w->wake, timeout_ms);
+    return 0;
+}
+
+void platform_dir_watch_wake(PlatformDirWatch* w) {
+    platform_semaphore_signal(&w->wake, 1);
+}
+
+void platform_dir_watch_destroy(PlatformDirWatch* w) {
+    platform_semaphore_destroy(&w->wake);
+}
