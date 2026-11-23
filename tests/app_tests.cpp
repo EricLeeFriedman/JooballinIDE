@@ -1115,9 +1115,9 @@ static void test_shell_solution(void) {
         }
         CHECK(atomic_load_u32(&watcher->armed) == atomic_load_u32(&watcher->posted));
         CHECK(atomic_load_u32(&watcher->watched) >= 1 && atomic_load_u32(&watcher->unwatched) == 0);
-        wchar_t src_dir[MAX_PATH];
-        swprintf(src_dir, MAX_PATH, L"%ls\\src", dir);
-        CreateDirectoryW(src_dir, 0);
+        wchar_t live_src_dir[MAX_PATH];
+        swprintf(live_src_dir, MAX_PATH, L"%ls\\src", dir);
+        CreateDirectoryW(live_src_dir, 0);
         CHECK(shell_write_file(dir, L"src\\file_007.cpp", "int changed_on_disk = 1;\n"));
         String disk_name = STR("changed_on_disk");
         b32 seen = 0;
@@ -1139,9 +1139,9 @@ static void test_shell_solution(void) {
         }
         CHECK(gone);
         wchar_t written[MAX_PATH];
-        swprintf(written, MAX_PATH, L"%ls\\file_007.cpp", src_dir);
+        swprintf(written, MAX_PATH, L"%ls\\file_007.cpp", live_src_dir);
         DeleteFileW(written);
-        RemoveDirectoryW(src_dir);
+        RemoveDirectoryW(live_src_dir);
     }
 
     printf("shell: project changed on disk\n");
