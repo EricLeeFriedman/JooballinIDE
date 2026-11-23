@@ -215,6 +215,7 @@ enum AppCommand {
     APP_CMD_LIST_MEMBERS,         // Ctrl+J (the editor's keys)
     APP_CMD_PARAMETER_INFO,       // Ctrl+Shift+Space
     APP_CMD_COMPLETE_WORD,        // Ctrl+Space
+    APP_CMD_QUICK_ACTIONS,        // Quick Actions and Refactorings at the caret (Alt+Enter)
     APP_CMD_TOGGLE_HEADER_SOURCE, // the active C/C++ file's header or source file (Alt+O)
     APP_CMD_NEW_SOLUTION,         // File > New > Blank Solution (Ctrl+Shift+N)
     APP_CMD_ADD_PROJECT,          // File > Add > New Project
@@ -4888,7 +4889,8 @@ static void app_execute(u32 command) {
     case APP_CMD_FIND: app_open_find(); break;
     case APP_CMD_LIST_MEMBERS:
     case APP_CMD_PARAMETER_INFO:
-    case APP_CMD_COMPLETE_WORD: app_intellisense(command); break;
+    case APP_CMD_COMPLETE_WORD:
+    case APP_CMD_QUICK_ACTIONS: app_intellisense(command); break;
     case APP_CMD_FIND_NEXT: app_find_step(1); break;
     case APP_CMD_FIND_PREVIOUS: app_find_step(0); break;
     case APP_CMD_OPEN_PENDING:
@@ -5188,14 +5190,34 @@ static void app_completion_timer(b32 waiting) {
     }
 }
 
+// What Alt+Enter offers at the active document's caret besides what the
+// completion worker finds (Use Explicit Type). The view runs the one chosen
+// (ui_completion_take_command).
+static void app_quick_commands(b32 can_rename) {
+    UiCompletion* c = &g_app.completion;
+    c->quick_command_count = 0;
+    if (can_rename) {
+        c->quick_commands[c->quick_command_count].label = STR("Rename...");
+        c->quick_commands[c->quick_command_count].command = APP_CMD_RENAME;
+        ++c->quick_command_count;
+    }
+}
+
 // Edit > IntelliSense.
 static void app_intellisense(u32 command) {
     AppDocument* doc = app_active_document();
     if (!doc) return;
     app_completion_configure(doc);
-    if (command == APP_CMD_LIST_MEMBERS) ui_completion_list_members(&g_app.completion, &doc->editor);
-    else if (command == APP_CMD_COMPLETE_WORD) ui_completion_complete_word(&g_app.completion, &doc->editor);
-    else ui_completion_parameter_info(&g_app.completion, &doc->editor);
+    if (command == APP_CMD_LIST_MEMBERS) {
+        ui_completion_list_members(&g_app.completion, &doc->editor);
+    } else if (command == APP_CMD_COMPLETE_WORD) {
+        ui_completion_complete_word(&g_app.completion, &doc->editor);
+    } else if (command == APP_CMD_QUICK_ACTIONS) {
+        app_quick_commands(app_can_rename());
+        ui_completion_quick_actions(&g_app.completion, &doc->editor);
+    } else {
+        ui_completion_parameter_info(&g_app.completion, &doc->editor);
+    }
     ui_set_focus(&g_app.ui, app_document_id(doc));
     app_dirty();
 }
@@ -5267,11 +5289,16 @@ static u32 app_document_view(Ui* ui, UiRect r, AppDocument* doc) {
     // The Output panel always shows its scroll bar, as Visual Studio's does.
     doc->view.vertical_bar = doc == &g_app.output;
     app_completion_configure(doc);
+    // Alt+Enter in the view reads what can be done at its caret.
+    b32 can_rename = app_can_rename();
+    if (ui_has_focus(ui, id) && active) app_quick_commands(can_rename);
     UiEditorResult result;
     ui_editor(ui, id, r, &doc->editor, &doc->view, kinds ? kinds->kinds : 0, kinds ? kinds->length : 0, &result);
+    u32 quick = 0;
     if (ui_has_focus(ui, id)) {
         ui_completion_frame(&g_app.completion, ui, &doc->editor, &result);
         app_completion_timer(ui_completion_waiting(&g_app.completion));
+        quick = ui_completion_take_command(&g_app.completion);
     } else if (g_app.completion.editor == &doc->editor) {
         ui_completion_close(&g_app.completion);
         app_completion_timer(0);
@@ -5287,7 +5314,7 @@ static u32 app_document_view(Ui* ui, UiRect r, AppDocument* doc) {
     b32 has_word = app_caret_word(word, sizeof(word));
     if (!has_word || !app_can_go_to_definition(doc)) items[0].flags = UI_MENU_DISABLED;
     if (read_only || !workspace_ready(&g_app.workspace) || !has_word) items[1].flags = UI_MENU_DISABLED;
-    if (!app_can_rename()) items[2].flags = UI_MENU_DISABLED;
+    if (!can_rename) items[2].flags = UI_MENU_DISABLED;
     if (read_only || !tree_counterpart_kind(str_cstr(doc->path))) items[3].flags = UI_MENU_DISABLED;
     if (read_only) {
         for (u32 i = 5; i < ARRAY_COUNT(items); ++i) {
@@ -5295,7 +5322,8 @@ static u32 app_document_view(Ui* ui, UiRect r, AppDocument* doc) {
             if (command && command != APP_CMD_COPY && command != APP_CMD_SELECT_ALL) items[i].flags = UI_MENU_DISABLED;
         }
     }
-    return ui_context_menu(ui, id, items, ARRAY_COUNT(items));
+    u32 menu = ui_context_menu(ui, id, items, ARRAY_COUNT(items));
+    return quick ? quick : menu;
 }
 
 // "Name: value" lines of the selected node, names in one column.
@@ -6368,6 +6396,7 @@ static u32 app_build_ui(Ui* ui, UiRect screen) {
         { STR("List &Members"), STR("Ctrl+J"), APP_CMD_LIST_MEMBERS, unless_tab, 0, 0 },
         { STR("&Parameter Info"), STR("Ctrl+Shift+Space"), APP_CMD_PARAMETER_INFO, unless_tab, 0, 0 },
         { STR("Complete &Word"), STR("Ctrl+Space"), APP_CMD_COMPLETE_WORD, unless_tab, 0, 0 },
+        { STR("&Quick Actions and Refactorings..."), STR("Alt+Enter"), APP_CMD_QUICK_ACTIONS, unless_tab, 0, 0 },
     };
     const UiMenuItem edit_items[] = {
         { STR("&Undo"), STR("Ctrl+Z"), APP_CMD_UNDO, unless_undo, 0, 0 },

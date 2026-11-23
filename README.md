@@ -255,18 +255,24 @@ software rasterizer.
   overloads; constructors too). Functions the document declares itself are
   shown before the index has them (unsaved, or no solution open). **Edit >
   IntelliSense** has **List Members** (`Ctrl+J`), **Parameter Info**
-  (`Ctrl+Shift+Space`) and **Complete Word** (`Ctrl+Space`, which inserts
-  at once when only one name matches). Class bodies the document declares
+  (`Ctrl+Shift+Space`), **Complete Word** (`Ctrl+Space`, which inserts
+  at once when only one name matches) and **Quick Actions and
+  Refactorings** (`Alt+Enter`, below). Class bodies the document declares
   are used before the index has them (unsaved, or no solution open); other
   text files complete the document's own words.
-  * On the `var` of a C# local, `Ctrl+Shift+Space` offers **Use explicit
-    type** instead of parameter info: `Enter`, `Tab` or a click writes the
-    type in place of `var` (`var list = new List<string>();` becomes
-    `List<string> list = ...`), as one undo step. It works for literals,
-    `new`, casts, `as`, `await` of a `Task<T>`, `foreach` over arrays and
-    collections, `out var` arguments of library methods, and chains of locals, members and calls whose declared
-    type is known; when the type is not known for certain it says so
-    rather than guess.
+  * `Alt+Enter` opens **Quick Actions and Refactorings** at the caret: a
+    menu of what can be done there, and only that. `Up` and `Down` choose,
+    `Enter`, `Tab` or a click runs the choice, `Escape` closes it; with
+    nothing to offer it says so. Its actions:
+    * **Use explicit type**, on the `var` of a C# local whose type is
+      known: writes the type in place of `var` (`var list = new
+      List<string>();` becomes `List<string> list = ...`), as one undo
+      step. It works for literals, `new`, casts, `as`, `await` of a
+      `Task<T>`, `foreach` over arrays and collections, `out var` arguments
+      of library methods, and chains of locals, members and calls whose
+      declared type is known; a type not known for certain is not offered.
+    * **Rename...**, on an identifier that can be renamed (see Rename
+      below).
   * In a C# `using` directive (`using`, `global using`, `using static`,
     `using Alias =`) the list holds namespaces, one part at a time:
     `using System.` lists `Collections`, `IO`, `Text`, ... They come from
