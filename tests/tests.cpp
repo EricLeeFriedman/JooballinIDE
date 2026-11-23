@@ -4684,6 +4684,91 @@ static void test_editor_lines_cut_indent(void) {
     free(block);
 }
 
+// Typing braces: Enter after "{" indents one level deeper, and a closing
+// bracket typed after only blanks snaps back to its opener's indentation.
+static void test_editor_braces(void) {
+    u8* block = (u8*)malloc(MB(4));
+    Arena arena;
+    arena_init(&arena, block, MB(4), "editor");
+    EditorBuffer e;
+    CHECK(editor_init(&e, &arena, 8192, 512, 256, 8192));
+
+    // Enter after "{" goes one level deeper; "}" then snaps back.
+    CHECK(editor_set_text(&e, STR("    if (x) {")));
+    editor_set_caret(&e, editor_length(&e), editor_length(&e));
+    CHECK(editor_newline(&e) && editor_is(&e, "    if (x) {\n        "));
+    CHECK(editor_type(&e, STR("y();")) && editor_newline(&e));
+    CHECK(editor_is(&e, "    if (x) {\n        y();\n        "));
+    CHECK(editor_type(&e, STR("}")) && editor_is(&e, "    if (x) {\n        y();\n    }") && editor_lines_ok(&e));
+    CHECK(e.carets[0].head == editor_length(&e));
+    // One undo takes back the dedent with the brace.
+    CHECK(editor_undo(&e) && editor_line(&e, 2) == STR("        "));
+
+    // Enter between "{" and "}" gives the brace its own line; the caret sits
+    // on the indented line between.
+    CHECK(editor_set_text(&e, STR("\tvoid f() {}")));
+    editor_set_caret(&e, 11, 11);
+    CHECK(editor_newline(&e) && editor_is(&e, "\tvoid f() {\n\t\t\n\t}") && editor_lines_ok(&e));
+    CHECK(e.carets[0].head == 14 && e.caret_count == 1);
+    CHECK(editor_undo(&e) && editor_is(&e, "\tvoid f() {}"));
+    // Blanks between the caret and the brace go away.
+    CHECK(editor_set_text(&e, STR("{  }")));
+    editor_set_caret(&e, 1, 1);
+    CHECK(editor_newline(&e) && editor_is(&e, "{\n    \n}") && e.carets[0].head == 6);
+    // A brace in a comment or a literal opens nothing.
+    CHECK(editor_set_text(&e, STR("  x; // {")));
+    editor_set_caret(&e, editor_length(&e), editor_length(&e));
+    CHECK(editor_newline(&e) && editor_is(&e, "  x; // {\n  "));
+    CHECK(editor_set_text(&e, STR("  s = \"{")));
+    editor_set_caret(&e, editor_length(&e), editor_length(&e));
+    CHECK(editor_newline(&e) && editor_is(&e, "  s = \"{\n  "));
+
+    // Closing brackets find their opener past nested pairs, literals and comments.
+    CHECK(editor_set_text(&e, STR("  void f() {\n      if (a) { b(); }\n      s = \"}\"; c = '}';\n      /* } */ // }\n      ")));
+    editor_set_caret(&e, editor_length(&e), editor_length(&e));
+    CHECK(editor_type(&e, STR("}")) && editor_line(&e, 4) == STR("  }"));
+    // A block comment spanning lines hides its brackets.
+    CHECK(editor_set_text(&e, STR("x {\n    /*\n    }\n    */\n        ")));
+    editor_set_caret(&e, editor_length(&e), editor_length(&e));
+    CHECK(editor_type(&e, STR("}")) && editor_line(&e, 4) == STR("}"));
+    // Parentheses and square brackets too.
+    CHECK(editor_set_text(&e, STR("  call(a,\n         b\n         ")));
+    editor_set_caret(&e, editor_length(&e), editor_length(&e));
+    CHECK(editor_type(&e, STR(")")) && editor_line(&e, 2) == STR("  )"));
+    CHECK(editor_set_text(&e, STR("int v[] = [\n    1,\n    ")));
+    editor_set_caret(&e, editor_length(&e), editor_length(&e));
+    CHECK(editor_type(&e, STR("]")) && editor_line(&e, 2) == STR("]"));
+
+    // No dedent after text, with no opener, or over a selection.
+    CHECK(editor_set_text(&e, STR("{\n    x")));
+    editor_set_caret(&e, editor_length(&e), editor_length(&e));
+    CHECK(editor_type(&e, STR("}")) && editor_is(&e, "{\n    x}"));
+    CHECK(editor_set_text(&e, STR("x\n    ")));
+    editor_set_caret(&e, editor_length(&e), editor_length(&e));
+    CHECK(editor_type(&e, STR("}")) && editor_is(&e, "x\n    }"));
+    CHECK(editor_set_text(&e, STR("{\n    ab")));
+    editor_set_caret(&e, 6, 8);
+    CHECK(editor_type(&e, STR("}")) && editor_is(&e, "{\n    }"));
+    // A dedent that changes nothing still types the brace.
+    CHECK(editor_set_text(&e, STR("{\n")));
+    editor_set_caret(&e, 2, 2);
+    CHECK(editor_type(&e, STR("}")) && editor_is(&e, "{\n}") && e.carets[0].head == 3);
+
+    // Every caret dedents to its own opener.
+    CHECK(editor_set_text(&e, STR("a {\n    \n}\n  b {\n        \n  }")));
+    editor_set_caret(&e, 8, 8);
+    CHECK(editor_add_caret(&e, 25, 25));
+    CHECK(editor_type(&e, STR("}")) && editor_is(&e, "a {\n}\n}\n  b {\n  }\n  }") && editor_lines_ok(&e));
+    CHECK(e.caret_count == 2 && e.carets[0].head == 5 && e.carets[1].head == 17);
+
+    // An edit that does not fit is refused whole.
+    CHECK(editor_init(&e, &arena, 16, 16, 16, 64));
+    CHECK(editor_set_text(&e, STR("{}0123456789abc")));
+    editor_set_caret(&e, 1, 1);
+    CHECK(!editor_newline(&e) && e.overflowed && editor_is(&e, "{}0123456789abc"));
+    free(block);
+}
+
 // The Output panel's log: appends never fail; the oldest lines make room.
 static void test_editor_append_log(void) {
     static u8 block[KB(512)];
@@ -13787,6 +13872,7 @@ int main(int argc, char** argv) {
     test_editor_basics();
     test_editor_multi_caret();
     test_editor_lines_cut_indent();
+    test_editor_braces();
     test_editor_undo_limits();
     test_editor_append_log();
     test_syntax_utf8();

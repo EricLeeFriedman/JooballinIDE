@@ -767,29 +767,232 @@ b32 editor_paste(EditorBuffer* e, String text) {
     return editor_apply(e, edits, e->caret_count, EDITOR_GROUP_OTHER);
 }
 
+// ---------------------------------------------------------------------------
+// Typing a closing bracket.
+
+// Code brackets on the text [from, to) of one line, lexed as C/C++: string
+// and character literals and comments are skipped. Counts the `open` and
+// `close` brackets; with `depth` != INVALID_INDEX (and the counts already
+// known in `*opens` and `*closes`) it also finds the rightmost `open` that a
+// backward scan arriving with `depth` unmatched closers would stop at.
+// Returns 1 when the line began inside a block comment (a "*/" closed one),
+// in which case everything before that "*/" is ignored.
+struct EditorBracketScan {
+    u32 opens;
+    u32 closes;
+    u32 match;          // INVALID_INDEX: none
+    b32 starts_in_comment;
+};
+
+static void editor_scan_brackets(const EditorBuffer* e, u32 from, u32 to, char open, char close, u32 depth,
+                                 EditorBracketScan* scan) {
+    u32 total_opens = scan->opens;
+    u32 total_closes = scan->closes;
+    u32 opens = 0;
+    u32 closes = 0;
+    scan->match = INVALID_INDEX;
+    for (u32 p = from; p < to;) {
+        char ch = editor_byte(e, p);
+        char next = p + 1 < to ? editor_byte(e, p + 1) : 0;
+        if (ch == '/' && next == '/') break;
+        if (ch == '/' && next == '*') {
+            p += 2;
+            while (p < to && !(editor_byte(e, p) == '*' && p + 1 < to && editor_byte(e, p + 1) == '/')) ++p;
+            p = MIN(p + 2, to);
+            continue;
+        }
+        if (ch == '*' && next == '/') {
+            // The line began inside a block comment that ends here.
+            opens = closes = 0;
+            scan->match = INVALID_INDEX;
+            scan->starts_in_comment = 1;
+            p += 2;
+            continue;
+        }
+        if (ch == '"' || ch == '\'') {
+            ++p;
+            while (p < to) {
+                char c = editor_byte(e, p++);
+                if (c == '\\') ++p;
+                else if (c == ch) break;
+            }
+            continue;
+        }
+        if (ch == open) {
+            // Matched when the brackets after this one leave `depth` closers
+            // still unmatched at it.
+            if (depth != INVALID_INDEX &&
+                (u64)depth + (total_closes - closes) == (u64)(total_opens - opens - 1)) {
+                scan->match = p;
+            }
+            ++opens;
+        } else if (ch == close) {
+            ++closes;
+        }
+        ++p;
+    }
+    scan->opens = opens;
+    scan->closes = closes;
+}
+
+// The opening bracket matching a `close` typed at the start of `line`
+// (INVALID_INDEX when there is none, or when it lies further back than
+// `*budget` bytes, which the scan spends).
+static u32 editor_find_open(const EditorBuffer* e, u32 line, char open, char close, u32* budget) {
+    u32 depth = 0;
+    b32 in_comment = 0;   // the line's end is inside a block comment closed further down
+    while (line-- > 0) {
+        u32 start = editor_line_start(e, line);
+        u32 end = editor_line_end(e, line);
+        if (end - start > *budget) {
+            *budget = 0;
+            return INVALID_INDEX;
+        }
+        *budget -= end - start;
+        u32 limit = end;
+        if (in_comment) {
+            // Only the text before the comment's "/*" is code.
+            limit = INVALID_INDEX;
+            for (u32 p = end; p > start + 1; --p) {
+                if (editor_byte(e, p - 2) == '/' && editor_byte(e, p - 1) == '*') {
+                    limit = p - 2;
+                    break;
+                }
+            }
+            if (limit == INVALID_INDEX) continue;
+        }
+        EditorBracketScan scan;
+        memset(&scan, 0, sizeof(scan));
+        editor_scan_brackets(e, start, limit, open, close, INVALID_INDEX, &scan);
+        in_comment = scan.starts_in_comment;
+        if (scan.opens > 0) {
+            scan.starts_in_comment = 0;
+            editor_scan_brackets(e, start, limit, open, close, depth, &scan);
+            if (scan.match != INVALID_INDEX) return scan.match;
+        }
+        depth = depth + scan.closes - scan.opens;
+    }
+    return INVALID_INDEX;
+}
+
+b32 editor_type(EditorBuffer* e, String text) {
+    char close = text.len == 1 ? text.data[0] : 0;
+    char open = close == '}' ? '{' : close == ')' ? '(' : close == ']' ? '[' : 0;
+    if (!open) return editor_insert(e, text);
+    // A closing bracket typed where only blanks precede it on the line
+    // takes the indentation of the line with its opening bracket.
+    EditorEdit* edits = editor_edits(e);
+    u32 budget = EDITOR_BRACKET_SCAN;
+    for (u32 i = 0; i < e->caret_count; ++i) {
+        EditorCaret* c = &e->carets[i];
+        if (editor_has_selection(c)) e->group_open = 0;
+        u32 from = editor_caret_start(c);
+        u32 to = editor_caret_end(c);
+        edits[i].from = from;
+        edits[i].to = to;
+        edits[i].text = text;
+        if (from != to || budget == 0) {
+            continue;
+        }
+        u32 line = editor_line_of(e, from);
+        u32 start = editor_line_start(e, line);
+        // Only the first caret of a line, after nothing but blanks.
+        if (i > 0 && editor_caret_end(&e->carets[i - 1]) >= start) continue;
+        b32 blank = 1;
+        for (u32 p = start; p < from && blank; ++p) {
+            char ch = editor_byte(e, p);
+            blank = ch == ' ' || ch == '\t';
+        }
+        if (!blank) continue;
+        u32 match = editor_find_open(e, line, open, close, &budget);
+        if (match == INVALID_INDEX) continue;
+        u32 match_start = editor_line_start(e, editor_line_of(e, match));
+        u32 indent = 0;
+        while (match_start + indent < match) {
+            char ch = editor_byte(e, match_start + indent);
+            if (ch != ' ' && ch != '\t') break;
+            ++indent;
+        }
+        if (indent + 1 > EDITOR_SCRATCH) continue;   // keeps its indentation
+        char* out = e->scratch + (u64)i * EDITOR_SCRATCH;
+        editor_copy(e, match_start, match_start + indent, out);
+        out[indent] = close;
+        edits[i].from = start;
+        edits[i].text = str_make(out, indent + 1);
+    }
+    return editor_apply(e, edits, e->caret_count, EDITOR_GROUP_TYPING);
+}
+
+// Whether the last code character of [start, end) on one line is an
+// opening brace (not one in a comment or a literal).
+static b32 editor_opens_scope(const EditorBuffer* e, u32 start, u32 end) {
+    u32 last = end;
+    while (last > start && (editor_byte(e, last - 1) == ' ' || editor_byte(e, last - 1) == '\t')) --last;
+    if (last == start || editor_byte(e, last - 1) != '{') return 0;
+    EditorBracketScan scan;
+    memset(&scan, 0, sizeof(scan));
+    editor_scan_brackets(e, start, last, '{', '}', INVALID_INDEX, &scan);
+    if (scan.opens == 0) return 0;
+    scan.starts_in_comment = 0;
+    editor_scan_brackets(e, start, last, '{', '}', 0, &scan);
+    return scan.match == last - 1;
+}
+
 b32 editor_newline(EditorBuffer* e) {
     // Each caret's text, the break and then its line's indentation (up to
     // what fits the caret's scratch bytes), is built in the scratch area.
+    // After an opening brace the new line goes one level deeper, and a
+    // closing brace right after the caret moves to a line of its own at the
+    // opening line's indentation (a second edit), leaving the caret between.
+    static const char spaces[] = "        ";
     EditorEdit* edits = editor_edits(e);
     String br = editor_line_break(e);
+    u32 count = 0;
     for (u32 i = 0; i < e->caret_count; ++i) {
         EditorCaret* c = &e->carets[i];
         u32 from = editor_caret_start(c);
+        u32 to = editor_caret_end(c);
         u32 line = editor_line_of(e, from);
         u32 start = editor_line_start(e, line);
         char* text = e->scratch + (u64)i * EDITOR_SCRATCH;
         memcpy(text, br.data, br.len);
         u32 n = br.len;
+        b32 tabs = 0;
         for (u32 p = start; p < from && n < EDITOR_SCRATCH; ++p) {
             char ch = editor_byte(e, p);
             if (ch != ' ' && ch != '\t') break;
+            tabs |= ch == '\t';
             text[n++] = ch;
         }
-        edits[i].from = from;
-        edits[i].to = editor_caret_end(c);
-        edits[i].text = str_make(text, n);
+        u32 indent = n - br.len;
+        String unit = tabs ? STR("\t") : str_make(spaces, EDITOR_INDENT_WIDTH);
+        b32 deeper = n + unit.len <= EDITOR_SCRATCH && editor_opens_scope(e, start, from);
+        u32 close = INVALID_INDEX;
+        if (deeper) {
+            memcpy(text + n, unit.data, unit.len);
+            n += unit.len;
+            // "{|}": the closing brace gets its own line.
+            u32 end = editor_line_end(e, line);
+            u32 p = to;
+            while (p < end && (editor_byte(e, p) == ' ' || editor_byte(e, p) == '\t')) ++p;
+            b32 room = n + br.len + indent <= EDITOR_SCRATCH && count + 2 + (e->caret_count - i - 1) <= EDITOR_MAX_CARETS;
+            b32 alone = i + 1 == e->caret_count || editor_caret_start(&e->carets[i + 1]) > p;
+            if (p < end && editor_byte(e, p) == '}' && room && alone) close = p;
+        }
+        edits[count].from = from;
+        edits[count].to = close == INVALID_INDEX ? to : close;
+        edits[count].text = str_make(text, n);
+        ++count;
+        if (close != INVALID_INDEX) {
+            char* tail = text + n;
+            memcpy(tail, br.data, br.len);
+            memcpy(tail + br.len, text + br.len, indent);
+            edits[count].from = edits[count].to = close;
+            edits[count].text = str_make(tail, br.len + indent);
+            ++count;
+        }
     }
-    return editor_apply(e, edits, e->caret_count, EDITOR_GROUP_OTHER);
+    return editor_apply(e, edits, count, EDITOR_GROUP_OTHER);
 }
 
 b32 editor_delete(EditorBuffer* e, b32 forward, b32 word) {
