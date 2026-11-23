@@ -3688,7 +3688,7 @@ static void cpl_document_overloads(const CompletionSource* src, const char* name
             if (count == CPL_DOC_PARAM_TOKENS) break;
             params[count++] = q;
         }
-        if (!cpl_punct(&q, ')')) continue;
+        if (!cpl_punct(&q, ')') || depth) continue; // the cap reached inside a nested pair
         CplTok after = {};
         cpl_next(&peek, &after);
         b32 body = cpl_punct(&after, '{') || cpl_punct(&after, ':') || cpl_punct(&after, CPL_ARROW) ||
