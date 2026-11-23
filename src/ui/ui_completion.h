@@ -18,7 +18,10 @@
 //     inserts with a double click;
 //   * Ctrl+Space (Complete Word) opens it and inserts at once when only one
 //     item matches, Ctrl+J (List Members) opens it, Ctrl+Shift+Space shows
-//     parameter info;
+//     parameter info; on the `var` of a C# local it offers Use Explicit Type
+//     instead (completion_explicit_type): Enter, Tab or a click writes the
+//     type in place of `var` (one undo step), Escape or any other key closes
+//     it; when the type is not known it says so;
 //   * typing '(' after a function shows its declaration above the caret with
 //     the current parameter highlighted; Up and Down choose among overloads.
 // Under the list the chosen item's declaration and where it comes from are
@@ -61,6 +64,12 @@ struct UiCompletion {
     b32  signature_open;
     u32  signature_seq;                    // the newest request asking for it
     u32  overload_seq;
+    // Use Explicit Type.
+    b32  action_wanted;                    // asked for; the answer decides what shows
+    b32  action_open;                      // it shows
+    u32  action_seq;                       // the request asking for it
+    u32  action_version;                   // the editor's version it answers for
+    CompletionExplicitType action;         // the answer shown
     // Something changed: post at the end of the frame.
     b32  pending;
     u32  text_version;                     // the editor's version and caret at the last post

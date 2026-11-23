@@ -745,6 +745,7 @@ static b32 cpl_parse_one(const CplLex* lx, const CplTok* t, u32 s, u32 e, b32 pa
                 return 0;
             }
             d->decl_start = t[first].start;
+            u32 full_first = i;
             u32 type = i++;
             // Qualified names, template arguments and multi-word builtin types.
             for (;;) {
@@ -792,6 +793,10 @@ static b32 cpl_parse_one(const CplLex* lx, const CplTok* t, u32 s, u32 e, b32 pa
                 ++i;
             }
             while (i + 1 < e && cpl_punct(&t[i], '[') && cpl_punct(&t[i + 1], ']')) i += 2; // C# int[]
+            if (d->type_len) {
+                d->full_start = t[full_first].start;
+                d->full_len = t[i - 1].start + t[i - 1].len - d->full_start;
+            }
             if (i < e && t[i].type == CT_IDENT && !cpl_tok_keyword(&t[i], lx->lang)) break;
             // `MACRO Type name`: try again after the first word.
             i = first = s + tries + 1;
@@ -804,9 +809,17 @@ static b32 cpl_parse_one(const CplLex* lx, const CplTok* t, u32 s, u32 e, b32 pa
         d->arg_start = previous->arg_start;
         d->arg_len = previous->arg_len;
         d->decl_start = previous->decl_start;
+        u32 declarators = i;
         while (i < e && (cpl_punct(&t[i], '*') || cpl_punct(&t[i], '&') || cpl_punct(&t[i], '^') ||
                          cpl_tok_in(&t[i], &k_declarator_words_set))) {
             ++i;
+        }
+        // `int a, b;`: b's type is a's. In C and C++ `int* a, b;` and
+        // `int a, *b;` declare an int and a pointer; in C# `int[] a, b;` two arrays.
+        char last = previous->full_len ? text[previous->full_start + previous->full_len - 1] : 0;
+        if (i == declarators && (lx->lang == SOURCE_CSHARP || cpl_ident_char(last) || last == '>')) {
+            d->full_start = previous->full_start;
+            d->full_len = previous->full_len;
         }
     }
     if (i >= e || t[i].type != CT_IDENT || cpl_tok_keyword(&t[i], lx->lang)) return 0;
@@ -1548,13 +1561,50 @@ struct CplType {
     u32  len;
     char arg[COMPLETION_NAME_CAP];
     u32  arg_len;
+    // The type as its declaration spells it (`Dictionary<string, int>`,
+    // `string?`, `int[]`), whitespace collapsed; 0 when unknown (only
+    // `name<arg>` is known). Use Explicit Type writes it.
+    char full[COMPLETION_NAME_CAP];
+    u32  full_len;
 };
 
 static void cpl_type_set(CplType* t, const char* name, u32 len, const char* arg, u32 arg_len) {
+    t->full_len = 0;
     t->len = MIN(len, (u32)COMPLETION_NAME_CAP - 1);
     memcpy(t->name, name, t->len);
     t->arg_len = arg ? MIN(arg_len, (u32)COMPLETION_NAME_CAP - 1) : 0;
     if (t->arg_len) memcpy(t->arg, arg, t->arg_len);
+}
+
+// A type's spelling with whitespace collapsed: none, except one space
+// between two words (`unsigned int`) and after each comma
+// (`Dictionary<string, int>`). Returns its length; 0 when it does not fit
+// or holds something that is not a type (a comment, a string).
+static u32 cpl_type_spelling(const char* text, u32 len, char* out, u32 capacity) {
+    u32 n = 0;
+    b32 space = 0;
+    char previous = 0;
+    for (u32 i = 0; i < len; ++i) {
+        char c = text[i];
+        if (char_is_space(c)) {
+            space = 1;
+            continue;
+        }
+        if (c == '/' || c == '"' || c == '\'' || c == ';' || c == '{' || c == '}' || c == '=') return 0;
+        b32 gap = (space && n && cpl_ident_char(previous) && cpl_ident_char(c)) || previous == ',';
+        if (n + (gap ? 2u : 1u) >= capacity) return 0;
+        if (gap) out[n++] = ' ';
+        out[n++] = c;
+        previous = c;
+        space = 0;
+    }
+    if (n < capacity) out[n] = 0;
+    return n;
+}
+
+// The spelling of declaration `d`'s type, read from `text`.
+static void cpl_type_full(CplType* t, const char* text, const CompletionDecl* d) {
+    t->full_len = d->full_len ? cpl_type_spelling(text + d->full_start, d->full_len, t->full, sizeof(t->full)) : 0;
 }
 
 static b32 cpl_name_is_raw(const char* a, u32 alen, const char* b, u32 blen) {
@@ -1817,6 +1867,7 @@ static b32 cpl_type_before(String text, u32 pos, u32 len, SourceLanguage lang, C
     if (d.type_len) {
         if (cpl_word(text.data, d.type_start, d.type_len, "void")) return 0;
         cpl_type_set(out, text.data + d.type_start, d.type_len, text.data + d.arg_start, d.arg_len);
+        cpl_type_full(out, text.data, &d);
         return 1;
     }
     if (!d.init_len) return 0;
@@ -2086,6 +2137,7 @@ static b32 cpl_type_of_decl(CplResolver* r, const CompletionDecl* d, CplType* ou
     if (depth > 6 || ++r->steps > CPL_MAX_STEPS) return 0;
     if (d->type_len) {
         cpl_type_set(out, text + d->type_start, d->type_len, text + d->arg_start, d->arg_len);
+        cpl_type_full(out, text, d);
         return 1;
     }
     if (!d->init_len) return 0;
@@ -2191,7 +2243,7 @@ static b32 cpl_resolve_chain(CplResolver* r, String text, const CompletionChain*
     for (u32 i = 0;; ++i) {
         if (chain->flags[i] & COMPLETION_CHAIN_INDEX) {
             if (type.arg_len) cpl_type_set(&type, type.arg, type.arg_len, 0, 0);
-            else type.arg_len = 0;
+            type.full_len = 0;   // an element: its spelling is not known
         }
         if (chain->arrow[i] && cpl_smart_pointer(&type)) cpl_type_set(&type, type.arg, type.arg_len, 0, 0);
         if (i + 1 >= chain->count) break;
@@ -3840,6 +3892,506 @@ void completion_signature_select(SearchIndex* index, const CompletionSource* sou
     cpl_signature_text(index, source, sig);
 }
 
+// ---------------------------------------------------------------------------
+// Use Explicit Type: the type a C# `var` stands for.
+//
+// Only what is known for certain is written; anything else answers "not
+// known" rather than guess: an initializer that is one literal, `new T(...)`,
+// a cast, `x as T`, `x is T`, typeof/nameof/sizeof/default(T), or one chain
+// of names, member accesses and calls (`a.b.C(x)`) whose last link has a
+// declared type spelled in full. `await` unwraps Task<T> and ValueTask<T>;
+// a foreach variable is the element of an array or of a known collection.
+
+#define CPL_EXPLICIT_TOKENS 128   // tokens outside brackets
+#define CPL_EXPLICIT_ALL 64        // tokens kept of all (casts, default(T), array ranks)
+#define CPL_EXPLICIT_SCAN 65536   // tokens read to find the initializer's end at most
+
+// An initializer's tokens: `top` are those outside brackets (the brackets
+// themselves included, their contents left out); `all` the first of every
+// token.
+struct CplExplicitExpr {
+    CplTok top[CPL_EXPLICIT_TOKENS];
+    u32    top_count;
+    CplTok all[CPL_EXPLICIT_ALL];
+    u32    all_count;
+    b32    all_truncated;
+    u32    end;                       // the end of its last token
+};
+
+static b32 cpl_explicit_gather(const char* text, u32 length, u32 from, b32 paren_ends, CplExplicitExpr* x) {
+    CplLex lx;
+    cpl_lex_init(&lx, text, from, length, SOURCE_CSHARP);
+    x->top_count = x->all_count = 0;
+    x->all_truncated = 0;
+    x->end = from;
+    u32 depth = 0;
+    u32 angle = 0;    // template arguments open outside brackets
+    for (u32 scanned = 0; scanned < CPL_EXPLICIT_SCAN; ++scanned) {
+        CplTok t = {};
+        cpl_next(&lx, &t);
+        if (t.type == CT_EOF) return 0;   // the statement never ends
+        if (depth == 0) {
+            if (cpl_punct(&t, ';')) return !paren_ends && x->top_count > 0;
+            if (cpl_punct(&t, ')')) return x->top_count > 0;  // for (...), using (...), foreach (...)
+            if (cpl_punct(&t, ']') || cpl_punct(&t, '}')) return 0;
+            // `var a = 1, b = 2;` is not C#; `new Dictionary<K, V>()` is.
+            if (cpl_punct(&t, ',') && !angle) return 0;
+            if (cpl_punct(&t, '<') && x->top_count && x->top[x->top_count - 1].type == CT_IDENT) ++angle;
+            else if (cpl_punct(&t, '>') && angle) --angle;
+        }
+        b32 close = cpl_punct(&t, ')') || cpl_punct(&t, ']') || cpl_punct(&t, '}');
+        if (close) --depth;
+        if (depth == 0) {
+            if (x->top_count == CPL_EXPLICIT_TOKENS) return 0;
+            x->top[x->top_count++] = t;
+        }
+        if (x->all_count < CPL_EXPLICIT_ALL) x->all[x->all_count++] = t;
+        else x->all_truncated = 1;
+        if (cpl_punct(&t, '(') || cpl_punct(&t, '[') || cpl_punct(&t, '{')) ++depth;
+        x->end = t.start + t.len;
+    }
+    return 0;
+}
+
+// The index in `all` of the token that starts where top token `tok` does.
+static u32 cpl_explicit_all_index(const CplExplicitExpr* x, const CplTok* tok) {
+    for (u32 i = 0; i < x->all_count; ++i) {
+        if (x->all[i].start == tok->start) return i;
+    }
+    return INVALID_INDEX;
+}
+
+static b32 cpl_explicit_word(const char* text, const CplTok* t, const char* word) {
+    return t->type == CT_IDENT && cpl_word(text, t->start, t->len, word);
+}
+
+// Template arguments `<...>` starting at top[i]: the index after the '>'
+// that closes them, or INVALID_INDEX.
+static u32 cpl_explicit_arguments(const CplTok* t, u32 i, u32 end) {
+    u32 nest = 0;
+    for (u32 k = i; k < end; ++k) {
+        if (cpl_punct(&t[k], '<')) {
+            ++nest;
+        } else if (cpl_punct(&t[k], '>')) {
+            if (--nest == 0) return k + 1;
+        } else if (!(t[k].type == CT_IDENT || cpl_punct(&t[k], '.') || cpl_punct(&t[k], ',') ||
+                     cpl_punct(&t[k], '?') || cpl_punct(&t[k], '[') || cpl_punct(&t[k], ']') ||
+                     cpl_punct(&t[k], '(') || cpl_punct(&t[k], ')'))) {
+            return INVALID_INDEX;
+        }
+    }
+    return INVALID_INDEX;
+}
+
+// A type `A.B<C, D>.E?[]` in top tokens [i, end): the index after it, or
+// INVALID_INDEX. `nullable_arrays`: '?' and '[]' may follow.
+static u32 cpl_explicit_type_tokens(const char* text, const CplTok* t, u32 i, u32 end, b32 nullable_arrays) {
+    for (;;) {
+        if (i >= end || t[i].type != CT_IDENT || cpl_explicit_word(text, &t[i], "new") ||
+            cpl_explicit_word(text, &t[i], "var")) {
+            return INVALID_INDEX;
+        }
+        ++i;
+        if (i < end && cpl_punct(&t[i], '<')) {
+            i = cpl_explicit_arguments(t, i, end);
+            if (i == INVALID_INDEX) return INVALID_INDEX;
+        }
+        if (i + 1 < end && cpl_punct(&t[i], '.')) {
+            ++i;
+            continue;
+        }
+        break;
+    }
+    while (nullable_arrays && i < end) {
+        if (cpl_punct(&t[i], '?')) ++i;
+        else if (i + 1 < end && cpl_punct(&t[i], '[') && cpl_punct(&t[i + 1], ']')) i += 2;
+        else break;
+    }
+    return i;
+}
+
+static constexpr const char* const k_explicit_not_values[] = {
+    "await", "new", "typeof", "nameof", "sizeof", "default", "null", "true", "false", "throw", "from",
+    "stackalloc", "checked", "unchecked", "delegate", "async", "static", "ref", "out", "in", "is", "as",
+    "switch", "with", "var",
+};
+
+static b32 cpl_explicit_value_word(const char* text, const CplTok* t) {
+    if (t->type != CT_IDENT) return 0;
+    for (u32 i = 0; i < ARRAY_COUNT(k_explicit_not_values); ++i) {
+        if (cpl_word(text, t->start, t->len, k_explicit_not_values[i])) return 0;
+    }
+    return 1;
+}
+
+// One chain of names, member accesses, calls and subscripts in top tokens
+// [i, end) (`a.b<T>(x).c[i]`), all of them. *subscript: it has one.
+static b32 cpl_explicit_chain(const char* text, const CplTok* t, u32 i, u32 end, b32* subscript) {
+    *subscript = 0;
+    if (i >= end || !cpl_explicit_value_word(text, &t[i])) return 0;
+    ++i;
+    while (i < end) {
+        if (i + 1 < end && cpl_punct(&t[i], '.') && t[i + 1].type == CT_IDENT) {
+            i += 2;
+        } else if (i + 1 < end && cpl_punct(&t[i], '(') && cpl_punct(&t[i + 1], ')')) {
+            i += 2;
+        } else if (i + 1 < end && cpl_punct(&t[i], '[') && cpl_punct(&t[i + 1], ']')) {
+            *subscript = 1;
+            i += 2;
+        } else if (cpl_punct(&t[i], '<') && t[i - 1].type == CT_IDENT) {
+            // Name<T>(...) or Type<T>.Member: never `a < b`.
+            u32 after = cpl_explicit_arguments(t, i, end);
+            if (after == INVALID_INDEX || after >= end || !(cpl_punct(&t[after], '(') || cpl_punct(&t[after], '.'))) {
+                return 0;
+            }
+            i = after;
+        } else {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static u32 cpl_explicit_set(CompletionExplicitType* out, const char* text, u32 len) {
+    out->len = 0;
+    if (!len || len >= sizeof(out->text)) return 0;
+    memcpy(out->text, text, len);
+    out->text[len] = 0;
+    out->len = len;
+    return len;
+}
+
+static u32 cpl_explicit_spell(CompletionExplicitType* out, const char* text, u32 from, u32 to) {
+    out->len = to > from ? cpl_type_spelling(text + from, to - from, out->text, sizeof(out->text)) : 0;
+    return out->len;
+}
+
+// The type of a C# numeric literal, with an optional sign before it.
+static u32 cpl_explicit_number(CompletionExplicitType* out, const char* s, u32 len, b32 negative) {
+    b32 hex = len > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X');
+    b32 binary = len > 2 && s[0] == '0' && (s[1] == 'b' || s[1] == 'B');
+    u32 digits_end = len;
+    // The suffix: letters at the end that are not digits of the literal.
+    while (digits_end > 0) {
+        char c = char_lower(s[digits_end - 1]);
+        b32 suffix = c == 'u' || c == 'l' || ((c == 'f' || c == 'd' || c == 'm') && !hex);
+        if (!suffix) break;
+        --digits_end;
+    }
+    char suffix[4] = {};
+    u32 suffix_len = len - digits_end;
+    if (suffix_len > 2) return 0;
+    for (u32 i = 0; i < suffix_len; ++i) suffix[i] = char_lower(s[digits_end + i]);
+    b32 real = 0;
+    if (!hex && !binary) {
+        for (u32 i = 0; i < digits_end; ++i) {
+            if (s[i] == '.' || s[i] == 'e' || s[i] == 'E') real = 1;
+        }
+    }
+    if (suffix_len == 1 && (suffix[0] == 'f' || suffix[0] == 'd' || suffix[0] == 'm')) {
+        const char* name = suffix[0] == 'f' ? "float" : suffix[0] == 'd' ? "double" : "decimal";
+        return cpl_explicit_set(out, name, (u32)strlen(name));
+    }
+    if (real) return suffix_len ? 0 : cpl_explicit_set(out, "double", 6);
+    // An integer: its value decides among int, uint, long and ulong.
+    u64 value = 0;
+    u32 base = hex ? 16 : binary ? 2 : 10;
+    u32 i = hex || binary ? 2 : 0;
+    if (i >= digits_end) return 0;
+    for (; i < digits_end; ++i) {
+        char c = char_lower(s[i]);
+        if (c == '_') continue;
+        u32 d = c >= '0' && c <= '9' ? (u32)(c - '0') : c >= 'a' && c <= 'f' ? (u32)(c - 'a' + 10) : 99;
+        if (d >= base) return 0;
+        if (value > (~0ull - d) / base) return 0;   // too large for any integer type
+        value = value * base + d;
+    }
+    b32 u = suffix_len && (suffix[0] == 'u' || suffix[1] == 'u');
+    b32 l = suffix_len && (suffix[0] == 'l' || suffix[1] == 'l');
+    if (suffix_len == 2 && !(u && l)) return 0;
+    const char* name;
+    if (negative) {
+        if (u) return 0;
+        if (!l && value <= 0x80000000ull) name = "int";
+        else if (value <= 0x8000000000000000ull) name = "long";
+        else return 0;
+    } else if (u && l) {
+        name = "ulong";
+    } else if (u) {
+        name = value <= 0xFFFFFFFFull ? "uint" : "ulong";
+    } else if (l) {
+        name = value <= 0x7FFFFFFFFFFFFFFFull ? "long" : "ulong";
+    } else {
+        name = value <= 0x7FFFFFFFull ? "int" : value <= 0xFFFFFFFFull ? "uint" :
+               value <= 0x7FFFFFFFFFFFFFFFull ? "long" : "ulong";
+    }
+    return cpl_explicit_set(out, name, (u32)strlen(name));
+}
+
+// Splits the spelling `Name<args>` (Name possibly qualified): the last
+// part of the name and the arguments. Returns their count, 0 when it is
+// not that shape.
+static u32 cpl_explicit_generic(const char* s, u32 len, String* name, String* args) {
+    const char* lt = (const char*)memchr(s, '<', len);
+    if (!lt || len < 3 || s[len - 1] != '>') return 0;
+    u32 open = (u32)(lt - s);
+    u32 name_start = open;
+    while (name_start > 0 && s[name_start - 1] != '.') --name_start;
+    *name = str_make(s + name_start, open - name_start);
+    *args = str_make(s + open + 1, len - open - 2);
+    u32 count = 1;
+    s32 nest = 0;
+    for (u32 i = 0; i < args->len; ++i) {
+        char c = args->data[i];
+        if (c == '<' || c == '(' || c == '[') ++nest;
+        else if (c == '>' || c == ')' || c == ']') --nest;
+        else if (c == ',' && nest == 0) ++count;
+        if (nest < 0) return 0;   // `A<B>.C<D>`: not one generic
+    }
+    return nest == 0 && args->len ? count : 0;
+}
+
+static b32 cpl_explicit_in(String name, const char* const* names, u32 count) {
+    for (u32 i = 0; i < count; ++i) {
+        if (name == str_make(names[i], (u32)strlen(names[i]))) return 1;
+    }
+    return 0;
+}
+
+// `await e`: e's Task<T> or ValueTask<T> becomes T.
+static b32 cpl_explicit_await(CompletionExplicitType* out) {
+    String name = {}, args = {};
+    if (cpl_explicit_generic(out->text, out->len, &name, &args) != 1) return 0;
+    if (name != STR("Task") && name != STR("ValueTask")) return 0;
+    char inner[COMPLETION_NAME_CAP];
+    memcpy(inner, args.data, args.len);
+    return cpl_explicit_set(out, inner, args.len) > 0;
+}
+
+// `foreach (var x in e)`: the element of e's type.
+static b32 cpl_explicit_element(CompletionExplicitType* out) {
+    static constexpr const char* const k_sequences[] = {
+        "IEnumerable", "ICollection", "IList", "IReadOnlyCollection", "IReadOnlyList", "List", "HashSet",
+        "ISet", "IReadOnlySet", "SortedSet", "Queue", "Stack", "LinkedList", "Collection", "ReadOnlyCollection",
+        "ObservableCollection", "ImmutableArray", "ImmutableList", "ImmutableHashSet", "ImmutableSortedSet",
+        "ImmutableQueue", "ImmutableStack", "IImmutableList", "IImmutableSet", "ConcurrentBag", "ConcurrentQueue",
+        "ConcurrentStack", "BlockingCollection", "IProducerConsumerCollection", "Span", "ReadOnlySpan",
+        "IQueryable", "IOrderedEnumerable", "IOrderedQueryable", "FrozenSet",
+    };
+    static constexpr const char* const k_maps[] = {
+        "Dictionary", "IDictionary", "IReadOnlyDictionary", "SortedDictionary", "SortedList",
+        "ConcurrentDictionary", "ImmutableDictionary", "ImmutableSortedDictionary", "IImmutableDictionary",
+        "FrozenDictionary",
+    };
+    char inner[COMPLETION_NAME_CAP];
+    String s = str_make(out->text, out->len);
+    if (s == STR("string")) return cpl_explicit_set(out, "char", 4) > 0;
+    if (s.len > 2 && s.data[s.len - 1] == ']') {
+        // T[] (T[,] alike): one rank, its element T.
+        const char* open = (const char*)memchr(s.data, '[', s.len);
+        u32 at = (u32)(open - s.data);
+        for (u32 i = at + 1; i + 1 < s.len; ++i) {
+            if (s.data[i] != ',') return 0;
+        }
+        if (!at || s.data[at - 1] == '?') return 0;
+        memcpy(inner, s.data, at);
+        return cpl_explicit_set(out, inner, at) > 0;
+    }
+    String name = {}, args = {};
+    u32 count = cpl_explicit_generic(s.data, s.len, &name, &args);
+    if (count == 1 && cpl_explicit_in(name, k_sequences, ARRAY_COUNT(k_sequences))) {
+        memcpy(inner, args.data, args.len);
+        return cpl_explicit_set(out, inner, args.len) > 0;
+    }
+    if (count == 2 && cpl_explicit_in(name, k_maps, ARRAY_COUNT(k_maps))) {
+        u32 n = (u32)sizeof("KeyValuePair<") - 1;
+        if (n + args.len + 1 >= sizeof(inner)) return 0;
+        memcpy(inner, "KeyValuePair<", n);
+        memcpy(inner + n, args.data, args.len);
+        inner[n + args.len] = '>';
+        return cpl_explicit_set(out, inner, n + args.len + 1) > 0;
+    }
+    return 0;
+}
+
+// The spelling a resolved type is written with, when it is known in full.
+static u32 cpl_explicit_resolved(CompletionExplicitType* out, const CplType* t) {
+    if (t->full_len) return cpl_explicit_set(out, t->full, t->full_len);
+    if (t->arg_len || !t->len || !cpl_plain_name(t->name, t->len)) return 0;
+    if (cpl_word(t->name, 0, t->len, "var") || cpl_word(t->name, 0, t->len, "void") ||
+        cpl_word(t->name, 0, t->len, "auto")) {
+        return 0;
+    }
+    return cpl_explicit_set(out, t->name, t->len);
+}
+
+// The type of initializer `x` (its tokens in the document `text`).
+static u32 cpl_explicit_value(CplResolver* r, const char* text, const CplExplicitExpr* x, CompletionExplicitType* out) {
+    const CplTok* t = x->top;
+    u32 m = x->top_count;
+    if (!m) return 0;
+    if (cpl_explicit_word(text, &t[0], "await")) {
+        if (m < 2) return 0;
+        b32 subscript;
+        if (!cpl_explicit_chain(text, t, 1, m, &subscript) || subscript) return 0;
+        CplType type;
+        memset(&type, 0, sizeof(type));
+        if (!cpl_resolve_text(r, str_make(text, r->src->length), t[1].start, x->end - t[1].start, 1, &type, 0)) {
+            return 0;
+        }
+        if (!cpl_explicit_resolved(out, &type)) return 0;
+        return cpl_explicit_await(out) ? out->len : (out->len = 0);
+    }
+    // Literals.
+    if (m == 1 && t[0].type == CT_NUMBER) return cpl_explicit_number(out, text + t[0].start, t[0].len, 0);
+    if (m == 2 && t[1].type == CT_NUMBER && (cpl_punct(&t[0], '-') || cpl_punct(&t[0], '+'))) {
+        return cpl_explicit_number(out, text + t[1].start, t[1].len, cpl_punct(&t[0], '-'));
+    }
+    if (m == 1 && t[0].type == CT_STRING) {
+        return text[t[0].start] == '\'' ? cpl_explicit_set(out, "char", 4) : cpl_explicit_set(out, "string", 6);
+    }
+    if (m == 1 && (cpl_explicit_word(text, &t[0], "true") || cpl_explicit_word(text, &t[0], "false"))) {
+        return cpl_explicit_set(out, "bool", 4);
+    }
+    // typeof(T), nameof(x), sizeof(T), default(T).
+    if (m == 3 && cpl_punct(&t[1], '(') && cpl_punct(&t[2], ')')) {
+        if (cpl_explicit_word(text, &t[0], "typeof")) return cpl_explicit_set(out, "Type", 4);
+        if (cpl_explicit_word(text, &t[0], "nameof")) return cpl_explicit_set(out, "string", 6);
+        if (cpl_explicit_word(text, &t[0], "sizeof")) return cpl_explicit_set(out, "int", 3);
+        if (cpl_explicit_word(text, &t[0], "default")) {
+            u32 open = cpl_explicit_all_index(x, &t[1]);
+            if (open == INVALID_INDEX) return 0;
+            u32 close = cpl_match_forward(x->all, open, x->all_count, '(', ')');
+            if (close == INVALID_INDEX || close == open + 1) return 0;
+            if (cpl_explicit_type_tokens(text, x->all, open + 1, close, 1) != close) return 0;
+            return cpl_explicit_spell(out, text, x->all[open + 1].start, x->all[close].start);
+        }
+    }
+    // new T(...), new T { ... }, new T[n], new T[] { ... }.
+    if (cpl_explicit_word(text, &t[0], "new")) {
+        u32 k = cpl_explicit_type_tokens(text, t, 1, m, 0);
+        if (k == INVALID_INDEX || k >= m) return 0;   // new(), new[], new { } and `new T;`
+        if (cpl_punct(&t[k], '?')) return 0;
+        u32 type_end = t[k - 1].start + t[k - 1].len;
+        if (cpl_punct(&t[k], '[')) {
+            // Array creation: one rank specifier per bracket pair, then an
+            // optional initializer.
+            char spelled[COMPLETION_NAME_CAP];
+            u32 n = cpl_type_spelling(text + t[1].start, type_end - t[1].start, spelled, sizeof(spelled));
+            if (!n) return 0;
+            u32 i = k;
+            while (i + 1 < m && cpl_punct(&t[i], '[') && cpl_punct(&t[i + 1], ']')) {
+                u32 open = cpl_explicit_all_index(x, &t[i]);
+                if (open == INVALID_INDEX) return 0;
+                u32 close = cpl_match_forward(x->all, open, x->all_count, '[', ']');
+                if (close == INVALID_INDEX) return 0;
+                if (n + 2 >= sizeof(spelled)) return 0;
+                spelled[n++] = '[';
+                u32 nest = 0;
+                for (u32 q = open + 1; q < close; ++q) {
+                    const CplTok* a = &x->all[q];
+                    if (cpl_punct(a, '(') || cpl_punct(a, '[') || cpl_punct(a, '{')) ++nest;
+                    else if (cpl_punct(a, ')') || cpl_punct(a, ']') || cpl_punct(a, '}')) --nest;
+                    else if (nest == 0 && cpl_punct(a, ',')) {
+                        if (n + 2 >= sizeof(spelled)) return 0;
+                        spelled[n++] = ',';
+                    }
+                }
+                spelled[n++] = ']';
+                i += 2;
+            }
+            if (i + 2 == m && cpl_punct(&t[i], '{') && cpl_punct(&t[i + 1], '}')) i += 2;
+            if (i != m) return 0;
+            return cpl_explicit_set(out, spelled, n);
+        }
+        u32 i = k;
+        if (i + 1 < m && cpl_punct(&t[i], '(') && cpl_punct(&t[i + 1], ')')) i += 2;
+        if (i + 1 < m && cpl_punct(&t[i], '{') && cpl_punct(&t[i + 1], '}')) i += 2;
+        if (i == k || i != m) return 0;   // `new T(...).Member` and the like
+        return cpl_explicit_spell(out, text, t[1].start, type_end);
+    }
+    b32 subscript = 0;
+    // (T)x: a parenthesized type, then one operand.
+    if (m > 2 && cpl_punct(&t[0], '(') && cpl_punct(&t[1], ')')) {
+        u32 open = cpl_explicit_all_index(x, &t[0]);
+        u32 close = open == INVALID_INDEX ? INVALID_INDEX : cpl_match_forward(x->all, open, x->all_count, '(', ')');
+        if (close == INVALID_INDEX || close == open + 1) return 0;
+        if (cpl_explicit_type_tokens(text, x->all, open + 1, close, 1) != close) return 0;
+        b32 literal = m == 3 && (t[2].type == CT_NUMBER || t[2].type == CT_STRING);
+        if (!literal && !cpl_explicit_chain(text, t, 2, m, &subscript)) return 0;
+        return cpl_explicit_spell(out, text, x->all[open + 1].start, x->all[close].start);
+    }
+    // x as T, x is T.
+    for (u32 k = 1; k + 1 < m; ++k) {
+        b32 as = cpl_explicit_word(text, &t[k], "as");
+        if (!as && !cpl_explicit_word(text, &t[k], "is")) continue;
+        if (!cpl_explicit_chain(text, t, 0, k, &subscript)) return 0;
+        if (cpl_explicit_type_tokens(text, t, k + 1, m, 1) != m) return 0;
+        if (!as) return cpl_explicit_set(out, "bool", 4);
+        return cpl_explicit_spell(out, text, t[k + 1].start, x->end);
+    }
+    // a.b.C(x): the declared type of its last link.
+    if (!cpl_explicit_chain(text, t, 0, m, &subscript) || subscript) return 0;
+    // Get<T>(): what T stands for in its return type is not known.
+    if (m >= 3 && cpl_punct(&t[m - 1], ')') && cpl_punct(&t[m - 3], '>')) return 0;
+    CplType type;
+    memset(&type, 0, sizeof(type));
+    if (!cpl_resolve_text(r, str_make(text, r->src->length), t[0].start, x->end - t[0].start, 1, &type, 0)) return 0;
+    return cpl_explicit_resolved(out, &type);
+}
+
+b32 completion_explicit_type(SearchIndex* index, const CompletionSource* source, CompletionContext* ctx,
+                             CompletionExplicitType* out) {
+    memset(out, 0, sizeof(*out));
+    if (source->language != SOURCE_CSHARP || !source->text) return 0;
+    const char* text = source->text;
+    u32 length = source->length;
+    u32 caret = MIN(source->caret, length);
+    // The word at the caret (or just before it) is `var`.
+    u32 start = caret, end = caret;
+    while (start > 0 && caret - start < 8 && cpl_ident_char(text[start - 1])) --start;
+    while (end < length && end - caret < 8 && cpl_ident_char(text[end])) ++end;
+    if (end - start != 3 || !cpl_word(text, start, 3, "var")) return 0;
+    if (start > 0 && (text[start - 1] == '@' || text[start - 1] == '.')) return 0;
+    completion_analyze(str_make(text, length), start, SOURCE_CSHARP, ctx);
+    if (!ctx->in_code || ctx->in_directive) return 0;
+    // `foreach (var x in e)`: the words before it.
+    b32 in_foreach = 0;
+    u32 p = start;
+    while (p > 0 && char_is_space(text[p - 1])) --p;
+    if (p > 0 && text[p - 1] == '(') {
+        --p;
+        while (p > 0 && char_is_space(text[p - 1])) --p;
+        in_foreach = p >= 7 && cpl_word(text, p - 7, 7, "foreach") && (p == 7 || !cpl_ident_char(text[p - 8]));
+    }
+    // var name = ...  /  var name in ...
+    CplLex lx;
+    cpl_lex_init(&lx, text, end, length, SOURCE_CSHARP);
+    CplTok name = {}, op = {};
+    cpl_next(&lx, &name);
+    cpl_next(&lx, &op);
+    if (name.type != CT_IDENT || cpl_tok_keyword(&name, SOURCE_CSHARP)) return 0;   // var (a, b) = ...
+    out->var_start = start;
+    out->var_len = 3;
+    b32 assigns = cpl_punct(&op, '=') && op.start + 1 < length && text[op.start + 1] != '=' && text[op.start + 1] != '>';
+    b32 in = in_foreach && cpl_tok_is(&lx, &op, "in");
+    if (!(in_foreach ? in : assigns)) return 0;
+    CplExplicitExpr expr;
+    CplExplicitExpr* x = &expr;
+    if (!cpl_explicit_gather(text, length, op.start + op.len, in_foreach, x)) return 0;
+    CplResolver r;
+    memset(&r, 0, sizeof(r));
+    r.x = index && index->initialized ? index : 0;
+    r.src = source;
+    r.ctx = ctx;
+    if (!cpl_explicit_value(&r, text, x, out) || (in_foreach && !cpl_explicit_element(out))) {
+        out->len = 0;
+        out->text[0] = 0;
+        return 0;
+    }
+    return out->len > 0;
+}
+
 const char* completion_kind_name(u32 kind) {
     switch (kind) {
     case COMPLETION_KIND_LOCAL: return "local";
@@ -4634,6 +5186,12 @@ static void cpw_text(CompletionWorker* w, const CompletionRequest* r) {
     if ((r->flags & COMPLETION_REQUEST_SIGNATURE) && !definition &&
         completion_signature(x, &src, &w->scratch, &out->signature)) {
         out->signature_seq = r->seq;
+    }
+    out->explicit_seq = 0;
+    if ((r->flags & COMPLETION_REQUEST_EXPLICIT_TYPE) && !definition) {
+        // Answered whether or not the type is known: the view says which.
+        completion_explicit_type(x, &src, &w->scratch, &out->explicit_type);
+        out->explicit_seq = r->seq;
     }
     out->definition_seq = 0;
     w->definition_waiting = 0;
