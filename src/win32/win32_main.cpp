@@ -617,6 +617,7 @@ struct App {
     // what Undo Changes asks about.
     GitDiffList git_changes;
     u32         git_changes_version; // 0 until a list was taken
+    u32         git_changes_staged;  // its staged files, counted when it is taken
     UiListView  git_changes_list;
     u32         git_changes_file;    // the file the document shows, INVALID_INDEX for none
     AppDocument git_changes_doc;
@@ -3119,6 +3120,8 @@ static void app_git_changes_show(u32 file) {
 // A new list of changes: the file shown stays chosen when it is still in it.
 static void app_git_changes_taken(void) {
     const GitDiffList* d = &g_app.git_changes;
+    g_app.git_changes_staged = 0;
+    for (u32 i = 0; i < d->file_count; ++i) g_app.git_changes_staged += (d->flags[i] & GIT_DIFF_STAGED) ? 1u : 0u;
     char path[APP_DOCUMENT_PATH];
     String shown = str_make("", 0);
     if (g_app.git_changes_file != INVALID_INDEX) {
@@ -3233,7 +3236,7 @@ static void app_git_undo_ask(u32 file) {
 // Commits what is staged, or every change when nothing is.
 static void app_git_commit(void) {
     String message = str_trim(ui_text_field_string(&g_app.git_commit_field));
-    app_git_command(git_changes_any_staged(&g_app.git_changes) ? GIT_OP_COMMIT : GIT_OP_COMMIT_ALL, message);
+    app_git_command(g_app.git_changes_staged ? GIT_OP_COMMIT : GIT_OP_COMMIT_ALL, message);
 }
 
 static void app_open_cloned(String folder);
@@ -5843,7 +5846,7 @@ static u32 app_git_changes_view(Ui* ui, UiRect r) {
     b32 idle = g_app.git_ready && git->found && !git_worker_busy(&g_app.git);
     u32 selected = g_app.git_changes_list.selected < d->file_count ? g_app.git_changes_list.selected : INVALID_INDEX;
     u32 flags = selected != INVALID_INDEX ? d->flags[selected] : 0u;
-    b32 staged = git_changes_any_staged(d);
+    b32 staged = g_app.git_changes_staged != 0;
 
     UiRect body = ui_shrink(r, m->padding * 0.5f);
     // The commit message and the button that commits.
@@ -5894,8 +5897,7 @@ static u32 app_git_changes_view(Ui* ui, UiRect r) {
     } else if (changes_report && report->code != GIT_RESULT_OK && report->code != GIT_RESULT_NONE) {
         n = snprintf(text, sizeof(text), "%s", report->message);
     } else if (g_app.git_changes_version) {
-        u32 staged_count = 0;
-        for (u32 i = 0; i < d->file_count; ++i) staged_count += (d->flags[i] & GIT_DIFF_STAGED) ? 1u : 0u;
+        u32 staged_count = g_app.git_changes_staged;
         n = snprintf(text, sizeof(text), "%u changed file%s on %s, %u staged, +%u -%u%s", d->file_count,
                      d->file_count == 1 ? "" : "s", git->head_len ? git->head : "(no branch)", staged_count,
                      d->total_adds, d->total_dels,
