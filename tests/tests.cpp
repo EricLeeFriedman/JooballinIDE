@@ -9549,6 +9549,12 @@ static u32 test_heap_string(u8* heap, u32* used, const char* text) {
     return at;
 }
 
+// The Sorted mask of the #~ stream as Roslyn writes it (Anthropic.dll and
+// System.Runtime.dll have exactly this): MethodSemantics (0x18), NestedClass
+// and GenericParam are in it, but PropertyMap (0x15) and EventMap (0x12) are
+// not, although Roslyn writes them in TypeDef order.
+#define TEST_ROSLYN_SORTED 0x16003301FA00ull
+
 // A class library as a C# compiler writes one (namespace Acme.Widgets, or
 // `space`), with `extra` naming one more public class (a rebuilt library):
 //   public class Gadget { public static Gadget Default; int secret;
@@ -9595,7 +9601,7 @@ static u32 test_library(u8* out, u32 capacity, const char* space, const char* ex
     const u32 rows[] = { 1, 2, type_rows, 5, 8, 1, 1, 1 };
     u64 valid = 0;
     for (u32 i = 0; i < ARRAY_COUNT(present); ++i) valid |= 1ull << present[i];
-    u64 sorted = (1ull << 0x15) | (1ull << 0x18);
+    u64 sorted = TEST_ROSLYN_SORTED;
     tw32(tables + 8, (u32)valid);
     tw32(tables + 12, (u32)(valid >> 32));
     tw32(tables + 16, (u32)sorted);
@@ -9952,8 +9958,7 @@ static u32 test_shapes_library(u8* out, u32 capacity) {
     tt_row(&tt, 0x20, "422242222", 0x8004u, 1u, 2u, 3u, 4u, 0u, 0u, s_ns, 0u);
     // GenericParam: Number, Flags (class, new()), Owner (Box), Name.
     tt_row(&tt, 0x2A, "2222", 0u, 0x14u, 2u << 1, test_heap_string(strings, &used, "T"));
-    u64 sorted = (1ull << 0x09) | (1ull << 0x0B) | (1ull << 0x0C) | (1ull << 0x12) | (1ull << 0x15) |
-                 (1ull << 0x18) | (1ull << 0x2A);
+    u64 sorted = TEST_ROSLYN_SORTED;
     static u8 tables[8192];
     u32 t = tt_build(&tt, sorted, tables, sizeof(tables));
     return t ? test_image(out, capacity, tables, t, strings, used, blob, bused) : 0;
@@ -10050,7 +10055,7 @@ static u32 test_sdk_library(u8* out, u32 capacity) {
     // MethodSemantics: Semantics (getter), Method, Association (property n is n << 1 | 1).
     static const u32 getters[][2] = { { 1, 1 }, { 3, 2 }, { 4, 3 }, { 5, 4 }, { 7, 5 }, { 8, 6 }, { 9, 7 } };
     for (u32 i = 0; i < ARRAY_COUNT(getters); ++i) tt_row(&tt, 0x18, "222", 2u, getters[i][0], (getters[i][1] << 1) | 1);
-    u64 sorted = (1ull << 0x15) | (1ull << 0x18);
+    u64 sorted = TEST_ROSLYN_SORTED;
     static u8 tables[8192];
     u32 t = tt_build(&tt, sorted, tables, sizeof(tables));
     return t ? test_image(out, capacity, tables, t, strings, used, blob, bused) : 0;

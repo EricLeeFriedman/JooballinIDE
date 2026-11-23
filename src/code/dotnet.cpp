@@ -1275,6 +1275,21 @@ static b32 dn_open(String metadata_bytes, DnMeta* meta) {
         offset += (u64)info.rows[i] * dn_row_size(&info, i);
         if (dn_table_ok(meta, i)) meta->ok |= 1ull << i;
     }
+    // PropertyMap and EventMap need not be sorted (ECMA-335 II.22), and
+    // compilers leave them out of the Sorted mask even though they write them
+    // in TypeDef order, as Roslyn does. Ones that are in order are searched
+    // like sorted tables; without this a real assembly had no properties or
+    // events (`client.Messages`).
+    static const u32 maps[] = { T_PROPERTYMAP, T_EVENTMAP };
+    for (u32 k = 0; k < ARRAY_COUNT(maps); ++k) {
+        u32 table = maps[k];
+        if ((meta->sorted & (1ull << table)) || !(meta->ok & (1ull << table))) continue;
+        b32 in_order = 1;
+        for (u32 r = 2; r <= info.rows[table] && in_order; ++r) {
+            in_order = dn_cell(meta, table, r - 1, 0) <= dn_cell(meta, table, r, 0);
+        }
+        if (in_order) meta->sorted |= 1ull << table;
+    }
     return 1;
 }
 
