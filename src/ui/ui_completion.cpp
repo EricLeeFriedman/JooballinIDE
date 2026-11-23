@@ -36,12 +36,13 @@ void ui_completion_init(UiCompletion* c, CompletionWorker* worker) {
 
 // Anything shows or is on its way.
 static b32 ucp_wanted(const UiCompletion* c) {
-    return c->list_wanted || c->signature_wanted || c->action_wanted || c->action_open;
+    return c->list_wanted || c->signature_wanted || c->quick_wanted || c->quick_open;
 }
 
-static void ucp_close_action(UiCompletion* c) {
-    c->action_wanted = 0;
-    c->action_open = 0;
+static void ucp_close_quick(UiCompletion* c) {
+    c->quick_wanted = 0;
+    c->quick_open = 0;
+    c->quick_count = 0;
 }
 
 static void ucp_close_list(UiCompletion* c) {
@@ -64,7 +65,7 @@ static void ucp_close_list(UiCompletion* c) {
 void ui_completion_close(UiCompletion* c) {
     c->signature_wanted = 0;
     c->signature_open = 0;
-    ucp_close_action(c);
+    ucp_close_quick(c);
     ucp_close_list(c);
     c->editor = 0;
     c->pending = 0;
@@ -75,14 +76,14 @@ b32 ui_completion_waiting(const UiCompletion* c) {
     // waited for: the worker can finish between the frame that posted the
     // request and this question, and nothing else would take it.
     b32 untaken = c->posted && (!c->result || c->result->seq < c->posted);
-    return c->worker && c->editor && (c->list_wanted || c->signature_wanted || c->action_wanted) &&
+    return c->worker && c->editor && (c->list_wanted || c->signature_wanted || c->quick_wanted) &&
            (c->pending || untaken || completion_worker_busy(c->worker) || (c->result && c->result->searching));
 }
 
 // Sends the document as it is now and what is wanted of it.
 static void ucp_post(UiCompletion* c, EditorBuffer* e) {
     c->pending = 0;
-    if (!c->worker || (!c->list_wanted && !c->signature_wanted && !c->action_wanted)) return;
+    if (!c->worker || (!c->list_wanted && !c->signature_wanted && !c->quick_wanted)) return;
     String text = editor_text(e);
     CompletionWorker* w = c->worker;
     if (text.len > w->text_capacity) {
@@ -97,7 +98,7 @@ static void ucp_post(UiCompletion* c, EditorBuffer* e) {
     r->file = c->use_index ? c->file : INVALID_INDEX;
     r->flags = (c->list_wanted ? (u32)COMPLETION_REQUEST_LIST : 0u) |
                (c->signature_wanted ? (u32)COMPLETION_REQUEST_SIGNATURE : 0u) |
-               (c->action_wanted ? (u32)COMPLETION_REQUEST_EXPLICIT_TYPE : 0u) |
+               (c->quick_wanted ? (u32)COMPLETION_REQUEST_EXPLICIT_TYPE : 0u) |
                (c->use_index ? (u32)COMPLETION_REQUEST_INDEX : 0u);
     u32 word_start = ucp_word_start(e);
     r->refine_base = c->list_wanted && c->in_word && word_start == c->posted_word_start ? c->list_seq : 0u;
@@ -109,9 +110,9 @@ static void ucp_post(UiCompletion* c, EditorBuffer* e) {
         c->in_word = 1;
     }
     if (c->signature_wanted) c->signature_seq = seq;
-    if (c->action_wanted) {
-        c->action_seq = seq;
-        c->action_version = e->version;
+    if (c->quick_wanted) {
+        c->quick_seq = seq;
+        c->quick_version = e->version;
     }
     c->text_version = e->version;
     c->caret = r->caret;
@@ -276,28 +277,95 @@ void ui_completion_parameter_info(UiCompletion* c, EditorBuffer* e) {
     c->signature_wanted = 1;
     c->editor = e;
     c->pending = 1;
-    // On a C# var the answer offers Use Explicit Type instead.
-    ucp_close_action(c);
-    c->action_wanted = c->language == SOURCE_CSHARP && ucp_single_caret(e);
+    ucp_close_quick(c);
 }
 
-// Writes the type the quick action offers in place of its `var`, when the
+// Shows the quick actions menu: Use Explicit Type when `type` names a known
+// type, then the host's commands offered when it was asked for.
+static void ucp_open_quick(UiCompletion* c, EditorBuffer* e, const CompletionExplicitType* type) {
+    c->quick_count = 0;
+    if (type && type->var_len == 3 && type->len && type->len <= sizeof(type->text)) {
+        c->action = *type;
+        UiQuickItem* item = &c->quick_items[c->quick_count++];
+        item->kind = UI_QUICK_EXPLICIT_TYPE;
+        item->command = 0;
+        item->label = STR("Use explicit type ");
+        item->code = str_make(c->action.text, c->action.len);
+    }
+    for (u32 i = 0; i < c->quick_offered_count && c->quick_count < UI_QUICK_MAX_ITEMS; ++i) {
+        UiQuickItem* item = &c->quick_items[c->quick_count++];
+        item->kind = UI_QUICK_COMMAND;
+        item->command = c->quick_offered[i].command;
+        item->label = c->quick_offered[i].label;
+        item->code = str_make("", 0);
+    }
+    c->quick_selected = 0;
+    c->quick_open = 1;
+    c->editor = e;
+    c->text_version = e->version;
+    c->caret = ucp_head(e);
+}
+
+void ui_completion_quick_actions(UiCompletion* c, EditorBuffer* e) {
+    if (!c->enabled || !c->worker) return;
+    ui_completion_close(c);
+    c->quick_offered_count = 0;
+    u32 offered = MIN(c->quick_command_count, (u32)UI_QUICK_MAX_COMMANDS);
+    for (u32 i = 0; i < offered; ++i) {
+        const UiQuickCommand* q = &c->quick_commands[i];
+        if (q->command && q->label.len) c->quick_offered[c->quick_offered_count++] = *q;
+    }
+    if (c->language == SOURCE_CSHARP && ucp_single_caret(e)) {
+        // The worker says whether the caret is on a var and what it stands for.
+        c->editor = e;
+        c->quick_wanted = 1;
+        c->pending = 1;
+    } else {
+        ucp_open_quick(c, e, 0);
+    }
+}
+
+u32 ui_completion_take_command(UiCompletion* c) {
+    u32 command = c->quick_chosen;
+    c->quick_chosen = 0;
+    return command;
+}
+
+// Writes the type Use Explicit Type offers in place of its `var`, when the
 // document is still the one it answers for.
 static void ucp_apply_action(UiCompletion* c, EditorBuffer* e) {
     const CompletionExplicitType* a = &c->action;
     u32 end = a->var_start + a->var_len;
     char word[4] = {};
-    b32 same = a->len && a->var_len == 3 && e->version == c->action_version && end <= editor_length(e) &&
+    b32 same = a->len && a->var_len == 3 && e->version == c->quick_version && end <= editor_length(e) &&
                ucp_single_caret(e);
     if (same) {
         editor_copy(e, a->var_start, end, word);
         same = memcmp(word, "var", 3) == 0;
     }
-    ucp_close_action(c);
+    ucp_close_quick(c);
     if (same) {
         editor_set_caret(e, end, a->var_start);
         editor_insert(e, str_make(a->text, a->len));
     }
+    if (!ucp_wanted(c)) c->editor = 0;
+}
+
+// Runs the quick action chosen: Use Explicit Type here, a host command by
+// handing it to the host.
+static void ucp_run_quick(UiCompletion* c, EditorBuffer* e, u32 row) {
+    if (row >= c->quick_count) {
+        ucp_close_quick(c);
+        if (!ucp_wanted(c)) c->editor = 0;
+        return;
+    }
+    UiQuickItem item = c->quick_items[row];
+    if (item.kind == UI_QUICK_EXPLICIT_TYPE) {
+        ucp_apply_action(c, e);
+        return;
+    }
+    ucp_close_quick(c);
+    c->quick_chosen = item.command;
     if (!ucp_wanted(c)) c->editor = 0;
 }
 
@@ -320,16 +388,28 @@ b32 ui_completion_key(UiCompletion* c, Ui* ui, EditorBuffer* e, const UiKeyEvent
         ui_completion_list_members(c, e);
         return 1;
     }
+    if (k->key == UI_KEY_ENTER && mods == UI_MOD_ALT) {
+        ui_completion_quick_actions(c, e);
+        return 1;
+    }
     if (c->editor != e) return 0;
-    if (c->action_open) {
+    if (c->quick_wanted && mods == 0 && k->key == UI_KEY_ESCAPE) {
+        ucp_close_quick(c);
+        if (!ucp_wanted(c)) c->editor = 0;
+        return 1;
+    }
+    if (c->quick_open) {
         if (mods == 0 && (k->key == UI_KEY_ENTER || k->key == UI_KEY_TAB)) {
-            if (c->action.len) ucp_apply_action(c, e);
-            else ucp_close_action(c);
+            ucp_run_quick(c, e, c->quick_selected);
             return 1;
         }
-        if (mods == 0 && (k->key == UI_KEY_UP || k->key == UI_KEY_DOWN)) return 1;   // one choice
+        if (mods == 0 && (k->key == UI_KEY_UP || k->key == UI_KEY_DOWN)) {
+            u32 n = c->quick_count;
+            if (n) c->quick_selected = (c->quick_selected % n + (k->key == UI_KEY_UP ? n - 1 : 1)) % n;
+            return 1;
+        }
         b32 escape = mods == 0 && k->key == UI_KEY_ESCAPE;
-        ucp_close_action(c);
+        ucp_close_quick(c);
         if (!ucp_wanted(c)) c->editor = 0;
         if (escape) return 1;
         if (c->editor != e) return 0;
@@ -710,49 +790,67 @@ static void ucp_draw_signature(UiCompletion* c, Ui* ui, const UiEditorResult* r)
     ui_set_layer(ui, previous_layer);
 }
 
-// The quick action under the caret's line: "Use explicit type 'T'", or
-// that the type is not known.
-static void ucp_draw_action(UiCompletion* c, Ui* ui, EditorBuffer* e, const UiEditorResult* r) {
+// The quick actions menu under the caret's line: one row per action, or
+// that there is nothing to do here.
+static void ucp_draw_quick(UiCompletion* c, Ui* ui, EditorBuffer* e, const UiEditorResult* r) {
     const UiColors* col = &ui->colors;
     const UiMetrics* m = &ui->m;
     UiViewport* vp = ui->vp;
     const DrawFont* code = &ui->font[UI_FONT_CODE];
-    const CompletionExplicitType* a = &c->action;
     f32 pad = MAX(ucp_round(2.0f * m->scale), 1.0f);
     f32 gap = m->padding;
     f32 row_h = ucp_round(MAX(code->line_height, ui->font[UI_FONT_UI].line_height) + 4.0f * m->scale);
-    String label = a->len ? STR("Use explicit type ") : STR("The type of this var is not known");
-    String type = str_make(a->text, a->len);
-    f32 label_w = ui_text_width(ui, UI_FONT_UI, label);
-    f32 type_w = a->len ? draw_text_width(code, type) : 0.0f;
-    f32 w = ucp_round(MIN(label_w + type_w + 2.0f * gap + 2.0f * pad, vp->width));
-    f32 h = row_h + 2.0f * pad;
+    u32 count = c->quick_count;
+    u32 rows = MAX(count, 1u);
+    String none = STR("No quick actions here");
+    f32 widest = count ? 0.0f : ui_text_width(ui, UI_FONT_UI, none);
+    for (u32 i = 0; i < count; ++i) {
+        const UiQuickItem* item = &c->quick_items[i];
+        f32 w = ui_text_width(ui, UI_FONT_UI, item->label) + (item->code.len ? draw_text_width(code, item->code) : 0.0f);
+        widest = MAX(widest, w);
+    }
+    f32 w = ucp_round(MIN(widest + 2.0f * gap + 2.0f * pad, vp->width));
+    f32 h = row_h * (f32)rows + 2.0f * pad;
     f32 x = MAX(MIN(r->caret_x - gap, vp->width - w), 0.0f);
     f32 y = r->caret_y + r->line_height;
     if (y + h > vp->height && r->caret_y - h >= 0.0f) y = r->caret_y - h;
     UiRect rect = ui_snap(ui_rect(x, y, x + w, y + h));
     u32 previous_layer = ui_set_layer(ui, UI_LAYER_POPUP);
     ui_reset_clip(ui);
-    UiId id = ui_id(ui, STR("explicit type"));
+    UiId id = ui_id(ui, STR("quick actions"));
     ui_register_hit(ui, id, rect, 0);
     ui_fill(ui, rect, col->popup_border);
     ui_fill(ui, ui_shrink(rect, m->border), col->popup);
-    UiRect row = ui_shrink(rect, pad);
-    UiResponse resp = ui_interact(ui, ui_part_id(id, 1), row, 0);
-    if (a->len) ui_fill(ui, row, resp.hovered ? col->popup_hover : col->selection);
-    ui_set_clip(ui, row);
-    UiRect text = ui_rect(row.x0 + gap, row.y0, row.x1 - gap, row.y1);
-    ui_text(ui, UI_FONT_UI, text, label, a->len ? col->text : col->text_dim, UI_ALIGN_LEFT);
-    if (a->len) {
-        f32 baseline = ucp_round(row.y0 + (row_h + code->ascent - code->descent) * 0.5f);
-        draw_text_at(&ui->layers[ui->layer], code, text.x0 + label_w, text.x0 + label_w, baseline, type,
-                     col->code[SYNTAX_TYPE]);
+    UiRect inner = ui_shrink(rect, pad);
+    u32 pressed = INVALID_INDEX;
+    for (u32 i = 0; i < rows; ++i) {
+        UiRect row = ui_rect(inner.x0, inner.y0 + row_h * (f32)i, inner.x1, inner.y0 + row_h * (f32)(i + 1));
+        row.y1 = MIN(row.y1, inner.y1);
+        UiResponse resp = ui_interact(ui, ui_part_id(id, 1 + i), row, 0);
+        ui_set_clip(ui, row);
+        UiRect text = ui_rect(row.x0 + gap, row.y0, row.x1 - gap, row.y1);
+        if (!count) {
+            ui_text(ui, UI_FONT_UI, text, none, col->text_dim, UI_ALIGN_LEFT);
+            if (resp.pressed) pressed = 0;
+            ui_reset_clip(ui);
+            continue;
+        }
+        const UiQuickItem* item = &c->quick_items[i];
+        if (resp.hovered) ui_fill(ui, row, col->popup_hover);
+        else if (i == c->quick_selected) ui_fill(ui, row, col->selection);
+        ui_text(ui, UI_FONT_UI, text, item->label, col->text, UI_ALIGN_LEFT);
+        if (item->code.len) {
+            f32 label_w = ui_text_width(ui, UI_FONT_UI, item->label);
+            f32 baseline = ucp_round(row.y0 + (row_h + code->ascent - code->descent) * 0.5f);
+            draw_text_at(&ui->layers[ui->layer], code, text.x0 + label_w, text.x0 + label_w, baseline, item->code,
+                         col->code[SYNTAX_TYPE]);
+        }
+        ui_reset_clip(ui);
+        if (resp.pressed) pressed = i;
     }
-    ui_reset_clip(ui);
     ui_set_layer(ui, previous_layer);
-    if (resp.pressed) {
-        if (a->len) ucp_apply_action(c, e);
-        else ucp_close_action(c);
+    if (pressed != INVALID_INDEX) {
+        ucp_run_quick(c, e, pressed);
         vp->needs_frame = 1;
     }
 }
@@ -772,19 +870,13 @@ static void ucp_update_signature(UiCompletion* c) {
     }
 }
 
-// Use Explicit Type shows when the answer says the caret is on a C# var;
-// it takes the place of parameter info.
-static void ucp_update_action(UiCompletion* c) {
+// The quick actions menu shows once the worker has said whether the caret
+// is on a var and what it stands for.
+static void ucp_update_quick(UiCompletion* c, EditorBuffer* e) {
     const CompletionResult* r = c->result;
-    if (!c->action_wanted || !r || c->pending || r->seq < c->action_seq) return;
-    c->action_wanted = 0;
-    if (r->explicit_seq == c->action_seq && r->explicit_type.var_len) {
-        c->action = r->explicit_type;
-        c->action_open = 1;
-        c->signature_wanted = 0;
-        c->signature_open = 0;
-    }
-    if (!ucp_wanted(c)) c->editor = 0;
+    if (!c->quick_wanted || !r || c->pending || r->seq < c->quick_seq) return;
+    c->quick_wanted = 0;
+    ucp_open_quick(c, e, r->explicit_seq == c->quick_seq ? &r->explicit_type : 0);
 }
 
 // Asks for the chosen item's declaration when the choice changed (or a newer
@@ -808,7 +900,7 @@ void ui_completion_frame(UiCompletion* c, Ui* ui, EditorBuffer* e, const UiEdito
     }
     ui_completion_take(c);
     if (result->pressed) {
-        ucp_close_action(c);
+        ucp_close_quick(c);
         ucp_close_list(c);
         if (c->signature_wanted) {
             c->editor = e;
@@ -820,7 +912,7 @@ void ui_completion_frame(UiCompletion* c, Ui* ui, EditorBuffer* e, const UiEdito
     // the list closes, parameter info follows the caret.
     u32 head = ucp_head(e);
     if (!c->pending && (e->version != c->text_version || head != c->caret)) {
-        ucp_close_action(c);
+        ucp_close_quick(c);
         if (c->list_wanted) ucp_close_list(c);
         if (c->signature_wanted) {
             c->editor = e;
@@ -833,12 +925,12 @@ void ui_completion_frame(UiCompletion* c, Ui* ui, EditorBuffer* e, const UiEdito
     ucp_update_list(c, e);
     if (e->version != version) ui->vp->needs_frame = 1; // Complete Word inserted
     ucp_update_signature(c);
-    ucp_update_action(c);
+    ucp_update_quick(c, e);
     ucp_update_description(c);
     if (c->editor != e || !result->caret_visible) return;
-    if (c->action_open) {
+    if (c->quick_open) {
         u32 before = e->version;
-        ucp_draw_action(c, ui, e, result);
+        ucp_draw_quick(c, ui, e, result);
         if (e->version != before) {
             // Written: the caret moved with it.
             c->text_version = e->version;

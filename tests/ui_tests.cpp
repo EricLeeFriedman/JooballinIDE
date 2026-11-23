@@ -2228,9 +2228,9 @@ static void test_completion_view(void) {
     arena_restore(mark);
 }
 
-// Where the Use Explicit Type popup is on screen (from the last frame's hits).
-static b32 explicit_type_point(Rig* rig, f32* x, f32* y) {
-    UiId want = ui_part_id(ui_id(&rig->ui, STR("explicit type")), 1);
+// Where row `row` of the quick actions menu is on screen (from the last frame's hits).
+static b32 quick_action_point(Rig* rig, u32 row, f32* x, f32* y) {
+    UiId want = ui_part_id(ui_id(&rig->ui, STR("quick actions")), 1 + (u64)row);
     for (f32 py = 0.5f; py < rig->vp.height; py += 1.0f) {
         for (f32 px = 0.5f; px < rig->vp.width; px += 4.0f) {
             u8 flags, layer;
@@ -2256,7 +2256,11 @@ static void caret_at(const char* find, u32 offset) {
     CHECK(!"caret_at: text not found");
 }
 
-static void test_explicit_type_view(void) {
+static String quick_label(u32 row) {
+    return row < g_completion.quick_count ? g_completion.quick_items[row].label : str_make("", 0);
+}
+
+static void test_quick_actions_view(void) {
     ArenaMark mark = arena_mark(&g_arena);
     Rig rig;
     rig_init(&rig, 480.0f, 240.0f);
@@ -2278,74 +2282,138 @@ static void test_explicit_type_view(void) {
     ui_set_focus(&rig.ui, ui_id(&rig.ui, STR("editor")));
     build_completion(&rig, &view);
 
-    // Ctrl+Shift+Space on a var offers its type; Enter writes it, and one
-    // undo brings the var back.
+    // Alt+Enter on a var offers Use Explicit Type; Enter writes it, and one
+    // undo brings the var back. Alt+Enter types nothing.
     caret_at("var list", 1);
-    rig_key(&rig, UI_KEY_SPACE, UI_MOD_CTRL | UI_MOD_SHIFT);
-    ui_input_char(&rig.vp.input, ' ');
+    rig_key(&rig, UI_KEY_ENTER, UI_MOD_ALT);
     build_completion(&rig, &view);
-    CHECK(g_completion.action_open && strcmp(g_completion.action.text, "List<string>") == 0);
-    CHECK(caret_line() == STR("        var list = new List<string>();"));   // no space typed
+    CHECK(g_completion.quick_open && g_completion.quick_count == 1);
+    CHECK(g_completion.quick_items[0].kind == UI_QUICK_EXPLICIT_TYPE);
+    CHECK(g_completion.quick_items[0].code == STR("List<string>"));
+    CHECK(caret_line() == STR("        var list = new List<string>();"));
     f32 x = 0.0f, y = 0.0f;
-    CHECK(explicit_type_point(&rig, &x, &y));
+    CHECK(quick_action_point(&rig, 0, &x, &y));
     rig_key(&rig, UI_KEY_ENTER, 0);
     build_completion(&rig, &view);
-    CHECK(!g_completion.action_open && caret_line() == STR("        List<string> list = new List<string>();"));
+    CHECK(!g_completion.quick_open && caret_line() == STR("        List<string> list = new List<string>();"));
     CHECK(editor_undo(&g_editor) && caret_line() == STR("        var list = new List<string>();"));
     build_completion(&rig, &view);
 
+    // Ctrl+Shift+Space is parameter info only: it offers no quick action.
+    caret_at("var count", 1);
+    rig_key(&rig, UI_KEY_SPACE, UI_MOD_CTRL | UI_MOD_SHIFT);
+    build_completion(&rig, &view);
+    CHECK(!g_completion.quick_open && caret_line() == STR("        var count = 5;"));
+
     // Escape closes it, and so does any other key, which does its usual work.
     caret_at("var count", 0);
-    rig_key(&rig, UI_KEY_SPACE, UI_MOD_CTRL | UI_MOD_SHIFT);
+    rig_key(&rig, UI_KEY_ENTER, UI_MOD_ALT);
     build_completion(&rig, &view);
-    CHECK(g_completion.action_open && strcmp(g_completion.action.text, "int") == 0);
+    CHECK(g_completion.quick_open && g_completion.quick_items[0].code == STR("int"));
     rig_key(&rig, UI_KEY_ESCAPE, 0);
     build_completion(&rig, &view);
-    CHECK(!g_completion.action_open && caret_line() == STR("        var count = 5;"));
-    rig_key(&rig, UI_KEY_SPACE, UI_MOD_CTRL | UI_MOD_SHIFT);
+    CHECK(!g_completion.quick_open && caret_line() == STR("        var count = 5;"));
+    rig_key(&rig, UI_KEY_ENTER, UI_MOD_ALT);
     build_completion(&rig, &view);
-    CHECK(g_completion.action_open);
+    CHECK(g_completion.quick_open);
     rig_key(&rig, UI_KEY_END, 0);
     build_completion(&rig, &view);
-    CHECK(!g_completion.action_open && caret_line() == STR("        var count = 5;"));
+    CHECK(!g_completion.quick_open && caret_line() == STR("        var count = 5;"));
 
     // A click writes it.
     caret_at("var count", 3);
-    rig_key(&rig, UI_KEY_SPACE, UI_MOD_CTRL | UI_MOD_SHIFT);
+    rig_key(&rig, UI_KEY_ENTER, UI_MOD_ALT);
     build_completion(&rig, &view);
     build_completion(&rig, &view);
-    CHECK(g_completion.action_open && explicit_type_point(&rig, &x, &y));
+    CHECK(g_completion.quick_open && quick_action_point(&rig, 0, &x, &y));
     rig_move(&rig, x, y);
     rig_press(&rig, UI_BUTTON_LEFT);
     rig_release(&rig, UI_BUTTON_LEFT);
     build_completion(&rig, &view);
-    CHECK(!g_completion.action_open && caret_line() == STR("        int count = 5;"));
+    CHECK(!g_completion.quick_open && caret_line() == STR("        int count = 5;"));
 
-    // A type that is not known is said to be; Enter then writes nothing.
+    // Only what applies is offered: a var whose type is not known offers
+    // nothing, and the menu says so; Enter then writes nothing.
     caret_at("var u", 1);
-    rig_key(&rig, UI_KEY_SPACE, UI_MOD_CTRL | UI_MOD_SHIFT);
+    rig_key(&rig, UI_KEY_ENTER, UI_MOD_ALT);
     build_completion(&rig, &view);
-    CHECK(g_completion.action_open && g_completion.action.len == 0);
+    CHECK(g_completion.quick_open && g_completion.quick_count == 0);
+    CHECK(quick_action_point(&rig, 0, &x, &y));
     rig_key(&rig, UI_KEY_ENTER, 0);
     build_completion(&rig, &view);
-    CHECK(!g_completion.action_open && caret_line() == STR("        var u = Unknown();"));
+    CHECK(!g_completion.quick_open && caret_line() == STR("        var u = Unknown();"));
+    CHECK(ui_completion_take_command(&g_completion) == 0);
 
-    // Anywhere else Ctrl+Shift+Space is parameter info, as before.
-    caret_at("F();", 2);
-    rig_key(&rig, UI_KEY_SPACE, UI_MOD_CTRL | UI_MOD_SHIFT);
+    // The host's commands follow (Rename in the IDE). Up and Down choose;
+    // Enter hands the chosen command to the host instead of running it.
+    g_completion.quick_commands[0].label = STR("Rename...");
+    g_completion.quick_commands[0].command = 42;
+    g_completion.quick_commands[1].label = STR("Other...");
+    g_completion.quick_commands[1].command = 7;
+    g_completion.quick_command_count = 2;
+    caret_at("int count", 1);
+    rig_key(&rig, UI_KEY_ENTER, UI_MOD_ALT);
     build_completion(&rig, &view);
-    CHECK(!g_completion.action_open);
+    CHECK(g_completion.quick_open && g_completion.quick_count == 2);
+    CHECK(quick_label(0) == STR("Rename...") && quick_label(1) == STR("Other..."));
+    rig_key(&rig, UI_KEY_DOWN, 0);
+    build_completion(&rig, &view);
+    CHECK(g_completion.quick_open && g_completion.quick_selected == 1);
+    rig_key(&rig, UI_KEY_DOWN, 0);   // wraps
+    build_completion(&rig, &view);
+    CHECK(g_completion.quick_selected == 0);
+    rig_key(&rig, UI_KEY_UP, 0);
+    build_completion(&rig, &view);
+    CHECK(g_completion.quick_selected == 1);
+    rig_key(&rig, UI_KEY_ENTER, 0);
+    build_completion(&rig, &view);
+    u32 taken = ui_completion_take_command(&g_completion);
+    CHECK(!g_completion.quick_open && taken == 7 && ui_completion_take_command(&g_completion) == 0);
+    CHECK(caret_line() == STR("        int count = 5;"));
 
-    // A document changed between the question and the click is left alone.
+    // On a var, Use Explicit Type comes first, then the host's commands; a
+    // click on a command hands it over.
+    g_completion.quick_command_count = 1;
+    caret_at("var list", 1);
+    rig_key(&rig, UI_KEY_ENTER, UI_MOD_ALT);
+    build_completion(&rig, &view);
+    build_completion(&rig, &view);
+    CHECK(g_completion.quick_open && g_completion.quick_count == 2);
+    CHECK(g_completion.quick_items[0].kind == UI_QUICK_EXPLICIT_TYPE && quick_label(1) == STR("Rename..."));
+    CHECK(quick_action_point(&rig, 1, &x, &y));
+    rig_move(&rig, x, y);
+    rig_press(&rig, UI_BUTTON_LEFT);
+    rig_release(&rig, UI_BUTTON_LEFT);
+    build_completion(&rig, &view);
+    CHECK(!g_completion.quick_open && ui_completion_take_command(&g_completion) == 42);
+    CHECK(caret_line() == STR("        var list = new List<string>();"));
+    rig_move(&rig, 1.0f, 1.0f);
+
+    // Outside C# the host's commands show at once (no question to the worker).
+    g_completion.language = SOURCE_C_FAMILY;
+    caret_at("F();", 1);
+    rig_key(&rig, UI_KEY_ENTER, UI_MOD_ALT);
+    build_frame(&rig, &view);
+    CHECK(g_completion.quick_open && g_completion.quick_count == 1 && quick_label(0) == STR("Rename..."));
+    rig_key(&rig, UI_KEY_ESCAPE, 0);
+    build_frame(&rig, &view);
+    CHECK(!g_completion.quick_open);
+    g_completion.language = SOURCE_CSHARP;
+    g_completion.quick_command_count = 0;
+
+    // A document changed between the question and the choice is left alone.
     caret_at("var u", 1);
-    rig_key(&rig, UI_KEY_SPACE, UI_MOD_CTRL | UI_MOD_SHIFT);
+    rig_key(&rig, UI_KEY_ENTER, UI_MOD_ALT);
     build_completion(&rig, &view);
-    CHECK(g_completion.action_open);
+    CHECK(g_completion.quick_open && g_completion.quick_count == 0);
     g_completion.action.var_start += 1;   // as if the text moved under it
+    g_completion.action.var_len = 3;
     g_completion.action.len = 3;
+    g_completion.quick_items[0].kind = UI_QUICK_EXPLICIT_TYPE;
+    g_completion.quick_count = 1;
     rig_key(&rig, UI_KEY_ENTER, 0);
     build_completion(&rig, &view);
-    CHECK(!g_completion.action_open && caret_line() == STR("        var u = Unknown();"));
+    CHECK(!g_completion.quick_open && caret_line() == STR("        var u = Unknown();"));
     arena_restore(mark);
 }
 
@@ -3155,7 +3223,7 @@ int main(void) {
         CHECK(dotnet_colors_memory_required() < MB(4));
     }
     test_completion_view();
-    test_explicit_type_view();
+    test_quick_actions_view();
     test_completion_golden();
     completion_worker_shutdown(&g_worker);
     test_dock_view();
