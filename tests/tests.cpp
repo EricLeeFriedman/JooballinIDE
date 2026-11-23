@@ -13725,6 +13725,194 @@ static void test_git_diff(void) {
     CHECK(git_diff_base(&s) == INVALID_INDEX);
 }
 
+struct TestGitVisit {
+    u32  count;
+    char first[32];
+};
+
+static void test_git_visit(void* user, String path) {
+    TestGitVisit* v = (TestGitVisit*)user;
+    if (!v->count++) snprintf(v->first, sizeof(v->first), "%.*s", (int)path.len, path.data);
+}
+
+// Git Changes: the list is made from git status and git diff HEAD; what Git
+// is asked to do with a file names it as a literal path after "--".
+static void test_git_changes(void) {
+    static u8 block[MB(1)];
+    Arena arena;
+    arena_init(&arena, block, sizeof(block), "git changes");
+    static GitDiffList d;
+    memset(&d, 0, sizeof(d));
+    // Status: a staged and changed file, a deletion in the working tree, a
+    // staged rename, an untracked file, a conflict, garbage, and an entry
+    // cut short at the end.
+    static const char status_bytes[] = "MM src/main.cpp\0"
+                                       " D old.h\0"
+                                       "R  docs/new name.md\0docs/old.md\0"
+                                       "?? notes.txt\0"
+                                       "UU merge.cpp\0"
+                                       "x\0"
+                                       "A  half";
+    String status = str_make(status_bytes, sizeof(status_bytes) - 1);
+    char diff_text[4096];
+    u32 used = (u32)snprintf(diff_text, sizeof(diff_text), "%s",
+                             "diff --git a/docs/old.md b/docs/new name.md\n"
+                             "similarity index 100%\n"
+                             "rename from docs/old.md\n"
+                             "rename to docs/new name.md\n"
+                             "diff --git a/old.h b/old.h\n"
+                             "deleted file mode 100644\n"
+                             "--- a/old.h\n"
+                             "+++ /dev/null\n"
+                             "@@ -1 +0,0 @@\n"
+                             "-x\n"
+                             "diff --git a/src/main.cpp b/src/main.cpp\n"
+                             "--- a/src/main.cpp\n"
+                             "+++ b/src/main.cpp\n"
+                             "@@ -1 +1,2 @@\n"
+                             " a\n"
+                             "+b\n");
+    // The untracked file's text joins the diff as all added.
+    u32 n = git_untracked_diff(STR("notes.txt"), STR("one\ntwo"), 1, diff_text + used, sizeof(diff_text) - used);
+    CHECK(n > 0);
+    String untracked_text = str_make(diff_text + used, n);
+    CHECK(str_find(untracked_text, STR("new file mode"), 0) != INVALID_INDEX);
+    CHECK(str_find(untracked_text, STR("@@ -0,0 +1,2 @@\n+one\n+two\n\\ No newline at end of file\n"), 0) != INVALID_INDEX);
+    used += n;
+    git_changes_make(&arena, status, 0, str_make(diff_text, used), 0, &d);
+    CHECK(arena.used == 0);   // the table is given back
+    CHECK(d.file_count == 5 && d.dropped == 0 && !d.truncated);
+    CHECK_STR(git_diff_path(&d, 0), "docs/new name.md");
+    CHECK(d.flags[0] == (GIT_DIFF_RENAMED | GIT_DIFF_STAGED));
+    CHECK_STR(git_diff_orig_path(&d, 0), "docs/old.md");
+    CHECK_STR(git_diff_path(&d, 1), "old.h");
+    CHECK(d.flags[1] == (GIT_DIFF_DELETED | GIT_DIFF_UNSTAGED) && d.dels[1] == 1);
+    CHECK_STR(git_diff_path(&d, 2), "src/main.cpp");
+    CHECK(d.flags[2] == (GIT_DIFF_STAGED | GIT_DIFF_UNSTAGED) && d.adds[2] == 1);
+    CHECK(git_diff_orig_path(&d, 2).len == 0);
+    CHECK_STR(git_diff_path(&d, 3), "notes.txt");
+    CHECK(d.flags[3] == (GIT_DIFF_UNTRACKED | GIT_DIFF_UNSTAGED | GIT_DIFF_ADDED) && d.adds[3] == 2);
+    // In the status, not in the diff: listed after, with no text.
+    CHECK_STR(git_diff_path(&d, 4), "merge.cpp");
+    CHECK((d.flags[4] & GIT_DIFF_CONFLICT) && d.text_len[4] == 0);
+    CHECK(git_diff_path(&d, 5).len == 0);   // garbage and the entry cut short are not listed
+    CHECK(git_changes_any_staged(&d));
+    // Arguments for a file: its path, and a rename's old path.
+    char arg[GIT_ARG_CAPACITY];
+    CHECK(git_change_arg(&d, 0, arg, sizeof(arg)) > 0);
+    CHECK_STR(str_cstr(arg), "T docs/new name.md\nT docs/old.md");
+    CHECK(git_change_arg(&d, 3, arg, sizeof(arg)) > 0);
+    CHECK_STR(str_cstr(arg), "U notes.txt");
+    CHECK(git_change_arg(&d, 99, arg, sizeof(arg)) == 0);
+    CHECK(git_change_arg(&d, 0, arg, 10) == 0);   // does not fit
+    // The untracked files, in order.
+    TestGitVisit visit;
+    memset(&visit, 0, sizeof(visit));
+    git_status_untracked(status, test_git_visit, &visit);
+    CHECK(visit.count == 1 && strcmp(visit.first, "notes.txt") == 0);
+    // Binary, empty and too large untracked files.
+    char small[256];
+    n = git_untracked_diff(STR("logo.png"), STR(""), 0, small, sizeof(small));
+    CHECK(str_find(str_make(small, n), STR("Binary files /dev/null and b/logo.png differ"), 0) != INVALID_INDEX);
+    n = git_untracked_diff(STR("empty.txt"), STR(""), 1, small, sizeof(small));
+    CHECK(n > 0 && str_find(str_make(small, n), STR("@@"), 0) == INVALID_INDEX);
+    CHECK(git_untracked_diff(STR("a.txt"), STR("line\n"), 1, small, 20) == 0);
+    CHECK(git_untracked_diff(STR(""), STR("x"), 1, small, sizeof(small)) == 0);
+    // A path with a space ends its "+++" line with a tab, which is not part of it.
+    git_changes_make(&arena, STR(""), 0, STR("diff --git a/a b.txt b/a b.txt\n--- a/a b.txt\t\n+++ b/a b.txt\t\n@@ -1 +1 @@\n-a\n+b\n"), 0,
+                     &d);
+    CHECK(d.file_count == 1);
+    CHECK_STR(git_diff_path(&d, 0), "a b.txt");
+    // Garbage and cut status output never read outside it.
+    const char* garbage[] = { "", "\0\0\0", "R  a", "R  a\0", "?? ", "MM\0", "?? x\0R  y\0" };
+    for (u32 i = 0; i < ARRAY_COUNT(garbage); ++i) {
+        git_changes_make(&arena, str_cstr(garbage[i]), 1, STR(""), 0, &d);
+        CHECK(d.file_count <= 1 && d.truncated);
+    }
+
+    // The command lines.
+    static GitState s;
+    memset(&s, 0, sizeof(s));
+    String args[GIT_MAX_ARGUMENTS];
+    CHECK(git_op_check(GIT_OP_CHANGES, &s, STR("")) != 0);   // no repository
+    s.found = 1;
+    git_parse_head(STR("ref: refs/heads/main"), &s);
+    CHECK(git_op_check(GIT_OP_CHANGES, &s, STR("")) == 0);
+    n = git_op_arguments(GIT_OP_CHANGES, 0, &s, STR(""), args, ARRAY_COUNT(args));
+    CHECK(n == 7);
+    CHECK_STR(args[3], "status");
+    CHECK_STR(args[5], "-z");
+    CHECK_STR(args[6], "--untracked-files=all");
+    CHECK(git_op_arguments(GIT_OP_CHANGES, 1, &s, STR(""), args, ARRAY_COUNT(args)) == 0);   // no commit yet: no diff
+    memcpy(s.head_commit, TEST_OID_A, 40);
+    s.head_commit_len = 40;
+    n = git_op_arguments(GIT_OP_CHANGES, 1, &s, STR(""), args, ARRAY_COUNT(args));
+    CHECK(n == 11);
+    CHECK_STR(args[4], "diff");
+    CHECK_STR(args[6], "--no-ext-diff");
+    CHECK_STR(args[9], "HEAD");
+    CHECK_STR(args[10], "--");
+    CHECK(git_op_arguments(GIT_OP_CHANGES, 2, &s, STR(""), args, ARRAY_COUNT(args)) == 0);
+    // Stage: one file (both paths of a rename) or every file.
+    n = git_op_arguments(GIT_OP_STAGE, 0, &s, STR("T -rf\nT :(glob)*"), args, ARRAY_COUNT(args));
+    CHECK(n == 6);
+    CHECK_STR(args[0], "--literal-pathspecs");
+    CHECK_STR(args[1], "add");
+    CHECK_STR(args[3], "--");
+    CHECK_STR(args[4], "-rf");
+    CHECK_STR(args[5], ":(glob)*");
+    CHECK(git_op_arguments(GIT_OP_STAGE, 1, &s, STR("T a"), args, ARRAY_COUNT(args)) == 0);
+    CHECK(git_op_arguments(GIT_OP_STAGE, 0, &s, STR(""), args, ARRAY_COUNT(args)) == 4);
+    n = git_op_arguments(GIT_OP_UNSTAGE, 0, &s, STR("T a.cpp"), args, ARRAY_COUNT(args));
+    CHECK(n == 5);
+    CHECK_STR(args[1], "reset");
+    CHECK_STR(args[4], "a.cpp");
+    // What is not a file's argument is refused.
+    const char* bad[] = { "a.cpp", "X a.cpp", "T ", "T a\n\nT b", "T a\rb", "T a\nT b\nT c\nT d\nT e" };
+    for (u32 i = 0; i < ARRAY_COUNT(bad); ++i) {
+        CHECK(git_op_check(GIT_OP_STAGE, &s, str_cstr(bad[i])) != 0);
+        CHECK(git_op_arguments(GIT_OP_UNDO, 0, &s, str_cstr(bad[i]), args, ARRAY_COUNT(args)) == 0);
+    }
+    // Undo: tracked files back to HEAD, then untracked ones deleted.
+    CHECK(git_op_check(GIT_OP_UNDO, &s, STR("")) != 0);   // needs a file
+    n = git_op_arguments(GIT_OP_UNDO, 0, &s, STR("T a.cpp\nU b.txt"), args, ARRAY_COUNT(args));
+    CHECK(n == 7);
+    CHECK_STR(args[1], "restore");
+    CHECK_STR(args[2], "--source=HEAD");
+    CHECK_STR(args[5], "--");
+    CHECK_STR(args[6], "a.cpp");
+    n = git_op_arguments(GIT_OP_UNDO, 1, &s, STR("T a.cpp\nU b.txt"), args, ARRAY_COUNT(args));
+    CHECK(n == 6);
+    CHECK_STR(args[1], "clean");
+    CHECK_STR(args[4], "--");
+    CHECK_STR(args[5], "b.txt");
+    CHECK(git_op_arguments(GIT_OP_UNDO, 2, &s, STR("T a.cpp\nU b.txt"), args, ARRAY_COUNT(args)) == 0);
+    n = git_op_arguments(GIT_OP_UNDO, 0, &s, STR("U b.txt"), args, ARRAY_COUNT(args));
+    CHECK(n == 6 && args[1] == STR("clean"));
+    CHECK(git_op_arguments(GIT_OP_UNDO, 1, &s, STR("U b.txt"), args, ARRAY_COUNT(args)) == 0);
+    // Commits need a message; Commit All stages every change first.
+    CHECK(git_op_check(GIT_OP_COMMIT, &s, STR("  ")) != 0);
+    static char long_message[GIT_COMMIT_MESSAGE_CAPACITY + 1];
+    memset(long_message, 'a', sizeof(long_message) - 1);
+    CHECK(git_op_check(GIT_OP_COMMIT, &s, str_cstr(long_message)) != 0);
+    n = git_op_arguments(GIT_OP_COMMIT, 0, &s, STR("-Fix \"quotes\""), args, ARRAY_COUNT(args));
+    CHECK(n == 3);
+    CHECK_STR(args[0], "commit");
+    CHECK_STR(args[1], "-m");
+    CHECK_STR(args[2], "-Fix \"quotes\"");
+    CHECK(git_op_arguments(GIT_OP_COMMIT, 1, &s, STR("x"), args, ARRAY_COUNT(args)) == 0);
+    n = git_op_arguments(GIT_OP_COMMIT_ALL, 0, &s, STR("x"), args, ARRAY_COUNT(args));
+    CHECK(n == 2 && args[0] == STR("add") && args[1] == STR("--all"));
+    n = git_op_arguments(GIT_OP_COMMIT_ALL, 1, &s, STR("x"), args, ARRAY_COUNT(args));
+    CHECK(n == 3 && args[0] == STR("commit"));
+    CHECK(git_op_arguments(GIT_OP_COMMIT_ALL, 2, &s, STR("x"), args, ARRAY_COUNT(args)) == 0);
+    // A branch with no commit cannot go back to one.
+    s.head_commit_len = 0;
+    CHECK(git_op_check(GIT_OP_UNDO, &s, STR("T a.cpp")) != 0);
+    CHECK(git_op_check(GIT_OP_UNDO, &s, STR("U a.cpp")) == 0);
+    for (u32 op = GIT_OP_CHANGES; op < GIT_OP_COUNT; ++op) CHECK(git_op_progress(op)[0] != 0);
+}
+
 static volatile u32 g_git_notified = 0;
 
 static void test_git_notify(void* user) {
@@ -13792,7 +13980,7 @@ static void test_git_take_read(void* user, String text, b32 ok) {
 }
 
 static void test_git_worker(void) {
-    static u8 block[GIT_ARENA_SIZE + GIT_READ_MAX_BYTES + GIT_DIFF_CAPACITY + KB(64)];
+    static u8 block[GIT_WORKER_MEMORY + KB(64)];
     Arena arena;
     arena_init(&arena, block, sizeof(block), "git worker");
     static u8 scratch_block[KB(256)];
@@ -13933,12 +14121,12 @@ static void test_git_worker(void) {
     }
     static GitDiffList diff;
     u32 diff_version = 0;
-    CHECK(!git_worker_take_diff(&w, &diff_version, &diff));   // none yet
+    CHECK(!git_worker_take_diff(&w, GIT_DIFF_REMOTE, &diff_version, &diff));   // none yet
     CHECK(git_worker_post(&w, GIT_OP_DIFF, folder, STR("")));
     CHECK(test_git_wait(&w));
     CHECK(git_worker_take(&w, &version, &state, &report) && report.op == GIT_OP_DIFF && report.code == GIT_RESULT_OK);
-    CHECK(git_worker_take_diff(&w, &diff_version, &diff) && diff_version != 0);
-    CHECK(!git_worker_take_diff(&w, &diff_version, &diff));   // once
+    CHECK(git_worker_take_diff(&w, GIT_DIFF_REMOTE, &diff_version, &diff) && diff_version != 0);
+    CHECK(!git_worker_take_diff(&w, GIT_DIFF_REMOTE, &diff_version, &diff));   // once
     CHECK_STR(str_make(diff.base, diff.base_len), "origin/main");
     CHECK(diff.file_count == 2 && !diff.truncated && diff.dropped == 0);
     CHECK_STR(git_diff_path(&diff, 0), "Game.sln");
@@ -13947,13 +14135,95 @@ static void test_git_worker(void) {
     CHECK(diff.adds[1] == 1 && diff.dels[1] == 0 && diff.flags[1] == 0);
     TestGitText text;
     memset(&text, 0, sizeof(text));
-    CHECK(git_worker_diff_text(&w, diff_version, 1, test_git_take_text, &text));
+    CHECK(git_worker_diff_text(&w, GIT_DIFF_REMOTE, diff_version, 1, test_git_take_text, &text));
     CHECK(str_find(str_make(text.text, text.length), STR("+int b;"), 0) != INVALID_INDEX);
-    CHECK(!git_worker_diff_text(&w, diff_version, 2, test_git_take_text, &text));   // no such file
-    CHECK(!git_worker_diff_text(&w, diff_version + 1, 0, test_git_take_text, &text));   // no such diff
+    CHECK(!git_worker_diff_text(&w, GIT_DIFF_REMOTE, diff_version, 2, test_git_take_text, &text));   // no such file
+    CHECK(!git_worker_diff_text(&w, GIT_DIFF_REMOTE, diff_version + 1, 0, test_git_take_text, &text));   // no such diff
     // The diff shows nothing in the Output panel.
     got = git_worker_take_output(&w, output, sizeof(output), &dropped);
     CHECK(str_find(str_make(output, got), STR("> git diff"), 0) == INVALID_INDEX);
+
+    // Git Changes: what differs from HEAD, staged or not, and untracked
+    // files with their text.
+    const char* identity[][3] = { { "config", "user.name", "Test" }, { "config", "user.email", "test@example.com" },
+                                  { "config", "commit.gpgsign", "false" } };
+    for (u32 i = 0; i < ARRAY_COUNT(identity); ++i) CHECK(test_git_run(&scratch, root, identity[i], 3));
+    CHECK(test_git_write(&scratch, root, "Source/new file.txt", "hello\nworld"));
+    static GitDiffList changes;
+    u32 changes_version = 0;
+    CHECK(!git_worker_take_diff(&w, GIT_DIFF_CHANGES, &changes_version, &changes));   // none yet
+    CHECK(git_worker_post(&w, GIT_OP_CHANGES, folder, STR("")));
+    CHECK(test_git_wait(&w));
+    CHECK(git_worker_take(&w, &version, &state, &report) && report.op == GIT_OP_CHANGES && report.code == GIT_RESULT_OK);
+    CHECK(git_worker_take_diff(&w, GIT_DIFF_CHANGES, &changes_version, &changes));
+    CHECK(changes.file_count == 3 && !changes.truncated && changes.dropped == 0);
+    CHECK_STR(git_diff_path(&changes, 0), "Game.sln");
+    CHECK(changes.flags[0] == (GIT_DIFF_DELETED | GIT_DIFF_UNSTAGED));
+    CHECK_STR(git_diff_path(&changes, 1), "Source/a.cpp");
+    CHECK(changes.flags[1] == GIT_DIFF_UNSTAGED && changes.adds[1] == 1);
+    CHECK_STR(git_diff_path(&changes, 2), "Source/new file.txt");
+    CHECK(changes.flags[2] == (GIT_DIFF_UNTRACKED | GIT_DIFF_UNSTAGED | GIT_DIFF_ADDED) && changes.adds[2] == 2);
+    CHECK(!git_changes_any_staged(&changes));
+    memset(&text, 0, sizeof(text));
+    CHECK(git_worker_diff_text(&w, GIT_DIFF_CHANGES, changes_version, 2, test_git_take_text, &text));
+    CHECK(str_find(str_make(text.text, text.length), STR("+world"), 0) != INVALID_INDEX);
+    CHECK(state.changes == 2);   // the tracked ones
+    got = git_worker_take_output(&w, output, sizeof(output), &dropped);
+    CHECK(str_find(str_make(output, got), STR("> git"), 0) == INVALID_INDEX);   // listing shows nothing
+    // Stage one file, then unstage every file: the list comes again each time.
+    char change_arg[GIT_ARG_CAPACITY];
+    CHECK(git_change_arg(&changes, 1, change_arg, sizeof(change_arg)));
+    CHECK(git_worker_post(&w, GIT_OP_STAGE, folder, str_cstr(change_arg)));
+    CHECK(test_git_wait(&w));
+    CHECK(git_worker_take(&w, &version, &state, &report) && report.op == GIT_OP_STAGE && report.code == GIT_RESULT_OK);
+    CHECK(git_worker_take_diff(&w, GIT_DIFF_CHANGES, &changes_version, &changes));
+    CHECK(changes.file_count == 3 && changes.flags[1] == GIT_DIFF_STAGED && git_changes_any_staged(&changes));
+    CHECK(git_worker_post(&w, GIT_OP_UNSTAGE, folder, STR("")));
+    CHECK(test_git_wait(&w));
+    CHECK(git_worker_take(&w, &version, &state, &report) && report.code == GIT_RESULT_OK);
+    CHECK(git_worker_take_diff(&w, GIT_DIFF_CHANGES, &changes_version, &changes));
+    CHECK(changes.flags[1] == GIT_DIFF_UNSTAGED && !git_changes_any_staged(&changes));
+    // Undo: an untracked file is deleted; a deleted one comes back, and the
+    // UI hears the working tree changed.
+    tree_changes = report.tree_changes;
+    CHECK(git_change_arg(&changes, 2, change_arg, sizeof(change_arg)));
+    CHECK(git_worker_post(&w, GIT_OP_UNDO, folder, str_cstr(change_arg)));
+    CHECK(test_git_wait(&w));
+    CHECK(git_worker_take(&w, &version, &state, &report) && report.op == GIT_OP_UNDO && report.code == GIT_RESULT_OK);
+    CHECK(report.tree_changes == tree_changes + 1);
+    CHECK(git_worker_take_diff(&w, GIT_DIFF_CHANGES, &changes_version, &changes) && changes.file_count == 2);
+    CHECK(git_change_arg(&changes, 0, change_arg, sizeof(change_arg)));
+    CHECK(git_worker_post(&w, GIT_OP_UNDO, folder, str_cstr(change_arg)));
+    CHECK(test_git_wait(&w));
+    CHECK(git_worker_take(&w, &version, &state, &report) && report.code == GIT_RESULT_OK);
+    CHECK(git_worker_take_diff(&w, GIT_DIFF_CHANGES, &changes_version, &changes) && changes.file_count == 1);
+    CHECK_STR(git_diff_path(&changes, 0), "Source/a.cpp");
+    {
+        ArenaMark mark = arena_mark(&scratch);
+        CHECK(platform_file_exists(&scratch, path_join_normalize(&scratch, root, STR("Game.sln"), PATH_SEP)));
+        CHECK(!platform_file_exists(&scratch, path_join_normalize(&scratch, root, STR("Source/new file.txt"), PATH_SEP)));
+        arena_restore(mark);
+    }
+    // Commit: a message is needed, and something staged; Commit All stages
+    // every change and commits it.
+    CHECK(git_worker_post(&w, GIT_OP_COMMIT, folder, STR(" ")));
+    CHECK(test_git_wait(&w));
+    CHECK(git_worker_take(&w, &version, &state, &report) && report.code == GIT_RESULT_REFUSED && report.message[0]);
+    CHECK(git_worker_post(&w, GIT_OP_COMMIT, folder, STR("Nothing staged")));
+    CHECK(test_git_wait(&w));
+    CHECK(git_worker_take(&w, &version, &state, &report) && report.code == GIT_RESULT_FAILED);
+    String before_commit = str_make(state.head_commit, state.head_commit_len);
+    char before_commit_text[GIT_OID_CAPACITY];
+    memcpy(before_commit_text, before_commit.data, before_commit.len);
+    CHECK(git_worker_post(&w, GIT_OP_COMMIT_ALL, folder, STR("Add b \"quoted\"")));
+    CHECK(test_git_wait(&w));
+    CHECK(git_worker_take(&w, &version, &state, &report) && report.op == GIT_OP_COMMIT_ALL &&
+          report.code == GIT_RESULT_OK);
+    CHECK(str_make(state.head_commit, state.head_commit_len) != str_make(before_commit_text, before_commit.len));
+    CHECK(git_worker_take_diff(&w, GIT_DIFF_CHANGES, &changes_version, &changes) && changes.file_count == 0);
+    CHECK(state.status_known && state.changes == 0);
+    got = git_worker_take_output(&w, output, sizeof(output), &dropped);
+    CHECK(str_find(str_make(output, got), STR("> git commit -m Add b \"quoted\""), 0) != INVALID_INDEX);
 
     // Clone Repository: the repository (by a file:// URL) into a folder that
     // does not exist yet, below one that does not either. The repository the
@@ -14034,7 +14304,7 @@ static int fake_git(void) {
 // never starts); ops posted afterwards run.
 static void test_git_worker_cancel(void) {
     if (g_self.len == 0) return;
-    static u8 block[GIT_ARENA_SIZE + GIT_READ_MAX_BYTES + GIT_DIFF_CAPACITY + KB(64)];
+    static u8 block[GIT_WORKER_MEMORY + KB(64)];
     Arena arena;
     arena_init(&arena, block, sizeof(block), "git cancel");
     char git[1024];
@@ -14050,6 +14320,11 @@ static void test_git_worker_cancel(void) {
     CHECK(atomic_load_u32(&w.process_live) && atomic_load_u32(&w.running_op) == GIT_OP_SIGN_IN);
     CHECK(git_worker_post(&w, GIT_OP_SIGN_OUT, STR(""), STR("octocat")));   // waits
     CHECK(git_worker_busy(&w));
+    // Listing Git Changes (posted when a document is saved) or a refresh
+    // never replaces the command waiting.
+    CHECK(git_worker_post(&w, GIT_OP_CHANGES, STR(""), STR("")));
+    CHECK(git_worker_post(&w, GIT_OP_REFRESH, STR(""), STR("")));
+    CHECK(w.request_op == GIT_OP_SIGN_OUT);
     u64 start = platform_ticks();
     git_worker_cancel(&w);
     CHECK(test_git_wait(&w));
@@ -15614,6 +15889,7 @@ int main(int argc, char** argv) {
     test_update_curl_config();
     test_update_token_and_settings();
     test_update_parsers_survive_garbage();
+    test_git_changes();
     test_git_worker();
     {
         static u8 self[4096];

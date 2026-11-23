@@ -1635,6 +1635,10 @@ static b32 shell_git_idle(void) {
     return !git_worker_busy(&g_app.git) && g_app.git_report.op == GIT_OP_DIFF;
 }
 
+static b32 shell_git_changes_idle(void) {
+    return !git_worker_busy(&g_app.git) && g_app.git_report.op == GIT_OP_CHANGES;
+}
+
 static b32 shell_git_on_dev(void) {
     return str_make(g_app.git_state.head, g_app.git_state.head_len) == STR("dev") && !git_worker_busy(&g_app.git) &&
            !g_app.git_read_request;
@@ -1711,6 +1715,39 @@ static void test_shell_git(void) {
     app_request_close_panel(panel);
     settle_shell();
     CHECK(dock_find(&g_app.dock, APP_PANEL_GIT_DIFF, 0) == INVALID_INDEX);
+
+    // Git Changes opens its panel and lists the changes in the background;
+    // whatever Git makes of this repository, no dialog opens for it.
+    app_execute(APP_CMD_GIT_CHANGES);
+    panel = dock_find(&g_app.dock, APP_PANEL_GIT_CHANGES, 0);
+    CHECK(panel != INVALID_INDEX && g_app.git_changes_asked);
+    CHECK(shell_wait_until(shell_git_changes_idle));
+    CHECK(!g_app.error_open);
+    // Undo Changes asks first, with Cancel the default: Enter keeps the file
+    // and runs no Git.
+    {
+        GitDiffList* changes = &g_app.git_changes;
+        memcpy(changes->paths, "Game.cpp", 8);
+        changes->paths_used = 8;
+        changes->path_start[0] = 0;
+        changes->path_len[0] = 8;
+        changes->orig_len[0] = 0;
+        changes->text_len[0] = 0;
+        changes->flags[0] = GIT_DIFF_UNSTAGED;
+        changes->file_count = 1;
+    }
+    u32 git_version = g_app.git_version;
+    app_git_undo_ask(0);
+    settle_shell();
+    CHECK(g_app.git_undo_open && strstr(g_app.git_undo_text, "Game.cpp") && g_app.window.viewport.modal != 0);
+    CHECK(!git_worker_busy(&g_app.git));
+    shell_key(VK_RETURN);
+    CHECK(!g_app.git_undo_open && !git_worker_busy(&g_app.git) && g_app.git_version == git_version);
+    char kept[64];
+    CHECK(shell_read_file(dir, L"Game.cpp", kept, sizeof(kept)) && strcmp(kept, "int main() { return 2; }\n") == 0);
+    app_request_close_panel(panel);
+    settle_shell();
+    CHECK(dock_find(&g_app.dock, APP_PANEL_GIT_CHANGES, 0) == INVALID_INDEX);
 
     printf("shell: clone repository\n");
     // Git > Clone Repository asks for a URL and a path; the path follows the
@@ -2421,15 +2458,15 @@ static void test_shell_window(void) {
     s32 item = (s32)m->popup_item_height;
     s32 sep = (s32)m->separator_height;
     // Solution Explorer, New Solution Explorer View, Output, Terminal, Find
-    // Results | Navigate Backward, Navigate Forward | Expand All, Collapse
-    // All | Zoom In, Zoom Out, Reset Zoom | Renderer Statistics, Dark Mode |
-    // Reset Layout.
-    const u32 view_heights[] = { (u32)item, (u32)item, (u32)item, (u32)item, (u32)item, (u32)sep,
-                                 (u32)item, (u32)item, (u32)sep, (u32)item, (u32)item, (u32)sep,
-                                 (u32)item, (u32)item, (u32)item, (u32)sep, (u32)item, (u32)item,
-                                 (u32)sep, (u32)item };
+    // Results, Git Changes | Navigate Backward, Navigate Forward | Expand
+    // All, Collapse All | Zoom In, Zoom Out, Reset Zoom | Renderer
+    // Statistics, Dark Mode | Reset Layout.
+    const u32 view_heights[] = { (u32)item, (u32)item, (u32)item, (u32)item, (u32)item, (u32)item,
+                                 (u32)sep,  (u32)item, (u32)item, (u32)sep,  (u32)item, (u32)item,
+                                 (u32)sep,  (u32)item, (u32)item, (u32)item, (u32)sep,  (u32)item,
+                                 (u32)item, (u32)sep,  (u32)item };
     s32 ix, iy;
-    shell_popup_item(0, view_heights, 17, &ix, &iy);
+    shell_popup_item(0, view_heights, 18, &ix, &iy);
     CHECK(!g_app.ui.light);
     shell_click(ix, iy);
     CHECK(g_app.ui.light && g_app.last_command == APP_CMD_DARK_MODE);

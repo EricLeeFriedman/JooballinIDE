@@ -53,6 +53,21 @@
 // the folder. Git's progress lines (the ones it rewrites in place) are not
 // sent to the Output panel: the newest one is kept for the status bar.
 //
+// Git Changes (Visual Studio's window of that name): the worker lists what
+// differs from HEAD, staged or not, with `git status` and the text of each
+// file's change with `git diff HEAD` (an untracked file's text is read and
+// shown as all added, without running Git). Like Compare with Remote it is
+// a file list and one file's text at a time, in a buffer of its own. The
+// user stages and unstages files (one, or all), undoes a file's changes (a
+// tracked file goes back to HEAD, staged and in the working tree; an
+// untracked one is deleted), and commits what is staged, or every change
+// when nothing is. Each of those lists the changes again when it is done.
+// While the window is open the UI also lists them again when it saves a
+// document or becomes the active application (seeing the changes is what
+// the user asked for by opening it); that never replaces a command waiting
+// to run. Paths go to Git as literal paths, after "--", so a file's name is
+// never taken for an option or a pattern.
+//
 // The worker also reads files for the UI (the open documents, again, after
 // a command changed the working tree), so the UI never touches the disk.
 //
@@ -70,17 +85,23 @@
 #define GIT_MAX_REFS 8192              // refs read before branches are chosen
 #define GIT_MAX_ACCOUNTS 8
 #define GIT_MESSAGE_CAPACITY 1024
-#define GIT_URL_CAPACITY 1024          // a repository's URL (and every op's argument)
+#define GIT_URL_CAPACITY 1024          // a repository's URL
+#define GIT_ARG_CAPACITY (2 * GIT_PATH_CAPACITY + 16)   // an op's argument: a URL, a commit message or a file's paths
 #define GIT_PROGRESS_CAPACITY 128      // Git's newest progress line (Clone)
 #define GIT_OUTPUT_CAPACITY KB(64)     // output waiting for the UI
 #define GIT_MAX_ARGUMENTS 12
 #define GIT_DIFF_CAPACITY MB(4)        // the text of a Compare with Remote diff
 #define GIT_DIFF_MAX_FILES 4096
 #define GIT_DIFF_PATHS_CAPACITY KB(256)
-#define GIT_COMMAND_CAPACITY (2 * GIT_PATH_CAPACITY + GIT_URL_CAPACITY + 256)   // git, a URL and a folder
+#define GIT_COMMAND_CAPACITY (GIT_PATH_CAPACITY + 2 * GIT_ARG_CAPACITY + 512)   // git and its arguments, quoted
+#define GIT_STATUS_CAPACITY KB(512)    // Git Changes' git status output
+#define GIT_UNTRACKED_MAX_BYTES KB(256)   // an untracked file larger than this shows no text
+#define GIT_COMMIT_MESSAGE_CAPACITY 1024
 #define GIT_ARENA_SIZE MB(2)           // the worker's: refs (about 1.5 MB at GIT_MAX_REFS), then a file read for the UI
 #define GIT_READ_MAX_BYTES MB(1)       // the largest file read for the UI
 #define GIT_SCRATCH_SIZE KB(256)       // the worker's paths and directory listings (64 KB each on Windows)
+// What git_worker_init carves from its arena (git_worker_memory_required).
+#define GIT_WORKER_MEMORY (GIT_ARENA_SIZE + GIT_READ_MAX_BYTES + 2 * GIT_DIFF_CAPACITY + GIT_STATUS_CAPACITY + 5 * 64)
 
 // ---------------------------------------------------------------------------
 // The repository and its state.
@@ -192,6 +213,14 @@ enum GitOp {
     GIT_OP_SIGN_OUT,     // the account named by the argument
     GIT_OP_DIFF,         // Compare with Remote: the working tree against the remote branch
     GIT_OP_CLONE,        // the repository at the argument (a URL) into the target folder (git_worker_post_clone)
+    // Git Changes. Stage, Unstage and Undo take git_change_arg's argument
+    // (Stage and Unstage: empty for every file); the commits a message.
+    GIT_OP_CHANGES,      // list the changes (git status, git diff HEAD)
+    GIT_OP_STAGE,
+    GIT_OP_UNSTAGE,
+    GIT_OP_UNDO,         // undo a file's changes: back to HEAD, or deleted when untracked
+    GIT_OP_COMMIT,       // commit what is staged
+    GIT_OP_COMMIT_ALL,   // stage every change, then commit
     GIT_OP_COUNT,
 };
 
@@ -216,6 +245,16 @@ const char* git_op_check(u32 op, const GitState* s, String arg);
 //   Diff:     -c core.quotepath=false -c core.safecrlf=false diff
 //             --no-color --no-ext-diff --no-textconv -M <remote branch> --
 //   Clone:    none here (it needs its folder): git_clone_arguments
+//   Changes:  --no-optional-locks -c core.quotepath=false status
+//             --porcelain=v1 -z --untracked-files=all, then (with a commit)
+//             -c core.quotepath=false -c core.safecrlf=false diff --no-color
+//             --no-ext-diff --no-textconv -M HEAD --
+//   Stage:    --literal-pathspecs add --all -- <paths> (no paths: every file)
+//   Unstage:  --literal-pathspecs reset -q -- <paths> (no paths: every file)
+//   Undo:     --literal-pathspecs restore --source=HEAD --staged --worktree --
+//             <tracked paths>, then --literal-pathspecs clean -f -q --
+//             <untracked paths>
+//   Commit:   commit -m <message>; Commit All: add --all first
 u32  git_op_arguments(u32 op, u32 step, const GitState* s, String arg, String* args, u32 capacity);
 
 // ---------------------------------------------------------------------------
@@ -253,14 +292,20 @@ u32  git_accounts_arguments(String* args, u32 capacity);
 
 enum GitDiffFlags {
     GIT_DIFF_ADDED = 1 << 0,     // a new file (only in the working tree)
-    GIT_DIFF_DELETED = 1 << 1,   // only on the remote branch
+    GIT_DIFF_DELETED = 1 << 1,   // only on the remote branch (or in HEAD)
     GIT_DIFF_RENAMED = 1 << 2,
     GIT_DIFF_BINARY = 1 << 3,    // Git shows no lines
     GIT_DIFF_CUT = 1 << 4,       // the buffer ended inside this file
+    // Git Changes only.
+    GIT_DIFF_UNTRACKED = 1 << 5, // not known to Git yet
+    GIT_DIFF_STAGED = 1 << 6,    // the index differs from HEAD
+    GIT_DIFF_UNSTAGED = 1 << 7,  // the working tree differs from the index (or the file is untracked)
+    GIT_DIFF_CONFLICT = 1 << 8,  // unmerged
 };
 
 // The files of a diff. Paths are packed in `paths`; each file's text is a
-// range of the diff text the list was made from.
+// range of the diff text the list was made from (empty for a Git Changes
+// file the diff does not show).
 struct GitDiffList {
     char base[GIT_NAME_CAPACITY];       // the remote branch compared with ("origin/main")
     u32  base_len;
@@ -275,7 +320,9 @@ struct GitDiffList {
     u32  text_len[GIT_DIFF_MAX_FILES];
     u32  adds[GIT_DIFF_MAX_FILES];
     u32  dels[GIT_DIFF_MAX_FILES];
-    u8   flags[GIT_DIFF_MAX_FILES];     // GitDiffFlags
+    u16  flags[GIT_DIFF_MAX_FILES];     // GitDiffFlags
+    u32  orig_start[GIT_DIFF_MAX_FILES]; // Git Changes: a rename's old path, into paths
+    u16  orig_len[GIT_DIFF_MAX_FILES];   // (0 otherwise)
     char paths[GIT_DIFF_PATHS_CAPACITY];
     u32  paths_used;
 };
@@ -288,6 +335,34 @@ inline String git_diff_path(const GitDiffList* d, u32 i) {
 // text was cut, so its last file is marked GIT_DIFF_CUT. Garbage gives fewer
 // files, never a read outside the text.
 void git_diff_parse(String text, b32 truncated, GitDiffList* out);
+
+inline String git_diff_orig_path(const GitDiffList* d, u32 i) {
+    return i < d->file_count ? str_make(d->paths + d->orig_start[i], d->orig_len[i]) : str_make("", 0);
+}
+
+// Git Changes: makes `out` from `git status --porcelain=v1 -z` output and
+// the diff text (git diff HEAD, and the untracked files' diffs after it).
+// Each file of the diff gets the status's flags; a file in the status that
+// is not in the diff (a branch with no commit yet runs no diff) is listed
+// after them with no text. `arena` holds a table while it works (restored).
+// Garbage gives fewer files, never a read outside the texts.
+void git_changes_make(Arena* arena, String status, b32 status_truncated, String diff, b32 diff_truncated,
+                      GitDiffList* out);
+// Calls `visit` with each untracked path in `git status --porcelain=v1 -z`
+// output, in order.
+void git_status_untracked(String status, void (*visit)(void* user, String path), void* user);
+// Writes a diff that shows the untracked file `path` as added: its lines
+// when `readable` (`text` is its UTF-8 text), else "Binary files ...".
+// Returns the bytes written; 0 when it does not fit `capacity`.
+u32  git_untracked_diff(String path, String text, b32 readable, char* out, u32 capacity);
+// The argument of Stage, Unstage and Undo for file `i` of a Git Changes
+// list: its path (and a rename's old path), a line each, after "T "
+// (tracked) or "U " (untracked). Writes it to `out` and returns its length;
+// 0 when there is no such file or it does not fit.
+u32  git_change_arg(const GitDiffList* d, u32 i, char* out, u32 capacity);
+// Whether the Git Changes list has a staged file (Commit commits those;
+// without one Commit All commits every change).
+b32  git_changes_any_staged(const GitDiffList* d);
 
 // The remote branch Compare with Remote uses: the upstream when it was
 // fetched, else the current branch's name on the push remote. Returns its
@@ -319,6 +394,22 @@ struct GitReport {
     char cloned[GIT_PATH_CAPACITY];   // the folder the last of them went into
 };
 
+// The diffs the worker makes, each with its own text.
+enum GitDiffSlotKind {
+    GIT_DIFF_REMOTE = 0,     // Compare with Remote
+    GIT_DIFF_CHANGES,        // Git Changes
+    GIT_DIFF_SLOTS,
+};
+
+struct GitDiffSlot {
+    char*        text;       // GIT_DIFF_CAPACITY
+    u32          text_len;
+    b32          truncated;
+    GitDiffList  list;
+    volatile u32 version;
+    u32          made;       // diffs made so far (the next version)
+};
+
 struct GitWorker {
     PlatformThread    thread;
     PlatformSemaphore wake;
@@ -333,7 +424,7 @@ struct GitWorker {
     u32   request_op;
     char  request_folder[GIT_PATH_CAPACITY];
     u32   request_folder_len;
-    char  request_arg[GIT_URL_CAPACITY];
+    char  request_arg[GIT_ARG_CAPACITY];
     u32   request_arg_len;
     char  request_target[GIT_PATH_CAPACITY];   // Clone's folder
     u32   request_target_len;
@@ -371,14 +462,13 @@ struct GitWorker {
     u32   request;           // the number of the request that runs
     b32   state_valid;
     b32   accounts_tried;    // the accounts were asked for once
-    // Compare with Remote: the text is the worker's while diff_version is 0
-    // (being made, or none); the UI reads it under `lock` otherwise.
-    char*        diff_text;  // GIT_DIFF_CAPACITY
-    u32          diff_text_len;
-    b32          diff_truncated;
-    GitDiffList  diff;
-    volatile u32 diff_version;
-    u32          diff_made;  // diffs made so far (the next version)
+    // Compare with Remote and Git Changes: a slot's text is the worker's
+    // while its version is 0 (being made, or none); the UI reads it under
+    // `lock` otherwise.
+    GitDiffSlot  diffs[GIT_DIFF_SLOTS];
+    char* status_text;       // Git Changes' git status output (GIT_STATUS_CAPACITY)
+    u32   status_len;
+    b32   status_truncated;
     char  out_last[512];     // the last line of output that was not empty
     u32   out_last_len;
     u32   capture;           // what the output lines feed (the worker's GitCapture)
@@ -389,7 +479,7 @@ struct GitWorker {
     u32   out_line_len;
     b32   out_cr;            // the last output byte was a carriage return
     char  folder[GIT_PATH_CAPACITY];
-    char  arg[GIT_URL_CAPACITY];
+    char  arg[GIT_ARG_CAPACITY];
     char  target[GIT_PATH_CAPACITY];
     Arena arena;             // GIT_ARENA_SIZE
     u8    scratch_block[GIT_SCRATCH_SIZE];
@@ -406,7 +496,8 @@ b32  git_worker_init(GitWorker* w, Arena* arena, String git, void (*notify)(void
 void git_worker_shutdown(GitWorker* w);
 // Posts an op on the repository holding `folder` (the solution's; empty
 // for none: the state becomes "no repository"). GIT_OP_REFRESH does not
-// replace a waiting op of another kind for the same folder. Returns 0 when it cannot be posted
+// replace a waiting op of another kind for the same folder, nor
+// GIT_OP_CHANGES one other than a refresh. Returns 0 when it cannot be posted
 // (GIT_OP_CLONE goes through git_worker_post_clone).
 b32  git_worker_post(GitWorker* w, u32 op, String folder, String arg);
 // Posts Clone: `url` (as typed) into `target` (absolute). `folder` is the
@@ -430,13 +521,14 @@ u32  git_worker_take_output(GitWorker* w, char* out, u32 capacity, u32* dropped)
 // Reads a file for the UI (a newer request replaces the one waiting).
 // Returns the request's number, or 0 when it cannot be posted.
 u32  git_worker_post_read(GitWorker* w, String path);
-// Compare with Remote: copies the newest diff's file list when it changed
-// since `*version` (updated). Returns 1 when it did.
-b32  git_worker_take_diff(GitWorker* w, u32* version, GitDiffList* out);
-// Calls `take` with the text of file `file` of diff `version` while the
-// worker cannot change it. Returns 0 when that diff is gone (a newer one is
-// being made) or there is no such file.
-b32  git_worker_diff_text(GitWorker* w, u32 version, u32 file, void (*take)(void* user, String text), void* user);
+// Copies the newest file list of diff `slot` (GitDiffSlotKind) when it
+// changed since `*version` (updated). Returns 1 when it did.
+b32  git_worker_take_diff(GitWorker* w, u32 slot, u32* version, GitDiffList* out);
+// Calls `take` with the text of file `file` of diff `version` in `slot`
+// while the worker cannot change it. Returns 0 when that diff is gone (a
+// newer one is being made) or there is no such file.
+b32  git_worker_diff_text(GitWorker* w, u32 slot, u32 version, u32 file, void (*take)(void* user, String text),
+                          void* user);
 // The answer to read request `request`: 1 once it is in, calling `take`
 // with the text (*ok 0 when the file could not be read as text) while the
 // worker cannot change it.

@@ -236,6 +236,7 @@ enum AppCommand {
     APP_CMD_GIT_SIGN_IN,          // GitHub, through Git Credential Manager
     APP_CMD_GIT_CLONE,            // Git > Clone Repository (and File's): a URL into a folder
     APP_CMD_GIT_COMPARE,          // Compare with Remote: show its panel and compare again
+    APP_CMD_GIT_CHANGES,          // Git Changes: show its panel and list the changes again
     APP_CMD_UPDATE_CHECK,         // Help > Check for Updates
     APP_CMD_UPDATE_SIGN_IN,       // Help > Sign In to GitHub for Updates (the dialog)
     APP_CMD_UPDATE_SIGN_OUT,
@@ -248,6 +249,7 @@ enum AppCommand {
     APP_CMD_UPDATE_FREQUENCY_BASE = 400,   // + UpdateFrequency
     APP_CMD_GIT_BRANCH_BASE = 1000,    // + branch index: switch to it
 };
+static_assert(APP_CMD_UPDATE_SHOW_MESSAGE < APP_CMD_RECENT_BASE, "the plain commands must stay below the bases");
 
 // Kinds of docking panels (Dock::panel_kind).
 enum AppPanelKind {
@@ -260,13 +262,14 @@ enum AppPanelKind {
     APP_PANEL_FIND_RESULTS,      // Find All References results
     APP_PANEL_TERMINAL,          // the shell
     APP_PANEL_GIT_DIFF,          // Compare with Remote: the files that differ from the remote branch
+    APP_PANEL_GIT_CHANGES,       // Git Changes: what differs from HEAD, to stage, undo and commit
     APP_PANEL_KINDS,
 };
 
 // Names in the saved layout.
 static const char* const g_panel_names[APP_PANEL_KINDS] = {
     "document", "welcome", "details", "solution-explorer", "statistics", "output", "find-results", "terminal",
-    "git-diff",
+    "git-diff", "git-changes",
 };
 
 struct AppDocument;
@@ -607,6 +610,20 @@ struct App {
     u32         git_diff_file;       // the file the document shows, INVALID_INDEX for none
     AppDocument git_diff_doc;
     b32         git_diff_asked;      // a diff was asked for since the IDE started
+    // Git Changes: the files that differ from HEAD (the newest list the
+    // worker made), the selected one and its diff, the commit message, and
+    // what Undo Changes asks about.
+    GitDiffList git_changes;
+    u32         git_changes_version; // 0 until a list was taken
+    UiListView  git_changes_list;
+    u32         git_changes_file;    // the file the document shows, INVALID_INDEX for none
+    AppDocument git_changes_doc;
+    b32         git_changes_asked;   // the changes were listed since the IDE started
+    UiTextField git_commit_field;
+    char        git_commit_text[GIT_COMMIT_MESSAGE_CAPACITY];
+    b32         git_undo_open;       // Undo Changes asks first: the changes are lost
+    char        git_undo_text[APP_DOCUMENT_PATH + 192];
+    char        git_undo_arg[GIT_ARG_CAPACITY];
 
     // Updates (update.h): the worker (wWinMain starts it, so tests that build
     // the application have none), its newest report and the sign-in dialog.
@@ -915,7 +932,7 @@ static void app_check_layout(void) {
         u32 kind = d->panel_kind[p];
         b32 ok = (kind == APP_PANEL_EXPLORER && d->panel_instance[p] < APP_EXPLORER_VIEWS) ||
                  ((kind == APP_PANEL_STATISTICS || kind == APP_PANEL_OUTPUT || kind == APP_PANEL_FIND_RESULTS ||
-                   kind == APP_PANEL_TERMINAL || kind == APP_PANEL_GIT_DIFF) &&
+                   kind == APP_PANEL_TERMINAL || kind == APP_PANEL_GIT_DIFF || kind == APP_PANEL_GIT_CHANGES) &&
                   d->panel_instance[p] == 0);
         if (!ok) dock_panel_remove(d, p);
     }
@@ -971,6 +988,7 @@ static UiId app_document_id(const AppDocument* doc) {
     u64 slot = doc == &g_app.welcome  ? (u64)APP_DOCUMENT_SLOTS
              : doc == &g_app.output ? (u64)APP_DOCUMENT_SLOTS + 1
              : doc == &g_app.git_diff_doc ? (u64)APP_DOCUMENT_SLOTS + 2
+             : doc == &g_app.git_changes_doc ? (u64)APP_DOCUMENT_SLOTS + 3
                                     : (u64)(doc - g_app.documents);
     return ui_part_id(0x646F63756D656E74ull, slot);
 }
@@ -1002,9 +1020,11 @@ static AppDocument* app_file_panel_document(u32 panel) {
 }
 
 // Documents nothing edits: the welcome page, the build's output, the
-// metadata of reference assemblies and Compare with Remote's diff.
+// metadata of reference assemblies and the diffs of Compare with Remote and
+// Git Changes.
 static b32 app_read_only(const AppDocument* doc) {
-    return doc == &g_app.welcome || doc == &g_app.output || doc == &g_app.git_diff_doc || doc->metadata[0] != 0;
+    return doc == &g_app.welcome || doc == &g_app.output || doc == &g_app.git_diff_doc ||
+           doc == &g_app.git_changes_doc || doc->metadata[0] != 0;
 }
 
 // The file activated last (not the welcome page), or null.
@@ -1324,6 +1344,8 @@ static void app_open_file_path(String path) {
 
 // Writes a document to its file: to a temporary file next to it first, which
 // then replaces the original, so a failed save never leaves half a file.
+static void app_git_changes_auto(void);
+
 static b32 app_save_document(AppDocument* doc) {
     if (!doc->path[0]) return 1;   // a reference assembly's metadata: nothing to save
     String text = editor_text(&doc->editor);
@@ -1348,6 +1370,7 @@ static b32 app_save_document(AppDocument* doc) {
         return 0;
     }
     editor_mark_saved(&doc->editor);
+    app_git_changes_auto();
     app_dirty();
     return 1;
 }
@@ -2899,6 +2922,11 @@ static void app_git_command(u32 op, String arg) {
                        "the files on disk.", STR(""));
         return;
     }
+    if ((op == GIT_OP_STAGE || op == GIT_OP_COMMIT || op == GIT_OP_COMMIT_ALL) && app_any_unsaved()) {
+        app_show_error("Save the open documents first (File > Save All): Git stages and commits the files on disk.",
+                       STR(""));
+        return;
+    }
     git_worker_post(&g_app.git, op, str_cstr(g_app.git_folder), arg);
     app_dirty();
 }
@@ -3001,8 +3029,8 @@ static void app_git_tree_changed(void) {
 // The chosen file's diff, copied out of the worker's diff (a file's diff
 // larger than the document keeps its first lines and says so).
 static void app_git_take_diff_text(void* user, String text) {
-    (void)user;
-    EditorBuffer* e = &g_app.git_diff_doc.editor;
+    AppDocument* doc = (AppDocument*)user;
+    EditorBuffer* e = &doc->editor;
     static const String cut = STR("\n(The rest of this file's diff is too large to show here.)\n");
     b32 fits = editor_set_text(e, text);
     if (!fits) {
@@ -3012,8 +3040,8 @@ static void app_git_take_diff_text(void* user, String text) {
         editor_append(e, cut);
     }
     editor_set_caret(e, 0, 0);
-    ui_editor_view_init(&g_app.git_diff_doc.view);
-    g_app.git_diff_doc.view.read_only = 1;
+    ui_editor_view_init(&doc->view);
+    doc->view.read_only = 1;
 }
 
 static void app_git_diff_show(u32 file) {
@@ -3023,7 +3051,8 @@ static void app_git_diff_show(u32 file) {
     u32 n = MIN(path.len, (u32)APP_DOCUMENT_PATH - 1);
     memcpy(g_app.git_diff_doc.path, path.data, n);
     g_app.git_diff_doc.path[n] = 0;
-    if (!g_app.git_ready || !git_worker_diff_text(&g_app.git, g_app.git_diff_version, file, app_git_take_diff_text, 0)) {
+    if (!g_app.git_ready || !git_worker_diff_text(&g_app.git, GIT_DIFF_REMOTE, g_app.git_diff_version, file,
+                                                  app_git_take_diff_text, &g_app.git_diff_doc)) {
         // A newer diff is being made; it shows when it comes.
         editor_set_text(&g_app.git_diff_doc.editor, STR(""));
     }
@@ -3062,6 +3091,139 @@ static void app_git_diff_taken(void) {
     app_git_diff_show(file);
 }
 
+// Git Changes: shows file `file`'s change (the selected file's).
+static void app_git_changes_show(u32 file) {
+    AppDocument* doc = &g_app.git_changes_doc;
+    const GitDiffList* d = &g_app.git_changes;
+    g_app.git_changes_file = file;
+    String path = git_diff_path(d, file);
+    u32 n = MIN(path.len, (u32)APP_DOCUMENT_PATH - 1);
+    memcpy(doc->path, path.data, n);
+    doc->path[n] = 0;
+    if (!g_app.git_ready || !git_worker_diff_text(&g_app.git, GIT_DIFF_CHANGES, g_app.git_changes_version, file,
+                                                  app_git_take_diff_text, doc)) {
+        // A newer list is being made; it shows when it comes.
+        editor_set_text(&doc->editor, STR(""));
+    } else if (file < d->file_count && !d->text_len[file]) {
+        editor_set_text(&doc->editor, (d->flags[file] & GIT_DIFF_CUT)
+                                          ? STR("(This file's change is too large to show here.)\n")
+                                          : STR("(Git shows no text for this change.)\n"));
+    }
+    app_dirty();
+}
+
+// A new list of changes: the file shown stays chosen when it is still in it.
+static void app_git_changes_taken(void) {
+    const GitDiffList* d = &g_app.git_changes;
+    char path[APP_DOCUMENT_PATH];
+    String shown = str_make("", 0);
+    if (g_app.git_changes_file != INVALID_INDEX) {
+        int n = snprintf(path, sizeof(path), "%s", g_app.git_changes_doc.path);
+        shown = str_make(path, (u32)MIN(MAX(n, 0), (int)sizeof(path) - 1));
+    }
+    u32 file = d->file_count ? 0u : INVALID_INDEX;
+    for (u32 i = 0; i < d->file_count && shown.len; ++i) {
+        if (git_diff_path(d, i) == shown) file = i;
+    }
+    f32 scroll = g_app.git_changes_list.scroll;
+    ui_list_view_init(&g_app.git_changes_list);
+    g_app.git_changes_list.scroll = scroll;
+    g_app.git_changes_list.selected = file;
+    g_app.git_changes_list.reveal = file;
+    if (file == INVALID_INDEX) {
+        g_app.git_changes_file = INVALID_INDEX;
+        editor_set_text(&g_app.git_changes_doc.editor, STR(""));
+        app_dirty();
+        return;
+    }
+    app_git_changes_show(file);
+}
+
+static b32 app_git_changes_shown(void) {
+    return dock_find(&g_app.dock, APP_PANEL_GIT_CHANGES, 0) != INVALID_INDEX;
+}
+
+// Git Changes: shows its panel and lists the changes again.
+static void app_git_changes_open(void) {
+    g_app.git_changes_asked = 1;
+    app_show_bottom_panel(APP_PANEL_GIT_CHANGES);
+    if (g_app.git_ready && g_app.git_state.found) {
+        git_worker_post(&g_app.git, GIT_OP_CHANGES, str_cstr(g_app.git_folder), STR(""));
+    }
+    app_dirty();
+}
+
+// Lists the changes again while Git Changes is open (a document was saved,
+// the IDE became active, a command changed the working tree). It never
+// replaces a command waiting to run.
+static void app_git_changes_auto(void) {
+    if (!g_app.git_ready || !g_app.git_state.found || !g_app.git_changes_asked || !app_git_changes_shown()) return;
+    git_worker_post(&g_app.git, GIT_OP_CHANGES, str_cstr(g_app.git_folder), STR(""));
+}
+
+// Stage or Unstage file `file` of the list (INVALID_INDEX: every file).
+static void app_git_change(u32 op, u32 file) {
+    char arg[GIT_ARG_CAPACITY];
+    arg[0] = 0;
+    u32 n = 0;
+    if (file != INVALID_INDEX) {
+        n = git_change_arg(&g_app.git_changes, file, arg, sizeof(arg));
+        if (!n) {
+            app_show_error("That file cannot be passed to Git.", STR(""));
+            return;
+        }
+    }
+    app_git_command(op, str_make(arg, n));
+}
+
+// Whether the open document of `rel` (a path in the repository) has unsaved
+// changes.
+static b32 app_git_file_unsaved(String rel) {
+    const GitState* git = &g_app.git_state;
+    char full[GIT_PATH_CAPACITY + APP_DOCUMENT_PATH];
+    int n = snprintf(full, sizeof(full), "%.*s/%.*s", (int)git->repo.work_tree_len, git->repo.work_tree,
+                     (int)MIN(rel.len, (u32)APP_DOCUMENT_PATH), rel.data);
+    if (n <= 0 || n >= (int)sizeof(full)) return app_any_unsaved();
+    String path = str_make(full, (u32)n);
+    for (u32 i = 0; i < APP_DOCUMENT_SLOTS; ++i) {
+        const AppDocument* doc = &g_app.documents[i];
+        if (doc->used && editor_dirty(&doc->editor) && path_eq(str_cstr(doc->path), path)) return 1;
+    }
+    return 0;
+}
+
+// Undo Changes on file `file`: asks first, since the changes are lost.
+static void app_git_undo_ask(u32 file) {
+    const GitDiffList* d = &g_app.git_changes;
+    if (file >= d->file_count) return;
+    if (!git_change_arg(d, file, g_app.git_undo_arg, sizeof(g_app.git_undo_arg))) {
+        app_show_error("That file cannot be passed to Git.", STR(""));
+        return;
+    }
+    String path = git_diff_path(d, file);
+    if (app_git_file_unsaved(path) || (d->orig_len[file] && app_git_file_unsaved(git_diff_orig_path(d, file)))) {
+        app_show_error("Save or close the open document first: Undo Changes replaces the file on disk.\n", path);
+        return;
+    }
+    int shown = (int)MIN(path.len, (u32)APP_DOCUMENT_PATH);
+    if (d->flags[file] & GIT_DIFF_UNTRACKED) {
+        snprintf(g_app.git_undo_text, sizeof(g_app.git_undo_text),
+                 "Delete %.*s?\n\nGit does not track this file, so it cannot be brought back.", shown, path.data);
+    } else {
+        snprintf(g_app.git_undo_text, sizeof(g_app.git_undo_text),
+                 "Undo the changes to %.*s?\n\nThe file goes back to the last commit, staged and on disk, and its "
+                 "changes are lost.", shown, path.data);
+    }
+    g_app.git_undo_open = 1;
+    app_dirty();
+}
+
+// Commits what is staged, or every change when nothing is.
+static void app_git_commit(void) {
+    String message = str_trim(ui_text_field_string(&g_app.git_commit_field));
+    app_git_command(git_changes_any_staged(&g_app.git_changes) ? GIT_OP_COMMIT : GIT_OP_COMMIT_ALL, message);
+}
+
 static void app_open_cloned(String folder);
 
 // Takes what the Git worker has: output for the Output panel, the newest
@@ -3091,8 +3253,12 @@ static void app_git_poll(void) {
     }
     if (git_worker_take(&g_app.git, &g_app.git_version, &g_app.git_state, &g_app.git_report)) {
         const GitReport* r = &g_app.git_report;
-        // Compare with Remote says how it went in its panel.
-        b32 chosen = r->op != GIT_OP_NONE && r->op != GIT_OP_REFRESH && r->op != GIT_OP_STATUS && r->op != GIT_OP_DIFF;
+        // Compare with Remote and listing Git Changes say how they went in their panels.
+        b32 chosen = r->op != GIT_OP_NONE && r->op != GIT_OP_REFRESH && r->op != GIT_OP_STATUS && r->op != GIT_OP_DIFF &&
+                     r->op != GIT_OP_CHANGES;
+        // Git Changes' own commands, which list the changes again.
+        b32 changes_op = r->op == GIT_OP_STAGE || r->op == GIT_OP_UNSTAGE || r->op == GIT_OP_UNDO ||
+                         r->op == GIT_OP_COMMIT || r->op == GIT_OP_COMMIT_ALL;
         // A clone that succeeded opens (once, even when another op's report
         // came after it).
         if (r->clones != g_app.git_clones) {
@@ -3112,14 +3278,23 @@ static void app_git_poll(void) {
         // What Compare with Remote shows changes with HEAD and the remote
         // branches: it compares again while its panel is open.
         b32 remote_moved = chosen && r->code == GIT_RESULT_OK && r->op != GIT_OP_SIGN_IN && r->op != GIT_OP_SIGN_OUT &&
-                           r->op != GIT_OP_CLONE;
+                           r->op != GIT_OP_CLONE && !changes_op;
         if ((moved || remote_moved) && g_app.git_state.found &&
             dock_find(&g_app.dock, APP_PANEL_GIT_DIFF, 0) != INVALID_INDEX) {
             git_worker_post(&g_app.git, GIT_OP_DIFF, str_cstr(g_app.git_folder), STR(""));
         }
+        // Git Changes lists again after what may have changed the working tree.
+        if ((moved || chosen) && !changes_op && r->op != GIT_OP_CHANGES) app_git_changes_auto();
+        // A commit that went through leaves an empty message for the next one.
+        if ((r->op == GIT_OP_COMMIT || r->op == GIT_OP_COMMIT_ALL) && r->code == GIT_RESULT_OK) {
+            ui_text_field_set(&g_app.git_commit_field, STR(""));
+        }
         app_dirty();
     }
-    if (git_worker_take_diff(&g_app.git, &g_app.git_diff_version, &g_app.git_diff)) app_git_diff_taken();
+    if (git_worker_take_diff(&g_app.git, GIT_DIFF_REMOTE, &g_app.git_diff_version, &g_app.git_diff)) app_git_diff_taken();
+    if (git_worker_take_diff(&g_app.git, GIT_DIFF_CHANGES, &g_app.git_changes_version, &g_app.git_changes)) {
+        app_git_changes_taken();
+    }
     if (g_app.git_read_request &&
         git_worker_take_read(&g_app.git, g_app.git_read_request, app_git_take_document, 0)) {
         app_git_reload_next();
@@ -4854,6 +5029,7 @@ static void app_execute(u32 command) {
     case APP_CMD_UPDATE_INSTALL: app_update_post(UPDATE_OP_INSTALL, STR("")); break;
     case APP_CMD_UPDATE_SHOW_MESSAGE: app_show_error("", str_cstr(g_app.update_report.message)); break;
     case APP_CMD_GIT_COMPARE: app_git_compare(); break;
+    case APP_CMD_GIT_CHANGES: app_git_changes_open(); break;
     case APP_CMD_GIT_CANCEL:
         if (g_app.git_ready) git_worker_cancel(&g_app.git);
         break;
@@ -5517,7 +5693,7 @@ static String app_git_diff_cell(void* user, u32 row, u32 column, char* buffer, u
     (void)user;
     const GitDiffList* d = &g_app.git_diff;
     if (row >= d->file_count) return str_make("", 0);
-    u8 flags = d->flags[row];
+    u32 flags = d->flags[row];
     int n;
     if (column == 0) {
         const char* status = (flags & GIT_DIFF_ADDED) ? "A" : (flags & GIT_DIFF_DELETED) ? "D"
@@ -5581,6 +5757,156 @@ static u32 app_git_diff_view(Ui* ui, UiRect r) {
     return command;
 }
 
+// ---------------------------------------------------------------------------
+// Git Changes: a commit message and the commit button, the actions, then
+// the files that differ from HEAD on the left and the chosen file's change
+// on the right.
+
+static UiId app_git_changes_list_id(void) {
+    return ui_id(&g_app.ui, STR("git changes list"));
+}
+
+static UiId app_git_commit_field_id(void) {
+    return ui_id(&g_app.ui, STR("git commit message"));
+}
+
+static String app_git_changes_cell(void* user, u32 row, u32 column, char* buffer, u32 capacity) {
+    (void)user;
+    const GitDiffList* d = &g_app.git_changes;
+    if (row >= d->file_count) return str_make("", 0);
+    u32 flags = d->flags[row];
+    int n;
+    if (column == 0) {
+        const char* status = (flags & GIT_DIFF_CONFLICT) ? "!" : (flags & GIT_DIFF_ADDED) ? "A"
+                           : (flags & GIT_DIFF_DELETED) ? "D" : (flags & GIT_DIFF_RENAMED) ? "R" : "M";
+        String path = git_diff_path(d, row);
+        String orig = git_diff_orig_path(d, row);
+        if (orig.len) {
+            n = snprintf(buffer, capacity, "%s   %.*s   (from %.*s)", status, (int)MIN(path.len, 600u), path.data,
+                         (int)MIN(orig.len, 400u), orig.data);
+        } else {
+            n = snprintf(buffer, capacity, "%s   %.*s", status, (int)MIN(path.len, 1000u), path.data);
+        }
+    } else if (column == 1) {
+        const char* state = (flags & GIT_DIFF_CONFLICT) ? "Conflict"
+                          : (flags & GIT_DIFF_STAGED) && (flags & GIT_DIFF_UNSTAGED) ? "Partly"
+                          : (flags & GIT_DIFF_STAGED) ? "Staged"
+                          : (flags & GIT_DIFF_UNTRACKED) ? "Untracked" : "";
+        n = snprintf(buffer, capacity, "%s", state);
+    } else if (flags & GIT_DIFF_BINARY) {
+        n = snprintf(buffer, capacity, "binary");
+    } else {
+        n = snprintf(buffer, capacity, "+%u -%u%s", d->adds[row], d->dels[row], (flags & GIT_DIFF_CUT) ? " (cut)" : "");
+    }
+    return str_make(buffer, (u32)MIN(MAX(n, 0), (int)capacity - 1));
+}
+
+// A button of the Git Changes bar; a disabled one is drawn dim and takes no
+// clicks. Returns whether it was clicked.
+static b32 app_git_bar_button(Ui* ui, UiRect* row, const char* label, const char* key, b32 enabled) {
+    b32 clicked = 0;
+    if (enabled) {
+        app_button(ui, row, label, ui_id(ui, str_cstr(key)), &clicked);
+    } else {
+        const UiColors* c = &ui->colors;
+        UiRect b = ui_cut_left(row, ui_text_width(ui, UI_FONT_UI, str_cstr(label)) + 2.0f * ui->m.padding);
+        ui_fill(ui, b, c->button);
+        ui_text(ui, UI_FONT_UI, b, str_cstr(label), c->text_dim, UI_ALIGN_CENTER);
+    }
+    ui_cut_left(row, ui->m.padding * 0.5f);
+    return clicked;
+}
+
+static u32 app_git_changes_view(Ui* ui, UiRect r) {
+    const UiColors* c = &ui->colors;
+    const UiMetrics* m = &ui->m;
+    const GitDiffList* d = &g_app.git_changes;
+    const GitState* git = &g_app.git_state;
+    u32 command = 0;
+    ui_fill(ui, r, c->background);
+    // A panel restored with the layout lists the changes once it shows.
+    if (!g_app.git_changes_asked && git->found) command = APP_CMD_GIT_CHANGES;
+    u32 op = g_app.git_ready ? atomic_load_u32(&g_app.git.running_op) : (u32)GIT_OP_NONE;
+    // Commands wait until Git is idle (a newer one would replace a waiting one).
+    b32 idle = g_app.git_ready && git->found && !git_worker_busy(&g_app.git);
+    u32 selected = g_app.git_changes_list.selected < d->file_count ? g_app.git_changes_list.selected : INVALID_INDEX;
+    u32 flags = selected != INVALID_INDEX ? d->flags[selected] : 0u;
+    b32 staged = git_changes_any_staged(d);
+
+    UiRect body = ui_shrink(r, m->padding * 0.5f);
+    // The commit message and the button that commits.
+    UiRect top = ui_cut_top(&body, m->button_height);
+    ui_cut_top(&body, m->padding * 0.5f);
+    const char* commit_label = staged ? "Commit Staged" : "Commit All";
+    f32 commit_width = ui_text_width(ui, UI_FONT_UI, str_cstr(commit_label)) + 2.0f * m->padding;
+    UiRect field = ui_cut_left(&top, MAX(ui_width(top) - commit_width - m->padding, 0.0f));
+    ui_cut_left(&top, m->padding);
+    UiId field_id = app_git_commit_field_id();
+    u32 edit = ui_text_field(ui, field_id, field, &g_app.git_commit_field, STR("Message (Enter commits)"));
+    b32 message = str_trim(ui_text_field_string(&g_app.git_commit_field)).len != 0;
+    b32 can_commit = idle && message && d->file_count != 0;
+    b32 commit = app_git_bar_button(ui, &top, commit_label, "git commit", can_commit);
+    if (commit || ((edit & UI_TEXT_SUBMITTED) && can_commit)) app_git_commit();
+
+    // The chosen file's actions, every file's, and how it went.
+    UiRect bar = ui_cut_top(&body, m->button_height);
+    ui_cut_top(&body, m->padding * 0.5f);
+    b32 fully_staged = (flags & GIT_DIFF_STAGED) && !(flags & GIT_DIFF_UNSTAGED);
+    b32 chosen = idle && selected != INVALID_INDEX;
+    if (fully_staged) {
+        if (app_git_bar_button(ui, &bar, "Unstage", "git unstage", chosen)) app_git_change(GIT_OP_UNSTAGE, selected);
+    } else if (app_git_bar_button(ui, &bar, "Stage", "git stage", chosen)) {
+        app_git_change(GIT_OP_STAGE, selected);
+    }
+    const char* undo_label = (flags & GIT_DIFF_UNTRACKED) ? "Delete..." : "Undo Changes...";
+    if (app_git_bar_button(ui, &bar, undo_label, "git undo", chosen)) app_git_undo_ask(selected);
+    ui_cut_left(&bar, m->padding);
+    if (app_git_bar_button(ui, &bar, "Stage All", "git stage all", idle && d->file_count != 0)) {
+        app_git_change(GIT_OP_STAGE, INVALID_INDEX);
+    }
+    if (app_git_bar_button(ui, &bar, "Unstage All", "git unstage all", idle && staged)) {
+        app_git_change(GIT_OP_UNSTAGE, INVALID_INDEX);
+    }
+    if (app_git_bar_button(ui, &bar, "Refresh", "git changes refresh", g_app.git_ready && git->found)) {
+        command = APP_CMD_GIT_CHANGES;
+    }
+    ui_cut_left(&bar, m->padding);
+    char text[GIT_MESSAGE_CAPACITY + 160];
+    int n;
+    const GitReport* report = &g_app.git_report;
+    b32 changes_report = report->op >= GIT_OP_CHANGES && report->op <= GIT_OP_COMMIT_ALL;
+    if (op >= GIT_OP_CHANGES && op <= GIT_OP_COMMIT_ALL) {
+        n = snprintf(text, sizeof(text), "%s...", git_op_progress(op));
+    } else if (!git->found) {
+        n = snprintf(text, sizeof(text), "The solution is not in a Git repository.");
+    } else if (changes_report && report->code != GIT_RESULT_OK && report->code != GIT_RESULT_NONE) {
+        n = snprintf(text, sizeof(text), "%s", report->message);
+    } else if (g_app.git_changes_version) {
+        u32 staged_count = 0;
+        for (u32 i = 0; i < d->file_count; ++i) staged_count += (d->flags[i] & GIT_DIFF_STAGED) ? 1u : 0u;
+        n = snprintf(text, sizeof(text), "%u changed file%s on %s, %u staged, +%u -%u%s", d->file_count,
+                     d->file_count == 1 ? "" : "s", git->head_len ? git->head : "(no branch)", staged_count,
+                     d->total_adds, d->total_dels,
+                     d->truncated || d->dropped ? " (too many changes: the last files are not all shown)" : "");
+    } else {
+        n = snprintf(text, sizeof(text), "Refresh lists the files that differ from the last commit.");
+    }
+    ui_set_clip(ui, bar);
+    ui_text(ui, UI_FONT_UI, bar, str_make(text, (u32)MIN(MAX(n, 0), (int)sizeof(text) - 1)), c->text_dim, UI_ALIGN_LEFT);
+    ui_reset_clip(ui);
+
+    UiRect list = ui_cut_left(&body, floorf(ui_width(body) * 0.4f));
+    ui_cut_left(&body, m->padding * 0.5f);
+    static const UiListColumn columns[] = { { STR("File"), 62.0f }, { STR("State"), 16.0f }, { STR("Changes"), 22.0f } };
+    UiListResult result;
+    ui_list_view(ui, app_git_changes_list_id(), list, &g_app.git_changes_list, d->file_count, columns,
+                 ARRAY_COUNT(columns), app_git_changes_cell, 0, 1, &result);
+    if (result.selected != INVALID_INDEX) app_git_changes_show(result.selected);
+    u32 doc_command = app_document_view(ui, body, &g_app.git_changes_doc);
+    if (doc_command) command = doc_command;
+    return command;
+}
+
 // Draws a panel's content; returns the command chosen in it.
 static u32 app_panel_view(Ui* ui, u32 panel, UiRect r) {
     Dock* d = &g_app.dock;
@@ -5606,6 +5932,11 @@ static u32 app_panel_view(Ui* ui, u32 panel, UiRect r) {
     } else if (kind == APP_PANEL_GIT_DIFF) {
         command = app_git_diff_view(ui, r);
         focus_id = ui_has_focus(ui, app_git_diff_list_id()) ? app_git_diff_list_id() : app_document_id(&g_app.git_diff_doc);
+    } else if (kind == APP_PANEL_GIT_CHANGES) {
+        command = app_git_changes_view(ui, r);
+        focus_id = ui_has_focus(ui, app_git_commit_field_id()) ? app_git_commit_field_id()
+                 : ui_has_focus(ui, app_git_changes_list_id()) ? app_git_changes_list_id()
+                                                               : app_document_id(&g_app.git_changes_doc);
     } else {
         app_stats_panel(ui, r);
     }
@@ -5664,6 +5995,7 @@ static void app_dock_panel_info(void* user, u32 panel, UiDockPanel* out) {
     case APP_PANEL_FIND_RESULTS: out->label = STR("Find Results"); break;
     case APP_PANEL_TERMINAL: out->label = STR("Terminal"); break;
     case APP_PANEL_GIT_DIFF: out->label = STR("Compare with Remote"); break;
+    case APP_PANEL_GIT_CHANGES: out->label = STR("Git Changes"); break;
     case APP_PANEL_EXPLORER: {
         // An opened folder shows in the Folder Explorer (Visual Studio's
         // Folder View); its views are the Solution Explorer's.
@@ -6210,7 +6542,7 @@ static u32 app_status(Ui* ui, UiRect r) {
             char progress[GIT_PROGRESS_CAPACITY];
             git_worker_take_progress(&g_app.git, progress, sizeof(progress));
             n = snprintf(text, sizeof(text), "%s...   %s", git_op_progress(op), progress);
-        } else if (op != GIT_OP_NONE && op != GIT_OP_REFRESH) {
+        } else if (op != GIT_OP_NONE && op != GIT_OP_REFRESH && op != GIT_OP_CHANGES) {
             n = snprintf(text, sizeof(text), "%s...   %s", git_op_progress(op), head);
         } else if (git->detached) {
             n = snprintf(text, sizeof(text), "HEAD detached at %s", head);
@@ -6441,6 +6773,8 @@ static u32 app_build_ui(Ui* ui, UiRect screen) {
         { STR("O&utput"), STR("Ctrl+Alt+O"), APP_CMD_SHOW_OUTPUT, 0, 0, 0 },
         { STR("&Terminal"), STR("Ctrl+`"), APP_CMD_SHOW_TERMINAL, 0, 0, 0 },
         { STR("&Find Results"), STR(""), APP_CMD_SHOW_FIND_RESULTS, unless_search, 0, 0 },
+        { STR("&Git Changes"), STR(""), APP_CMD_GIT_CHANGES,
+          g_app.git_ready && g_app.git_state.found ? 0u : (u32)UI_MENU_DISABLED, 0, 0 },
         { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
         { STR("Navigate &Backward"), STR("Mouse Back"), APP_CMD_NAVIGATE_BACKWARD,
           dock_history_can_step(&g_app.dock, -1) ? 0u : (u32)UI_MENU_DISABLED, 0, 0 },
@@ -6499,7 +6833,7 @@ static u32 app_build_ui(Ui* ui, UiRect screen) {
     int account_n = git_report->account_count
                         ? snprintf(account_label, sizeof(account_label), "Signed In to GitHub as %s", git_report->accounts[0])
                         : 0;
-    UiMenuItem git_items[20];
+    UiMenuItem git_items[24];
     u32 git_count = 0;
     app_menu_item(&git_items[git_count++], STR("Clo&ne Repository..."), APP_CMD_GIT_CLONE, unless_git);
     app_menu_item(&git_items[git_count++], STR(""), 0, UI_MENU_SEPARATOR);
@@ -6511,6 +6845,7 @@ static u32 app_build_ui(Ui* ui, UiRect screen) {
     app_menu_item(&git_items[git_count], STR("Switch &Branch"), 0, unless_repo);
     git_items[git_count].children = g_app.git_branch_items;
     git_items[git_count++].child_count = g_app.git_branch_item_count;
+    app_menu_item(&git_items[git_count++], STR("Git C&hanges"), APP_CMD_GIT_CHANGES, unless_repo);
     app_menu_item(&git_items[git_count++], STR("Compare with Re&mote"), APP_CMD_GIT_COMPARE, unless_repo);
     app_menu_item(&git_items[git_count++], STR("&Refresh"), APP_CMD_GIT_REFRESH, unless_repo);
     app_menu_item(&git_items[git_count++], STR("&Cancel"), APP_CMD_GIT_CANCEL, git_busy ? 0u : (u32)UI_MENU_DISABLED);
@@ -6661,6 +6996,16 @@ static u32 app_build_ui(Ui* ui, UiRect screen) {
             // Elevation shows a system dialog: run it from the message loop.
             if (chosen == 1) command = APP_CMD_DEFENDER_RUN;
             else if (g_app.defender_unprompted) app_defender_decline();
+        }
+    } else if (g_app.git_undo_open) {
+        // Cancel is the default: Enter never throws work away.
+        b32 untracked = g_app.git_undo_arg[0] == 'U';
+        const String undo_answers[] = { untracked ? STR("Delete") : STR("Undo Changes"), STR("Cancel") };
+        u32 chosen = ui_message_box(ui, ui_id(ui, STR("git undo")), STR("Undo Changes"), str_cstr(g_app.git_undo_text),
+                                    undo_answers, 2, 1);
+        if (chosen) {
+            g_app.git_undo_open = 0;
+            if (chosen == 1) app_git_command(GIT_OP_UNDO, str_cstr(g_app.git_undo_arg));
         }
     } else if (g_app.error_open) {
         u32 chosen = ui_message_box(ui, ui_id(ui, STR("error")), STR("Jooballin IDE"), str_cstr(g_app.error_text), ok,
@@ -6993,6 +7338,7 @@ static b32 app_hook(Win32Window* window, UINT message, WPARAM wparam, LPARAM lpa
         if (g_app.watch_ready) watch_set_active(&g_app.watch, wparam != 0);
         if (wparam && g_app.git_ready && g_app.git_folder[0]) {
             git_worker_post(&g_app.git, GIT_OP_REFRESH, str_cstr(g_app.git_folder), STR(""));
+            app_git_changes_auto();
         }
         return 0;
     case WM_TIMER:
@@ -7097,7 +7443,7 @@ static u64 app_document_memory(void) {
     u64 build = editor_memory_required(APP_OUTPUT_TEXT, APP_OUTPUT_LINES, 0, 0) + APP_OUTPUT_CHUNK +
                 sizeof(BuildRequest) + build_runner_memory_required() +
                 ((u64)solution_default_capacity().projects + 2 * APP_BUILD_CONFIGS) * sizeof(u32) + 8 * 64;
-    u64 diff = editor_memory_required(APP_EDITOR_TEXT, APP_EDITOR_LINES, 0, 0) + APP_DOCUMENT_PATH + 2 * 64;
+    u64 diff = 2 * (editor_memory_required(APP_EDITOR_TEXT, APP_EDITOR_LINES, 0, 0) + APP_DOCUMENT_PATH + 2 * 64);
     u64 terminal = terminal_runner_memory_required() +
                    terminal_screen_memory_required(APP_TERMINAL_COLUMNS, APP_TERMINAL_ROWS, APP_TERMINAL_SCROLLBACK) +
                    APP_TERMINAL_CHUNK + APP_TERMINAL_INPUT + APP_DOCUMENT_PATH + 4 * 64;
@@ -7142,6 +7488,17 @@ static b32 app_init_documents(void) {
     diff->view.read_only = 1;
     g_app.git_diff_file = INVALID_INDEX;
     ui_list_view_init(&g_app.git_diff_list);
+    // Git Changes' diff of one file, the same.
+    AppDocument* changes = &g_app.git_changes_doc;
+    changes->path = (char*)arena_push_zero(arena, APP_DOCUMENT_PATH, 64);
+    changes->node = INVALID_INDEX;
+    changes->language = SYNTAX_LANG_DIFF;
+    if (!changes->path || !editor_init(&changes->editor, arena, APP_EDITOR_TEXT, APP_EDITOR_LINES, 0, 0)) return 0;
+    ui_editor_view_init(&changes->view);
+    changes->view.read_only = 1;
+    g_app.git_changes_file = INVALID_INDEX;
+    ui_list_view_init(&g_app.git_changes_list);
+    ui_text_field_init(&g_app.git_commit_field, g_app.git_commit_text, sizeof(g_app.git_commit_text));
     // The terminal's screen and buffers (its runner is made in app_init).
     g_app.terminal_chunk = (char*)arena_push(arena, APP_TERMINAL_CHUNK, 64);
     g_app.terminal_input = (char*)arena_push(arena, APP_TERMINAL_INPUT, 64);
