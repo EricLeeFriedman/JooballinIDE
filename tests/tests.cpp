@@ -3657,6 +3657,8 @@ static void test_source_watch_posts_changed_files(void) {
         // that close together wait for the gap.
         static char long_name[sizeof(w->path) + 16];
         memset(long_name, 'a', sizeof(long_name));
+        // The last full check was just now, whatever the runner's speed.
+        w->last_check = platform_ticks();
         source_watch_changed(w, 0, str_make(long_name, (u32)sizeof(long_name)));
         CHECK(w->check_pending && atomic_load_u32(&w->overflows) == 1);
         free(w);
