@@ -10802,6 +10802,65 @@ static void test_go_to_definition_assemblies(void) {
     memset(&g_using_types, 0, sizeof(g_using_types));
 }
 
+// Runs `fn` on a thread with a stack the size of a worker's
+// (platform_thread_start's on Windows; 128 KB elsewhere), and waits.
+#if !defined(_WIN32)
+#include <pthread.h>
+static void* deep_thread_main(void* data) {
+    PlatformThread* t = (PlatformThread*)data;
+    t->fn(t->data);
+    return 0;
+}
+#endif
+
+static void deep_run(PlatformThreadFn fn, void* data) {
+#if defined(_WIN32)
+    PlatformThread thread;
+    memset(&thread, 0, sizeof(thread));
+    if (platform_thread_start(&thread, fn, data)) platform_thread_join(&thread);
+#else
+    PlatformThread thread;
+    memset(&thread, 0, sizeof(thread));
+    thread.fn = fn;
+    thread.data = data;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, KB(128));
+    pthread_t handle;
+    if (pthread_create(&handle, &attr, deep_thread_main, &thread) == 0) pthread_join(handle, 0);
+    pthread_attr_destroy(&attr);
+#endif
+}
+
+static volatile u32 g_deep_ok;
+
+// Resolutions as deep as the document makes them, on a worker-sized stack.
+static void deep_chain_job(void*) {
+    static char program[4096];
+    u32 n = (u32)snprintf(program, sizeof(program), "using Anthropic;\nAnthropicClient a0 = new();\n");
+    for (u32 i = 1; i <= 60 && n < sizeof(program) - 256; ++i) {
+        n += (u32)snprintf(program + n, sizeof(program) - n, "var a%u = a%u;\n", i, i - 1);
+    }
+    // A few hops resolve; sixty stop cleanly.
+    static char marked[8192];
+    snprintf(marked, sizeof(marked), "%svar near = a3.Mess|ages;\n", program);
+    const CompletionDefinition* d = define(0, 0, marked, SOURCE_CSHARP);
+    if (d->kind == COMPLETION_DEFINITION_METADATA && d->dotnet_member) ++g_deep_ok;
+    snprintf(marked, sizeof(marked), "%svar far = a60.Messages.Cre|ate(null);\n", program);
+    d = define(0, 0, marked, SOURCE_CSHARP);
+    if (d->kind == COMPLETION_DEFINITION_NONE) ++g_deep_ok;
+    // Locals that name themselves and each other, and a long chain.
+    static const char* const cycle_body =
+        "using Anthropic;\nclass C { void M() {\n    var x = y.Messages;\n    var y = x.Messages;\n"
+        "    var z = z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z;\n    ";
+    snprintf(marked, sizeof(marked), "%s%s", cycle_body, "x.Messages.Cre|ate(null); } }");
+    d = define(0, 0, marked, SOURCE_CSHARP);
+    b32 cycle = d->kind == COMPLETION_DEFINITION_NONE;
+    snprintf(marked, sizeof(marked), "%s%s", cycle_body, "z.Mess|ages; } }");
+    d = define(0, 0, marked, SOURCE_CSHARP);
+    if (cycle && d->kind == COMPLETION_DEFINITION_NONE) ++g_deep_ok;
+}
+
 // Go To Definition follows an expression through the reference assemblies'
 // signatures: a member's type, a method's return type, `await`, foreach
 // and `out var`, so every member of a chain like
@@ -10946,6 +11005,35 @@ static void test_go_to_definition_through_assemblies(void) {
                  SOURCE_CSHARP)->kind == COMPLETION_DEFINITION_NONE);
     CHECK(define(0, 0, "using Anthropic;\nclass C { void M(AnthropicClient c) { var m = c.Messages.Create(null);\n"
                        "    m.Con|tent; } }", SOURCE_CSHARP)->kind == COMPLETION_DEFINITION_NONE);
+
+    // A long chain of locals, each naming the one before, and locals that
+    // name themselves: resolution stops cleanly, on a stack the size of a
+    // worker's.
+    g_deep_ok = 0;
+    deep_run(deep_chain_job, 0);
+    CHECK(g_deep_ok == 3);
+
+    // Full is not fatal: with room for only a few refs, every type is still
+    // read, the members whose types did not fit have none, and Go To
+    // Definition still finds the members it can reach.
+    dotnet_namespaces_clear(&g_using_namespaces);
+    dotnet_types_clear(&g_using_types);
+    g_using_types.ref_capacity = 3;
+    CHECK(dotnet_read_assembly(str_make((const char*)image, size), &g_using_namespaces, &g_using_types));
+    CHECK(types->truncated && types->ref_count == 3 && types->type_count == 8);
+    u32 untyped = 0;
+    for (u32 m = 0; m < types->member_count; ++m) {
+        CHECK(types->member_type[m] == INVALID_INDEX || types->member_type[m] < 3);
+        untyped += types->member_type[m] == INVALID_INDEX;
+    }
+    CHECK(untyped > 0 && types->member_count == 10);
+    client = dotnet_types_find(types, dotnet_namespaces_find(&g_using_namespaces, STR("Anthropic")),
+                               STR("AnthropicClient"));
+    d = define(0, 0, "using Anthropic;\nclass C { void M(AnthropicClient c) { c.Mess|ages.Create(null); } }",
+               SOURCE_CSHARP);
+    CHECK(d->kind == COMPLETION_DEFINITION_METADATA && d->dotnet_type == client && d->dotnet_member);
+    define(0, 0, marked, SOURCE_CSHARP);   // whatever resolves, nothing breaks
+    g_using_types.ref_capacity = DOTNET_MAX_REFS;
 
     // Every input is hostile: damaged copies are read or refused, and every
     // ref and member type stays in bounds.

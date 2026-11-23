@@ -2,6 +2,7 @@
 #include "code/completion.h"
 #include "base/platform.h"
 #include "base/text.h"
+#include <stddef.h>
 
 // ---------------------------------------------------------------------------
 // Lexer
@@ -1431,7 +1432,7 @@ static void cpl_chain_backward(const CplLex* lx, const CplTok* t, u32 begin, u32
 }
 
 void completion_analyze(String text, u32 caret, SourceLanguage language, CompletionContext* out) {
-    memset(out, 0, sizeof(*out));
+    memset(out, 0, offsetof(CompletionContext, resolve_tokens));   // the scratch is not state
     caret = MIN(caret, text.len);
     out->caret = caret;
     out->word_start = caret;
@@ -1584,7 +1585,21 @@ struct CplResolver {
     const CompletionSource* src;
     const CompletionContext* ctx;
     u32 steps;           // work done, bounded so a resolution never runs long
+    // Expressions being read, nested (CompletionContext::resolve_tokens).
+    CplTok* pool;
+    u32 pool_used;
 };
+
+static_assert(sizeof(CplTok) * COMPLETION_RESOLVE_TOKENS == sizeof(((CompletionContext*)0)->resolve_tokens),
+              "resolve_tokens holds COMPLETION_RESOLVE_TOKENS tokens");
+
+// Lexes [start, start + len) of `text` into the pool (at most
+// CPL_DECL_TOKENS tokens), which keeps them until cpl_tokens_pop(mark).
+// Null when the pool is full: the resolution stops there.
+static CplTok* cpl_tokens_push(CplResolver* r, CplLex* lx, String text, u32 start, u32 len, u32* count, u32* mark);
+static void cpl_tokens_pop(CplResolver* r, u32 mark) {
+    r->pool_used = mark;
+}
 
 #define CPL_MAX_STEPS 64
 // How deep a resolution nests: a local whose initializer names a local
@@ -1809,6 +1824,24 @@ static u32 cpl_statement_start(String text, u32 pos) {
 }
 
 #define CPL_DECL_TOKENS 256
+
+static CplTok* cpl_tokens_push(CplResolver* r, CplLex* lx, String text, u32 start, u32 len, u32* count, u32* mark) {
+    *count = 0;
+    *mark = r->pool_used;
+    if (!r->pool || r->pool_used > COMPLETION_RESOLVE_TOKENS - CPL_DECL_TOKENS) return 0;
+    CplTok* t = r->pool + r->pool_used;
+    cpl_lex_init(lx, text.data, MIN(start, text.len), MIN(start + len, text.len), r->src->language);
+    u32 n = 0;
+    CplTok tok;
+    while (n < CPL_DECL_TOKENS) {
+        cpl_next(lx, &tok);
+        if (tok.type == CT_EOF) break;
+        t[n++] = tok;
+    }
+    r->pool_used += n;
+    *count = n;
+    return t;
+}
 
 // Parses the declaration that names `pos` (an identifier of `len` bytes) in
 // an indexed file's text: `int a, *b;`, `virtual Foo* get() const;`,
@@ -2309,18 +2342,12 @@ static b32 cpl_out_type(CplResolver* r, const CompletionDecl* d, CplType* out, u
     if (!cpl_types(r)) return 0;
     String text = str_make(r->src->text, r->src->length);
     CplLex lx;
-    cpl_lex_init(&lx, text.data, d->init_start, MIN(d->init_start + d->init_len, text.len), r->src->language);
-    CplTok t[CPL_DECL_TOKENS];
-    u32 n = 0;
-    CplTok tok;
-    while (n < CPL_DECL_TOKENS) {
-        cpl_next(&lx, &tok);
-        if (tok.type == CT_EOF) break;
-        t[n++] = tok;
-    }
-    if (!n) return 0;
+    u32 n = 0, mark = 0;
+    const CplTok* t = cpl_tokens_push(r, &lx, text, d->init_start, d->init_len, &n, &mark);
     CompletionChain chain;
-    cpl_chain_backward(&lx, t, 0, n - 1, &chain);
+    memset(&chain, 0, sizeof(chain));
+    if (t && n) cpl_chain_backward(&lx, t, 0, n - 1, &chain);
+    cpl_tokens_pop(r, mark);   // the chain keeps text offsets, not tokens
     if (chain.count < 2 || chain.sep[chain.count - 2] != COMPLETION_ACCESS_MEMBER) return 0;
     CompletionChain receiver = chain;
     --receiver.count;
@@ -2377,10 +2404,7 @@ static b32 cpl_resolve_first(CplResolver* r, String text, const CompletionChain*
                 return 1;
             }
             u32 t = cpl_find_type(r, doc + ctx->class_start, ctx->class_len, 0);
-            CplType bases[COMPLETION_MAX_BASES];
-            if (t == INVALID_INDEX || !cpl_bases(r, t, bases, COMPLETION_MAX_BASES)) return 0;
-            *out = bases[0];
-            return 1;
+            return t != INVALID_INDEX && cpl_bases(r, t, out, 1);   // the first base
         }
         cpl_type_set(out, doc + ctx->class_start, ctx->class_len, 0, 0);
         return 1;
@@ -2491,27 +2515,30 @@ static b32 cpl_resolve_chain(CplResolver* r, String text, const CompletionChain*
 
 // Resolves an expression like an initializer: `new Foo(...)`, `make()`,
 // `a.b->c`, `static_cast<T*>(p)`.
+static b32 cpl_resolve_tokens(CplResolver* r, const CplLex* lx, const CplTok* t, u32 n, String text, b32 document,
+                              CplType* out, u32 depth);
+
 static b32 cpl_resolve_text(CplResolver* r, String text, u32 start, u32 len, b32 document, CplType* out, u32 depth) {
     if (depth > CPL_MAX_NESTING + 2 || ++r->steps > CPL_MAX_STEPS) return 0;
     CplLex lx;
-    cpl_lex_init(&lx, text.data, start, MIN(start + len, text.len), r->src->language);
-    CplTok t[CPL_DECL_TOKENS];
-    u32 n = 0;
-    CplTok tok;
-    while (n < CPL_DECL_TOKENS) {
-        cpl_next(&lx, &tok);
-        if (tok.type == CT_EOF) break;
-        t[n++] = tok;
-    }
-    if (!n) return 0;
+    u32 n = 0, mark = 0;
+    const CplTok* t = cpl_tokens_push(r, &lx, text, start, len, &n, &mark);
+    b32 ok = t && n && cpl_resolve_tokens(r, &lx, t, n, text, document, out, depth);
+    cpl_tokens_pop(r, mark);
+    return ok;
+}
+
+// The expression of tokens t[0, n) (lexed by `lx` from `text`).
+static b32 cpl_resolve_tokens(CplResolver* r, const CplLex* lx, const CplTok* t, u32 n, String text, b32 document,
+                              CplType* out, u32 depth) {
     u32 i = 0;
     b32 constructed = 0;
     u32 awaits = 0;
-    while (i < n && r->src->language == SOURCE_CSHARP && cpl_tok_is(&lx, &t[i], "await")) {
+    while (i < n && r->src->language == SOURCE_CSHARP && cpl_tok_is(lx, &t[i], "await")) {
         ++awaits;
         ++i;
     }
-    if (i < n && cpl_tok_is(&lx, &t[i], "new")) {
+    if (i < n && cpl_tok_is(lx, &t[i], "new")) {
         constructed = 1;
         ++i;
     }
@@ -2539,7 +2566,7 @@ static b32 cpl_resolve_text(CplResolver* r, String text, u32 start, u32 len, b32
         break;
     }
     CompletionChain chain;
-    cpl_chain_backward(&lx, t, i, end, &chain);
+    cpl_chain_backward(lx, t, i, end, &chain);
     if (!chain.count) return 0;
     if (constructed) chain.constructed = chain.count == 1;
     if (constructed && chain.count > 1) {
@@ -3532,6 +3559,7 @@ b32 completion_begin(CompletionSession* s, SearchIndex* index, const CompletionS
         r.x = s->index;
         r.src = &s->source;
         r.ctx = ctx;
+        r.pool = (CplTok*)ctx->resolve_tokens;
         const char* text = source->text;
         // C#: what the document imports decides which assembly types its names are.
         if (source->language == SOURCE_CSHARP) cpl_read_imports(s);
@@ -4050,6 +4078,7 @@ static void cpl_index_signature(SearchIndex* x, const CompletionSource* source, 
     r.x = x;
     r.src = source;
     r.ctx = ctx;
+    r.pool = (CplTok*)ctx->resolve_tokens;
     const char* name = source->text + ctx->call_name_start;
     u32 len = ctx->call_name_len;
     const CompletionChain* chain = &ctx->call_chain;

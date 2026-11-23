@@ -155,6 +155,7 @@ b32 dotnet_types_init(DotnetTypes* t, Arena* arena) {
     t->ref_arg = (u32*)arena_push(arena, (u64)DOTNET_MAX_REFS * sizeof(u32), 64);
     t->ref_next = (u32*)arena_push(arena, (u64)DOTNET_MAX_REFS * sizeof(u32), 64);
     t->ref_slots = (u32*)arena_push_zero(arena, (u64)DOTNET_REF_SLOTS * sizeof(u32), 64);
+    t->ref_capacity = DOTNET_MAX_REFS;
     return t->chars && t->name_start && t->name_len && t->name_mask && t->name_slots && t->type_name &&
            t->type_namespace && t->type_kind && t->type_base_name && t->type_base_namespace && t->type_first &&
            t->type_member_count && t->type_assembly && t->type_row && t->type_slots && t->member_name &&
@@ -237,7 +238,7 @@ static u32 dn_ref(DotnetTypes* t, u32 kind, u32 name, u32 space, u32 arg, u32 ne
         }
         at = (at + 1) & (DOTNET_REF_SLOTS - 1);
     }
-    if (t->ref_count >= DOTNET_MAX_REFS) {
+    if (t->ref_count >= MIN(t->ref_capacity, (u32)DOTNET_MAX_REFS)) {
         t->truncated = 1;
         return INVALID_INDEX;
     }
@@ -318,11 +319,14 @@ static void dn_spell(DnSpell* s, u32 ref, b32 substituted, u32 depth) {
             dn_spell(s, s->subst[n], 1, depth + 1);
             return;
         }
-        char name[24];
-        s32 len = snprintf(name, sizeof(name), "%s", kind == DOTNET_REF_MVAR ? "TMethod" : "T");
-        if (n && len > 0) len += snprintf(name + len, sizeof(name) - (u32)len, "%u", n);
-        if (len < 0) len = 0;
-        dn_spell_put(s, str_make(name, MIN((u32)len, (u32)sizeof(name) - 1)));
+        // "T", "T1", "TMethod2": the parameter's name is not kept.
+        dn_spell_put(s, kind == DOTNET_REF_MVAR ? STR("TMethod") : STR("T"));
+        if (n) {
+            char digits[10];
+            u32 d = sizeof(digits);
+            for (; n && d; n /= 10) digits[--d] = (char)('0' + n % 10);
+            dn_spell_put(s, str_make(digits + d, (u32)sizeof(digits) - d));
+        }
         return;
     }
     u32 name = t->ref_name[ref], space = t->ref_namespace[ref];
@@ -1004,14 +1008,14 @@ static u32 dn_read_ref(const DnMeta* m, DnBlob* b, DotnetTypes* out, u32 depth) 
             if (kept < DN_REF_ARGS) args[kept++] = a;
             else complete = 0;
         }
-        if (!out || b->bad || (coded & 3) > 1) return INVALID_INDEX;
+        // An argument that did not fit (or could not be read) leaves the
+        // whole type unknown rather than wrong.
+        if (!out || b->bad || (coded & 3) > 1 || !complete) return INVALID_INDEX;
         // The arguments as a list, built from the last.
         u32 first = INVALID_INDEX;
-        if (complete) {
-            for (u32 i = kept; i-- > 0;) {
-                first = dn_ref_with_next(out, args[i], first);
-                if (first == INVALID_INDEX) break;
-            }
+        for (u32 i = kept; i-- > 0;) {
+            first = dn_ref_with_next(out, args[i], first);
+            if (first == INVALID_INDEX) return INVALID_INDEX;
         }
         return dn_row_ref(m, out, (coded & 3) == 0 ? T_TYPEDEF : T_TYPEREF, coded >> 2, first);
     }

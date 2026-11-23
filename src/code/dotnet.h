@@ -144,6 +144,7 @@ struct DotnetTypes {
     u32*  ref_next;            // the next type argument of the type this one is an argument of
     u32*  ref_slots;           // hash table: ref + 1
     u32   ref_count;
+    u32   ref_capacity;        // DOTNET_MAX_REFS (lower only to test a full table)
     b32   truncated;           // a type, member or ref did not fit
 };
 

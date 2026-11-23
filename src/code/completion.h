@@ -126,6 +126,7 @@ struct CompletionClass {
 };
 
 #define COMPLETION_MAX_CHAIN 8
+#define COMPLETION_RESOLVE_TOKENS 4096 // CompletionContext::resolve_tokens, 24 bytes each
 
 // A postfix expression like `a.b->c()[i]::d`: its identifiers, in order.
 struct CompletionChain {
@@ -175,6 +176,12 @@ struct CompletionContext {
     CompletionClass classes[COMPLETION_MAX_CLASSES];
     u32 member_count;
     CompletionDecl members[COMPLETION_MAX_MEMBERS];
+    // Scratch for resolving types: the tokens of the expressions being
+    // read, nested (an initializer names a local whose initializer is read
+    // next), so deep resolutions use this, not the worker's small stack.
+    // completion_analyze does not clear it. A resolution that would need
+    // more stops and finds nothing.
+    u64 resolve_tokens[COMPLETION_RESOLVE_TOKENS * 3];
 };
 
 #define COMPLETION_FILE_SLOTS 4
