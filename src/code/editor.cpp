@@ -790,6 +790,58 @@ static b32 editor_lexed(u8 c) {
     return c < 64 ? (b32)((low >> c) & 1) : c < 128 ? (b32)((high >> (c - 64)) & 1) : 0;
 }
 
+// A byte of a line: from `base` when the gap does not split the line,
+// otherwise through the gap.
+static char editor_read(const EditorBuffer* e, const char* base, u32 p) {
+    return base ? base[p] : editor_byte(e, p);
+}
+
+enum EditorLexKind {
+    EDITOR_LEX_END = 0,        // end of the text, or a "//" comment
+    EDITOR_LEX_CODE,           // one code character
+    EDITOR_LEX_SKIPPED,        // a literal or a closed block comment
+    EDITOR_LEX_COMMENT_END,    // a "*/" outside any comment: the line began inside one
+    EDITOR_LEX_COMMENT_OPEN,   // a "/*" not closed before the end
+};
+
+// Lexes the next token of [*at, to) as C/C++ and advances `*at` past it.
+// For code, `*code` is the character.
+static u32 editor_lex(const EditorBuffer* e, const char* base, u32* at, u32 to, char* code) {
+    u32 p = *at;
+    if (base) {
+        while (p < to && !editor_lexed((u8)base[p])) ++p;   // most bytes are none of these
+    }
+    *at = to;
+    if (p >= to) return EDITOR_LEX_END;
+    char ch = editor_read(e, base, p);
+    char next = p + 1 < to ? editor_read(e, base, p + 1) : 0;
+    if (ch == '/' && next == '/') return EDITOR_LEX_END;
+    if (ch == '/' && next == '*') {
+        p += 2;
+        while (p + 1 < to && !(editor_read(e, base, p) == '*' && editor_read(e, base, p + 1) == '/')) ++p;
+        if (p + 1 >= to) return EDITOR_LEX_COMMENT_OPEN;
+        *at = p + 2;
+        return EDITOR_LEX_SKIPPED;
+    }
+    if (ch == '*' && next == '/') {
+        *at = p + 2;
+        return EDITOR_LEX_COMMENT_END;
+    }
+    if (ch == '"' || ch == '\'') {
+        ++p;
+        while (p < to) {
+            char c = editor_read(e, base, p++);
+            if (c == '\\') ++p;
+            else if (c == ch) break;
+        }
+        *at = MIN(p, to);
+        return EDITOR_LEX_SKIPPED;
+    }
+    *code = ch;
+    *at = p + 1;
+    return EDITOR_LEX_CODE;
+}
+
 // Scans [from, to), which lies on one line, in a single pass. Fills `*scan`;
 // `match` is the rightmost `open` a backward scan stops at when it arrives
 // at `to` with `depth` closers still unmatched (INVALID_INDEX when there is
@@ -798,57 +850,37 @@ static void editor_scan_brackets(const EditorBuffer* e, u32 from, u32 to, char o
                                  EditorBracketScan* scan) {
     memset(scan, 0, sizeof(*scan));
     scan->match = INVALID_INDEX;
-    // The line's bytes, when the gap does not split them.
     u32 gap = editor_gap(e);
     const char* base = to <= e->gap_start ? e->data : from >= e->gap_start ? e->data + gap : 0;
-#define EDITOR_AT(p) (base ? base[p] : editor_byte(e, p))
     // The newest openers with the balance (closes - opens) before each.
     u32 recent[EDITOR_RECENT_OPENS];
     s64 balance_at[EDITOR_RECENT_OPENS];
     u32 recent_count = 0;    // openers recorded in total (the ring keeps the newest)
     u32 opens = 0;
     u32 closes = 0;
-    for (u32 p = from; p < to;) {
-        // Most bytes are none of the ones the lexer looks at.
-        if (base) {
-            while (p < to && !editor_lexed((u8)base[p])) ++p;
-            if (p == to) break;
+    for (u32 p = from;;) {
+        char ch = 0;
+        u32 kind = editor_lex(e, base, &p, to, &ch);
+        if (kind == EDITOR_LEX_END) break;
+        if (kind == EDITOR_LEX_COMMENT_OPEN) {
+            scan->ends_in_comment = 1;
+            break;
         }
-        char ch = EDITOR_AT(p);
-        char next = p + 1 < to ? EDITOR_AT(p + 1) : 0;
-        if (ch == '/' && next == '/') break;
-        if (ch == '/' && next == '*') {
-            p += 2;
-            while (p < to && !(EDITOR_AT(p) == '*' && p + 1 < to && EDITOR_AT(p + 1) == '/')) ++p;
-            if (p >= to) scan->ends_in_comment = 1;
-            p = MIN(p + 2, to);
-            continue;
-        }
-        if (ch == '*' && next == '/') {
-            // The line began inside a block comment that ends here.
+        if (kind == EDITOR_LEX_COMMENT_END) {
+            // Everything before it was inside a comment.
             opens = closes = recent_count = 0;
             scan->starts_in_comment = 1;
-            p += 2;
             continue;
         }
-        if (ch == '"' || ch == '\'') {
-            ++p;
-            while (p < to) {
-                char c = EDITOR_AT(p++);
-                if (c == '\\') ++p;
-                else if (c == ch) break;
-            }
-            continue;
-        }
+        if (kind != EDITOR_LEX_CODE) continue;
         if (ch == open) {
             u32 slot = recent_count++ % EDITOR_RECENT_OPENS;
-            recent[slot] = p;
+            recent[slot] = p - 1;
             balance_at[slot] = (s64)closes - (s64)opens;
             ++opens;
         } else if (ch == close) {
             ++closes;
         }
-        ++p;
     }
     scan->opens = opens;
     scan->closes = closes;
@@ -867,56 +899,58 @@ static void editor_scan_brackets(const EditorBuffer* e, u32 from, u32 to, char o
     }
     if (recent_count <= EDITOR_RECENT_OPENS) return;
     // The match is older than the ring holds: walk the line once more.
-    u32 seen_opens = 0;
-    u32 seen_closes = 0;
-    b32 restart = 0;
-    for (u32 p = from; p < to && !restart;) {
-        char ch = EDITOR_AT(p);
-        char next = p + 1 < to ? EDITOR_AT(p + 1) : 0;
-        if (ch == '/' && next == '/') break;
-        if (ch == '/' && next == '*') {
-            p += 2;
-            while (p < to && !(EDITOR_AT(p) == '*' && p + 1 < to && EDITOR_AT(p + 1) == '/')) ++p;
-            p = MIN(p + 2, to);
-            continue;
-        }
-        if (ch == '*' && next == '/') {
-            seen_opens = seen_closes = 0;
+    s64 balance = 0;
+    for (u32 p = from;;) {
+        char ch = 0;
+        u32 kind = editor_lex(e, base, &p, to, &ch);
+        if (kind == EDITOR_LEX_END || kind == EDITOR_LEX_COMMENT_OPEN) break;
+        if (kind == EDITOR_LEX_COMMENT_END) {
+            balance = 0;
             scan->match = INVALID_INDEX;
-            p += 2;
             continue;
         }
-        if (ch == '"' || ch == '\'') {
-            ++p;
-            while (p < to) {
-                char c = EDITOR_AT(p++);
-                if (c == '\\') ++p;
-                else if (c == ch) break;
-            }
-            continue;
-        }
+        if (kind != EDITOR_LEX_CODE) continue;
         if (ch == open) {
-            if ((s64)seen_closes - (s64)seen_opens == target) scan->match = p;
-            ++seen_opens;
+            if (balance == target) scan->match = p - 1;
+            --balance;
         } else if (ch == close) {
-            ++seen_closes;
+            ++balance;
         }
-        ++p;
     }
-#undef EDITOR_AT
 }
 
-// Whether a line looks like the inside of a block comment: its first
-// non-blank character is a lone '*' (as in " * text"), or it opens a block
-// comment it does not close.
-static b32 editor_comment_line(const EditorBuffer* e, u32 start, u32 end, const EditorBracketScan* scan) {
-    if (scan->ends_in_comment) return 1;
-    if (scan->starts_in_comment) return 0;
+// Whether a line's first non-blank character is a lone '*' (" * text").
+static b32 editor_starts_with_star(const EditorBuffer* e, u32 start, u32 end) {
     u32 p = start;
     while (p < end && (editor_byte(e, p) == ' ' || editor_byte(e, p) == '\t')) ++p;
     if (p == end || editor_byte(e, p) != '*') return 0;
     char next = p + 1 < end ? editor_byte(e, p + 1) : ' ';
     return next == ' ' || next == '\t' || next == '*';
+}
+
+#define EDITOR_COMMENT_LOOKBACK 256   // " * text" lines followed up to their "/*"
+
+// Whether `line` (whose scan is `*scan`) looks like the inside of a block
+// comment: it opens one it does not close, or it starts with a lone '*' and
+// the lines above it lead, through more such lines, to an unclosed "/*". A
+// leading '*' that continues an expression ("  * b;") is code.
+static b32 editor_comment_line(const EditorBuffer* e, u32 line, const EditorBracketScan* scan) {
+    if (scan->ends_in_comment) return 1;
+    if (scan->starts_in_comment) return 0;
+    if (!editor_starts_with_star(e, editor_line_start(e, line), editor_line_end(e, line))) return 0;
+    for (u32 k = 0; k < EDITOR_COMMENT_LOOKBACK && line > 0; ++k) {
+        --line;
+        u32 start = editor_line_start(e, line);
+        u32 end = editor_line_end(e, line);
+        u32 p = start;
+        while (p < end && (editor_byte(e, p) == ' ' || editor_byte(e, p) == '\t')) ++p;
+        if (p == end) continue;
+        EditorBracketScan above = {};
+        editor_scan_brackets(e, start, end, '{', '}', INVALID_INDEX, &above);
+        if (above.ends_in_comment) return 1;
+        if (above.starts_in_comment || !editor_starts_with_star(e, start, end)) return 0;
+    }
+    return 0;
 }
 
 // The opening bracket matching a `close` typed at the start of `line`
@@ -954,7 +988,7 @@ static u32 editor_find_open(const EditorBuffer* e, u32 line, char open, char clo
             while (p < limit && (editor_byte(e, p) == ' ' || editor_byte(e, p) == '\t')) ++p;
             if (p < limit) {
                 first = 0;
-                if (!in_comment && editor_comment_line(e, start, end, &scan)) return INVALID_INDEX;
+                if (!in_comment && editor_comment_line(e, line, &scan)) return INVALID_INDEX;
             }
         }
         if (scan.match != INVALID_INDEX) return scan.match;
@@ -1013,17 +1047,15 @@ b32 editor_type(EditorBuffer* e, String text) {
 }
 
 // Whether the last code character of [start, end) on one line is an
-// opening brace (not one in a comment or a literal).
-// Whether the last code character of [start, end) on one line is an
 // opening brace (not one in a comment or a literal, nor on a line that looks
 // like the inside of a block comment).
-static b32 editor_opens_scope(const EditorBuffer* e, u32 start, u32 end) {
+static b32 editor_opens_scope(const EditorBuffer* e, u32 line, u32 start, u32 end) {
     u32 last = end;
     while (last > start && (editor_byte(e, last - 1) == ' ' || editor_byte(e, last - 1) == '\t')) --last;
     if (last == start || editor_byte(e, last - 1) != '{') return 0;
     EditorBracketScan scan = {};
     editor_scan_brackets(e, start, last, '{', '}', 0, &scan);
-    return scan.match == last - 1 && !editor_comment_line(e, start, last, &scan);
+    return scan.match == last - 1 && !editor_comment_line(e, line, &scan);
 }
 
 b32 editor_newline(EditorBuffer* e) {
@@ -1054,7 +1086,7 @@ b32 editor_newline(EditorBuffer* e) {
         }
         u32 indent = n - br.len;
         String unit = tabs ? STR("\t") : str_make(spaces, EDITOR_INDENT_WIDTH);
-        b32 deeper = n + unit.len <= EDITOR_SCRATCH && editor_opens_scope(e, start, from);
+        b32 deeper = n + unit.len <= EDITOR_SCRATCH && editor_opens_scope(e, line, start, from);
         u32 close = INVALID_INDEX;
         if (deeper) {
             memcpy(text + n, unit.data, unit.len);

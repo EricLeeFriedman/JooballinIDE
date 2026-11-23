@@ -4772,6 +4772,17 @@ static void test_editor_braces(void) {
     CHECK(editor_set_text(&e, STR("{\n    /* open {\n    ")));
     editor_set_caret(&e, editor_length(&e), editor_length(&e));
     CHECK(editor_type(&e, STR(")")) && editor_line(&e, 2) == STR("    )"));
+    // So is an operator that continues an expression, even before " * ".
+    CHECK(editor_set_text(&e, STR("if (x) {\n    y = a\n      * b;\n    ")));
+    editor_set_caret(&e, editor_length(&e), editor_length(&e));
+    CHECK(editor_type(&e, STR("}")) && editor_line(&e, 3) == STR("}"));
+    CHECK(editor_set_text(&e, STR("    y = a\n      * b {")));
+    editor_set_caret(&e, editor_length(&e), editor_length(&e));
+    CHECK(editor_newline(&e) && editor_line(&e, 2) == STR("          "));
+    // A comment's " * " lines after a closed comment are code again.
+    CHECK(editor_set_text(&e, STR("{\n    /* a */\n    * p = 0;\n    ")));
+    editor_set_caret(&e, editor_length(&e), editor_length(&e));
+    CHECK(editor_type(&e, STR("}")) && editor_line(&e, 3) == STR("}"));
     // A dereference at the start of a line is code.
     CHECK(editor_set_text(&e, STR("if (p) {\n    *p = 0;\n    ")));
     editor_set_caret(&e, editor_length(&e), editor_length(&e));
