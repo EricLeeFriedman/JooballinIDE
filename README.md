@@ -264,7 +264,7 @@ software rasterizer.
     type in place of `var` (`var list = new List<string>();` becomes
     `List<string> list = ...`), as one undo step. It works for literals,
     `new`, casts, `as`, `await` of a `Task<T>`, `foreach` over arrays and
-    collections, and chains of locals, members and calls whose declared
+    collections, `out var` arguments of library methods, and chains of locals, members and calls whose declared
     type is known; when the type is not known for certain it says so
     rather than guess.
   * In a C# `using` directive (`using`, `global using`, `using static`,

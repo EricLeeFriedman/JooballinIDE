@@ -4713,6 +4713,34 @@ b32 completion_explicit_type(SearchIndex* index, const CompletionSource* source,
     if (name.type != CT_IDENT || cpl_tok_keyword(&name, SOURCE_CSHARP)) return 0;   // var (a, b) = ...
     out->var_start = start;
     out->var_len = 3;
+    // `f(out var x)`: x is f's out parameter. The analysis declares it on
+    // the ')' or ',' after it.
+    u32 before = start;
+    while (before > 0 && char_is_space(text[before - 1])) --before;
+    b32 out_var = before >= 3 && cpl_word(text, before - 3, 3, "out") &&
+                  (before == 3 || !cpl_ident_char(text[before - 4])) && (cpl_punct(&op, ')') || cpl_punct(&op, ','));
+    if (out_var) {
+        completion_analyze(str_make(text, length), op.start + 1, SOURCE_CSHARP, ctx);
+        cpl_read_imports(ctx, source);
+        const CompletionDecl* d = 0;
+        for (u32 i = ctx->decl_count; i-- > 0 && !d;) {
+            if (ctx->decls[i].out_param && ctx->decls[i].name_start == name.start) d = &ctx->decls[i];
+        }
+        CplResolver r;
+        memset(&r, 0, sizeof(r));
+        r.x = index && index->initialized ? index : 0;
+        r.src = source;
+        r.ctx = ctx;
+        r.pool = (CplTok*)ctx->resolve_tokens;
+        CplType type;
+        memset(&type, 0, sizeof(type));
+        if (!d || !cpl_type_of_decl(&r, d, &type, 0) || !cpl_explicit_resolved(out, &type)) {
+            out->len = 0;
+            out->text[0] = 0;
+            return 0;
+        }
+        return out->len > 0;
+    }
     b32 assigns = cpl_punct(&op, '=') && op.start + 1 < length && text[op.start + 1] != '=' && text[op.start + 1] != '>';
     b32 in = in_foreach && cpl_tok_is(&lx, &op, "in");
     if (!(in_foreach ? in : assigns)) return 0;
