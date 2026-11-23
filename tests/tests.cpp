@@ -5746,6 +5746,125 @@ static void test_completion_parameter_info(void) {
         src.caret = caret_text("void f() {\n    compute_total(1, 2); |", g_completion_text, sizeof(g_completion_text));
         src.length = (u32)strlen(g_completion_text);
         CHECK(!completion_signature(&f.s.index, &src, &g_context, &sig));
+        // The current argument follows commas outside nested calls,
+        // brackets, strings and comments, before and after the caret.
+        const char* const k_second[] = {
+            "void f() {\n    compute_total(other(1, 2), |",
+            "void f() {\n    compute_total(\"a,b\", |",
+            "void f() {\n    compute_total(values[1], /* , */ |",
+            "void f() {\n    compute_total(\n        1,\n        2|",
+            "void f() {\n    compute_total(1, |2);\n}",
+        };
+        for (u32 i = 0; i < ARRAY_COUNT(k_second); ++i) {
+            src.caret = caret_text(k_second[i], g_completion_text, sizeof(g_completion_text));
+            src.length = (u32)strlen(g_completion_text);
+            CHECK(completion_signature(&f.s.index, &src, &g_context, &sig) && sig.argument == 1);
+            CHECK(str_make(sig.text + sig.param_start, sig.param_end - sig.param_start) == STR("float scale"));
+        }
+        // Inside a nested call it is that call's; after it, the outer one's again.
+        src.caret = caret_text("void f() {\n    g_circle.resize(compute_total(1, |", g_completion_text,
+                               sizeof(g_completion_text));
+        src.length = (u32)strlen(g_completion_text);
+        CHECK(completion_signature(&f.s.index, &src, &g_context, &sig));
+        CHECK(strcmp(sig.text, "float compute_total(int count, float scale)") == 0);
+        src.caret = caret_text("void f() {\n    g_circle.resize(compute_total(1, 2), |", g_completion_text,
+                               sizeof(g_completion_text));
+        src.length = (u32)strlen(g_completion_text);
+        CHECK(completion_signature(&f.s.index, &src, &g_context, &sig));
+        CHECK(strcmp(sig.text, "void resize(float factor, bool keep_center)") == 0);
+        CHECK(str_make(sig.text + sig.param_start, sig.param_end - sig.param_start) == STR("bool keep_center"));
+        // Edited since it was indexed: a use of a name on the line its
+        // declaration was on is not the declaration (Shapes.cpp declares
+        // g_circle on line 2; here line 2 uses it).
+        src.caret = caret_text("void f() {\n    g_circle.center_point()->length(|", g_completion_text,
+                               sizeof(g_completion_text));
+        src.length = (u32)strlen(g_completion_text);
+        CHECK(completion_signature(&f.s.index, &src, &g_context, &sig) && strcmp(sig.text, "float length() const") == 0);
+        // A macro without parameters takes no arguments.
+        src.caret = caret_text("void f() {\n    SHAPE_MAX(|", g_completion_text, sizeof(g_completion_text));
+        src.length = (u32)strlen(g_completion_text);
+        CHECK(!completion_signature(&f.s.index, &src, &g_context, &sig));
+
+        // Functions the document declares that the index does not know yet,
+        // return type and all, overloads included; calls and constructed
+        // variables of the same name are not declarations.
+        src.caret = caret_text("static int helper(int a);\n"
+                               "int helper(int a, int b) {\n    return helper(a) + helper(b, 2);\n}\n"
+                               "Foo helper(x, y);\nFoo helper(x);\n"
+                               "void g() {\n    helper(1, |",
+                               g_completion_text, sizeof(g_completion_text));
+        src.length = (u32)strlen(g_completion_text);
+        CHECK(completion_signature(&f.s.index, &src, &g_context, &sig) && sig.document && sig.overloads == 2);
+        CHECK(strcmp(sig.text, "int helper(int a, int b)") == 0);
+        CHECK(str_make(sig.text + sig.param_start, sig.param_end - sig.param_start) == STR("int b"));
+        completion_signature_select(&f.s.index, &src, &sig, 1);
+        CHECK(strcmp(sig.text, "static int helper(int a)") == 0 && sig.param_start == sig.param_end);
+        // Declared after the call, the return type on the line before.
+        src.caret = caret_text("void f() {\n    blend(1, |);\n}\n"
+                               "static float\nblend(float a,\n      float b) noexcept {\n    return a;\n}\n",
+                               g_completion_text, sizeof(g_completion_text));
+        src.length = (u32)strlen(g_completion_text);
+        CHECK(completion_signature(&f.s.index, &src, &g_context, &sig));
+        CHECK(strcmp(sig.text, "static float blend(float a, float b) noexcept") == 0);
+        // The document's own declaration wins over another one the index has.
+        src.caret = caret_text("int area(int w, int h);\nvoid f() { area(|", g_completion_text, sizeof(g_completion_text));
+        src.length = (u32)strlen(g_completion_text);
+        CHECK(completion_signature(&f.s.index, &src, &g_context, &sig) && strcmp(sig.text, "int area(int w, int h)") == 0);
+        // Without an index (a file outside the solution) as well.
+        src.file = INVALID_INDEX;
+        CHECK(completion_signature(0, &src, &g_context, &sig) && strcmp(sig.text, "int area(int w, int h)") == 0);
+        CHECK(str_make(sig.text + sig.param_start, sig.param_end - sig.param_start) == STR("int w"));
+        src.caret = caret_text("void f() { area(|", g_completion_text, sizeof(g_completion_text));
+        src.length = (u32)strlen(g_completion_text);
+        CHECK(!completion_signature(0, &src, &g_context, &sig));
+        // Damaged documents: parameter lists that never end, longer than
+        // anything read, and nothing but `name(` over and over cost little
+        // and find nothing (a hostile document cannot make this slow).
+        {
+            static char hostile[MB(1)];
+            const char* const k_units[] = { "int f(", "f(", "int f(int a, ", "f(f(f(\"" };
+            for (u32 u = 0; u < ARRAY_COUNT(k_units); ++u) {
+                u32 unit = (u32)strlen(k_units[u]);
+                u32 n = 0;
+                while (n + unit < sizeof(hostile) - 1) {
+                    memcpy(hostile + n, k_units[u], unit);
+                    n += unit;
+                }
+                hostile[n] = 0;
+                src.language = SOURCE_C_FAMILY;
+                src.file = INVALID_INDEX;
+                src.text = hostile;
+                src.length = n;
+                src.caret = n;
+                u64 start = platform_ticks();
+                completion_signature(0, &src, &g_context, &sig);
+                CHECK(sig.length < sizeof(sig.text) && sig.param_start <= sig.param_end && sig.param_end <= sig.length);
+                CHECK(platform_ticks_to_ms(platform_ticks() - start) < 5000.0);
+            }
+            // A list of more parameters than are read is not a declaration.
+            u32 n = (u32)snprintf(hostile, sizeof(hostile), "int wide(");
+            for (u32 i = 0; i < 100; ++i) n += (u32)snprintf(hostile + n, sizeof(hostile) - n, "int a%u, ", i);
+            n += (u32)snprintf(hostile + n, sizeof(hostile) - n, "int last);\nvoid g() { wide(|");
+            src.text = g_completion_text;
+            src.caret = caret_text(hostile, g_completion_text, sizeof(g_completion_text));
+            src.length = (u32)strlen(g_completion_text);
+            CHECK(!completion_signature(0, &src, &g_context, &sig));
+        }
+        // C#: access modifiers are left out, as in Visual Studio.
+        src.language = SOURCE_CSHARP;
+        src.file = completion_file(&f, "Tools.cs");
+        src.caret = caret_text("class X { void f(Job j) {\n    j.Start(|", g_completion_text,
+                               sizeof(g_completion_text));
+        src.length = (u32)strlen(g_completion_text);
+        CHECK(completion_signature(&f.s.index, &src, &g_context, &sig) && strcmp(sig.text, "void Start(int delay)") == 0);
+        CHECK(str_make(sig.text + sig.param_start, sig.param_end - sig.param_start) == STR("int delay"));
+        src.caret = caret_text("class X {\n    public static string Join(string a, int count) { return a; }\n"
+                               "    void f() { Join(\"x\", |",
+                               g_completion_text, sizeof(g_completion_text));
+        src.length = (u32)strlen(g_completion_text);
+        CHECK(completion_signature(&f.s.index, &src, &g_context, &sig));
+        CHECK(strcmp(sig.text, "static string Join(string a, int count)") == 0);
+        CHECK(str_make(sig.text + sig.param_start, sig.param_end - sig.param_start) == STR("int count"));
     }
     completion_fixture_destroy(&f);
 }
