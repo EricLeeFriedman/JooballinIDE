@@ -1322,6 +1322,7 @@ static void reset_live(SearchIndex* x) {
     x->live_spent_chars = 0;
     atomic_store_u32(&x->live_updates, 0);
     atomic_add_u32(&x->live_generation, 1);
+    atomic_add_u32(&x->files_generation, 1);
 }
 
 void search_index_clear(SearchIndex* x) {
@@ -1635,10 +1636,9 @@ static b32 live_restart(SearchIndex* x) {
 
 // Whether publishing `n` symbols and the scanned references of file `f` fits
 // the room left. When it does not but starting over would free enough, 0.
-static b32 live_fits(SearchIndex* x, String source, ScanMemory* m, u32 n) {
+static b32 live_fits(SearchIndex* x, ScanMemory* m, u32 n) {
     u64 chars = 0;
     for (u32 i = 0; i < n; ++i) chars += MIN(m->syms[i].name_len, (u32)SEARCH_MAX_NAME);
-    (void)source;
     u64 symbols = atomic_load_u32(&x->symbol_count);
     u64 refs = atomic_load_u32(&x->ref_count);
     b32 fits = symbols + n <= x->config.max_symbols && refs + m->refs.count <= x->config.max_references &&
@@ -1666,7 +1666,7 @@ static void live_spend(SearchIndex* x, u32 f) {
 // when the index must start over first.
 static b32 live_publish(SearchIndex* x, u32 f, String source, ScanMemory* m) {
     u32 n = scan_source(x, source, (SourceLanguage)x->file_lang[f], m);
-    if (!live_fits(x, source, m, n) && live_restart(x)) return 0;
+    if (!live_fits(x, m, n) && live_restart(x)) return 0;
     live_spend(x, f);
     publish_scanned(x, f, source.data, m->syms, n, &m->refs);
     atomic_add_u32(&x->live_updates, 1);
@@ -1701,8 +1701,16 @@ static void live_disk(SearchIndex* x, u32 f, b32 force, ScanMemory* m, Arena* pa
         ok = platform_file_read(&file, m->content, info.size);
         platform_file_close(&file);
     }
+    if (!ok && found) {
+        // There but not readable now (another program has it open): keep
+        // what the index has and read it at the next report, check or load.
+        x->file_size[f] = 0;
+        x->file_modified[f] = 0;
+        if (force) x->file_live_text[f] = 0;
+        return;
+    }
     if (!ok) {
-        // Gone or unreadable: it has no symbols now.
+        // Gone: it has no symbols now.
         live_spend(x, f);
         spin_lock(&x->publish_lock);
         retire_file(x, f);

@@ -304,6 +304,7 @@ struct SearchIndex {
     volatile u32  live_hold;      // index_begin keeps the live thread out
     volatile u32  live_busy;      // the live thread is scanning or publishing
     volatile u32  live_generation;// bumped when posted texts were dropped (the index started over)
+    volatile u32  files_generation;// bumped when the file list was replaced or cleared
     volatile u32  live_updates;
     volatile u32  live_restarts;  // times live updates started the index over
     u32           live_spent_symbols;  // retired by live updates since the index started
@@ -414,6 +415,9 @@ b32  search_live_close(SearchIndex* index, String path);
 void search_live_check_all(SearchIndex* index);
 // Bumped whenever posted texts were dropped: post the open documents again.
 inline u32 search_live_generation(SearchIndex* index) { return index->live_generation; }
+// Bumped whenever the index's file list was replaced or cleared (not when
+// live updates start the index over with the same files).
+inline u32 search_files_generation(SearchIndex* index) { return index->files_generation; }
 // Blocks until the live updates posted so far are scanned (tests and tools).
 void search_live_wait(SearchIndex* index);
 

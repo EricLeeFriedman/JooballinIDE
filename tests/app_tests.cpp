@@ -1117,6 +1117,25 @@ static void test_shell_solution(void) {
             if (!seen) Sleep(10);
         }
         CHECK(seen && atomic_load_u32(&watcher->changes) >= 1);
+        // A file another program holds open exclusively can't be read: its
+        // symbols stay until it can be.
+        {
+            wchar_t locked_path[MAX_PATH];
+            swprintf(locked_path, MAX_PATH, L"%ls\\file_007.cpp", live_src_dir);
+            HANDLE locked = CreateFileW(locked_path, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+            CHECK(locked != INVALID_HANDLE_VALUE);
+            if (locked != INVALID_HANDLE_VALUE) {
+                const char locked_text[] = "int changed_again = 2;\n";
+                DWORD wrote = 0;
+                CHECK(WriteFile(locked, locked_text, (DWORD)(sizeof(locked_text) - 1), &wrote, 0));
+                for (u32 i = 0; i < 50; ++i) {
+                    pump_messages();
+                    Sleep(10);
+                }
+                CHECK(search_declared_name(&g_app.search, disk_name.data, disk_name.len) != INVALID_INDEX);
+                CloseHandle(locked);
+            }
+        }
         // Undoing the edit takes the symbol away again.
         CHECK(editor_undo(&doc->editor) && editor_text(&doc->editor).len == before);
         g_app.window.dirty = 1;

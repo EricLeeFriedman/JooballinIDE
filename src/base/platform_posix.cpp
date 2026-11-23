@@ -849,11 +849,12 @@ u32 platform_dir_watch_set(PlatformDirWatch* w, Arena* scratch, const String* di
     return 0;
 }
 
-b32 platform_dir_watch_wait(PlatformDirWatch* w, Arena* scratch, PlatformDirChangeFn fn, void* user) {
+b32 platform_dir_watch_wait(PlatformDirWatch* w, Arena* scratch, PlatformDirChangeFn fn, void* user, u32 timeout_ms) {
     (void)scratch;
     (void)fn;
     (void)user;
-    platform_semaphore_wait(&w->wake);
+    if (timeout_ms == PLATFORM_WAIT_FOREVER) platform_semaphore_wait(&w->wake);
+    else platform_semaphore_wait_ms(&w->wake, timeout_ms);
     return 0;
 }
 

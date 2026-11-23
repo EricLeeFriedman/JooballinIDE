@@ -132,11 +132,26 @@ static String source_folder(String path) {
     return str_make(path.data, folder);
 }
 
+// Checks every file when notifications were lost and the last check is
+// long enough ago. Returns how long to wait before trying again, or
+// PLATFORM_WAIT_FOREVER when nothing waits.
+static u32 source_watch_check(SourceWatcher* w) {
+    if (!w->check_pending) return PLATFORM_WAIT_FOREVER;
+    u64 now = platform_ticks();
+    f64 since = w->last_check ? platform_ticks_to_ms(now - w->last_check) : (f64)SOURCE_WATCH_CHECK_GAP_MS;
+    if (since < (f64)SOURCE_WATCH_CHECK_GAP_MS) return (u32)((f64)SOURCE_WATCH_CHECK_GAP_MS - since) + 1;
+    w->check_pending = 0;
+    w->last_check = now;
+    search_live_check_all(w->index);
+    atomic_add_u32(&w->overflows, 1);
+    return PLATFORM_WAIT_FOREVER;
+}
+
 void source_watch_changed(SourceWatcher* w, u32 root, String name) {
     if (root >= w->roots.count) return;
     if (!name.len) {
-        search_live_check_all(w->index);
-        atomic_add_u32(&w->overflows, 1);
+        w->check_pending = 1;
+        source_watch_check(w);
         return;
     }
     u32 root_len = w->roots.length[root];
@@ -209,7 +224,7 @@ static void source_watch_thread(void* data) {
             atomic_add_u32(&w->updates, 1);
             atomic_store_u32(&w->armed, posted);
         }
-        platform_dir_watch_wait(&w->dirs, &w->scratch, source_watch_report, w);
+        platform_dir_watch_wait(&w->dirs, &w->scratch, source_watch_report, w, source_watch_check(w));
     }
 }
 

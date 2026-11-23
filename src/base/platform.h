@@ -110,9 +110,11 @@ b32  platform_dir_watch_init(PlatformDirWatch* w, Arena* arena);
 // Returns how many are watched; a tree that cannot be opened is skipped
 // (its slot stays 0). Owning thread only.
 u32  platform_dir_watch_set(PlatformDirWatch* w, Arena* scratch, const String* dirs, u32 count);
-// Waits until files changed (calls `fn` for each, then returns 1) or
-// platform_dir_watch_wake was called (returns 0). Owning thread only.
-b32  platform_dir_watch_wait(PlatformDirWatch* w, Arena* scratch, PlatformDirChangeFn fn, void* user);
+// Waits until files changed (calls `fn` for each, then returns 1), or
+// platform_dir_watch_wake was called or `timeout_ms` passed (returns 0;
+// PLATFORM_WAIT_FOREVER never times out). Owning thread only.
+#define PLATFORM_WAIT_FOREVER 0xFFFFFFFFu
+b32  platform_dir_watch_wait(PlatformDirWatch* w, Arena* scratch, PlatformDirChangeFn fn, void* user, u32 timeout_ms);
 // Wakes the owning thread's wait (any thread).
 void platform_dir_watch_wake(PlatformDirWatch* w);
 // Stops watching and releases the events (after the owning thread ended).

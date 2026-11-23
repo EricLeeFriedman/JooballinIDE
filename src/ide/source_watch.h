@@ -5,8 +5,9 @@
 // file another program changes to the index (search_live_disk), which reads
 // it again on its live thread. When notifications were lost (too many
 // changes at once, or a watched folder went away) every source file is
-// checked against the disk instead (search_live_check_all). Nothing is
-// polled: the thread sleeps until the OS reports a change.
+// checked against the disk instead (search_live_check_all), at most once per
+// SOURCE_WATCH_CHECK_GAP_MS. Nothing is polled: the thread sleeps until the
+// OS reports a change.
 //
 // source_watch_update is the only call the UI makes, after the index was
 // replaced or cleared (search_live_generation changed); it never waits. The
@@ -20,6 +21,10 @@
 
 #define SOURCE_WATCH_ROOTS PLATFORM_DIR_WATCH_MAX
 #define SOURCE_WATCH_PATH  1024   // longest watched folder, in bytes
+// Lost notifications check every source file, at most once per this long: a
+// build writing thousands of files under a watched tree overflows the
+// notifications again and again, and one check covers them all.
+#define SOURCE_WATCH_CHECK_GAP_MS 3000
 
 // The folders that cover a set of files: each file's folder is in exactly
 // one root or counted as dropped.
@@ -49,6 +54,8 @@ struct SourceWatcher {
     // The thread's.
     SourceRoots      roots;
     char             path[SOURCE_WATCH_PATH * 2];
+    b32              check_pending;   // notifications were lost since the last check
+    u64              last_check;      // ticks when every file was last checked (0: never)
     u8               scratch_block[KB(64)];
     Arena            scratch;
     // Counters (tests, the status line).

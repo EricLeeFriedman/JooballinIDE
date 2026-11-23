@@ -1369,7 +1369,7 @@ static void win32_dir_watch_report(PlatformDirWatch* w, u32 i, Arena* scratch, P
     }
 }
 
-b32 platform_dir_watch_wait(PlatformDirWatch* w, Arena* scratch, PlatformDirChangeFn fn, void* user) {
+b32 platform_dir_watch_wait(PlatformDirWatch* w, Arena* scratch, PlatformDirChangeFn fn, void* user, u32 timeout_ms) {
     HANDLE handles[PLATFORM_DIR_WATCH_MAX + 1];
     u32 slots[PLATFORM_DIR_WATCH_MAX];
     u32 n = 0;
@@ -1379,9 +1379,9 @@ b32 platform_dir_watch_wait(PlatformDirWatch* w, Arena* scratch, PlatformDirChan
         handles[n++] = (HANDLE)(uintptr_t)w->events[i];
     }
     handles[n] = (HANDLE)(uintptr_t)w->wake.handle;
-    DWORD got = WaitForMultipleObjects(n + 1, handles, FALSE, INFINITE);
+    DWORD got = WaitForMultipleObjects(n + 1, handles, FALSE, timeout_ms == PLATFORM_WAIT_FOREVER ? INFINITE : timeout_ms);
     if (got == WAIT_FAILED) Sleep(100);   // never spin
-    if (got >= WAIT_OBJECT_0 + n) return 0;   // woken (or the wait failed)
+    if (got >= WAIT_OBJECT_0 + n) return 0;   // woken, timed out (or the wait failed)
     // Every slot that completed reports, then asks again.
     for (u32 k = got - WAIT_OBJECT_0; k < n; ++k) {
         u32 i = slots[k];

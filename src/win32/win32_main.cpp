@@ -339,6 +339,7 @@ struct App {
     // Live symbols: open documents' edits go to the index (search_live_text)
     // on a timer, and files changed on disk come from the source watcher.
     u32         live_generation;     // search_live_generation when the documents were last posted
+    u32         files_generation;    // search_files_generation the source watcher follows
     b32         live_timer;          // APP_TIMER_LIVE runs
     SourceWatcher source_watch;
     b32         source_watch_ready;
@@ -6748,7 +6749,11 @@ static void app_live_poll(void) {
             // A version the text already had (versions only grow), so the next edit cannot match it.
             doc->live_version = doc->editor.version - 1;
         }
-        // The index's files may be others: watch their folders.
+    }
+    // The index's files are others: watch their folders.
+    u32 files = search_files_generation(&g_app.search);
+    if (files != g_app.files_generation) {
+        g_app.files_generation = files;
         if (g_app.source_watch_ready) source_watch_update(&g_app.source_watch);
     }
     if (g_app.live_timer || !g_app.window.hwnd) return;
