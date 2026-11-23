@@ -14,6 +14,7 @@
 #define SEARCH_CHUNK           65536u
 #define SEARCH_FIND_BUFFER     (SEARCH_CHUNK + SEARCH_MAX_QUERY + 2 * SEARCH_MAX_PREVIEW)
 #define SEARCH_FIND_BATCH      32u
+#define SEARCH_LIVE_MEMORY     MB(8)   // the live thread's scan memory, at most
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -194,7 +195,7 @@ u64 search_memory_required(SearchConfig c) {
     c.threads = MIN(c.threads, (u32)SEARCH_MAX_THREADS);
     if (c.max_files > 0x40000000u || c.file_chars > 0xFFFFFFFFull || c.name_chars > 0xFFFFFFFFull)
         return ~(u64)0;
-    u64 per_file = 9 * sizeof(u32) + 3 + 2 * sizeof(u32) + 6 * sizeof(u64);
+    u64 per_file = 9 * sizeof(u32) + 3 + 2 * sizeof(u32) + 6 * sizeof(u64) + 3;
     u64 per_symbol = 5 * sizeof(u32) + 2;
     u64 per_reference = 2 * sizeof(u32) + sizeof(u16);
     u64 per_result = sizeof(u64) + SEARCH_REFERENCE_PREVIEW + 2 * sizeof(u32);
@@ -207,13 +208,16 @@ u64 search_memory_required(SearchConfig c) {
                 (u64)c.threads * (SEARCH_FIND_BUFFER + SEARCH_PATH_ARENA +
                                   SEARCH_FIND_BATCH * sizeof(SearchResult) +
                                   SEARCH_MAX_REFERENCES * sizeof(u64) + 64);
+    // The live thread: its queue, its texts and memory like an index worker's.
+    fixed += (u64)SEARCH_LIVE_QUEUE * sizeof(u32) + (u64)SEARCH_LIVE_TEXTS * (SEARCH_LIVE_TEXT_BYTES + 64) + 64 * 4;
     if (c.worker_memory > (~(u64)0 - fixed) / c.threads) return ~(u64)0;
-    return fixed + (u64)c.threads * c.worker_memory;
+    return fixed + (u64)c.threads * c.worker_memory + MIN(c.worker_memory, (u64)SEARCH_LIVE_MEMORY);
 }
 
 static void index_thread(void* data);
 static void search_thread(void* data);
 static void find_thread(void* data);
+static void live_thread(void* data);
 static u32 find_file_tier(String path);
 
 b32 search_init(SearchIndex* x, Arena* arena, SearchConfig config) {
@@ -271,6 +275,16 @@ b32 search_init(SearchIndex* x, Arena* arena, SearchConfig config) {
     x->ref_previews = (char*)arena_push(arena, (u64)SEARCH_MAX_REFERENCES * SEARCH_REFERENCE_PREVIEW, 1);
     x->ref_preview_ready = ARENA_PUSH_ARRAY(arena, u32, SEARCH_MAX_REFERENCES);
     x->ref_runs = ARENA_PUSH_ARRAY_NOZERO(arena, u32, SEARCH_MAX_REFERENCES + 1);
+    x->live_queue = ARENA_PUSH_ARRAY_NOZERO(arena, u32, SEARCH_LIVE_QUEUE);
+    x->live_queued = ARENA_PUSH_ARRAY(arena, u8, nf);
+    x->live_force = ARENA_PUSH_ARRAY(arena, u8, nf);
+    x->file_live_text = ARENA_PUSH_ARRAY(arena, u8, nf);
+    x->live_memory = (u8*)arena_push(arena, MIN(config.worker_memory, (u64)SEARCH_LIVE_MEMORY), 64);
+    b32 live_ok = x->live_queue && x->live_queued && x->live_force && x->file_live_text && x->live_memory;
+    for (u32 i = 0; live_ok && i < SEARCH_LIVE_TEXTS; ++i) {
+        x->live_texts[i].text = (char*)arena_push(arena, SEARCH_LIVE_TEXT_BYTES, 64);
+        live_ok = x->live_texts[i].text != 0;
+    }
     b32 ok = (nr == 0 || (x->ref_key && x->ref_pos && x->ref_check)) && x->file_refs && x->ref_results &&
              x->stem_heads && x->stem_next &&
              x->ref_previews && x->ref_preview_ready && x->ref_runs && map_ok && x->file_path && x->file_path_len && x->file_name && x->file_project && x->file_project_len &&
@@ -278,7 +292,7 @@ b32 search_init(SearchIndex* x, Arena* arena, SearchConfig config) {
              x->file_symbols && x->file_size && x->file_modified && x->file_chars && x->symbol_name &&
              x->symbol_name_len && x->symbol_kind && x->symbol_file && x->symbol_line && x->symbol_parent &&
              x->symbol_mask && x->name_chars && x->name_slots && x->file_tier && x->file_incomplete && x->find_order &&
-             x->stat_size && x->stat_modified && x->file_stat;
+             x->stat_size && x->stat_modified && x->file_stat && live_ok;
     for (u32 i = 0; ok && i < config.threads; ++i) {
         SearchWorker* w = &x->workers[i];
         w->index = x;
@@ -300,7 +314,7 @@ b32 search_init(SearchIndex* x, Arena* arena, SearchConfig config) {
     }
     ok = platform_semaphore_init(&x->start_main) && platform_semaphore_init(&x->start_others) &&
          platform_semaphore_init(&x->cache_ready) &&
-         platform_semaphore_init(&x->search_wake);
+         platform_semaphore_init(&x->search_wake) && platform_semaphore_init(&x->live_wake);
     for (u32 i = 0; ok && i < config.threads; ++i)
         ok = platform_semaphore_init(&x->find_workers[i].wake);
     if (!ok) {
@@ -308,6 +322,7 @@ b32 search_init(SearchIndex* x, Arena* arena, SearchConfig config) {
         platform_semaphore_destroy(&x->start_others);
         platform_semaphore_destroy(&x->cache_ready);
         platform_semaphore_destroy(&x->search_wake);
+        platform_semaphore_destroy(&x->live_wake);
         for (u32 i = 0; i < config.threads; ++i)
             platform_semaphore_destroy(&x->find_workers[i].wake);
         memset(x, 0, sizeof(*x));
@@ -324,7 +339,8 @@ b32 search_init(SearchIndex* x, Arena* arena, SearchConfig config) {
         }
     }
     b32 search_started = started == config.threads && x->find_thread_count == config.threads &&
-                         platform_thread_start(&x->search_thread, search_thread, x);
+                         platform_thread_start(&x->search_thread, search_thread, x) &&
+                         platform_thread_start(&x->live_thread, live_thread, x);
     x->initialized = 1;
     if (!search_started) {
         // Empty handles are safe to join; retain the configured semaphore count.
@@ -335,8 +351,11 @@ b32 search_init(SearchIndex* x, Arena* arena, SearchConfig config) {
     return 1;
 }
 
+static void hold_live_thread(SearchIndex* x);
+
 void search_shutdown(SearchIndex* x) {
     if (!x->initialized) return;
+    hold_live_thread(x);
     search_index_cancel(x);
     search_index_wait(x);
     atomic_store_u32(&x->search_hold, 1);
@@ -349,6 +368,7 @@ void search_shutdown(SearchIndex* x) {
         if (threads > 1) platform_semaphore_signal(&x->start_others, threads - 1);
     }
     platform_semaphore_signal(&x->search_wake, 1);
+    platform_semaphore_signal(&x->live_wake, 1);
     for (u32 i = 0; i < x->find_thread_count; ++i)
         platform_semaphore_signal(&x->find_workers[i].wake, 1);
     for (u32 i = 0; i < threads; ++i) {
@@ -357,6 +377,8 @@ void search_shutdown(SearchIndex* x) {
         platform_semaphore_destroy(&x->find_workers[i].wake);
     }
     if (x->search_thread.handle) platform_thread_join(&x->search_thread);
+    if (x->live_thread.handle) platform_thread_join(&x->live_thread);
+    platform_semaphore_destroy(&x->live_wake);
     platform_semaphore_destroy(&x->start_main);
     platform_semaphore_destroy(&x->start_others);
     platform_semaphore_destroy(&x->cache_ready);
@@ -615,6 +637,12 @@ void search_progress(SearchIndex* x, SearchProgress* out) {
     out->cache_loaded = atomic_load_u32(&x->cache_loaded);
     out->truncated = atomic_load_u32(&x->truncated);
     out->files_without_references = atomic_load_u32(&x->files_without_references);
+    out->live_updates = atomic_load_u32(&x->live_updates);
+    spin_lock(&x->live_lock);
+    u32 pending = x->live_count + (x->live_overflow ? 1u : 0u);
+    for (u32 i = 0; i < SEARCH_LIVE_TEXTS; ++i) pending += x->live_texts[i].state != 0 ? 1u : 0u;
+    spin_unlock(&x->live_lock);
+    out->live_pending = pending;
 }
 
 // ---------------------------------------------------------------------------
@@ -991,19 +1019,64 @@ static void write_cache(SearchIndex* x, SearchWorker* worker, Arena* path_arena)
 // ---------------------------------------------------------------------------
 // Indexing
 
-static void index_files(SearchIndex* x, SearchWorker* w, Arena* path_arena) {
-    // Worker memory: path arena | symbols | reference columns | file contents.
-    u64 avail = w->memory_size - SEARCH_PATH_ARENA;
-    u32 sym_cap = (u32)((avail / 8) / sizeof(ScannedSymbol));
-    ScannedSymbol* syms = (ScannedSymbol*)(w->memory + SEARCH_PATH_ARENA);
-    u32 ref_cap = (u32)MIN((avail * 3 / 8) / (2 * sizeof(u32) + sizeof(u16)), (u64)(1u << 26));
+// A worker's scan memory: path arena | symbols | reference columns | file contents.
+struct ScanMemory {
+    ScannedSymbol* syms;
+    u32 sym_cap;
     ScannedRefs refs;
-    refs.check = (u32*)(syms + sym_cap);
-    refs.pos = refs.check + ref_cap;
-    refs.key = (u16*)(refs.pos + ref_cap);
-    refs.count = 0;
-    u8* content = (u8*)(refs.key + ref_cap);
-    u64 content_cap = w->memory_size - (u64)(content - w->memory) - 1;
+    u32 ref_cap;
+    u8* content;
+    u64 content_cap;
+};
+
+static void scan_memory(u8* memory, u64 size, ScanMemory* m) {
+    u64 avail = size - SEARCH_PATH_ARENA;
+    m->sym_cap = (u32)((avail / 8) / sizeof(ScannedSymbol));
+    m->syms = (ScannedSymbol*)(memory + SEARCH_PATH_ARENA);
+    m->ref_cap = (u32)MIN((avail * 3 / 8) / (2 * sizeof(u32) + sizeof(u16)), (u64)(1u << 26));
+    m->refs.check = (u32*)(m->syms + m->sym_cap);
+    m->refs.pos = m->refs.check + m->ref_cap;
+    m->refs.key = (u16*)(m->refs.pos + m->ref_cap);
+    m->refs.count = 0;
+    m->content = (u8*)(m->refs.key + m->ref_cap);
+    m->content_cap = size - (u64)(m->content - memory) - 1;
+}
+
+// The text of a source file as read (in place): a UTF-8 byte order mark is
+// skipped and UTF-16 keeps its ASCII code units, which is all identifiers need.
+static String source_text(u8* text, u64 size) {
+    if (size >= 3 && text[0] == 0xEF && text[1] == 0xBB && text[2] == 0xBF) {
+        text += 3; // UTF-8 BOM (offsets stay relative to `text`)
+        size -= 3;
+    } else if (size >= 2 && ((text[0] == 0xFF && text[1] == 0xFE) || (text[0] == 0xFE && text[1] == 0xFF))) {
+        u32 low = text[0] == 0xFF ? 0 : 1;
+        u64 units = (size - 2) / 2;
+        for (u64 i = 0; i < units; ++i) {
+            u8 lo = text[2 + i * 2 + low];
+            u8 hi = text[2 + i * 2 + (1 - low)];
+            text[i] = hi ? (u8)'?' : lo;
+        }
+        size = units;
+    }
+    return str_make((const char*)text, (u32)size);
+}
+
+// Scans symbols and references of `source` into `m`; returns the symbols.
+static u32 scan_source(SearchIndex* x, String source, SourceLanguage lang, ScanMemory* m) {
+    b32 truncated = 0;
+    u32 n = symbols_scan(source, lang, m->syms, m->sym_cap, &truncated);
+    if (truncated) atomic_store_u32(&x->truncated, 1);
+    truncated = 0;
+    m->refs.count = symbols_scan_references(source, lang, m->refs.key, m->refs.check, m->refs.pos, m->ref_cap, &truncated);
+    if (truncated) atomic_store_u32(&x->truncated, 1);
+    return n;
+}
+
+static void index_files(SearchIndex* x, SearchWorker* w, Arena* path_arena) {
+    ScanMemory m;
+    scan_memory(w->memory, w->memory_size, &m);
+    u8* content = m.content;
+    u64 content_cap = m.content_cap;
     for (;;) {
         if (atomic_load_u32(&x->cancel)) break;
         u32 f = atomic_add_u32(&x->next_file, 1);
@@ -1040,32 +1113,10 @@ static void index_files(SearchIndex* x, SearchWorker* w, Arena* path_arena) {
             else ok = platform_file_read(&file, content, info.size);
             platform_file_close(&file);
         }
-        u32 n = 0;
         if (ok) {
-            u8* text = content;
-            u64 size = info.size;
-            if (size >= 3 && text[0] == 0xEF && text[1] == 0xBB && text[2] == 0xBF) {
-                text += 3; // UTF-8 BOM (offsets stay relative to `text`)
-                size -= 3;
-            } else if (size >= 2 && ((text[0] == 0xFF && text[1] == 0xFE) || (text[0] == 0xFE && text[1] == 0xFF))) {
-                // UTF-16: keep the ASCII code units, which is all identifiers need.
-                u32 low = text[0] == 0xFF ? 0 : 1;
-                u64 units = (size - 2) / 2;
-                for (u64 i = 0; i < units; ++i) {
-                    u8 lo = text[2 + i * 2 + low];
-                    u8 hi = text[2 + i * 2 + (1 - low)];
-                    text[i] = hi ? (u8)'?' : lo;
-                }
-                size = units;
-            }
-            b32 truncated = 0;
-            String source = str_make((const char*)text, (u32)size);
-            n = symbols_scan(source, lang, syms, sym_cap, &truncated);
-            if (truncated) atomic_store_u32(&x->truncated, 1);
-            truncated = 0;
-            refs.count = symbols_scan_references(source, lang, refs.key, refs.check, refs.pos, ref_cap, &truncated);
-            if (truncated) atomic_store_u32(&x->truncated, 1);
-            publish_scanned(x, f, (const char*)text, syms, n, &refs);
+            String source = source_text(content, info.size);
+            u32 n = scan_source(x, source, lang, &m);
+            publish_scanned(x, f, source.data, m.syms, n, &m.refs);
         }
         if (ok) {
             x->file_size[f] = info.size;
@@ -1134,6 +1185,8 @@ static void index_thread(void* data) {
             if (atomic_load_u32(&x->dirty) && x->cache_path_len) write_cache(x, w, &path_arena);
             atomic_store_u32(&x->state, SEARCH_STATE_READY);
             atomic_store_u32(&x->busy, 0);
+            // Live updates posted meanwhile go in now.
+            platform_semaphore_signal(&x->live_wake, 1);
         }
     }
 }
@@ -1237,21 +1290,60 @@ static void release_search_thread(SearchIndex* x) {
     if (rerun || rerun_refs) platform_semaphore_signal(&x->search_wake, 1);
 }
 
+// Keeps the live thread out (it finishes the file it is scanning) and
+// takes control_lock; release_live_thread gives both back.
+static void hold_live_thread(SearchIndex* x) {
+    spin_lock(&x->control_lock);
+    atomic_store_u32(&x->live_hold, 1);
+    while (atomic_load_u32(&x->live_busy)) platform_yield();
+}
+
+static void release_live_thread(SearchIndex* x) {
+    atomic_store_u32(&x->live_hold, 0);
+    spin_unlock(&x->control_lock);
+    platform_semaphore_signal(&x->live_wake, 1);
+}
+
+// Drops every live update (the files are about to change; search readers
+// and posters are held).
+static void reset_live(SearchIndex* x) {
+    spin_lock(&x->live_lock);
+    x->live_head = 0;
+    x->live_count = 0;
+    x->live_overflow = 0;
+    x->live_overflow_next = 0;
+    for (u32 i = 0; i < SEARCH_LIVE_TEXTS; ++i) x->live_texts[i].state = 0;
+    memset(x->live_queued, 0, x->config.max_files);
+    memset(x->live_force, 0, x->config.max_files);
+    memset(x->file_live_text, 0, x->config.max_files);
+    spin_unlock(&x->live_lock);
+    x->live_spent_symbols = 0;
+    x->live_spent_references = 0;
+    x->live_spent_chars = 0;
+    atomic_store_u32(&x->live_updates, 0);
+    atomic_add_u32(&x->live_generation, 1);
+}
+
 void search_index_clear(SearchIndex* x) {
     if (!x->initialized) return;
+    hold_live_thread(x);
     search_index_cancel(x);
     search_index_wait(x);
     hold_search_thread(x);
     reset_index(x, SEARCH_STATE_EMPTY);
+    reset_live(x);
     release_search_thread(x);
+    release_live_thread(x);
 }
 
 static void index_begin(SearchIndex* x, Tree* tree, Solution* sol, String cache_path, b32 discard_cache) {
     if (!x->initialized) return;
+    hold_live_thread(x);
     search_index_cancel(x);
     search_index_wait(x);
     hold_search_thread(x);
     reset_index(x, SEARCH_STATE_INDEXING);
+    reset_live(x);
     x->discard_cache = discard_cache;
 
     x->cache_path_len = 0;
@@ -1352,6 +1444,7 @@ static void index_begin(SearchIndex* x, Tree* tree, Solution* sol, String cache_
         atomic_store_u32(&x->state, SEARCH_STATE_READY);
     }
     release_search_thread(x);
+    release_live_thread(x);
 }
 
 void search_index_begin(SearchIndex* x, Tree* tree, Solution* sol, String cache_path) {
@@ -1360,6 +1453,346 @@ void search_index_begin(SearchIndex* x, Tree* tree, Solution* sol, String cache_
 
 void search_index_rebuild(SearchIndex* x, Tree* tree, Solution* sol, String cache_path) {
     index_begin(x, tree, sol, cache_path, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Live updates
+
+enum SearchLiveTextState {
+    SEARCH_LIVE_FREE = 0,
+    SEARCH_LIVE_WRITING,   // the poster is copying the text in
+    SEARCH_LIVE_READY,
+    SEARCH_LIVE_BUSY,      // the live thread is copying it out
+};
+
+// The source file of `path` while the caller is a reader, or INVALID_INDEX.
+static u32 live_file(SearchIndex* x, String path) {
+    if (!path.len) return INVALID_INDEX;
+    u32 f = strmap_get(&x->file_map, path);
+    if (f >= x->file_count || x->file_lang[f] == SOURCE_NONE) return INVALID_INDEX;
+    return f;
+}
+
+// Queues file `f` (live_lock held). A full ring checks every file instead.
+static void live_enqueue(SearchIndex* x, u32 f, b32 force) {
+    if (force) x->live_force[f] = 1;
+    if (x->live_queued[f]) return;
+    if (x->live_count >= SEARCH_LIVE_QUEUE) {
+        if (!x->live_overflow) x->live_overflow_next = 0;
+        x->live_overflow = 1;
+        return;
+    }
+    x->live_queue[(x->live_head + x->live_count) % SEARCH_LIVE_QUEUE] = f;
+    ++x->live_count;
+    x->live_queued[f] = 1;
+}
+
+b32 search_live_text(SearchIndex* x, String path, String text) {
+    if (!x->initialized || text.len > SEARCH_LIVE_TEXT_BYTES) return 0;
+    if (!search_read_begin(x)) return 0;
+    u32 f = live_file(x, path);
+    SearchLiveText* slot = 0;
+    if (f != INVALID_INDEX) {
+        spin_lock(&x->live_lock);
+        // A text of the file not taken yet is replaced; else a free slot.
+        for (u32 i = 0; i < SEARCH_LIVE_TEXTS && !slot; ++i) {
+            SearchLiveText* t = &x->live_texts[i];
+            if (t->state == SEARCH_LIVE_READY && t->file == f) slot = t;
+        }
+        for (u32 i = 0; i < SEARCH_LIVE_TEXTS && !slot; ++i) {
+            if (x->live_texts[i].state == SEARCH_LIVE_FREE) slot = &x->live_texts[i];
+        }
+        if (slot) {
+            slot->state = SEARCH_LIVE_WRITING;
+            slot->file = f;
+        }
+        spin_unlock(&x->live_lock);
+    }
+    if (slot) {
+        if (text.len) memcpy(slot->text, text.data, text.len);
+        spin_lock(&x->live_lock);
+        slot->length = text.len;
+        slot->seq = ++x->live_seq;
+        slot->state = SEARCH_LIVE_READY;
+        spin_unlock(&x->live_lock);
+    }
+    search_read_end(x);
+    if (slot) platform_semaphore_signal(&x->live_wake, 1);
+    return slot != 0;
+}
+
+static b32 live_post_file(SearchIndex* x, String path, b32 force) {
+    if (!x->initialized || !search_read_begin(x)) return 0;
+    u32 f = live_file(x, path);
+    if (f != INVALID_INDEX) {
+        spin_lock(&x->live_lock);
+        live_enqueue(x, f, force);
+        spin_unlock(&x->live_lock);
+    }
+    search_read_end(x);
+    if (f != INVALID_INDEX) platform_semaphore_signal(&x->live_wake, 1);
+    return f != INVALID_INDEX;
+}
+
+b32 search_live_disk(SearchIndex* x, String path) {
+    return live_post_file(x, path, 0);
+}
+
+b32 search_live_close(SearchIndex* x, String path) {
+    return live_post_file(x, path, 1);
+}
+
+void search_live_check_all(SearchIndex* x) {
+    if (!x->initialized) return;
+    spin_lock(&x->live_lock);
+    if (!x->live_overflow) x->live_overflow_next = 0;
+    x->live_overflow = 1;
+    spin_unlock(&x->live_lock);
+    platform_semaphore_signal(&x->live_wake, 1);
+}
+
+void search_live_wait(SearchIndex* x) {
+    if (!x->initialized) return;
+    for (;;) {
+        SearchProgress progress;
+        search_progress(x, &progress);
+        b32 waiting = progress.live_pending && !atomic_load_u32(&x->live_hold) &&
+                      progress.state != SEARCH_STATE_EMPTY;
+        if (!waiting && !atomic_load_u32(&x->live_busy) && !atomic_load_u32(&x->busy)) break;
+        platform_sleep_ms(1);
+    }
+}
+
+// Starts the index over from its cache, keeping the files: the room retired
+// data took is free again, and files that changed on disk are read again.
+// Runs on the live thread (live_busy set). Returns 0 when it cannot now.
+static b32 live_restart(SearchIndex* x) {
+    if (atomic_cas_u32(&x->control_lock, 0, 1) != 0) return 0;   // index_begin is replacing the index
+    if (atomic_load_u32(&x->live_hold) || atomic_load_u32(&x->state) != SEARCH_STATE_READY ||
+        atomic_load_u32(&x->busy) || !x->config.threads) {
+        spin_unlock(&x->control_lock);
+        return 0;
+    }
+    hold_search_thread(x);
+    x->name_chars_used = 0;
+    atomic_store_u32(&x->symbol_count, 0);
+    atomic_store_u32(&x->ref_count, 0);
+    atomic_store_u32(&x->next_file, 0);
+    atomic_store_u32(&x->next_stat, 0);
+    atomic_store_u32(&x->cache_done, 0);
+    atomic_store_u32(&x->files_done, 0);
+    atomic_store_u32(&x->files_parsed, 0);
+    atomic_store_u64(&x->bytes_parsed, 0);
+    atomic_store_u32(&x->files_reused, 0);
+    atomic_store_u32(&x->files_skipped, 0);
+    atomic_store_u32(&x->cache_loaded, 0);
+    atomic_store_u32(&x->dirty, 0);
+    atomic_store_u32(&x->truncated, 0);
+    atomic_store_u32(&x->files_without_references, 0);
+    atomic_store_u32(&x->cancel, 0);
+    for (u32 f = 0; f < x->file_count; ++f) {
+        x->file_state[f] = SEARCH_FILE_PENDING;
+        x->file_incomplete[f] = 0;
+        x->file_symbols[f] = 0;
+        x->file_refs[f] = 0;
+        x->file_size[f] = 0;
+        x->file_modified[f] = 0;
+        x->file_stat[f] = SEARCH_STAT_UNKNOWN;
+    }
+    atomic_add_u32(&x->version, 1);
+    memset((u32*)x->name_slots, 0xFF, ((u64)x->name_mask + 1) * sizeof(u32));
+    atomic_add_u32(&x->names_version, 1);
+    spin_lock(&x->results_lock);
+    x->result_count = 0;
+    x->ref_result_count = 0;
+    memset(&x->ref_info, 0, sizeof(x->ref_info));
+    atomic_add_u32(&x->results_version, 1);
+    atomic_add_u32(&x->ref_results_version, 1);
+    spin_unlock(&x->results_lock);
+    // The run reads changed files itself; open documents post their texts again.
+    spin_lock(&x->live_lock);
+    x->live_head = 0;
+    x->live_count = 0;
+    x->live_overflow = 0;
+    memset(x->live_queued, 0, x->file_count);
+    memset(x->live_force, 0, x->file_count);
+    memset(x->file_live_text, 0, x->file_count);
+    spin_unlock(&x->live_lock);
+    x->live_spent_symbols = 0;
+    x->live_spent_references = 0;
+    x->live_spent_chars = 0;
+    atomic_add_u32(&x->live_generation, 1);
+    atomic_add_u32(&x->live_restarts, 1);
+    x->discard_cache = 0;
+    atomic_store_u32(&x->state, SEARCH_STATE_INDEXING);
+    atomic_store_u32(&x->busy, 1);
+    atomic_store_u32(&x->active, x->config.threads);
+    platform_semaphore_signal(&x->start_main, 1);
+    release_search_thread(x);
+    spin_unlock(&x->control_lock);
+    return 1;
+}
+
+// Whether publishing `n` symbols and the scanned references of file `f` fits
+// the room left. When it does not but starting over would free enough, 0.
+static b32 live_fits(SearchIndex* x, String source, ScanMemory* m, u32 n) {
+    u64 chars = 0;
+    for (u32 i = 0; i < n; ++i) chars += MIN(m->syms[i].name_len, (u32)SEARCH_MAX_NAME);
+    (void)source;
+    u64 symbols = atomic_load_u32(&x->symbol_count);
+    u64 refs = atomic_load_u32(&x->ref_count);
+    b32 fits = symbols + n <= x->config.max_symbols && refs + m->refs.count <= x->config.max_references &&
+               x->name_chars_used + chars <= x->config.name_chars;
+    if (fits) return 1;
+    // Starting over frees what live updates retired.
+    b32 helps = symbols - x->live_spent_symbols + n <= x->config.max_symbols &&
+                refs - x->live_spent_references + m->refs.count <= x->config.max_references &&
+                x->name_chars_used - x->live_spent_chars + chars <= x->config.name_chars;
+    return !helps;   // nothing to gain: publish what fits (the index is marked truncated)
+}
+
+// Counts the live data of file `f` as retired (it is about to be replaced).
+static void live_spend(SearchIndex* x, u32 f) {
+    u64 range = atomic_load_u64(&x->file_symbols[f]);
+    u64 refs = atomic_load_u64(&x->file_refs[f]);
+    u32 first = (u32)(range >> 32);
+    u32 count = (u32)range;
+    x->live_spent_symbols += count;
+    x->live_spent_references += (u32)refs;
+    for (u32 i = 0; i < count; ++i) x->live_spent_chars += x->symbol_name_len[first + i];
+}
+
+// Scans `source` as file `f` and publishes it. Returns 0 (nothing changed)
+// when the index must start over first.
+static b32 live_publish(SearchIndex* x, u32 f, String source, ScanMemory* m) {
+    u32 n = scan_source(x, source, (SourceLanguage)x->file_lang[f], m);
+    if (!live_fits(x, source, m, n) && live_restart(x)) return 0;
+    live_spend(x, f);
+    publish_scanned(x, f, source.data, m->syms, n, &m->refs);
+    atomic_add_u32(&x->live_updates, 1);
+    return 1;
+}
+
+// File `f` changed on disk (or must be read again with `force`).
+static void live_disk(SearchIndex* x, u32 f, b32 force, ScanMemory* m, Arena* path_arena) {
+    if (x->file_lang[f] == SOURCE_NONE || (x->file_live_text[f] && !force)) return;
+    String path = search_file_path(x, f);
+    ArenaMark mark = arena_mark(path_arena);
+    PlatformFileInfo info;
+    memset(&info, 0, sizeof(info));
+    b32 found = platform_file_info(path_arena, path, &info);
+    if (found && !force && x->file_state[f] == SEARCH_FILE_DONE && info.size == x->file_size[f] &&
+        info.modified == x->file_modified[f]) {
+        arena_restore(mark);
+        return;
+    }
+    PlatformFile file;
+    memset(&file, 0, sizeof(file));
+    b32 ok = found && platform_file_open_read(path_arena, path, &file, &info);
+    arena_restore(mark);
+    if (ok && info.size > m->content_cap) {
+        // Too large for the live thread: the next load reads it.
+        platform_file_close(&file);
+        x->file_size[f] = 0;
+        x->file_modified[f] = 0;
+        return;
+    }
+    if (ok) {
+        ok = platform_file_read(&file, m->content, info.size);
+        platform_file_close(&file);
+    }
+    if (!ok) {
+        // Gone or unreadable: it has no symbols now.
+        live_spend(x, f);
+        spin_lock(&x->publish_lock);
+        retire_file(x, f);
+        spin_unlock(&x->publish_lock);
+        x->file_live_text[f] = 0;
+        atomic_store_u32(&x->file_state[f], SEARCH_FILE_FAILED);
+        return;
+    }
+    if (!live_publish(x, f, source_text(m->content, info.size), m)) return;   // the run reads it
+    x->file_size[f] = info.size;
+    x->file_modified[f] = info.modified;
+    x->file_live_text[f] = 0;
+    atomic_store_u32(&x->file_state[f], SEARCH_FILE_DONE);
+}
+
+// Takes and scans one live update. Returns 0 when there is none.
+static b32 live_step(SearchIndex* x, ScanMemory* m, Arena* path_arena) {
+    // Open documents first, oldest post first.
+    spin_lock(&x->live_lock);
+    SearchLiveText* text = 0;
+    for (u32 i = 0; i < SEARCH_LIVE_TEXTS; ++i) {
+        SearchLiveText* t = &x->live_texts[i];
+        if (t->state == SEARCH_LIVE_READY && (!text || t->seq < text->seq)) text = t;
+    }
+    if (text) text->state = SEARCH_LIVE_BUSY;
+    spin_unlock(&x->live_lock);
+    if (text) {
+        u32 f = text->file;
+        u32 length = (u32)MIN((u64)text->length, m->content_cap);
+        memcpy(m->content, text->text, length);
+        spin_lock(&x->live_lock);
+        text->state = SEARCH_LIVE_FREE;
+        spin_unlock(&x->live_lock);
+        if (f < x->file_count && x->file_lang[f] != SOURCE_NONE) {
+            if (live_publish(x, f, source_text(m->content, length), m)) {
+                // Read from the disk again at the next load, and left alone until closed.
+                x->file_size[f] = 0;
+                x->file_modified[f] = 0;
+                x->file_live_text[f] = 1;
+                atomic_store_u32(&x->file_state[f], SEARCH_FILE_DONE);
+            } else {
+                // The index starts over; the poster sends its texts again.
+            }
+        }
+        return 1;
+    }
+    spin_lock(&x->live_lock);
+    u32 f = INVALID_INDEX;
+    b32 force = 0;
+    if (x->live_count) {
+        f = x->live_queue[x->live_head];
+        x->live_head = (x->live_head + 1) % SEARCH_LIVE_QUEUE;
+        --x->live_count;
+        x->live_queued[f] = 0;
+    } else if (x->live_overflow) {
+        if (x->live_overflow_next < x->file_count) f = x->live_overflow_next++;
+        else x->live_overflow = 0;
+    }
+    if (f != INVALID_INDEX) {
+        force = x->live_force[f];
+        x->live_force[f] = 0;
+    }
+    b32 more = x->live_overflow;
+    spin_unlock(&x->live_lock);
+    if (f == INVALID_INDEX) return more;
+    live_disk(x, f, force, m, path_arena);
+    return 1;
+}
+
+static void live_thread(void* data) {
+    SearchIndex* x = (SearchIndex*)data;
+    Arena path_arena;
+    arena_init(&path_arena, x->live_memory, SEARCH_PATH_ARENA, "search live path");
+    ScanMemory m;
+    scan_memory(x->live_memory, MIN(x->config.worker_memory, (u64)SEARCH_LIVE_MEMORY), &m);
+    for (;;) {
+        platform_semaphore_wait(&x->live_wake);
+        while (!atomic_load_u32(&x->shutdown)) {
+            atomic_store_u32(&x->live_busy, 1);
+            // The holder sets live_hold before it waits for live_busy to clear.
+            if (atomic_load_u32(&x->live_hold) || atomic_load_u32(&x->state) != SEARCH_STATE_READY) {
+                atomic_store_u32(&x->live_busy, 0);
+                break;
+            }
+            b32 did = live_step(x, &m, &path_arena);
+            atomic_store_u32(&x->live_busy, 0);
+            if (!did) break;
+        }
+        if (atomic_load_u32(&x->shutdown)) break;
+    }
 }
 
 // ---------------------------------------------------------------------------

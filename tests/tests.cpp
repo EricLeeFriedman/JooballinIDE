@@ -89,7 +89,7 @@ static MemoryBudget test_budget(void) {
     b.tree = MB(8);
     b.scratch = MB(16);
     b.ui = MB(1);
-    b.search = MB(64);
+    b.search = MB(96);   // the index, its workers and the live thread
     return b;
 }
 
@@ -3435,6 +3435,155 @@ static void test_find_all_references_at_scale(void) {
 }
 
 // The search arena of the default budget holds the default index.
+// ---------------------------------------------------------------------------
+// Live updates
+
+// The indexed path of the file named `name`.
+static String live_path(SearchIndex* index, const char* name) {
+    for (u32 f = 0; f < index->file_count; ++f) {
+        if (search_file_name(index, f) == str_cstr(name)) return search_file_path(index, f);
+    }
+    return str_make("", 0);
+}
+
+static b32 live_has_symbol(SearchIndex* index, const char* name) {
+    SearchResult r[SEARCH_MAX_RESULTS];
+    u32 n = search_now(index, SEARCH_SYMBOLS, name, r, ARRAY_COUNT(r));
+    for (u32 i = 0; i < n; ++i) {
+        if (search_symbol_name(index, r[i].item) == str_cstr(name)) return 1;
+    }
+    return 0;
+}
+
+static void test_search_live_updates_follow_edits_and_the_disk(void) {
+    SearchFixture fx;
+    CHECK(search_fixture_create(&fx));
+    SearchSession s;
+    search_session_open(&s, &fx);
+    if (s.ok) {
+        SearchIndex* index = &s.index;
+        // Nothing to update before a solution is indexed.
+        CHECK(!search_live_text(index, STR("/nowhere/Widget.h"), STR("int x;")));
+        search_index_begin(index, &s.tree, &s.sol, str_cstr(fx.cache));
+        search_index_wait(index);
+        u32 generation = search_live_generation(index);
+        String header = live_path(index, "Widget.h");
+        String source = live_path(index, "Widget.cpp");
+        String manager = live_path(index, "WidgetManager.h");
+        String tools = live_path(index, "Tools.cs");
+        CHECK(header.len && source.len && manager.len && tools.len);
+        CHECK(references_now(index, "g_widget_count", 0) == 2);
+        CHECK(!live_has_symbol(index, "height_of"));
+
+        // An open document's text replaces the file's symbols and references.
+        const char* edited = "struct Widget { int width; int height; };\nint height_of(Widget w) { return w.height; }\n";
+        CHECK(search_live_text(index, header, str_cstr(edited)));
+        search_live_wait(index);
+        CHECK(live_has_symbol(index, "height_of"));
+        CHECK(references_now(index, "height", 0) == 2);
+        CHECK(references_now(index, "g_widget_count", 0) == 1);   // only Widget.cpp's now
+        SearchProgress progress;
+        search_progress(index, &progress);
+        CHECK(progress.live_updates >= 1 && progress.live_pending == 0 && progress.state == SEARCH_STATE_READY);
+        // The newest text wins.
+        CHECK(search_live_text(index, header, STR("struct Widget { int depth; };\n")));
+        search_live_wait(index);
+        CHECK(!live_has_symbol(index, "height_of") && references_now(index, "depth", 0) == 1);
+
+        // While the document is open its file on disk is left alone ...
+        CHECK(write_test_file(fx.dir, "Widget.h", "struct OnDisk {};\n"));
+        CHECK(search_live_disk(index, header));
+        search_live_wait(index);
+        CHECK(!live_has_symbol(index, "OnDisk") && references_now(index, "depth", 0) == 1);
+        // ... and closing it reads the disk again.
+        CHECK(search_live_close(index, header));
+        search_live_wait(index);
+        CHECK(live_has_symbol(index, "OnDisk") && references_now(index, "depth", 0) == 0);
+
+        // A file changed on disk by another program.
+        CHECK(write_test_file(fx.dir, "Widget.cpp", "int brand_new_global = 1;\n"));
+        CHECK(search_live_disk(index, source));
+        search_live_wait(index);
+        CHECK(references_now(index, "brand_new_global", 0) == 1 && references_now(index, "g_widget_count", 0) == 0);
+        // A deleted file has no symbols any more.
+        remove_test_file(fx.dir, "WidgetManager.h");
+        CHECK(search_live_disk(index, manager));
+        search_live_wait(index);
+        CHECK(!live_has_symbol(index, "WidgetManager"));
+        // Changes nobody reported are found by checking every file.
+        CHECK(write_test_file(fx.dir, "Tools.cs", "namespace Tools { public class SilentlyChanged {} }\n"));
+        search_live_check_all(index);
+        search_live_wait(index);
+        CHECK(live_has_symbol(index, "SilentlyChanged") && !live_has_symbol(index, "ToolRunner"));
+
+        // What is not an indexed source file, or does not fit, is refused.
+        CHECK(!search_live_text(index, live_path(index, "notes.txt"), STR("class X {};")));
+        CHECK(!search_live_disk(index, STR("/nowhere/else.cpp")));
+        char* huge = (char*)malloc(SEARCH_LIVE_TEXT_BYTES + 1);
+        if (huge) {
+            memset(huge, 'a', SEARCH_LIVE_TEXT_BYTES + 1);
+            CHECK(!search_live_text(index, source, str_make(huge, SEARCH_LIVE_TEXT_BYTES + 1)));
+            free(huge);
+        }
+        // Damaged text is scanned without harm.
+        const char damaged[] = { 'i', 'n', 't', ' ', '"', '\0', '/', '*', (char)0xFF, 'R', '"', 'x', '(' };
+        CHECK(search_live_text(index, source, str_make(damaged, sizeof(damaged))));
+        search_live_wait(index);
+
+        // Replacing the index drops live updates and says so.
+        CHECK(search_live_generation(index) == generation);
+        search_index_begin(index, &s.tree, &s.sol, str_cstr(fx.cache));
+        search_index_wait(index);
+        CHECK(search_live_generation(index) != generation);
+        CHECK(live_has_symbol(index, "OnDisk"));
+        CHECK(write_test_file(fx.dir, "WidgetManager.h", "class WidgetManager {};\n"));
+    }
+    search_session_close(&s);
+    search_fixture_destroy(&fx);
+}
+
+static void test_search_live_updates_start_over_when_full(void) {
+    SearchFixture fx;
+    CHECK(search_fixture_create(&fx));
+    SearchConfig config = test_search_config();
+    config.max_references = 160;   // the sources take about a third of it
+    SearchSession s;
+    search_session_open_with(&s, &fx, config);
+    if (s.ok) {
+        SearchIndex* index = &s.index;
+        search_index_begin(index, &s.tree, &s.sol, str_cstr(fx.cache));
+        search_index_wait(index);
+        String source = live_path(index, "Widget.cpp");
+        u32 generation = search_live_generation(index);
+        char text[512];
+        u32 restarts = 0;
+        for (u32 i = 0; i < 40; ++i) {
+            snprintf(text, sizeof(text),
+                     "int edit_%u = a + b + c + d + e + f + g + h + i + j + k + l + m + n + o + p + q + r;\n", i);
+            CHECK(search_live_text(index, source, str_cstr(text)));
+            search_live_wait(index);
+            // When the index started over, the open document posts its text again.
+            if (search_live_generation(index) != generation) {
+                generation = search_live_generation(index);
+                ++restarts;
+                CHECK(search_live_text(index, source, str_cstr(text)));
+                search_live_wait(index);
+            }
+            char name[32];
+            snprintf(name, sizeof(name), "edit_%u", i);
+            CHECK(references_now(index, name, 0) == 1);
+        }
+        // Retired references filled the room more than once; nothing was lost.
+        CHECK(restarts >= 2 && index->live_restarts == restarts);
+        SearchProgress progress;
+        search_progress(index, &progress);
+        CHECK(!progress.truncated && progress.references <= config.max_references);
+        CHECK(references_now(index, "g_widget_count", 0) == 1);   // Widget.h, from the disk
+    }
+    search_session_close(&s);
+    search_fixture_destroy(&fx);
+}
+
 static void test_search_default_config_fits_default_budget(void) {
     CHECK(search_memory_required(search_default_config(64)) <= memory_default_budget().search);
     CHECK(search_default_config(1).threads >= 1);
@@ -14299,6 +14448,8 @@ int main(int argc, char** argv) {
     test_search_source_previews();
     test_content_search_streams_cancels_and_reuses_workers();
     test_search_index_cache_is_reused_and_invalidated();
+    test_search_live_updates_follow_edits_and_the_disk();
+    test_search_live_updates_start_over_when_full();
     test_search_index_cache_is_not_rewritten_without_changes();
     test_find_all_references();
     test_find_all_references_when_full();

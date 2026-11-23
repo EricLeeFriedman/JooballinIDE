@@ -11,7 +11,7 @@ MemoryBudget memory_default_budget(void) {
     budget.tree      = MB(48);
     budget.scratch   = MB(128);
     budget.ui        = MB(24);
-    budget.search    = MB(2048);
+    budget.search    = MB(2080);  // includes the live thread (search.h)
     return budget;
 }
 

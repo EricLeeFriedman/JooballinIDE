@@ -43,6 +43,21 @@
 // (SIMD compares, no pointer chasing), split into contiguous file groups
 // across the content workers, so results come out already in solution order.
 // Source line previews are then filled in the background.
+//
+// Live updates keep the index current between loads. The UI posts the text
+// of an open document as it is edited (search_live_text) and files that
+// changed on disk (search_live_disk); a live thread of the index scans each
+// one again and publishes it like an index thread would, retiring its old
+// symbols and references, so symbols, Find All References, colors and
+// completion follow edits within moments. A newer text of a file replaces
+// one not yet scanned. While a document's text is live its file on disk is
+// left alone, until search_live_close hands the file back to the disk.
+// Posts made while indexing runs wait for it to end; replacing the index
+// (search_index_begin) drops them and bumps live_generation, so the poster
+// knows to post its open documents again. Retired data is never moved:
+// when live updates have used up the room an update needs, the live thread
+// starts the index over from its cache (only changed files are read again),
+// which also bumps live_generation.
 #pragma once
 
 #include "solution/tree.h"
@@ -57,6 +72,9 @@
 #define SEARCH_MAX_PREVIEW 512
 #define SEARCH_MAX_REFERENCES 32768  // reference results kept per query
 #define SEARCH_REFERENCE_PREVIEW 160 // bytes per reference preview, NUL terminated
+#define SEARCH_LIVE_TEXTS      8        // open documents' texts waiting to be scanned
+#define SEARCH_LIVE_TEXT_BYTES MB(1)    // largest live text (an open document's limit)
+#define SEARCH_LIVE_QUEUE      4096     // files on disk waiting to be scanned again
 
 enum SearchMode {
     SEARCH_FILES = 0,
@@ -120,6 +138,8 @@ struct SearchProgress {
     b32 cache_loaded;
     b32 truncated;      // a capacity was exceeded
     u32 files_without_references; // source files whose references did not fit
+    u32 live_updates;   // files scanned again by live updates since the index started
+    u32 live_pending;   // live updates waiting
 };
 
 struct SearchIndex;
@@ -153,6 +173,15 @@ struct SearchReferenceInfo {
     u32 files;          // files with at least one kept result
     u32 generation;     // identifies the result set for search_reference_preview
     f64 scan_ms;        // time of the last full scan of the index
+};
+
+// An open document's text waiting for the live thread.
+struct SearchLiveText {
+    u32   state;    // SEARCH_LIVE_FREE / _WRITING / _READY / _BUSY (under live_lock)
+    u32   file;
+    u32   seq;      // newer posts have higher numbers
+    u32   length;
+    char* text;     // SEARCH_LIVE_TEXT_BYTES
 };
 
 struct SearchIndex {
@@ -255,6 +284,34 @@ struct SearchIndex {
     volatile u32  next_stat;
     volatile u32  cache_done;
 
+    // Live updates (search_live_*). The ring of files and the text slots are
+    // under live_lock; posters are readers (search_read_begin), so replacing
+    // the index waits for them. The live thread scans only while the index
+    // is ready and not held.
+    PlatformThread    live_thread;
+    PlatformSemaphore live_wake;
+    volatile u32  live_lock;
+    u32*          live_queue;     // SEARCH_LIVE_QUEUE file indices (a ring)
+    u32           live_head;      // next to take
+    u32           live_count;     // queued
+    u8*           live_queued;    // per file: in the ring
+    u8*           live_force;     // per file: read it again even if its size and time did not change
+    u8*           file_live_text; // per file: its symbols come from an open document's text
+    b32           live_overflow;  // the ring ran over: every file is checked against the disk
+    u32           live_overflow_next;
+    SearchLiveText live_texts[SEARCH_LIVE_TEXTS];
+    u32           live_seq;
+    volatile u32  live_hold;      // index_begin keeps the live thread out
+    volatile u32  live_busy;      // the live thread is scanning or publishing
+    volatile u32  live_generation;// bumped when posted texts were dropped (the index started over)
+    volatile u32  live_updates;
+    volatile u32  live_restarts;  // times live updates started the index over
+    u32           live_spent_symbols;  // retired by live updates since the index started
+    u32           live_spent_references;
+    u64           live_spent_chars;
+    u8*           live_memory;    // the live thread's scan memory (like an index worker's)
+    volatile u32  control_lock;   // index_begin, clear and the live thread's restart take turns
+
     // Search thread.
     PlatformThread    search_thread;
     PlatformSemaphore search_wake;
@@ -341,6 +398,24 @@ void search_index_cancel(SearchIndex* index);
 void search_index_wait(SearchIndex* index);
 void search_index_clear(SearchIndex* index);
 void search_progress(SearchIndex* index, SearchProgress* out);
+
+// Live updates (see the top of this file). Each returns 0 when nothing was
+// posted: no such source file in the index, the index is being replaced,
+// the text is too large, or (search_live_text) every text slot is taken,
+// in which case the poster tries again later. Never blocks on the scan.
+// The text of an open document of `path` (copied).
+b32  search_live_text(SearchIndex* index, String path, String text);
+// `path` changed on disk: it is read again when its size or time changed.
+b32  search_live_disk(SearchIndex* index, String path);
+// The document of `path` was closed: the file's symbols come from the disk again.
+b32  search_live_close(SearchIndex* index, String path);
+// Something changed that was not reported file by file (the change
+// notifications overflowed): every source file is checked against the disk.
+void search_live_check_all(SearchIndex* index);
+// Bumped whenever posted texts were dropped: post the open documents again.
+inline u32 search_live_generation(SearchIndex* index) { return index->live_generation; }
+// Blocks until the live updates posted so far are scanned (tests and tools).
+void search_live_wait(SearchIndex* index);
 
 // Posts a query; the search thread picks it up immediately.
 void search_query(SearchIndex* index, SearchMode mode, String text);
