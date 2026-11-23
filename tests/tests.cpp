@@ -5795,6 +5795,12 @@ static void test_completion_explicit_type(void) {
     CHECK(strcmp(explicit_type("|var a = -5u;"), "") == 0);
     CHECK(strcmp(explicit_type("|var a = \"x\"u8;"), "") == 0);
     CHECK(strcmp(explicit_type("|var a = 1, b = 2;"), "") == 0);
+    // Damaged declarations: brackets that do not pair are not a type.
+    CHECK(strcmp(explicit_type("Task<(a]> Foo(); void F() { foreach (|var x in await Foo()) { } }"), "") == 0);
+    CHECK(strcmp(explicit_type("Task<a]> Foo(); void F() { foreach (|var x in await Foo()) { } }"), "") == 0);
+    CHECK(strcmp(explicit_type("List<(a]> Foo(); void F() { foreach (|var x in Foo()) { } }"), "") == 0);
+    CHECK(strcmp(explicit_type("(a] Foo(); void F() { |var x = Foo(); }"), "") == 0);
+    CHECK(strcmp(explicit_type("|var x = (List<(a]>)y;"), "") == 0);
     // Not a local's var.
     CHECK(strcmp(explicit_type("|var (a, b) = (1, 2);"), "-") == 0);
     CHECK(strcmp(explicit_type("// |var a = 5;\n"), "-") == 0);

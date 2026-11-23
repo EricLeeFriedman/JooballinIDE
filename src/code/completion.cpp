@@ -4052,9 +4052,28 @@ static b32 cpl_explicit_chain(const char* text, const CplTok* t, u32 i, u32 end,
     return 1;
 }
 
+// Whether every '<', '(' and '[' of a spelling pairs with its own closer.
+static b32 cpl_explicit_balanced(const char* s, u32 len) {
+    char want[COMPLETION_NAME_CAP];
+    u32 depth = 0;
+    for (u32 i = 0; i < len; ++i) {
+        char c = s[i];
+        if (c == '<' || c == '(' || c == '[') {
+            if (depth == sizeof(want)) return 0;
+            want[depth++] = c == '<' ? '>' : c == '(' ? ')' : ']';
+        } else if (c == '>' || c == ')' || c == ']') {
+            if (!depth || want[--depth] != c) return 0;
+        }
+    }
+    return depth == 0;
+}
+
+// Every type offered passes here: a malformed spelling (a damaged
+// declaration's `Task<(a]>`) is not known, and the code that takes it apart
+// later only ever sees balanced brackets.
 static u32 cpl_explicit_set(CompletionExplicitType* out, const char* text, u32 len) {
     out->len = 0;
-    if (!len || len >= sizeof(out->text)) return 0;
+    if (!len || len >= sizeof(out->text) || !cpl_explicit_balanced(text, len)) return 0;
     memcpy(out->text, text, len);
     out->text[len] = 0;
     out->len = len;
@@ -4063,6 +4082,7 @@ static u32 cpl_explicit_set(CompletionExplicitType* out, const char* text, u32 l
 
 static u32 cpl_explicit_spell(CompletionExplicitType* out, const char* text, u32 from, u32 to) {
     out->len = to > from ? cpl_type_spelling(text + from, to - from, out->text, sizeof(out->text)) : 0;
+    if (out->len && !cpl_explicit_balanced(out->text, out->len)) out->len = 0;
     return out->len;
 }
 
@@ -4197,6 +4217,7 @@ static b32 cpl_explicit_element(CompletionExplicitType* out) {
     if (s.len > 2 && s.data[s.len - 1] == ']') {
         // T[] (T[,] alike): one rank, its element T.
         const char* open = (const char*)memchr(s.data, '[', s.len);
+        if (!open) return 0;
         u32 at = (u32)(open - s.data);
         for (u32 i = at + 1; i + 1 < s.len; ++i) {
             if (s.data[i] != ',') return 0;
