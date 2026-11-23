@@ -24,10 +24,11 @@
 #include "code/rename.h"
 
 #define RENAMER_MAX_FILES      16384
-#define RENAMER_PATH_BYTES     MB(2)     // all paths of a job, NUL terminated
+#define RENAMER_PATH_BYTES     MB(1)     // all paths of a job, NUL terminated
 #define RENAMER_PATH_CAPACITY  4096      // one path
-#define RENAMER_FILE_BYTES     MB(4)     // largest file rewritten
-#define RENAMER_MAX_REFERENCES 131072    // references in one file
+#define RENAMER_FILE_BYTES     MB(2)     // largest file rewritten
+#define RENAMER_MAX_REFERENCES 65536     // references in one file
+#define RENAMER_STAGE_BYTES    KB(64)    // the renamed text is written in pieces this size
 
 enum RenamerFailure {
     RENAMER_FAILED_NONE = 0,
@@ -77,7 +78,7 @@ struct Renamer {
     RenamerReport report;
     // The thread's.
     char* text;                  // RENAMER_FILE_BYTES
-    char* out;                   // RENAMER_FILE_BYTES
+    char* stage;                 // RENAMER_STAGE_BYTES, the renamed text on its way out
     u32*  offsets;               // RENAMER_MAX_REFERENCES
     u8    scratch_block[KB(64)];
     Arena scratch;

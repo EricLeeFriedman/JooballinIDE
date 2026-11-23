@@ -11,7 +11,7 @@ static void renamer_unlock(Renamer* r) {
 }
 
 u64 renamer_memory_required(void) {
-    return (u64)RENAMER_PATH_BYTES + (u64)RENAMER_MAX_FILES * sizeof(u32) + 2ull * RENAMER_FILE_BYTES +
+    return (u64)RENAMER_PATH_BYTES + (u64)RENAMER_MAX_FILES * sizeof(u32) + (u64)RENAMER_FILE_BYTES + RENAMER_STAGE_BYTES +
            (u64)RENAMER_MAX_REFERENCES * sizeof(u32) + 5 * 64;
 }
 
@@ -51,23 +51,53 @@ u32 renamer_rename_file(Renamer* r, String path, String from, String to, u32* re
         return RENAMER_FAILED_TEXT;
     }
     SourceLanguage language = source_language_from_path(path);
-    // The mark is kept as it was; the text after it is renamed.
-    if (start) memcpy(r->out, r->text, start);
-    u32 length = 0, count = 0;
-    u32 status = rename_text(str_make(r->text + start, size - start), language, from, to, r->offsets,
-                             RENAMER_MAX_REFERENCES, r->out + start, RENAMER_FILE_BYTES - start, &length, &count);
-    if (status == RENAME_NONE) {
+    if (from.len > 1 && from.data[0] == '@') {
+        ++from.data;
+        --from.len;
+    }
+    String body = str_make(r->text + start, size - start);
+    b32 truncated = 0;
+    u32 count = symbols_find_identifier(body, language, from, r->offsets, RENAMER_MAX_REFERENCES, &truncated);
+    if (truncated) {
+        arena_restore(mark);
+        return RENAMER_FAILED_TOO_MANY;
+    }
+    if (count == 0) {
         arena_restore(mark);
         return RENAMER_FAILED_NONE;
     }
-    if (status != RENAME_OK) {
+    s64 renamed_size = (s64)size + ((s64)to.len - (s64)from.len) * (s64)count;
+    if (renamed_size < 0 || renamed_size > (s64)RENAMER_FILE_BYTES) {
         arena_restore(mark);
-        return status == RENAME_TOO_MANY ? RENAMER_FAILED_TOO_MANY : RENAMER_FAILED_TOO_LARGE;
+        return RENAMER_FAILED_TOO_LARGE;
     }
+    // The renamed text goes out through a small staging buffer: the mark as
+    // it was, then each run of kept text and the new name in turn.
     String saving = str_concat(&r->scratch, path, STR(".jooballin-rename"));
     b32 ok = saving.len != 0 && platform_file_create(&r->scratch, saving, &file);
     if (ok) {
-        ok = platform_file_write(&file, r->out, (u64)start + length);
+        u32 staged = 0;
+        u32 at = 0;
+        for (u32 i = 0; ok && i <= count; ++i) {
+            u32 end = i < count ? start + r->offsets[i] : size;
+            for (u32 part = 0; ok && part < 2; ++part) {
+                const char* data = part == 0 ? r->text + at : to.data;
+                u32 left = part == 0 ? end - at : (i < count ? to.len : 0);
+                while (ok && left) {
+                    if (staged == RENAMER_STAGE_BYTES) {
+                        ok = platform_file_write(&file, r->stage, staged);
+                        staged = 0;
+                    }
+                    u32 n = MIN(left, (u32)RENAMER_STAGE_BYTES - staged);
+                    memcpy(r->stage + staged, data, n);
+                    staged += n;
+                    data += n;
+                    left -= n;
+                }
+            }
+            at = end + from.len;
+        }
+        if (ok && staged) ok = platform_file_write(&file, r->stage, staged);
         platform_file_close(&file);
         ok = ok && platform_replace_file(&r->scratch, saving, path);
         if (!ok) platform_delete_file(&r->scratch, saving);
@@ -130,9 +160,9 @@ b32 renamer_init(Renamer* r, Arena* arena, void (*notify)(void* user), void* use
     r->paths = (char*)arena_push(arena, RENAMER_PATH_BYTES, 64);
     r->path_starts = ARENA_PUSH_ARRAY_NOZERO(arena, u32, RENAMER_MAX_FILES);
     r->text = (char*)arena_push(arena, RENAMER_FILE_BYTES, 64);
-    r->out = (char*)arena_push(arena, RENAMER_FILE_BYTES, 64);
+    r->stage = (char*)arena_push(arena, RENAMER_STAGE_BYTES, 64);
     r->offsets = ARENA_PUSH_ARRAY_NOZERO(arena, u32, RENAMER_MAX_REFERENCES);
-    if (!r->paths || !r->path_starts || !r->text || !r->out || !r->offsets) return 0;
+    if (!r->paths || !r->path_starts || !r->text || !r->stage || !r->offsets) return 0;
     if (!platform_semaphore_init(&r->wake)) return 0;
     if (!platform_thread_start(&r->thread, renamer_thread, r)) {
         platform_semaphore_destroy(&r->wake);

@@ -1255,6 +1255,18 @@ static void test_shell_solution(void) {
         if (renaming) {
             ui_set_focus(&g_app.ui, app_document_id(renaming));
             editor_set_caret(&renaming->editor, 10, 10);   // in "rename_me"
+            // Visual Studio's Ctrl+R, Ctrl+R opens it too; one Ctrl+R does not.
+            set_key_down(VK_CONTROL, 1);
+            SendMessageW(hwnd, WM_KEYDOWN, 'R', 0);
+            settle_shell();
+            CHECK(!g_app.rename_open && g_app.rename_chord);
+            SendMessageW(hwnd, WM_KEYDOWN, 'R', 0);
+            set_key_down(VK_CONTROL, 0);
+            settle_shell();
+            CHECK(g_app.rename_open && g_app.rename_doc == renaming && !g_app.rename_chord);
+            app_close_rename();
+            settle_shell();
+            ui_set_focus(&g_app.ui, app_document_id(renaming));
             set_key_down(VK_MENU, 1);
             set_key_down(VK_SHIFT, 1);
             SendMessageW(hwnd, WM_SYSKEYDOWN, 'R', 0);
@@ -2405,17 +2417,21 @@ static void test_shell_window(void) {
     SendMessageW(hwnd, WM_RBUTTONUP, 0, client_lparam(doc_x - 200, doc_y));
     settle_shell();
     CHECK(w->viewport.popup_count == 1 && w->viewport.menu_bar_open == -1);
-    // Go To Definition, Find All References, Toggle Header/Source File |
-    // Undo, Redo | Cut, Copy, Paste, Delete | Select All.
-    const u32 context_heights[] = { (u32)item, (u32)item, (u32)item, (u32)sep, (u32)item, (u32)item, (u32)sep,
-                                    (u32)item, (u32)item, (u32)item, (u32)item, (u32)sep, (u32)item };
+    // Go To Definition, Find All References, Rename..., Toggle Header/Source
+    // File | Undo, Redo | Cut, Copy, Paste, Delete | Select All.
+    const u32 context_heights[] = { (u32)item, (u32)item, (u32)item, (u32)item, (u32)sep, (u32)item, (u32)item,
+                                    (u32)sep, (u32)item, (u32)item, (u32)item, (u32)item, (u32)sep, (u32)item };
     shell_popup_item(0, context_heights, 0, &ix, &iy);
     shell_click(ix, iy);
     CHECK(w->viewport.popup_count == 1 && g_app.definition_seq == 0);
     shell_popup_item(0, context_heights, 1, &ix, &iy);
     shell_click(ix, iy);
     CHECK(w->viewport.popup_count == 1 && !g_app.finder_open);
-    shell_popup_item(0, context_heights, 12, &ix, &iy);
+    // Rename needs a solution too.
+    shell_popup_item(0, context_heights, 2, &ix, &iy);
+    shell_click(ix, iy);
+    CHECK(w->viewport.popup_count == 1 && !g_app.rename_open);
+    shell_popup_item(0, context_heights, 13, &ix, &iy);
     shell_click(ix, iy);
     CHECK(w->viewport.popup_count == 0 && g_app.last_command == APP_CMD_SELECT_ALL);
     CHECK(editor_caret_start(&big->editor.carets[0]) == 0 && editor_caret_end(&big->editor.carets[0]) == length);

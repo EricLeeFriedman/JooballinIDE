@@ -401,6 +401,7 @@ struct App {
     // name it renames, whether Enter is waiting for the references, and the
     // renamer that rewrites the files that are not open.
     b32         rename_open;
+    b32         rename_chord;        // Ctrl+R was pressed: a second Ctrl+R renames
     b32         rename_waiting;
     AppDocument* rename_doc;
     UiTextField rename_field;
@@ -3678,44 +3679,91 @@ static b32 app_rename_references_final(void) {
     SearchProgress progress;
     memset(&progress, 0, sizeof(progress));
     search_progress(&g_app.search, &progress);
+    // With no index (the solution was closed) the wait would never end.
+    if (progress.state == SEARCH_STATE_EMPTY) {
+        g_app.rename_problem = "No solution is indexed; nothing can be renamed.";
+        g_app.rename_waiting = 0;
+    }
     return progress.state == SEARCH_STATE_READY;
 }
 
 // Renames in every open document of the solution, then hands the other
-// files the references are in to the renamer. Returns 0 (with
-// rename_problem set, nothing changed) when it cannot start.
+// files the references are in to the renamer. All or nothing: when an open
+// document cannot take the rename (too large, or too many references) the
+// documents already renamed are undone and nothing is written to disk.
+// Returns 0 (with rename_problem set, nothing changed) when it cannot start.
 static b32 app_rename_apply(String to) {
     String from = str_cstr(g_app.rename_from);
-    if (!g_app.renamer_ready || !renamer_begin(&g_app.renamer, from, to)) {
+    RenamerReport idle;
+    memset(&idle, 0, sizeof(idle));
+    if (g_app.renamer_ready) renamer_report(&g_app.renamer, &idle);
+    if (!g_app.renamer_ready || idle.running) {
         g_app.rename_problem = g_app.renamer_ready ? "The previous rename is still being written; try again shortly."
                                                    : "Files cannot be renamed on disk.";
         return 0;
     }
     SearchIndex* index = &g_app.search;
-    u32 open_refs = 0, open_files = 0, open_failed = 0;
-    const char* failed_doc = 0;
+    // The open documents renamed in place: the one Rename started in, those
+    // of files the index knows, and those of files the references are in
+    // (paths compared ignoring case and separators, so a file is never both
+    // edited in memory and rewritten on disk).
+    b32 edit[APP_DOCUMENT_SLOTS];
+    memset(edit, 0, sizeof(edit));
     for (u32 i = 0; i < APP_DOCUMENT_SLOTS; ++i) {
         AppDocument* doc = &g_app.documents[i];
-        if (!doc->used || app_read_only(doc) || !doc->path[0]) continue;
-        SourceLanguage language = app_document_source(doc);
-        if (language == SOURCE_NONE) continue;
-        if (doc != g_app.rename_doc && search_file_index(index, str_cstr(doc->path)) == INVALID_INDEX) continue;
+        if (!doc->used || app_read_only(doc) || !doc->path[0] || app_document_source(doc) == SOURCE_NONE) continue;
+        edit[i] = doc == g_app.rename_doc || search_file_index(index, str_cstr(doc->path)) != INVALID_INDEX;
+    }
+    u32 last = INVALID_INDEX;
+    for (u32 r = 0; r < g_app.refs.count; ++r) {
+        u32 file = search_reference_file(g_app.refs.refs[r]);
+        if (file == last) continue;
+        last = file;
+        String path = search_file_path(index, file);
+        for (u32 i = 0; i < APP_DOCUMENT_SLOTS; ++i) {
+            AppDocument* doc = &g_app.documents[i];
+            if (!edit[i] && doc->used && !app_read_only(doc) && doc->path[0] &&
+                app_document_source(doc) != SOURCE_NONE && path_eq(str_cstr(doc->path), path)) {
+                edit[i] = 1;
+            }
+        }
+    }
+    b32 renamed[APP_DOCUMENT_SLOTS];
+    memset(renamed, 0, sizeof(renamed));
+    u32 open_refs = 0, open_files = 0;
+    const char* failed_doc = 0;
+    for (u32 i = 0; i < APP_DOCUMENT_SLOTS && !failed_doc; ++i) {
+        if (!edit[i]) continue;
+        AppDocument* doc = &g_app.documents[i];
         EditorBuffer* e = &doc->editor;
         b32 truncated = 0;
-        u32 count = symbols_find_identifier(editor_text(e), language, from, g_app.rename_offsets,
+        u32 count = symbols_find_identifier(editor_text(e), app_document_source(doc), from, g_app.rename_offsets,
                                             RENAMER_MAX_REFERENCES, &truncated);
         if (count == 0 && !truncated) continue;
         if (truncated || !editor_replace_ranges(e, g_app.rename_offsets, count, from.len, to)) {
-            ++open_failed;
-            if (!failed_doc) failed_doc = doc->path;
-            continue;
+            failed_doc = doc->path;
+            break;
         }
+        renamed[i] = 1;
         open_refs += count;
         ++open_files;
-        if (doc == g_app.rename_doc) doc->view.reveal = 1;
     }
+    if (failed_doc || !renamer_begin(&g_app.renamer, from, to)) {
+        for (u32 i = 0; i < APP_DOCUMENT_SLOTS; ++i) {
+            if (renamed[i]) editor_undo(&g_app.documents[i].editor);
+        }
+        if (failed_doc) {
+            g_app.rename_problem = "Nothing was renamed: an open document is too large or has too many references.";
+            app_show_error("Nothing was renamed. This open document is too large or has too many references:\n",
+                           str_cstr(failed_doc));
+        } else {
+            g_app.rename_problem = "The previous rename is still being written; try again shortly.";
+        }
+        return 0;
+    }
+    if (g_app.rename_doc && g_app.rename_doc->used) g_app.rename_doc->view.reveal = 1;
     // The files the references are in (results come in file order), except open ones.
-    u32 last = INVALID_INDEX;
+    last = INVALID_INDEX;
     for (u32 r = 0; r < g_app.refs.count; ++r) {
         u32 file = search_reference_file(g_app.refs.refs[r]);
         if (file == last) continue;
@@ -3723,8 +3771,7 @@ static b32 app_rename_apply(String to) {
         String path = search_file_path(index, file);
         b32 open = 0;
         for (u32 i = 0; i < APP_DOCUMENT_SLOTS && !open; ++i) {
-            AppDocument* doc = &g_app.documents[i];
-            open = doc->used && !app_read_only(doc) && doc->path[0] && str_cstr(doc->path) == path;
+            open = edit[i] && path_eq(str_cstr(g_app.documents[i].path), path);
         }
         if (!open) renamer_add(&g_app.renamer, path);
     }
@@ -3734,12 +3781,6 @@ static b32 app_rename_apply(String to) {
     g_app.rename_status = 1;
     renamer_submit(&g_app.renamer);
     renamer_report(&g_app.renamer, &g_app.rename_report);
-    if (open_failed) {
-        char first[128];
-        snprintf(first, sizeof(first), "%u open document%s could not be renamed (too large or too many references):\n",
-                 open_failed, open_failed == 1 ? "" : "s");
-        app_show_error(first, str_cstr(failed_doc));
-    }
     // Find Results follow the new name.
     ui_text_field_set(&g_app.refs_field, to);
     app_refs_post();
@@ -6585,6 +6626,22 @@ static u32 app_shortcuts(Ui* ui) {
     if (ui_key(ui, 'F', UI_MOD_CTRL | UI_MOD_SHIFT)) command = APP_CMD_FIND_IN_FILES;
     if (ui_key(ui, 'F', UI_MOD_ALT | UI_MOD_SHIFT)) command = APP_CMD_FIND_REFERENCES_AT;
     if (ui_key(ui, 'R', UI_MOD_ALT | UI_MOD_SHIFT)) command = APP_CMD_RENAME;
+    // Visual Studio's Ctrl+R, Ctrl+R chord renames too; any other key in
+    // between cancels it.
+    {
+        const UiInput* input = &ui->vp->input;
+        b32 other = 0;
+        for (u32 i = 0; i < input->key_count; ++i) {
+            const UiKeyEvent* e = &input->keys[i];
+            if (!(e->key == 'R' && e->modifiers == UI_MOD_CTRL)) other = 1;
+        }
+        if (ui_key(ui, 'R', UI_MOD_CTRL)) {
+            if (g_app.rename_chord && !other) command = APP_CMD_RENAME;
+            g_app.rename_chord = command == APP_CMD_RENAME ? 0 : 1;
+        } else if (other) {
+            g_app.rename_chord = 0;
+        }
+    }
     // F12 as in Visual Studio (Alt+G opens the Git menu, as there).
     if (ui_key(ui, UI_KEY_F1 + 11, 0)) command = APP_CMD_GO_TO_DEFINITION;
     if (ui_key(ui, 'S', UI_MOD_CTRL)) command = APP_CMD_SAVE;
@@ -7010,7 +7067,8 @@ static b32 app_init(HINSTANCE instance, b32 force_software, const wchar_t* path,
                         2 * ((u64)SEARCH_MAX_RESULTS * sizeof(SearchResult) + (u64)SEARCH_MAX_REFERENCES * sizeof(u64)) +
                         APP_DEFENDER_BYTES + completion_worker_memory_required((u32)APP_EDITOR_TEXT) +
                         session_worker_memory_required(APP_DOCUMENT_BYTES) + WORKSPACE_PATH_CAPACITY +
-                        SESSION_TEXT_CAPACITY + MB(1);
+                        SESSION_TEXT_CAPACITY + renamer_memory_required() + (u64)RENAMER_MAX_REFERENCES * sizeof(u32) +
+                        MB(1);
     if (!memory_init(&g_app.memory, budget) || !ui_memory_init(&g_app.ui_memory, &g_app.memory.ui, ui_budget) ||
         !glyph_atlas_init(&g_app.atlas, &g_app.ui_memory.glyphs, APP_ATLAS_SIZE, APP_ATLAS_SIZE, APP_GLYPH_SLOTS) ||
         !glyph_atlas_init_images(&g_app.atlas, &g_app.ui_memory.glyphs, APP_IMAGE_PAGE_SIZE, APP_IMAGE_PAGE_SIZE) ||

@@ -7155,6 +7155,29 @@ static void test_rename_rewrites_files_on_disk(void) {
     CHECK(renamer_rename_file(r, full[3], STR("widget"), STR("gadget"), &references, &renamed) == RENAMER_FAILED_NONE);
     CHECK(!renamed && references == 0 && test_read_text(&arena, &scratch, full[3]) == STR("int other;\n"));
     CHECK(renamer_rename_file(r, full[5], STR("widget"), STR("gadget"), &references, &renamed) == RENAMER_FAILED_TEXT);
+    // A file several times the staging buffer: every reference across the
+    // pieces it is written in is renamed, and the text between them is kept.
+    {
+        const u32 lines = 20000;
+        char* big = (char*)malloc((u64)lines * 24 + 1);
+        char* want = (char*)malloc((u64)lines * 32 + 1);
+        u32 big_len = 0, want_len = 0;
+        for (u32 i = 0; i < lines; ++i) {
+            big_len += (u32)snprintf(big + big_len, 24, "x%u = widget;\n", i);
+            want_len += (u32)snprintf(want + want_len, 32, "x%u = gadgetry;\n", i);
+        }
+        snprintf(path, sizeof(path), "%s/big.cpp", dir);
+        CHECK(test_write_file(path, big));
+        String big_path = platform_absolute_path(&arena, &scratch, str_cstr(path));
+        CHECK(big_len > 3 * RENAMER_STAGE_BYTES);
+        CHECK(renamer_rename_file(r, big_path, STR("widget"), STR("gadgetry"), &references, &renamed) ==
+              RENAMER_FAILED_NONE);
+        CHECK(renamed && references == lines);
+        CHECK(test_read_text(&arena, &scratch, big_path) == str_make(want, want_len));
+        CHECK(platform_delete_file(&scratch, big_path));
+        free(big);
+        free(want);
+    }
     snprintf(path, sizeof(path), "%s/missing.cpp", dir);
     String missing = platform_absolute_path(&arena, &scratch, str_cstr(path));
     CHECK(renamer_rename_file(r, missing, STR("widget"), STR("gadget"), &references, &renamed) == RENAMER_FAILED_READ);
