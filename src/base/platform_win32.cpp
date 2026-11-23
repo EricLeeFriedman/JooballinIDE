@@ -1296,7 +1296,9 @@ static b32 win32_dir_watch_arm(PlatformDirWatch* w, u32 i) {
 static void win32_dir_watch_close(PlatformDirWatch* w, u32 i) {
     if (!w->dirs[i]) return;
     HANDLE dir = (HANDLE)(uintptr_t)w->dirs[i];
-    if (CancelIoEx(dir, 0)) WaitForSingleObject((HANDLE)(uintptr_t)w->events[i], 1000);
+    // Cancelling completes the request at once; the wait only keeps its buffer
+    // from being reused while the OS could still write it.
+    if (CancelIoEx(dir, 0)) WaitForSingleObject((HANDLE)(uintptr_t)w->events[i], 100);
     CloseHandle(dir);
     w->dirs[i] = 0;
 }

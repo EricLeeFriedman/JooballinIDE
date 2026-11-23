@@ -3527,7 +3527,7 @@ static void test_search_live_updates_follow_edits_and_the_disk(void) {
             free(huge);
         }
         // Damaged text is scanned without harm.
-        const char damaged[] = { 'i', 'n', 't', ' ', '"', '\0', '/', '*', (char)0xFF, 'R', '"', 'x', '(' };
+        const char damaged[] = { 'i', 'n', 't', ' ', '"', '\0', '/', '*', '\xFF', 'R', '"', 'x', '(' };
         CHECK(search_live_text(index, source, str_make(damaged, sizeof(damaged))));
         search_live_wait(index);
 
