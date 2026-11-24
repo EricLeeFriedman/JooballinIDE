@@ -3898,16 +3898,30 @@ static void cpl_signature_param(CompletionSignature* sig, u32 name_offset) {
     u32 depth = 0;
     u32 index = 0;
     u32 start = p + 1;
+    char quote = 0;   // a default value's string or character
     for (u32 i = p; i < n; ++i) {
         char c = t[i];
+        if (quote) {
+            if (c == '\\') ++i;
+            else if (c == quote) quote = 0;
+            continue;
+        }
+        if (c == '"' || c == '\'') {
+            quote = c;
+            continue;
+        }
         if (c == '(' || c == '<' || c == '[' || c == '{') {
             ++depth;
             continue;
         }
         if (c == ')' || c == '>' || c == ']' || c == '}') {
             if (--depth == 0) {
-                if (index == sig->argument || (index < sig->argument && i > start && i - start >= 3 &&
-                                               memcmp(t + i - 3, "...", 3) == 0)) {
+                // Arguments past the last parameter go to `...` and to C#'s `params T[] items`.
+                u32 first = start;
+                while (first < i && t[first] == ' ') ++first;
+                b32 rest = (i > start && i - start >= 3 && memcmp(t + i - 3, "...", 3) == 0) ||
+                           (i - first > 7 && memcmp(t + first, "params ", 7) == 0);
+                if (index == sig->argument || (index < sig->argument && rest)) {
                     while (start < i && t[start] == ' ') ++start;
                     sig->param_start = start;
                     sig->param_end = i;
@@ -3948,13 +3962,51 @@ static void cpl_signature_trim(CompletionSignature* sig, u32* name_offset) {
     }
 }
 
+// Where a declaration line names what it declares: the identifier before
+// its first '(' (past a generic parameter list: `Create<T>(`). Returns its
+// offset, INVALID_INDEX when there is none.
+static u32 cpl_metadata_name(const char* t, u32 n, u32* name_len) {
+    *name_len = 0;
+    u32 open = 0;
+    while (open < n && t[open] != '(') ++open;
+    if (open >= n) return INVALID_INDEX;
+    u32 p = open;
+    while (p > 0 && t[p - 1] == ' ') --p;
+    if (p > 0 && t[p - 1] == '>') {
+        u32 depth = 0;
+        while (p > 0) {
+            char c = t[--p];
+            if (c == '>') ++depth;
+            else if (c == '<' && --depth == 0) break;
+        }
+        if (depth) return INVALID_INDEX;
+        while (p > 0 && t[p - 1] == ' ') --p;
+    }
+    u32 end = p;
+    while (p > 0 && cpl_ident_char(t[p - 1])) --p;
+    if (p == end) return INVALID_INDEX;
+    *name_len = end - p;
+    return p;
+}
+
 static void cpl_signature_text(SearchIndex* x, const CompletionSource* source, CompletionSignature* sig) {
     sig->length = 0;
     sig->param_start = sig->param_end = 0;
     if (!sig->overloads) return;
     u32 sym = sig->symbols[sig->overload % sig->overloads];
     u32 name_offset = 0;
-    if (sig->document) {
+    if (sig->metadata) {
+        // A line of the caller's, read from an assembly.
+        if (!sig->metadata_lines || sym >= COMPLETION_MAX_OVERLOADS) return;
+        const char* line = sig->metadata_lines + (u64)sym * COMPLETION_SIGNATURE_CAP;
+        u32 n = 0;
+        while (n < COMPLETION_SIGNATURE_CAP - 1 && line[n]) ++n;
+        memcpy(sig->text, line, n);
+        sig->length = n;
+        u32 name_len = 0;
+        name_offset = cpl_metadata_name(line, n, &name_len);
+        if (name_offset == INVALID_INDEX) name_offset = 0;
+    } else if (sig->document) {
         // Offsets into the document the request came with.
         if (!source->text || sym >= source->length) return;
         sig->length = cpl_text_declaration(str_make(source->text, source->length), sym, source->language, 1,
@@ -4092,6 +4144,9 @@ static void cpl_member_overloads(CplResolver* r, const char* type, u32 type_len,
 
 static void cpl_index_signature(SearchIndex* x, const CompletionSource* source, CompletionContext* ctx,
                                 CompletionSignature* out);
+static void cpl_signature_first_fit(SearchIndex* x, const CompletionSource* source, CompletionSignature* out);
+static void cpl_dotnet_signature(SearchIndex* x, const CompletionSource* source, CompletionContext* ctx,
+                                 CompletionSignature* out);
 
 b32 completion_signature(SearchIndex* index, const CompletionSource* source, CompletionContext* ctx,
                          CompletionSignature* out) {
@@ -4111,8 +4166,18 @@ b32 completion_signature(SearchIndex* index, const CompletionSource* source, Com
         cpl_document_overloads(source, name, len, out);
         out->document = out->overloads > 0;
     }
-    if (!out->overloads) return 0;
-    // The first overload with enough parameters for the arguments so far.
+    if (!out->overloads) {
+        // Not declared in the solution: a method of a reference assembly's
+        // type, which the worker reads from the assembly.
+        cpl_dotnet_signature(x, source, ctx, out);
+        return 0;
+    }
+    cpl_signature_first_fit(x, source, out);
+    return out->length > 0;
+}
+
+// Shows the first overload with enough parameters for the arguments so far.
+static void cpl_signature_first_fit(SearchIndex* x, const CompletionSource* source, CompletionSignature* out) {
     out->overload = 0;
     for (u32 i = 0; i < out->overloads; ++i) {
         out->overload = i;
@@ -4123,7 +4188,165 @@ b32 completion_signature(SearchIndex* index, const CompletionSource* source, Com
         out->overload = 0;
         cpl_signature_text(x, source, out);
     }
-    return out->length > 0;
+}
+
+// C#: the assembly type that declares the method the call around the caret
+// calls (the receiver's type or the base that declares it), or the type
+// `new T(` constructs, into out->dotnet_type and dotnet_name.
+static void cpl_dotnet_signature(SearchIndex* x, const CompletionSource* source, CompletionContext* ctx,
+                                 CompletionSignature* out) {
+    CplResolver r;
+    memset(&r, 0, sizeof(r));
+    r.x = x;
+    r.src = source;
+    r.ctx = ctx;
+    r.pool = (CplTok*)ctx->resolve_tokens;
+    const DotnetTypes* t = cpl_types(&r);
+    if (!t) return;
+    cpl_read_imports(ctx, source);   // which assembly types the document's names are
+    const char* name = source->text + ctx->call_name_start;
+    u32 len = ctx->call_name_len;
+    const CompletionChain* chain = &ctx->call_chain;
+    u32 owner = INVALID_INDEX;
+    if (ctx->call_constructs) {
+        // new Type(...): its constructors, found by the type's name.
+        owner = cpl_dotnet_type_in(source, ctx, name, len);
+        if (owner != INVALID_INDEX) {
+            String type_name = dotnet_name(t, t->type_name[owner]);
+            name = type_name.data;
+            len = type_name.len;
+        }
+    } else if (chain->count > 1) {
+        // obj.Method( / Type.Method(: the receiver's type or a base of it.
+        CompletionChain head = *chain;
+        --head.count;
+        CplType receiver;
+        memset(&receiver, 0, sizeof(receiver));
+        String text = str_make(source->text, source->length);
+        u32 type = INVALID_INDEX;
+        if (cpl_resolve_chain(&r, text, &head, 1, &receiver, 0)) {
+            // A type known only by name is the solution's when it declares one.
+            b32 own = !receiver.dotnet_ref &&
+                      (cpl_doc_class(ctx, source->text, receiver.name, receiver.len) ||
+                       (x && cpl_find_type(&r, receiver.name, receiver.len, 0) != INVALID_INDEX));
+            if (!own) type = cpl_dotnet_of(&r, &receiver);
+        }
+        String wanted = str_make(name, len);
+        for (u32 depth = 0; type != INVALID_INDEX && type < t->type_count && depth < 16 && owner == INVALID_INDEX;
+             ++depth) {
+            u32 first = t->type_first[type];
+            u32 end = first + t->type_member_count[type];
+            for (u32 m = first; m < end && m < t->member_count; ++m) {
+                if (t->member_kind[m] == SYMBOL_FUNCTION && t->member_name[m] < t->name_count &&
+                    dotnet_name(t, t->member_name[m]) == wanted) {
+                    owner = type;
+                    break;
+                }
+            }
+            if (owner == INVALID_INDEX) type = cpl_dotnet_base_in(source, type);
+        }
+    }
+    if (owner == INVALID_INDEX || owner >= t->type_count || !len || len >= sizeof(out->dotnet_name)) return;
+    out->dotnet_type = owner + 1;
+    memcpy(out->dotnet_name, name, len);
+    out->dotnet_name[len] = 0;
+    out->dotnet_name_len = len;
+}
+
+// Whether `t` (n bytes) starts with the word `w` and a space.
+static b32 cpl_starts_word(const char* t, u32 n, const char* w) {
+    u32 k = (u32)strlen(w);
+    return n > k && memcmp(t, w, k) == 0 && t[k] == ' ';
+}
+
+b32 completion_signature_metadata(CompletionSignature* sig, String type_source, char* lines) {
+    if (!sig->dotnet_type || !sig->dotnet_name_len || !lines) return 0;
+    sig->overloads = 0;
+    sig->metadata = 0;
+    sig->document = 0;
+    sig->length = 0;
+    const char* src = type_source.data;
+    u32 size = type_source.len;
+    // The type's members are one level inside it: inside its namespace's
+    // braces when it has one.
+    b32 in_namespace = str_starts_with(type_source, STR("namespace ")) ||
+                       str_find(type_source, STR("\nnamespace "), 0) != INVALID_INDEX;
+    u32 member_indent = in_namespace ? 8u : 4u;
+    for (u32 at = 0; at < size && sig->overloads < COMPLETION_MAX_OVERLOADS;) {
+        u32 end = at;
+        while (end < size && src[end] != '\n') ++end;
+        u32 next = end + 1;
+        if (end > at && src[end - 1] == '\r') --end;
+        u32 indent = 0;
+        while (at + indent < end && src[at + indent] == ' ') ++indent;
+        const char* t = src + at + indent;
+        u32 n = end - at - indent;
+        at = next;
+        if (indent != member_indent || !n || t[n - 1] != ';') continue;
+        // Delegates and operators have parentheses too, but are not calls of it.
+        if (str_find(str_make(t, n), STR(" delegate "), 0) != INVALID_INDEX ||
+            str_find(str_make(t, n), STR(" operator "), 0) != INVALID_INDEX) {
+            continue;
+        }
+        u32 name_len = 0;
+        u32 name_at = cpl_metadata_name(t, n, &name_len);
+        if (name_at == INVALID_INDEX || name_len != sig->dotnet_name_len ||
+            memcmp(t + name_at, sig->dotnet_name, name_len) != 0) {
+            continue;
+        }
+        // Shown as Visual Studio does: no modifiers before it, no
+        // constraints or ';' after the parameters.
+        static const char* const k_modifiers[] = { "public", "protected", "internal", "private", "static", "virtual",
+                                                   "abstract", "override", "sealed", "new", "extern", "unsafe",
+                                                   "readonly" };
+        u32 skip = 0;
+        for (b32 again = 1; again;) {
+            again = 0;
+            for (u32 i = 0; i < ARRAY_COUNT(k_modifiers); ++i) {
+                u32 k = (u32)strlen(k_modifiers[i]);
+                if (skip + k < name_at && cpl_starts_word(t + skip, n - skip, k_modifiers[i])) {
+                    skip += k + 1;
+                    again = 1;
+                }
+            }
+        }
+        u32 close = INVALID_INDEX;
+        u32 depth = 0;
+        char quote = 0;
+        for (u32 i = name_at + name_len; i < n; ++i) {
+            char c = t[i];
+            if (quote) {
+                if (c == '\\') ++i;
+                else if (c == quote) quote = 0;
+                continue;
+            }
+            if (c == '"' || c == '\'') quote = c;
+            else if (c == '(') ++depth;
+            else if (c == ')' && depth && --depth == 0) {
+                close = i + 1;
+                break;
+            }
+        }
+        if (close == INVALID_INDEX) close = n - 1;   // damaged: as far as it reads
+        u32 len = MIN(close - skip, (u32)COMPLETION_SIGNATURE_CAP - 1);
+        char* line = lines + (u64)sig->overloads * COMPLETION_SIGNATURE_CAP;
+        memcpy(line, t + skip, len);
+        line[len] = 0;
+        sig->symbols[sig->overloads] = sig->overloads;
+        ++sig->overloads;
+    }
+    return completion_signature_lines(sig, lines, sig->overloads);
+}
+
+b32 completion_signature_lines(CompletionSignature* sig, const char* lines, u32 count) {
+    if (!lines || !count || count > COMPLETION_MAX_OVERLOADS) return 0;
+    sig->overloads = count;
+    for (u32 i = 0; i < count; ++i) sig->symbols[i] = i;
+    sig->metadata = 1;
+    sig->document = 0;
+    sig->metadata_lines = lines;
+    cpl_signature_first_fit(0, 0, sig);
+    return sig->length > 0;
 }
 
 // The overloads of the function called around the caret, from the index.
@@ -4196,7 +4419,7 @@ static void cpl_index_signature(SearchIndex* x, const CompletionSource* source, 
 
 void completion_signature_select(SearchIndex* index, const CompletionSource* source, CompletionSignature* sig,
                                  s32 delta) {
-    if (!sig->overloads || (!index && !sig->document)) return;
+    if (!sig->overloads || (!index && !sig->document && !sig->metadata)) return;
     s32 n = (s32)sig->overloads;
     sig->overload = (u32)((((s32)sig->overload + delta) % n + n) % n);
     cpl_signature_text(index, source, sig);
@@ -5528,6 +5751,43 @@ static b32 cpw_definition_retry(CompletionWorker* w) {
     return 1;
 }
 
+// Parameter info on an assembly type's method: its declarations, from the
+// type's source as Go To Definition shows it. 0 when it cannot be read.
+static b32 cpw_signature_metadata(CompletionWorker* w, CompletionSignature* sig) {
+    const DotnetTypes* types = &w->types;
+    u32 t = sig->dotnet_type - 1;
+    if (!sig->dotnet_type || t >= types->type_count || types->type_assembly[t] >= w->assemblies.count) return 0;
+    // Typing in the arguments asks again for the same method: read it once.
+    if (w->signature_cached && w->signature_type == sig->dotnet_type && w->signature_name_len == sig->dotnet_name_len &&
+        memcmp(w->signature_name, sig->dotnet_name, sig->dotnet_name_len) == 0) {
+        return completion_signature_lines(sig, w->signature_lines, w->signature_cached);
+    }
+    w->signature_cached = 0;
+    String path = w->assemblies.paths[types->type_assembly[t]];
+    String ns = dotnet_namespace(&w->namespaces, types->type_namespace[t]);
+    String name = dotnet_name(types, types->type_name[t]);
+    String metadata = str_make("", 0);
+    b32 too_large = 0;
+    b32 ok = cpw_read_metadata(w, path, &metadata, &too_large);
+    // The text a definition answer carried is the worker's only until the
+    // next request, and this is one: its buffer is free.
+    DotnetSource source;
+    memset(&source, 0, sizeof(source));
+    source.text = w->definition_text;
+    source.capacity = MIN((u32)DOTNET_SOURCE_BYTES, (u32)COMPLETION_DEFINITION_TEXT);
+    ok = ok && dotnet_type_source(metadata, path, types->type_row[t], ns, name,
+                                  str_make(sig->dotnet_name, sig->dotnet_name_len), &w->definition_scratch, &source);
+    arena_reset(&w->dotnet_file);
+    arena_reset(&w->dotnet_scratch);
+    arena_reset(&w->definition_scratch);
+    if (!ok || !completion_signature_metadata(sig, str_make(source.text, source.length), w->signature_lines)) return 0;
+    w->signature_cached = sig->overloads;
+    w->signature_type = sig->dotnet_type;
+    w->signature_name_len = sig->dotnet_name_len;
+    memcpy(w->signature_name, sig->dotnet_name, sig->dotnet_name_len);
+    return 1;
+}
+
 static void cpw_text(CompletionWorker* w, const CompletionRequest* r) {
     CompletionResult* out = w->current;
     CompletionSource src = cpw_source(w, r);
@@ -5552,9 +5812,10 @@ static void cpw_text(CompletionWorker* w, const CompletionRequest* r) {
         out->searching = 0;
     }
     out->signature_seq = 0;
-    if ((r->flags & COMPLETION_REQUEST_SIGNATURE) && !definition &&
-        completion_signature(x, &src, &w->scratch, &out->signature)) {
-        out->signature_seq = r->seq;
+    b32 signature_metadata = 0;
+    if ((r->flags & COMPLETION_REQUEST_SIGNATURE) && !definition) {
+        if (completion_signature(x, &src, &w->scratch, &out->signature)) out->signature_seq = r->seq;
+        else signature_metadata = out->signature.dotnet_type != 0;
     }
     out->explicit_seq = 0;
     if ((r->flags & COMPLETION_REQUEST_EXPLICIT_TYPE) && !definition) {
@@ -5566,6 +5827,8 @@ static void cpw_text(CompletionWorker* w, const CompletionRequest* r) {
     w->definition_waiting = 0;
     if (definition) cpw_definition(w, r, x);
     cpw_leave(w);
+    // An assembly method's overloads are read from its assembly, with the index let go.
+    if (signature_metadata && cpw_signature_metadata(w, &out->signature)) out->signature_seq = r->seq;
     out->described = 0;
     out->description_len = 0;
 }
@@ -5602,7 +5865,7 @@ static void cpw_side(CompletionWorker* w) {
         w->seen = MAX(w->seen, overload_seq);
         if (out->signature_seq && out->signature.overloads) {
             SearchIndex* x = cpw_enter(w, (r->flags & COMPLETION_REQUEST_INDEX) != 0);
-            if (x || out->signature.document) {
+            if (x || out->signature.document || out->signature.metadata) {
                 s32 delta = (s32)(overload % out->signature.overloads) - (s32)out->signature.overload;
                 completion_signature_select(x, &src, &out->signature, delta);
             }
@@ -5717,6 +5980,7 @@ static b32 cpw_dotnet_step(CompletionWorker* w) {
         w->spec_truncated = w->spec_posted_truncated;
         cpw_unlock(&w->side_lock);
         w->spec_taken = seq;
+        w->signature_cached = 0;   // its types may be numbered anew
         if (!w->dotnet_rooted) {
             dotnet_default_roots(&w->dotnet_paths, &w->dotnet_scratch, &w->dotnet_roots);
             w->paths_base = arena_mark(&w->dotnet_paths);
@@ -5819,7 +6083,7 @@ static u64 cpw_dotnet_memory_required(void) {
 
 static u64 cpw_definition_memory_required(void) {
     return (u64)COMPLETION_DEFINITION_SYMBOLS * sizeof(ScannedSymbol) + COMPLETION_DEFINITION_TEXT + CPW_DEFINITION_SCRATCH +
-           3 * 64;
+           COMPLETION_METADATA_LINES + 4 * 64;
 }
 
 u64 completion_worker_memory_required(u32 text_capacity) {
@@ -5864,7 +6128,8 @@ b32 completion_worker_init(CompletionWorker* w, Arena* arena, SearchIndex* index
     w->definition_symbols = (ScannedSymbol*)arena_push(arena, (u64)COMPLETION_DEFINITION_SYMBOLS * sizeof(ScannedSymbol), 64);
     w->definition_text = (char*)arena_push(arena, COMPLETION_DEFINITION_TEXT, 64);
     void* definition_scratch = arena_push(arena, CPW_DEFINITION_SCRATCH, 64);
-    if (!w->definition_symbols || !w->definition_text || !definition_scratch) return 0;
+    w->signature_lines = (char*)arena_push(arena, COMPLETION_METADATA_LINES, 64);
+    if (!w->definition_symbols || !w->definition_text || !definition_scratch || !w->signature_lines) return 0;
     arena_init(&w->definition_scratch, definition_scratch, CPW_DEFINITION_SCRATCH, "completion definition scratch");
     w->request_back = 0;
     w->request_middle = 1;

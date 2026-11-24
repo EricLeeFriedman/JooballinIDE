@@ -285,7 +285,21 @@ struct CompletionSignature {
     u32  call_paren;             // the call's '(' in the document
     u32  argument;
     u32  index_version;          // SearchIndex::version the symbols were found under
+    // C#: a method of an assembly type, whose declarations are in the
+    // assembly rather than in the solution: the type (+ 1; 0 when none) and
+    // the method's name (the type's name for its constructors).
+    u32  dotnet_type;
+    u32  dotnet_name_len;
+    char dotnet_name[COMPLETION_NAME_CAP];
+    // The overloads read from the assembly (completion_signature_metadata):
+    // `symbols` are line numbers in `metadata_lines`, the caller's
+    // COMPLETION_METADATA_LINES bytes.
+    b32  metadata;
+    const char* metadata_lines;
 };
+
+// One line of COMPLETION_SIGNATURE_CAP bytes for each overload.
+#define COMPLETION_METADATA_LINES (COMPLETION_MAX_OVERLOADS * COMPLETION_SIGNATURE_CAP)
 
 void completion_analyze(String text, u32 caret, SourceLanguage language, CompletionContext* out);
 
@@ -314,8 +328,22 @@ u32  completion_declaration(CompletionSession* s, const CompletionItem* item, co
 // not know yet, or no index) the document's own declarations of it. The
 // text is the declaration as written, return type included, without
 // access modifiers. Returns 0 when there is none or it is unknown.
+// In C#, a call of an assembly type's method (`Console.WriteLine(`,
+// `client.Messages.Create(`, `new HttpClient(`) is answered only in part:
+// it returns 0 with `dotnet_type` and `dotnet_name` set, and
+// completion_signature_metadata finishes it from the type's source.
 b32  completion_signature(SearchIndex* index, const CompletionSource* source, CompletionContext* scratch,
                           CompletionSignature* out);
+// Finishes a signature `dotnet_type` names from that type's source as
+// dotnet_type_source writes it: every declaration of the method (its
+// constructors) among the type's members, as Visual Studio shows them
+// (`void WriteLine(string? value)`: no modifiers or constraints). They are
+// copied into `lines` (COMPLETION_METADATA_LINES bytes), which must stay
+// while the signature is shown. Returns 0 when the source has none.
+b32  completion_signature_metadata(CompletionSignature* sig, String type_source, char* lines);
+// Shows `count` overloads that completion_signature_metadata put in `lines`
+// before, for another call of the same method.
+b32  completion_signature_lines(CompletionSignature* sig, const char* lines, u32 count);
 // Shows another overload (wrapping) and finds its current parameter again.
 void completion_signature_select(SearchIndex* index, const CompletionSource* source, CompletionSignature* sig,
                                  s32 delta);
@@ -578,6 +606,13 @@ struct CompletionWorker {
     ScannedSymbol*    definition_symbols; // COMPLETION_DEFINITION_SYMBOLS
     char*             definition_text;    // COMPLETION_DEFINITION_TEXT
     Arena             definition_scratch;
+    // Parameter info's overloads read from an assembly (COMPLETION_METADATA_LINES):
+    // `signature_cached` of method `signature_name` of type `signature_type` (+ 1).
+    char*             signature_lines;
+    u32               signature_cached;
+    u32               signature_type;
+    u32               signature_name_len;
+    char              signature_name[COMPLETION_NAME_CAP];
     u32               definition_waiting; // the request whose answer waits (0: none)
     u64               definition_ticks;   // when it was last looked for
     Arena             dotnet_paths;   // the assemblies' paths
