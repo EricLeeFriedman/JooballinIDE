@@ -11822,6 +11822,194 @@ static void test_go_to_definition_assemblies(void) {
     memset(&g_using_types, 0, sizeof(g_using_types));
 }
 
+// The signature of a call around the caret `marked` (C#, with the
+// reference assemblies' types), finished from the source of the type it
+// names as the completion worker does (`metadata` holds the assemblies',
+// by the number they were read with). 0 when there is none.
+static b32 signature_from_assembly(const char* marked, const String* metadata, CompletionSignature* sig) {
+    static char source_text[DOTNET_SOURCE_BYTES];
+    static char lines[COMPLETION_METADATA_LINES];
+    CompletionSource src;
+    memset(&src, 0, sizeof(src));
+    src.caret = caret_text(marked, g_completion_text, sizeof(g_completion_text));
+    src.text = g_completion_text;
+    src.length = (u32)strlen(g_completion_text);
+    src.language = SOURCE_CSHARP;
+    src.file = INVALID_INDEX;
+    src.namespaces = &g_using_namespaces;
+    src.types = &g_using_types;
+    if (completion_signature(0, &src, &g_context, sig) || !sig->dotnet_type) return 0;
+    const DotnetTypes* t = &g_using_types;
+    u32 type = sig->dotnet_type - 1;
+    Memory memory;
+    if (!memory_init(&memory, test_budget())) return 0;
+    DotnetSource out;
+    memset(&out, 0, sizeof(out));
+    out.text = source_text;
+    out.capacity = sizeof(source_text);
+    b32 ok = dotnet_type_source(metadata[t->type_assembly[type]], STR("C:\\libs\\Acme.dll"), t->type_row[type],
+                                dotnet_namespace(&g_using_namespaces, t->type_namespace[type]),
+                                dotnet_name(t, t->type_name[type]), str_make(sig->dotnet_name, sig->dotnet_name_len),
+                                &memory.scratch, &out);
+    memory_shutdown(&memory);
+    return ok && completion_signature_metadata(sig, str_make(out.text, out.length), lines);
+}
+
+static String signature_param(const CompletionSignature* sig) {
+    return str_make(sig->text + sig->param_start, sig->param_end - sig->param_start);
+}
+
+// Ctrl+Shift+Space in C# on a method of a referenced assembly (the .NET
+// libraries, NuGet packages): its overloads come from the assembly, shown
+// as Visual Studio shows them, with the argument at the caret marked.
+static void test_parameter_info_assemblies(void) {
+    Memory memory;
+    MemoryBudget budget = test_budget();
+    budget.permanent = MB(24);   // the types
+    CHECK(memory_init(&memory, budget));
+    CHECK(dotnet_namespaces_init(&g_using_namespaces, &memory.permanent) &&
+          dotnet_types_init(&g_using_types, &memory.permanent));
+    static u8 shapes[16384];
+    static u8 widgets[8192];
+    String metadata[2] = {};
+    u8* images[2] = { shapes, widgets };
+    u32 sizes[2] = { test_shapes_library(shapes, sizeof(shapes)),
+                     test_library(widgets, sizeof(widgets), "Acme.Widgets", 0) };
+    for (u32 i = 0; i < 2; ++i) {
+        String image = str_make((const char*)images[i], sizes[i]);
+        g_using_types.assembly = i;
+        CHECK(sizes[i] && dotnet_read_assembly(image, &g_using_namespaces, &g_using_types));
+        u32 cli = 0, at = 0, md = 0;
+        CHECK(dotnet_assembly_cli(image, sizes[i], &cli));
+        CHECK(dotnet_assembly_metadata(image, str_make(image.data + cli, DOTNET_CLI_BYTES), sizes[i], &at, &md));
+        metadata[i] = str_make(image.data + at, md);
+    }
+    u32 box = dotnet_types_find(&g_using_types, dotnet_namespaces_find(&g_using_namespaces, STR("Acme.Shapes")),
+                                STR("Box"));
+    u32 gadget = dotnet_types_find(&g_using_types, dotnet_namespaces_find(&g_using_namespaces, STR("Acme.Widgets")),
+                                   STR("Gadget"));
+    CHECK(box != INVALID_INDEX && gadget != INVALID_INDEX);
+    static CompletionSignature sig;
+    // A method of a value whose type is an assembly's.
+    CHECK(signature_from_assembly("using Acme.Shapes;\nclass C { void M(Box<string> b) { b.TryGet(|", metadata,
+                                  &sig));
+    CHECK(sig.dotnet_type == box + 1 && str_cstr(sig.text) == STR("bool TryGet(int index, out T value)"));
+    CHECK(signature_param(&sig) == STR("int index"));
+    CHECK(signature_from_assembly("using Acme.Shapes;\nclass C { void M(Box<string> b) { b.TryGet(1, |", metadata,
+                                  &sig));
+    CHECK(signature_param(&sig) == STR("out T value"));
+    // A constructor.
+    CHECK(signature_from_assembly("using Acme.Shapes;\nclass C { void M() { var b = new Box<string>(|", metadata,
+                                  &sig));
+    CHECK(str_cstr(sig.text) == STR("Box(int capacity)") && signature_param(&sig) == STR("int capacity"));
+    // A static method, and a base's overloads (Up and Down choose among them).
+    CHECK(signature_from_assembly("using Acme.Widgets;\nclass C { void M() { Gadget.Create(|", metadata, &sig));
+    CHECK(sig.dotnet_type == gadget + 1 && str_find(str_cstr(sig.text), STR(" Create()"), 0) != INVALID_INDEX);
+    CHECK(signature_from_assembly("using Acme.Widgets;\nclass C { void M() { var g = new FancyGadget(); g.Spin(1|",
+                                  metadata, &sig));
+    CHECK(sig.dotnet_type == gadget + 1 && sig.overloads == 2 &&
+          str_find(str_cstr(sig.text), STR(" Spin("), 0) != INVALID_INDEX);
+    u32 shown = sig.overload;
+    completion_signature_select(0, 0, &sig, 1);
+    CHECK(sig.overload == (shown + 1) % 2 && str_find(str_cstr(sig.text), STR(" Spin("), 0) != INVALID_INDEX);
+    // Not a method of it, or not an assembly's: nothing.
+    CHECK(!signature_from_assembly("using Acme.Shapes;\nclass C { void M(Box<string> b) { b.Count(|", metadata,
+                                   &sig));
+    CHECK(!signature_from_assembly("using Acme.Shapes;\nclass C { void M(Box<string> b) { b.Nope(|", metadata,
+                                   &sig));
+    CHECK(!signature_from_assembly("class C { void M(Box<string> b) { b.TryGet(|", metadata, &sig));
+    // A class of the document's own named like an assembly's is not the assembly's.
+    CompletionSource own;
+    memset(&own, 0, sizeof(own));
+    own.caret = caret_text("using Acme.Widgets;\nclass Gadget { public static int Create(int n) { return n; } }\n"
+                           "class C { void M() { Gadget.Create(|",
+                           g_completion_text, sizeof(g_completion_text));
+    own.text = g_completion_text;
+    own.length = (u32)strlen(g_completion_text);
+    own.language = SOURCE_CSHARP;
+    own.file = INVALID_INDEX;
+    own.namespaces = &g_using_namespaces;
+    own.types = &g_using_types;
+    completion_signature(0, &own, &g_context, &sig);
+    CHECK(!sig.dotnet_type);
+
+    // Overloads, in the order the assembly declares them; the first with a
+    // parameter for the argument shows. A nested type's methods, fields,
+    // delegates and operators are not overloads of it.
+    static char lines[COMPLETION_METADATA_LINES];
+    const char* console =
+        "#region Assembly System.Console, Version=10.0.0.0\n"
+        "#endregion\n"
+        "\n"
+        "namespace System\n"
+        "{\n"
+        "    public static class Console\n"
+        "    {\n"
+        "        public static Func<int> WriteLine;\n"
+        "        public static void WriteLine();\n"
+        "        public static void WriteLine(string? value);\n"
+        "        public static void WriteLine(string format, params object?[]? arg);\n"
+        "        public static T Read<T>(string prompt = \")\", int tries = 1) where T : class, new();\n"
+        "        public static Console operator +(Console a, Console b);\n"
+        "        public delegate void WriteLine(int x);\n"
+        "        public class Nested\n"
+        "        {\n"
+        "            public void WriteLine(int x);\n"
+        "        }\n"
+        "    }\n"
+        "}\n";
+    memset(&sig, 0, sizeof(sig));
+    sig.dotnet_type = 1;
+    memcpy(sig.dotnet_name, "WriteLine", 9);
+    sig.dotnet_name_len = 9;
+    CHECK(completion_signature_metadata(&sig, str_cstr(console), lines));
+    CHECK(sig.overloads == 3 && sig.overload == 1 && str_cstr(sig.text) == STR("void WriteLine(string? value)"));
+    completion_signature_select(0, 0, &sig, 1);
+    CHECK(sig.overload == 2 &&
+          str_cstr(sig.text) == STR("void WriteLine(string format, params object?[]? arg)"));
+    completion_signature_select(0, 0, &sig, 1);
+    CHECK(sig.overload == 0 && str_cstr(sig.text) == STR("void WriteLine()") && sig.param_start == sig.param_end);
+    sig.argument = 4;
+    memset(sig.text, 0, sizeof(sig.text));
+    CHECK(completion_signature_lines(&sig, lines, sig.overloads) && sig.overload == 2 &&
+          signature_param(&sig) == STR("params object?[]? arg"));
+    // Constraints are left out, defaults are kept whole.
+    memset(&sig, 0, sizeof(sig));
+    sig.dotnet_type = 1;
+    memcpy(sig.dotnet_name, "Read", 4);
+    sig.dotnet_name_len = 4;
+    CHECK(completion_signature_metadata(&sig, str_cstr(console), lines) && sig.overloads == 1);
+    CHECK(str_cstr(sig.text) == STR("T Read<T>(string prompt = \")\", int tries = 1)") &&
+          signature_param(&sig) == STR("string prompt = \")\""));
+    // Every input is hostile: damaged or long lines never read or write past their ends.
+    static char hostile[8192];
+    u32 n = (u32)snprintf(hostile, sizeof(hostile), "namespace X\n{\n        public void Read(");
+    for (u32 i = 0; i < 300; ++i) n += (u32)snprintf(hostile + n, sizeof(hostile) - n, "int a%u, ", i);
+    n += (u32)snprintf(hostile + n, sizeof(hostile) - n, "int z);\n        Read(;\n        )Read(\";\n");
+    for (u32 i = 0; i < 40; ++i) n += (u32)snprintf(hostile + n, sizeof(hostile) - n, "        void Read(int x);\n");
+    memset(&sig, 0, sizeof(sig));
+    sig.dotnet_type = 1;
+    memcpy(sig.dotnet_name, "Read", 4);
+    sig.dotnet_name_len = 4;
+    CHECK(completion_signature_metadata(&sig, str_make(hostile, n), lines));
+    CHECK(sig.overloads == COMPLETION_MAX_OVERLOADS && sig.length < sizeof(sig.text));
+    for (s32 i = 0; i < (s32)COMPLETION_MAX_OVERLOADS; ++i) {
+        completion_signature_select(0, 0, &sig, 1);
+        CHECK(sig.length < sizeof(sig.text) && sig.param_start <= sig.param_end && sig.param_end <= sig.length);
+    }
+    for (u32 cut = 0; cut < (u32)strlen(console); ++cut) {
+        memset(&sig, 0, sizeof(sig));
+        sig.dotnet_type = 1;
+        memcpy(sig.dotnet_name, "WriteLine", 9);
+        sig.dotnet_name_len = 9;
+        completion_signature_metadata(&sig, str_make(console, cut), lines);
+        CHECK(sig.length < sizeof(sig.text) && sig.param_end <= sig.length);
+    }
+    memory_shutdown(&memory);
+    memset(&g_using_namespaces, 0, sizeof(g_using_namespaces));
+    memset(&g_using_types, 0, sizeof(g_using_types));
+}
+
 // Runs `fn` on a thread with a stack the size of a worker's
 // (platform_thread_start's on Windows; 128 KB elsewhere), and waits.
 #if !defined(_WIN32)
@@ -15856,6 +16044,7 @@ int main(int argc, char** argv) {
     test_completion_assembly_types();
     test_go_to_definition();
     test_go_to_definition_assemblies();
+    test_parameter_info_assemblies();
     test_go_to_definition_through_assemblies();
     test_completion_worker_namespaces();
     test_completion_worker_colors();

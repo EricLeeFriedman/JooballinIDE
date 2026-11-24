@@ -258,7 +258,11 @@ software rasterizer.
   declaration, return type included, above the caret with the current
   parameter highlighted as you type commas (`Up` and `Down` step through
   overloads; constructors too). Functions the document declares itself are
-  shown before the index has them (unsaved, or no solution open). **Edit >
+  shown before the index has them (unsaved, or no solution open). In C#,
+  methods and constructors of the referenced assemblies (the .NET libraries,
+  NuGet packages: `Console.WriteLine(`, `client.Messages.Create(`, `new
+  HttpClient(`) show every overload as the assembly declares it, the way
+  Visual Studio does (`void WriteLine(string? value)`). **Edit >
   IntelliSense** has **List Members** (`Ctrl+J`), **Parameter Info**
   (`Ctrl+Shift+Space`), **Complete Word** (`Ctrl+Space`, which inserts
   at once when only one name matches) and **Quick Actions and
