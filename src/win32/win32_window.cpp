@@ -281,6 +281,18 @@ static void win32_track_mouse(Win32Window* window, b32 nonclient) {
     window->tracking_mouse = 1;
 }
 
+// Asks for one WM_MOUSEHOVER once the mouse rests in the client area for the
+// system's hover time (the tooltip delay). Windows stops hover tracking when
+// it sends the message; the next mouse move arms it again.
+static void win32_track_hover(Win32Window* window) {
+    TRACKMOUSEEVENT track;
+    track.cbSize = sizeof(track);
+    track.dwFlags = TME_HOVER;
+    track.hwndTrack = window->hwnd;
+    track.dwHoverTime = HOVER_DEFAULT;
+    window->tracking_hover = TrackMouseEvent(&track) != 0;
+}
+
 static b32 win32_caption_button(WPARAM hit) {
     return hit == HTMINBUTTON || hit == HTMAXBUTTON || hit == HTCLOSE;
 }
@@ -369,6 +381,8 @@ LRESULT win32_window_message(Win32Window* window, UINT message, WPARAM wparam, L
     case WM_NCMOUSELEAVE:
     case WM_MOUSELEAVE: {
         window->tracking_mouse = 0;
+        // Leaving the client area cancels hover tracking as well.
+        if (message == WM_MOUSELEAVE) window->tracking_hover = 0;
         // Taking capture for a press (a caption button's too) ends tracking,
         // but the mouse is still ours until the button goes up.
         if (GetCapture() == hwnd) return 0;
@@ -409,6 +423,13 @@ LRESULT win32_window_message(Win32Window* window, UINT message, WPARAM wparam, L
         ui_input_mouse_move(input, (f32)GET_X_LPARAM(lparam), (f32)GET_Y_LPARAM(lparam));
         input->modifiers = win32_ui_modifiers();
         if (!window->tracking_mouse) win32_track_mouse(window, 0);
+        if (!window->tracking_hover) win32_track_hover(window);
+        window->dirty = 1;
+        return 0;
+    case WM_MOUSEHOVER:
+        // The mouse rested for the system's hover time: tooltips may show.
+        window->tracking_hover = 0;
+        ui_input_mouse_rest(input);
         window->dirty = 1;
         return 0;
     case WM_LBUTTONDOWN:

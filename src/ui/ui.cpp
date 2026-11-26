@@ -60,6 +60,7 @@ UiRect ui_snap(UiRect r) {
 // Input.
 
 void ui_input_mouse_move(UiInput* input, f32 x, f32 y) {
+    if (x != input->mouse_x || y != input->mouse_y || !input->mouse_inside) input->mouse_rested = 0;
     input->mouse_x = x;
     input->mouse_y = y;
     input->mouse_inside = 1;
@@ -67,12 +68,18 @@ void ui_input_mouse_move(UiInput* input, f32 x, f32 y) {
 
 void ui_input_mouse_leave(UiInput* input) {
     input->mouse_inside = 0;
+    input->mouse_rested = 0;
+}
+
+void ui_input_mouse_rest(UiInput* input) {
+    if (input->mouse_inside && !input->buttons_down) input->mouse_rested = 1;
 }
 
 void ui_input_button(UiInput* input, u32 button, b32 down, b32 double_click) {
     if (button >= UI_BUTTON_COUNT) return;
     u8 bit = (u8)(1u << button);
     if (down) {
+        input->mouse_rested = 0;
         input->buttons_down |= bit;
         input->buttons_pressed |= bit;
         if (double_click) input->double_clicks |= bit;
@@ -85,6 +92,7 @@ void ui_input_button(UiInput* input, u32 button, b32 down, b32 double_click) {
 void ui_input_wheel(UiInput* input, f32 notches, f32 horizontal_notches) {
     input->wheel += notches;
     input->wheel_x += horizontal_notches;
+    input->mouse_rested = 0;
 }
 
 void ui_input_key(UiInput* input, u16 key, u8 modifiers) {
@@ -500,6 +508,9 @@ b32 ui_begin_frame(Ui* ui, UiViewport* vp, GlyphAtlas* atlas, Arena* scratch, Ar
     vp->needs_frame = 0;
     vp->modal_seen = 0;
     vp->dismissed_menu = -1;
+    vp->tooltip_seen = 0;
+    // A press hides the tooltip until the mouse rests again.
+    if (input->buttons_pressed) vp->tooltip_id = 0;
 
     // A press outside the open popups closes them and goes nowhere else.
     const u8 any_button = (1 << UI_BUTTON_LEFT) | (1 << UI_BUTTON_RIGHT) | (1 << UI_BUTTON_MIDDLE);
@@ -513,6 +524,8 @@ b32 ui_begin_frame(Ui* ui, UiViewport* vp, GlyphAtlas* atlas, Arena* scratch, Ar
     return 1;
 }
 
+static void ui_draw_tooltip(Ui* ui);
+
 const DrawList* const* ui_end_frame(Ui* ui) {
     UiViewport* vp = ui->vp;
     UiInput* input = &vp->input;
@@ -522,6 +535,12 @@ const DrawList* const* ui_end_frame(Ui* ui) {
         ui->active_viewport = 0;
     }
     if (!vp->modal_seen) vp->modal = 0;
+    if (vp->tooltip_seen) {
+        ui_draw_tooltip(ui);
+    } else {
+        vp->tooltip_id = 0;
+        vp->tooltip_text = str_make(0, 0);
+    }
     // When this frame's geometry puts a different widget under the mouse, the
     // next frame shows a different hover state.
     if (input->mouse_inside) {
@@ -843,6 +862,57 @@ UiResponse ui_interact(Ui* ui, UiId id, UiRect r, u8 flags) {
     }
     if (over && (input->buttons_released & (1 << UI_BUTTON_RIGHT))) response.right_clicked = 1;
     return response;
+}
+
+void ui_tooltip(Ui* ui, UiId id, String text) {
+    UiViewport* vp = ui->vp;
+    UiInput* input = &vp->input;
+    if (id == 0 || text.len == 0 || vp->hot != id || !input->mouse_inside || input->buttons_down || ui->active) {
+        return;
+    }
+    if (vp->tooltip_id != id) {
+        // A new tooltip waits for the mouse to rest, unless one shows already.
+        if (vp->tooltip_id == 0 && !input->mouse_rested) return;
+        // Moving between the parts of one widget that share the text (a tab
+        // and its close button) keeps the box where it is. The old text is
+        // only compared, never read: its owner may have freed it.
+        b32 same_text = vp->tooltip_id != 0 && vp->tooltip_text.data == text.data && vp->tooltip_text.len == text.len;
+        if (!same_text) {
+            vp->tooltip_x = input->mouse_x;
+            vp->tooltip_y = input->mouse_y;
+        }
+        vp->tooltip_id = id;
+    }
+    vp->tooltip_text = text;
+    vp->tooltip_seen = 1;
+}
+
+// Draws the frame's tooltip in the overlay layer, under the mouse (above it
+// when there is no room below), kept inside the viewport.
+static void ui_draw_tooltip(Ui* ui) {
+    UiViewport* vp = ui->vp;
+    const UiMetrics* m = &ui->m;
+    u32 previous = ui_set_layer(ui, UI_LAYER_OVERLAY);
+    ui_reset_clip(ui);
+    f32 pad = ui_round(4.0f * m->scale);
+    f32 w = ui_text_width(ui, UI_FONT_UI, vp->tooltip_text) + 2.0f * pad;
+    f32 h = m->popup_item_height;
+    f32 x = vp->tooltip_x;
+    f32 y = vp->tooltip_y + ui_round(20.0f * m->scale);   // below the cursor
+    if (y + h > vp->height) y = vp->tooltip_y - h - ui_round(4.0f * m->scale);
+    if (x + w > vp->width) x = vp->width - w;
+    if (x < 0.0f) x = 0.0f;
+    if (y < 0.0f) y = 0.0f;
+    UiRect r = ui_snap(ui_rect(x, y, x + w, y + h));
+    ui_fill(ui, r, ui->colors.popup);
+    ui_outline(ui, r, m->border, ui->colors.popup_border);
+    UiRect body = r;
+    ui_cut_left(&body, pad);
+    ui_cut_right(&body, pad);
+    ui_set_clip(ui, body);
+    ui_text(ui, UI_FONT_UI, body, vp->tooltip_text, ui->colors.text, UI_ALIGN_LEFT);
+    ui_reset_clip(ui);
+    ui_set_layer(ui, previous);
 }
 
 // Keys go to the open modal dialog first, then to open menus, and only then

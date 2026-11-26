@@ -179,6 +179,7 @@ static void ui_dock_group(Ui* ui, UiDock* ud, u32 node, UiDockResult* out) {
         tabs[i].icon = info.icon;
         tabs[i].flags = info.flags;
         tabs[i].key = panels[i];
+        tabs[i].tooltip = info.tooltip;
         if (panels[i] == d->node_active[node]) active = (s32)i;
     }
     b32 focused = dock_panel_used(d, d->active_panel) && d->panel_node[d->active_panel] == node;

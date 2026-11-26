@@ -204,6 +204,9 @@ software rasterizer.
   in its group and show it. Each tab with unsaved changes asks first: Save
   or Don't Save closes it and goes on with the rest; Cancel keeps it and
   the tabs after it.
+* **Resting the mouse on a document's tab** shows the file's full path in a
+  tooltip, as in Visual Studio. It waits for the system's hover time, then
+  moves straight from tab to tab while it shows; a click hides it.
 * **The editor** keeps each document in a gap buffer with a line index, undo
   log and caret table allocated once per tab, and edits like Visual Studio:
   arrows, `Home`/`End`, `Page Up`/`Page Down` (`Shift` selects, `Ctrl` moves

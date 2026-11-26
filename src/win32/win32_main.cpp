@@ -6001,6 +6001,8 @@ static void app_dock_panel_info(void* user, u32 panel, UiDockPanel* out) {
         out->label = doc->metadata[0] ? str_cstr(doc->label) : path_file_name(str_cstr(doc->path));
         out->icon = win32_icons_image(&g_app.icons, doc->icon, &g_app.atlas, (u32)ui->m.icon_size);
         out->flags = editor_dirty(&doc->editor) ? (u32)UI_TAB_DIRTY : 0u;
+        // As in Visual Studio, resting the mouse on the tab shows the full path.
+        out->tooltip = str_cstr(doc->path);
         break;
     }
     case APP_PANEL_WELCOME: out->label = STR("Welcome"); break;

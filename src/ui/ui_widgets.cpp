@@ -182,6 +182,10 @@ UiTabResult ui_tab_bar(Ui* ui, UiId id, UiRect r, const UiTab* tabs, u32 count, 
         UiResponse close_resp;
         memset(&close_resp, 0, sizeof(close_resp));
         if (show_close) close_resp = ui_interact(ui, close_id, ui_shrink(close, ui_widget_round(3.0f * m->scale)), 0);
+        // The tooltip (a document's full path) covers the close button too, so
+        // it stays up while the mouse crosses the tab.
+        ui_tooltip(ui, tab_id, tab->tooltip);
+        if (show_close) ui_tooltip(ui, close_id, tab->tooltip);
         if (close_resp.clicked) result.closed = (s32)i;
         else if (resp.pressed) result.clicked = (s32)i;
         if ((resp.hovered || close_resp.hovered) && (input->buttons_released & (1 << UI_BUTTON_MIDDLE))) {

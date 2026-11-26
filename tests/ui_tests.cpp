@@ -1063,6 +1063,7 @@ static void test_splitter_and_tabs(void) {
         memset(&tabs[i].icon, 0, sizeof(tabs[i].icon));
         tabs[i].flags = i == 1 ? (u32)UI_TAB_DIRTY : 0u;
         tabs[i].key = i;
+        tabs[i].tooltip = str_make(0, 0);
     }
     s32 active = 0;
     UiTabResult tab_result;
@@ -1118,6 +1119,127 @@ static void test_splitter_and_tabs(void) {
         if (hits->rects[i].y1 <= 30.0f) right = MAX(right, hits->rects[i].x1);
     }
     CHECK(right <= 400.0f && right > 380.0f);
+    arena_restore(mark);
+}
+
+// The tooltip box the last frame drew (the popup-colored quad of the
+// overlay layer); 0 when there is none.
+static b32 rig_tooltip(const Rig* rig, UiRect* out) {
+    const DrawList* list = &rig->ui.layers[UI_LAYER_OVERLAY];
+    for (u32 i = 0; i < list->quad_count; ++i) {
+        const DrawQuad* q = &list->quads[i];
+        if (q->color != rig->ui.colors.popup) continue;
+        *out = ui_rect(q->x0, q->y0, q->x1, q->y1);
+        return 1;
+    }
+    return 0;
+}
+
+static void build_tabs(Rig* rig, UiTab* tabs, u32 count, UiTabResult* out) {
+    Ui* ui = rig_begin(rig);
+    *out = ui_tab_bar(ui, ui_id(ui, STR("tabs")), ui_rect(0.0f, 0.0f, rig->vp.width, 30.0f), tabs, count, 0, 1);
+    rig_end(rig);
+}
+
+static void test_tab_tooltip(void) {
+    ArenaMark mark = arena_mark(&g_arena);
+    Rig rig;
+    rig_init(&rig, 400.0f, 200.0f);
+    UiTab tabs[3];
+    memset(tabs, 0, sizeof(tabs));
+    tabs[0].label = STR("a.cpp");
+    tabs[0].tooltip = STR("C:\\src\\a.cpp");
+    tabs[1].label = STR("b.h");
+    tabs[1].tooltip = STR("C:\\src\\include\\deeper\\b.h");
+    tabs[2].label = STR("Details");   // no file: no tooltip
+    for (u32 i = 0; i < 3; ++i) tabs[i].key = i;
+    UiTabResult result;
+    UiRect box = ui_rect(0.0f, 0.0f, 0.0f, 0.0f);
+    // Tabs are as wide as their label and close button, 64 pixels at least.
+    f32 first_w = roundf(MAX(rig.ui.m.padding + ui_text_width(&rig.ui, UI_FONT_UI, tabs[0].label) + 28.0f, 64.0f));
+    f32 second_w = roundf(MAX(rig.ui.m.padding + ui_text_width(&rig.ui, UI_FONT_UI, tabs[1].label) + 28.0f, 64.0f));
+    f32 pad = 8.0f;   // 4 pixels each side at scale 1
+
+    // Hovering alone shows nothing: the tooltip waits for the mouse to rest.
+    rig_move(&rig, 10.0f, 10.0f);
+    build_tabs(&rig, tabs, 3, &result);
+    build_tabs(&rig, tabs, 3, &result);
+    CHECK(!rig_tooltip(&rig, &box));
+    // Once it rests, the full path shows in a box under the mouse.
+    ui_input_mouse_rest(&rig.vp.input);
+    build_tabs(&rig, tabs, 3, &result);
+    CHECK(rig_tooltip(&rig, &box));
+    CHECK(box.x0 == 10.0f && box.y0 >= 30.0f && box.y0 <= 40.0f);
+    CHECK(fabsf(ui_width(box) - (ui_text_width(&rig.ui, UI_FONT_UI, tabs[0].tooltip) + pad)) <= 1.0f);
+    // Small moves over the same tab keep it, in place.
+    rig_move(&rig, 14.0f, 12.0f);
+    build_tabs(&rig, tabs, 3, &result);
+    UiRect kept = ui_rect(0.0f, 0.0f, 0.0f, 0.0f);
+    CHECK(rig_tooltip(&rig, &kept) && kept.x0 == box.x0 && kept.y0 == box.y0);
+    // Over the tab's close button it stays too.
+    rig_move(&rig, first_w - 14.0f, 14.0f);
+    build_tabs(&rig, tabs, 3, &result);
+    build_tabs(&rig, tabs, 3, &result);
+    CHECK(rig_tooltip(&rig, &kept) && kept.x0 == box.x0);
+    // While it shows, moving to the next tab shows that tab's path at once.
+    rig_move(&rig, first_w + 10.0f, 10.0f);
+    build_tabs(&rig, tabs, 3, &result);
+    CHECK(rig_tooltip(&rig, &box));
+    CHECK(fabsf(ui_width(box) - (ui_text_width(&rig.ui, UI_FONT_UI, tabs[1].tooltip) + pad)) <= 1.0f);
+    CHECK(fabsf(box.x0 - (first_w + 10.0f)) <= 0.5f);
+    // A tab without a path shows none, and ends the tooltip.
+    rig_move(&rig, first_w + second_w + 10.0f, 10.0f);
+    build_tabs(&rig, tabs, 3, &result);
+    build_tabs(&rig, tabs, 3, &result);
+    CHECK(!rig_tooltip(&rig, &box));
+    ui_input_mouse_rest(&rig.vp.input);
+    build_tabs(&rig, tabs, 3, &result);
+    CHECK(!rig_tooltip(&rig, &box));
+    // Back on a tab, it waits for a rest again.
+    rig_move(&rig, 10.0f, 10.0f);
+    build_tabs(&rig, tabs, 3, &result);
+    build_tabs(&rig, tabs, 3, &result);
+    CHECK(!rig_tooltip(&rig, &box));
+    // Leaving the bar hides it.
+    ui_input_mouse_rest(&rig.vp.input);
+    build_tabs(&rig, tabs, 3, &result);
+    CHECK(rig_tooltip(&rig, &box));
+    rig_move(&rig, 10.0f, 100.0f);
+    build_tabs(&rig, tabs, 3, &result);
+    CHECK(!rig_tooltip(&rig, &box));
+    ui_input_mouse_leave(&rig.vp.input);
+    build_tabs(&rig, tabs, 3, &result);
+    CHECK(!rig_tooltip(&rig, &box));
+    // A press hides it, and it stays hidden until the mouse rests again.
+    rig_move(&rig, 10.0f, 10.0f);
+    build_tabs(&rig, tabs, 3, &result);
+    ui_input_mouse_rest(&rig.vp.input);
+    build_tabs(&rig, tabs, 3, &result);
+    CHECK(rig_tooltip(&rig, &box));
+    rig_press(&rig, UI_BUTTON_LEFT);
+    build_tabs(&rig, tabs, 3, &result);
+    CHECK(result.clicked == 0 && !rig_tooltip(&rig, &box));
+    rig_release(&rig, UI_BUTTON_LEFT);
+    build_tabs(&rig, tabs, 3, &result);
+    build_tabs(&rig, tabs, 3, &result);
+    CHECK(!rig_tooltip(&rig, &box));
+    ui_input_mouse_rest(&rig.vp.input);
+    build_tabs(&rig, tabs, 3, &result);
+    CHECK(rig_tooltip(&rig, &box));
+    arena_restore(mark);
+
+    // A path wider than the room to its right stays inside the window; with
+    // no room below the mouse, the box goes above it.
+    mark = arena_mark(&g_arena);
+    Rig narrow;
+    rig_init(&narrow, 120.0f, 40.0f);
+    rig_move(&narrow, 60.0f, 10.0f);
+    build_tabs(&narrow, tabs, 2, &result);
+    build_tabs(&narrow, tabs, 2, &result);
+    ui_input_mouse_rest(&narrow.vp.input);
+    build_tabs(&narrow, tabs, 2, &result);
+    CHECK(rig_tooltip(&narrow, &box));
+    CHECK(box.x0 >= 0.0f && box.x1 <= 120.0f && box.y0 >= 0.0f && box.y1 <= 40.0f);
     arena_restore(mark);
 }
 
@@ -1750,6 +1872,8 @@ static void build_widgets_scene(Rig* rig, TestTree* t, UiTreeView* view) {
     tabs[1].label = STR("notes.txt");
     tabs[1].icon = t->icon;
     tabs[1].flags = 0;
+    tabs[0].tooltip = str_make(0, 0);
+    tabs[1].tooltip = str_make(0, 0);
     UiRect left = ui_cut_left(&screen, 180.0f);
     ui_fill(ui, left, ui->colors.panel);
     UiTreeResult result;
@@ -3205,6 +3329,7 @@ int main(void) {
     test_tree_view_large_list();
     test_tree_view_expand_and_navigate();
     test_splitter_and_tabs();
+    test_tab_tooltip();
     test_text_field();
     test_create_dialog();
     test_create_dialog_without_choices();

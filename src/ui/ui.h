@@ -126,10 +126,15 @@ struct UiInput {
     u32 text[UI_MAX_TEXT];  // typed characters (Unicode code points)
     u8  text_keys[UI_MAX_TEXT]; // key events that came before each character
     b32 focused;            // the window has the keyboard focus
+    b32 mouse_rested;       // the mouse has rested since it last moved (tooltips)
 };
 
 void ui_input_mouse_move(UiInput* input, f32 x, f32 y);
 void ui_input_mouse_leave(UiInput* input);
+// The mouse has rested where it is for the system's hover time (Windows
+// reports WM_MOUSEHOVER). Moving it, pressing a button, turning the wheel or
+// leaving the window ends the rest.
+void ui_input_mouse_rest(UiInput* input);
 void ui_input_button(UiInput* input, u32 button, b32 down, b32 double_click);
 void ui_input_wheel(UiInput* input, f32 notches, f32 horizontal_notches);
 void ui_input_key(UiInput* input, u16 key, u8 modifiers);
@@ -311,6 +316,11 @@ struct UiViewport {
     UiId      modal;          // the modal dialog shown in this viewport, or 0
     b32       modal_seen;     // the modal dialog was drawn this frame
     b32       defer_keys;     // keep unconsumed key events for the next frame
+    UiId      tooltip_id;     // widget whose tooltip shows, or 0
+    f32       tooltip_x;      // where the mouse was when it appeared
+    f32       tooltip_y;
+    String    tooltip_text;   // this frame's tooltip (the caller's text)
+    b32       tooltip_seen;   // a widget asked for its tooltip this frame
 };
 
 enum UiCursor {
@@ -462,6 +472,14 @@ UiKeyEvent* ui_next_key(Ui* ui);
 // typed after it reach their new receiver in order.
 void ui_defer_keys(Ui* ui);
 
+// A tooltip for widget `id`: `text` in a small box under the mouse, drawn
+// above everything at the end of the frame. It appears once the mouse rests
+// on the widget, stays while the mouse is over it, moves straight to the
+// next widget with a tooltip while one shows (as Windows tooltips do), and
+// hides on a press. Call it every frame the widget is drawn; `text` must
+// stay valid until ui_end_frame. Empty text shows nothing.
+void ui_tooltip(Ui* ui, UiId id, String text);
+
 // Keyboard focus: the widget that receives keys typed without a modifier.
 inline void ui_set_focus(Ui* ui, UiId id) { ui->focus = id; }
 inline b32  ui_has_focus(const Ui* ui, UiId id) { return id != 0 && ui->focus == id; }
@@ -500,6 +518,7 @@ struct UiTab {
     DrawImage icon;
     u32       flags;
     u64       key;      // stays with the tab when tabs move (unique in the bar)
+    String    tooltip;  // shown when the mouse rests on the tab (a file's full path); empty: none
 };
 
 struct UiTabResult {
