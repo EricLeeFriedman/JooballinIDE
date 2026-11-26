@@ -864,8 +864,6 @@ UiResponse ui_interact(Ui* ui, UiId id, UiRect r, u8 flags) {
     return response;
 }
 
-// Keys go to the open modal dialog first, then to open menus, and only then
-// to everything else.
 void ui_tooltip(Ui* ui, UiId id, String text) {
     UiViewport* vp = ui->vp;
     UiInput* input = &vp->input;
@@ -917,6 +915,8 @@ static void ui_draw_tooltip(Ui* ui) {
     ui_set_layer(ui, previous);
 }
 
+// Keys go to the open modal dialog first, then to open menus, and only then
+// to everything else.
 b32 ui_keys_available(const Ui* ui) {
     const UiViewport* vp = ui->vp;
     if (vp->modal && !ui->in_modal) return 0;
