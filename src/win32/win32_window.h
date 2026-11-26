@@ -40,6 +40,7 @@ struct Win32Window {
     b32            close_requested;  // WM_CLOSE arrived; the app decides
     b32            alt_pending;      // Alt is down and nothing else was pressed
     b32            tracking_mouse;
+    b32            tracking_hover;   // WM_MOUSEHOVER is armed (tooltips)
     b32            nc_button_down;   // a caption button holds the mouse
     b32            moving;           // the modal move loop is moving the window
     u32            frames;

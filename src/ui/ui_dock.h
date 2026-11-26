@@ -29,6 +29,7 @@ struct UiDockPanel {
     String    label;
     DrawImage icon;
     u32       flags;     // UiTabFlags
+    String    tooltip;   // the tab's tooltip (a document's full path); empty: none
 };
 
 // Describes a panel for its tab.
