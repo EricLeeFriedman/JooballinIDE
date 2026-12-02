@@ -1035,20 +1035,12 @@ static u32 scaffold_line_start(String text, u32 at, b32* own_line) {
     return *own_line ? start : at;
 }
 
-// Adds <item_type Include="include" attribute="attribute_value"> with a
-// <child>child_value</child> element (each left out when empty) in a new
-// <ItemGroup>.
-static b32 scaffold_add_element(Arena* arena, String text, String item_type, String include, const char* attribute,
-                                String attribute_value, const char* child, String child_value, String* out,
-                                const char** error) {
-    *out = str_make("", 0);
-    *error = 0;
-    if (!item_type.len || !include.len) {
-        *error = "the item has no name";
-        return 0;
-    }
-    // A new <ItemGroup> goes before the import of the language's targets,
-    // where Visual Studio keeps its items, or else last in <Project>.
+// Where a new top-level element of a project's text goes: before the import
+// of the language's targets, where Visual Studio keeps its items and item
+// definitions, or else last in <Project>. *own_line says whether that place
+// starts a line. Returns 0 (and why in *error) when the text is not a project
+// this can edit.
+static b32 scaffold_insert_point(String text, u32* at, b32* own_line, const char** error) {
     XmlParser parser;
     xml_init(&parser, text);
     XmlToken token;
@@ -1060,8 +1052,8 @@ static b32 scaffold_add_element(Arena* arena, String text, String item_type, Str
     while (xml_next(&parser, &token)) {
         String name = xml_local_name(token.name);
         if (token.kind == XML_TOKEN_CLOSE && token.depth == 1) {
-            u32 at = (u32)(token.name.data - text.data);
-            if (at >= 2 && text.data[at - 2] == '<' && text.data[at - 1] == '/') close = at - 2;
+            u32 pos = (u32)(token.name.data - text.data);
+            if (pos >= 2 && text.data[pos - 2] == '<' && text.data[pos - 1] == '/') close = pos - 2;
             continue;
         }
         if (token.kind != XML_TOKEN_OPEN) continue;
@@ -1074,8 +1066,8 @@ static b32 scaffold_add_element(Arena* arena, String text, String item_type, Str
             xml_attr(token.attrs, STR("Project"), &raw) &&
             (str_find(raw, STR("Microsoft.Cpp.targets"), 0) != INVALID_INDEX ||
              str_find(raw, STR("Microsoft.CSharp.targets"), 0) != INVALID_INDEX)) {
-            u32 at = (u32)(token.name.data - text.data);
-            if (at >= 1 && text.data[at - 1] == '<') targets = at - 1;
+            u32 pos = (u32)(token.name.data - text.data);
+            if (pos >= 1 && text.data[pos - 1] == '<') targets = pos - 1;
         }
         xml_skip_element(&parser, &token);
     }
@@ -1083,9 +1075,26 @@ static b32 scaffold_add_element(Arena* arena, String text, String item_type, Str
         *error = "it is not an MSBuild project file this can edit";
         return 0;
     }
-    String nl = scaffold_newline(text);
+    *at = scaffold_line_start(text, targets != INVALID_INDEX ? targets : close, own_line);
+    return 1;
+}
+
+// Adds <item_type Include="include" attribute="attribute_value"> with a
+// <child>child_value</child> element (each left out when empty) in a new
+// <ItemGroup>.
+static b32 scaffold_add_element(Arena* arena, String text, String item_type, String include, const char* attribute,
+                                String attribute_value, const char* child, String child_value, String* out,
+                                const char** error) {
+    *out = str_make("", 0);
+    *error = 0;
+    if (!item_type.len || !include.len) {
+        *error = "the item has no name";
+        return 0;
+    }
+    u32 at = 0;
     b32 own_line = 0;
-    u32 at = scaffold_line_start(text, targets != INVALID_INDEX ? targets : close, &own_line);
+    if (!scaffold_insert_point(text, &at, &own_line, error)) return 0;
+    String nl = scaffold_newline(text);
 
     ScaffoldText t;
     st_begin(&t, arena);
@@ -1243,7 +1252,13 @@ b32 scaffold_has_reference(Arena* arena, String text, u32 kind, String name) {
         if (token.depth == 2) items = xml_local_name(token.name) == STR("ItemGroup");
         if (token.depth != 3 || !items || xml_local_name(token.name) != type) continue;
         if (!xml_attr(token.attrs, STR("Include"), &raw)) continue;
-        if (scaffold_reference_matches(type, xml_decode(arena, raw), name)) return 1;
+        // A project is the same one only by its path: two projects may
+        // share a file name in different folders.
+        String include = xml_decode(arena, raw);
+        if (kind == SCAFFOLD_PROJECT_REFERENCE ? path_eq(str_trim(include), str_trim(name))
+                                               : scaffold_reference_matches(type, include, name)) {
+            return 1;
+        }
     }
     return 0;
 }
@@ -1434,6 +1449,249 @@ b32 scaffold_remove_reference(Arena* arena, String text, String item_type, Strin
         return 0;
     }
     return 1;
+}
+
+// ---------------------------------------------------------------------------
+// Include directories of project references.
+
+#define SCAFFOLD_INHERITED_INCLUDES "%(AdditionalIncludeDirectories)"
+
+// `s` escaped for MSBuild the way st_item_spec escapes it, without the XML
+// escaping (for comparing with decoded text). Built in `arena`.
+static String scaffold_msbuild_escape(Arena* arena, String s) {
+    static const char hex[] = "0123456789ABCDEF";
+    ScaffoldText t;
+    st_begin(&t, arena);
+    u32 start = 0;
+    for (u32 i = 0; i < s.len; ++i) {
+        char c = s.data[i];
+        if (c != '%' && c != ';' && c != '$' && c != '@' && c != '\'') continue;
+        st_put(&t, str_make(s.data + start, i - start));
+        char escaped[3] = { '%', hex[(u8)c >> 4], hex[(u8)c & 15] };
+        st_put(&t, str_make(escaped, 3));
+        start = i + 1;
+    }
+    st_put(&t, str_skip(s, start));
+    return st_end(&t);
+}
+
+// Whether one entry of an AdditionalIncludeDirectories list names `dir`
+// (MSBuild-escaped): ignoring case, the separator and a trailing one.
+static b32 scaffold_include_entry_is(String entry, String dir) {
+    entry = str_trim(entry);
+    while (entry.len > 1 && (entry.data[entry.len - 1] == '\\' || entry.data[entry.len - 1] == '/')) --entry.len;
+    while (dir.len > 1 && (dir.data[dir.len - 1] == '\\' || dir.data[dir.len - 1] == '/')) --dir.len;
+    return entry.len && path_eq(entry, dir);
+}
+
+String scaffold_include_directory(Arena* arena, String project_reference) {
+    String dir = path_directory(str_trim(project_reference));
+    if (!dir.len) return str_cstr(".");
+    return str_copy(arena, dir);
+}
+
+b32 scaffold_lists_include_directory(Arena* arena, String text, String dir) {
+    String escaped = scaffold_msbuild_escape(arena, dir);
+    if (!escaped.len) return 0;
+    XmlParser parser;
+    xml_init(&parser, text);
+    XmlToken token;
+    memset(&token, 0, sizeof(token));
+    b32 definitions = 0, compile = 0, includes = 0;
+    while (xml_next(&parser, &token)) {
+        if (token.kind == XML_TOKEN_CLOSE) {
+            if (token.depth == 2) definitions = 0;
+            if (token.depth == 3) compile = 0;
+            if (token.depth == 4) includes = 0;
+            continue;
+        }
+        if (token.kind == XML_TOKEN_OPEN) {
+            String name = xml_local_name(token.name);
+            if (token.depth == 1 && name != STR("Project")) return 0;
+            if (token.depth == 2) definitions = name == STR("ItemDefinitionGroup");
+            if (token.depth == 3) compile = definitions && name == STR("ClCompile");
+            if (token.depth == 4) includes = compile && name == STR("AdditionalIncludeDirectories");
+            continue;
+        }
+        if (token.kind != XML_TOKEN_TEXT || !includes) continue;
+        String list = xml_decode(arena, token.text);
+        String piece = str_make("", 0);
+        while (str_next_token(&list, ';', &piece)) {
+            if (scaffold_include_entry_is(piece, escaped)) return 1;
+        }
+    }
+    return 0;
+}
+
+b32 scaffold_add_include_directory(Arena* arena, String text, String dir, String* out, const char** error) {
+    *out = str_make("", 0);
+    *error = 0;
+    dir = str_trim(dir);
+    if (!dir.len) {
+        *error = "the include directory is empty";
+        return 0;
+    }
+    u32 at = 0;
+    b32 own_line = 0;
+    if (!scaffold_insert_point(text, &at, &own_line, error)) return 0;
+    if (scaffold_lists_include_directory(arena, text, dir)) {
+        *out = text;
+        return 1;
+    }
+    String nl = scaffold_newline(text);
+    ScaffoldText t;
+    st_begin(&t, arena);
+    st_put(&t, str_prefix(text, at));
+    if (!own_line) st_put(&t, nl);
+    st_cstr(&t, "  <ItemDefinitionGroup>");
+    st_put(&t, nl);
+    st_cstr(&t, "    <ClCompile>");
+    st_put(&t, nl);
+    st_cstr(&t, "      <AdditionalIncludeDirectories>");
+    st_item_spec(&t, dir);
+    st_cstr(&t, ";" SCAFFOLD_INHERITED_INCLUDES "</AdditionalIncludeDirectories>");
+    st_put(&t, nl);
+    st_cstr(&t, "    </ClCompile>");
+    st_put(&t, nl);
+    st_cstr(&t, "  </ItemDefinitionGroup>");
+    st_put(&t, nl);
+    if (!own_line) st_cstr(&t, "  ");
+    st_put(&t, str_skip(text, at));
+    *out = st_end(&t);
+    if (!out->len) {
+        *error = "there is not enough memory";
+        return 0;
+    }
+    return 1;
+}
+
+b32 scaffold_remove_include_directory(Arena* arena, String text, String dir, String* out, const char** error) {
+    *out = str_make("", 0);
+    *error = 0;
+    String escaped = scaffold_msbuild_escape(arena, str_trim(dir));
+    if (!escaped.len) {
+        *error = dir.len ? "there is not enough memory" : "the include directory is empty";
+        return 0;
+    }
+    XmlParser parser;
+    xml_init(&parser, text);
+    XmlToken token;
+    memset(&token, 0, sizeof(token));
+    b32 root = 0;
+    b32 found = 0;
+    u32 remove_start = 0, remove_end = 0;
+    // The unconditional <ItemDefinitionGroup> being read and what it holds:
+    // it matches when it has one <ClCompile> holding one
+    // <AdditionalIncludeDirectories> of `dir` and the inherited ones.
+    b32 group = 0;
+    u32 group_start = 0;
+    u32 compiles = 0, settings = 0;
+    b32 shape = 0, in_setting = 0;
+    String value = str_make("", 0);
+    while (!found && xml_next(&parser, &token)) {
+        u32 pos = token.name.data ? (u32)(token.name.data - text.data) : 0;
+        if (token.kind == XML_TOKEN_TEXT) {
+            if (group && in_setting) value = token.text;
+            continue;
+        }
+        if (token.kind == XML_TOKEN_CLOSE) {
+            if (token.depth == 4) in_setting = 0;
+            if (token.depth != 2 || !group) continue;
+            group = 0;
+            if (!shape || compiles != 1 || settings != 1) continue;
+            String list = xml_decode(arena, value);
+            String first = str_make("", 0), second = str_make("", 0), rest = str_make("", 0);
+            b32 two = str_next_token(&list, ';', &first) && str_next_token(&list, ';', &second) &&
+                      !str_next_token(&list, ';', &rest);
+            if (two && scaffold_include_entry_is(first, escaped) &&
+                str_trim(second) == STR(SCAFFOLD_INHERITED_INCLUDES)) {
+                found = 1;
+                remove_start = group_start;
+                remove_end = (u32)(parser.at - text.data);
+            }
+            continue;
+        }
+        if (token.kind != XML_TOKEN_OPEN) continue;
+        String name = xml_local_name(token.name);
+        if (token.depth == 1) {
+            root = name == STR("Project");
+            if (!root) break;
+            continue;
+        }
+        if (token.depth == 2) {
+            group = name == STR("ItemDefinitionGroup") && !token.self_closing && !str_trim(token.attrs).len && pos >= 1;
+            if (!group) {
+                xml_skip_element(&parser, &token);
+                continue;
+            }
+            group_start = pos - 1;
+            compiles = settings = 0;
+            shape = 1;
+            value = str_make("", 0);
+            continue;
+        }
+        if (!group) {
+            xml_skip_element(&parser, &token);
+            continue;
+        }
+        if (token.depth == 3) {
+            ++compiles;
+            if (name != STR("ClCompile") || str_trim(token.attrs).len) shape = 0;
+        } else if (token.depth == 4) {
+            ++settings;
+            if (name != STR("AdditionalIncludeDirectories") || str_trim(token.attrs).len) shape = 0;
+            in_setting = !token.self_closing;
+        } else {
+            shape = 0;
+            xml_skip_element(&parser, &token);
+        }
+    }
+    if (!root || parser.error) {
+        *error = "it is not an MSBuild project file this can edit";
+        return 0;
+    }
+    if (!found) {
+        // Edited by hand or never written here: left as it is.
+        *out = text;
+        return 1;
+    }
+    scaffold_widen_to_lines(text, &remove_start, &remove_end);
+    ScaffoldText t;
+    st_begin(&t, arena);
+    st_put(&t, str_prefix(text, remove_start));
+    st_put(&t, str_skip(text, remove_end));
+    *out = st_end(&t);
+    if (!out->len && text.len > remove_end - remove_start) {
+        *error = "there is not enough memory";
+        return 0;
+    }
+    return 1;
+}
+
+// Whether a project's text has a ProjectReference to a project in `dir`
+// (as written, relative to the project).
+static b32 scaffold_references_directory(Arena* arena, String text, String dir) {
+    XmlParser parser;
+    xml_init(&parser, text);
+    XmlToken token;
+    memset(&token, 0, sizeof(token));
+    String raw = str_make("", 0);
+    b32 items = 0;
+    while (xml_next(&parser, &token)) {
+        if (token.kind == XML_TOKEN_CLOSE && token.depth == 2) items = 0;
+        if (token.kind != XML_TOKEN_OPEN) continue;
+        if (token.depth == 2) items = xml_local_name(token.name) == STR("ItemGroup");
+        if (token.depth != 3 || !items || xml_local_name(token.name) != STR("ProjectReference")) continue;
+        if (!xml_attr(token.attrs, STR("Include"), &raw)) continue;
+        String list = xml_decode(arena, raw);
+        String piece = str_make("", 0);
+        while (str_next_token(&list, ';', &piece)) {
+            if (str_trim(piece).len && scaffold_include_entry_is(scaffold_include_directory(arena, piece), dir)) {
+                return 1;
+            }
+        }
+    }
+    return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -1897,7 +2155,16 @@ static b32 scaffold_create_project_reference(Arena* arena, Arena* scratch, Strin
     }
     String edited = str_make("", 0);
     const char* why = 0;
-    if (!scaffold_add_reference(arena, project, SCAFFOLD_PROJECT_REFERENCE, include, guid, &edited, &why)) {
+    // The referenced project's folder becomes an include directory, so its
+    // headers can be included by name.
+    String referenced_edit = str_make("", 0);
+    b32 added = scaffold_add_reference(arena, project, SCAFFOLD_PROJECT_REFERENCE, include, guid, &referenced_edit,
+                                       &why);
+    if (added) {
+        added = scaffold_add_include_directory(arena, referenced_edit, scaffold_include_directory(arena, include),
+                                               &edited, &why);
+    }
+    if (!added) {
         char reason[256];
         snprintf(reason, sizeof(reason), ": %s.", why ? why : "there is not enough memory");
         scaffold_error(error, capacity, "Unable to add the reference to ", project_path, reason);
@@ -1993,6 +2260,27 @@ b32 scaffold_create_reference(Arena* arena, Arena* scratch, String project_path,
     return ok;
 }
 
+// Removes the project reference `name` from a C++ project's text, and the
+// include directory it added unless another project reference in the same
+// folder still needs it.
+static b32 scaffold_remove_cpp_project_reference(Arena* arena, String text, String name, String* out,
+                                                 const char** error) {
+    String unreferenced = str_make("", 0);
+    if (!scaffold_remove_reference(arena, text, STR("ProjectReference"), name, &unreferenced, error)) return 0;
+    String dir = scaffold_include_directory(arena, name);
+    String escaped = scaffold_msbuild_escape(arena, dir);
+    if (!dir.len || !escaped.len) {
+        *out = str_make("", 0);
+        *error = "there is not enough memory";
+        return 0;
+    }
+    if (scaffold_references_directory(arena, unreferenced, escaped)) {
+        *out = unreferenced;
+        return 1;
+    }
+    return scaffold_remove_include_directory(arena, unreferenced, dir, out, error);
+}
+
 b32 scaffold_delete_reference(Arena* arena, Arena* scratch, String project_path, String item_type, String name,
                               char* error, u32 error_capacity) {
     if (error && error_capacity) error[0] = 0;
@@ -2004,7 +2292,12 @@ b32 scaffold_delete_reference(Arena* arena, Arena* scratch, String project_path,
                                 error_capacity);
     String edited = str_make("", 0);
     const char* why = 0;
-    if (ok && !scaffold_remove_reference(arena, project, item_type, name, &edited, &why)) {
+    b32 cpp_project_reference = item_type == STR("ProjectReference") &&
+                                str_eq_nocase(path_extension(project_path), STR(".vcxproj"));
+    b32 removed = ok && (cpp_project_reference
+                             ? scaffold_remove_cpp_project_reference(arena, project, name, &edited, &why)
+                             : scaffold_remove_reference(arena, project, item_type, name, &edited, &why));
+    if (ok && !removed) {
         char reason[256];
         snprintf(reason, sizeof(reason), " from %.*s: %s.", (int)MIN(path_file_name(project_path).len, 200u),
                  path_file_name(project_path).data, why ? why : "there is not enough memory");
