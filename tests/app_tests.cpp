@@ -322,6 +322,23 @@ static void shell_key(WPARAM vk) {
     settle_shell();
 }
 
+// Tab (Shift+Tab) with Ctrl held down throughout. Peeking at the message
+// queue syncs the key state with the real keyboard, where Ctrl is up, so the
+// frames are drawn without it and Ctrl is set down again before each.
+static void shell_held_ctrl_tab(b32 shift) {
+    set_key_down(VK_CONTROL, 1);
+    set_key_down(VK_SHIFT, shift);
+    SendMessageW(g_app.window.hwnd, WM_KEYDOWN, VK_TAB, 0);
+    for (u32 i = 0; i < 16; ++i) {
+        set_key_down(VK_CONTROL, 1);
+        set_key_down(VK_SHIFT, shift);
+        win32_window_render(&g_app.window);
+        if (!shell_any_dirty()) break;
+    }
+    set_key_down(VK_SHIFT, 0);
+    set_key_down(VK_CONTROL, 1);
+}
+
 // Center of item `index` of popup `level` as last drawn.
 static void shell_popup_item(u32 level, const u32* heights, u32 index, s32* x, s32* y) {
     const UiPopup* popup = &g_app.window.viewport.popups[level];
@@ -785,18 +802,13 @@ static void test_shell_solution(void) {
         CHECK(app_active_document() == user && ui_has_focus(&g_app.ui, app_document_id(user)));
         // Holding Ctrl, each Tab goes one further (two documents wrap
         // around) and the cycle lasts until Ctrl is released.
-        set_key_down(VK_CONTROL, 1);
-        SendMessageW(hwnd, WM_KEYDOWN, VK_TAB, 0);
-        settle_shell();
+        shell_held_ctrl_tab(0);
         CHECK(app_active_document() == doc && g_app.dock.recent_cycling);
-        SendMessageW(hwnd, WM_KEYDOWN, VK_TAB, 0);
-        settle_shell();
+        shell_held_ctrl_tab(0);
         CHECK(app_active_document() == user && g_app.dock.recent_cycling);
-        set_key_down(VK_SHIFT, 1);
-        SendMessageW(hwnd, WM_KEYDOWN, VK_TAB, 0);
-        set_key_down(VK_SHIFT, 0);
-        settle_shell();
+        shell_held_ctrl_tab(1);
         CHECK(g_app.last_command == APP_CMD_PREVIOUS_DOCUMENT && app_active_document() == doc);
+        CHECK(g_app.dock.recent_cycling);
         set_key_down(VK_CONTROL, 0);
         SendMessageW(hwnd, WM_KEYUP, VK_CONTROL, 0);
         settle_shell();
