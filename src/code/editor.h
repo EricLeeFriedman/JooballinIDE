@@ -205,8 +205,9 @@ u32  editor_copy_selection(EditorBuffer* e, char* out, u32 capacity, b32* whole_
 // selected, like Ctrl+X in Visual Studio).
 b32  editor_cut(EditorBuffer* e);
 // Inserts (or removes, with `outdent`) one level of indentation at the start
-// of every line touched by a selection; without selections Tab inserts
-// spaces up to the next tab stop.
+// of every line touched by a selection, however many lines that is, as one
+// undo step (refused whole when the text would not fit); without selections
+// Tab inserts spaces up to the next tab stop.
 b32  editor_indent(EditorBuffer* e, b32 outdent, u32 tab_size);
 
 // Finding text: ASCII case-insensitive literal matches. Returns the start of
