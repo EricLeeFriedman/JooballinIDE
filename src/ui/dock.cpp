@@ -227,8 +227,57 @@ b32 dock_history_can_step(const Dock* d, s32 step) {
     return target >= 0 && target < (s64)d->history_count;
 }
 
+// ---------------------------------------------------------------------------
+// Recent documents.
+
+static void dock_recent_remove(Dock* d, u32 panel) {
+    u32 kept = 0;
+    for (u32 i = 0; i < d->recent_count; ++i) {
+        if (d->recent[i] != panel) d->recent[kept++] = d->recent[i];
+    }
+    d->recent_count = kept;
+}
+
+// Makes `panel` the most recent document.
+static void dock_recent_add(Dock* d, u32 panel) {
+    dock_recent_remove(d, panel);
+    if (d->recent_count >= DOCK_MAX_PANELS) return;   // cannot happen: one entry per panel
+    memmove(d->recent + 1, d->recent, d->recent_count * sizeof(d->recent[0]));
+    d->recent[0] = panel;
+    ++d->recent_count;
+}
+
+u32 dock_recent_step(Dock* d, s32 step) {
+    if (d->recent_count < 2) return INVALID_INDEX;
+    if (!d->recent_cycling) {
+        // The cycle starts from the document shown, wherever it is listed.
+        d->recent_cycle = 0;
+        for (u32 i = 0; i < d->recent_count; ++i) {
+            if (d->recent[i] == d->active_document) d->recent_cycle = i;
+        }
+        d->recent_cycling = 1;
+    }
+    s64 count = (s64)d->recent_count;
+    s64 target = ((s64)d->recent_cycle + (s64)step) % count;
+    if (target < 0) target += count;
+    d->recent_cycle = (u32)target;
+    return d->recent[d->recent_cycle];
+}
+
+void dock_recent_end(Dock* d) {
+    if (!d->recent_cycling) return;
+    d->recent_cycling = 0;
+    if (d->recent_cycle >= d->recent_count) return;
+    u32 panel = d->recent[d->recent_cycle];
+    if (!dock_is_document(d, panel)) return;
+    dock_recent_add(d, panel);
+    dock_history_add(d, panel);
+}
+
 void dock_panel_remove(Dock* d, u32 panel) {
     if (!dock_panel_used(d, panel)) return;
+    dock_recent_end(d);
+    dock_recent_remove(d, panel);
     dock_unlink(d, panel);
     d->panel_flags[panel] = 0;
     if (d->active_panel == panel) d->active_panel = INVALID_INDEX;
@@ -243,7 +292,10 @@ void dock_panel_remove(Dock* d, u32 panel) {
         }
     }
     dock_history_remove(d, panel);
-    if (dock_is_document(d, d->active_document)) dock_history_add(d, d->active_document);
+    if (dock_is_document(d, d->active_document)) {
+        dock_history_add(d, d->active_document);
+        dock_recent_add(d, d->active_document);
+    }
     while (d->panel_count && !(d->panel_flags[d->panel_count - 1] & DOCK_PANEL_USED)) --d->panel_count;
     ++d->version;
 }
@@ -270,7 +322,13 @@ void dock_activate(Dock* d, u32 panel) {
     d->active_panel = panel;
     if (d->panel_flags[panel] & DOCK_PANEL_DOCUMENT) {
         d->active_document = panel;
-        dock_history_add(d, panel);
+        // The document a Ctrl+Tab cycle shows keeps the lists as they are
+        // until the cycle ends; any other document ends it.
+        if (!d->recent_cycling || d->recent[d->recent_cycle] != panel) {
+            dock_recent_end(d);
+            dock_history_add(d, panel);
+            dock_recent_add(d, panel);
+        }
     }
     ++d->version;
 }
@@ -902,6 +960,13 @@ b32 dock_validate(const Dock* d) {
     if (d->history_count > DOCK_HISTORY || (d->history_count && d->history_position >= d->history_count)) return 0;
     for (u32 i = 0; i < d->history_count; ++i) {
         if (!dock_is_document(d, d->history[i]) || (i && d->history[i - 1] == d->history[i])) return 0;
+    }
+    if (d->recent_count > DOCK_MAX_PANELS || (d->recent_cycling && d->recent_cycle >= d->recent_count)) return 0;
+    for (u32 i = 0; i < d->recent_count; ++i) {
+        if (!dock_is_document(d, d->recent[i])) return 0;
+        for (u32 j = 0; j < i; ++j) {
+            if (d->recent[j] == d->recent[i]) return 0;
+        }
     }
     return 1;
 }

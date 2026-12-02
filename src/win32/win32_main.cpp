@@ -155,6 +155,8 @@ enum AppCommand {
     APP_CMD_CLOSE_TAB,
     APP_CMD_NAVIGATE_BACKWARD,    // the tab activated before (the mouse's back button)
     APP_CMD_NAVIGATE_FORWARD,     // the tab Navigate Backward left (the mouse's forward button)
+    APP_CMD_NEXT_DOCUMENT,        // Ctrl+Tab: the document used before, further back while Ctrl is held
+    APP_CMD_PREVIOUS_DOCUMENT,    // Ctrl+Shift+Tab: the other way
     APP_CMD_EXIT,
     APP_CMD_EXPAND_ALL,
     APP_CMD_COLLAPSE_ALL,
@@ -1097,6 +1099,25 @@ static void app_navigate_tabs(s32 step) {
     if (panel == INVALID_INDEX) return;
     app_activate_panel(panel);
     app_focus_panel(panel);
+}
+
+// Ctrl+Tab (step 1) and Ctrl+Shift+Tab (-1), as in Visual Studio: each press
+// shows the next document in the order they were last used, and releasing
+// Ctrl keeps the one shown (app_end_document_cycle). So a quick Ctrl+Tab
+// goes back and forth between the two most recent documents.
+static void app_cycle_documents(s32 step) {
+    u32 panel = dock_recent_step(&g_app.dock, step);
+    if (panel == INVALID_INDEX) return;
+    app_activate_panel(panel);
+    app_focus_panel(panel);
+    // Chosen from the menu, or Ctrl already released: nothing more to cycle.
+    if (!(win32_ui_modifiers() & UI_MOD_CTRL)) dock_recent_end(&g_app.dock);
+}
+
+// Ends a Ctrl+Tab cycle once Ctrl is up (every frame; the window draws one
+// when Ctrl is released).
+static void app_end_document_cycle(void) {
+    if (g_app.dock.recent_cycling && !(win32_ui_modifiers() & UI_MOD_CTRL)) dock_recent_end(&g_app.dock);
 }
 
 // A panel of a kind placed where documents go (made when missing).
@@ -5586,6 +5607,8 @@ static void app_execute(u32 command) {
         break;
     case APP_CMD_NAVIGATE_BACKWARD: app_navigate_tabs(-1); break;
     case APP_CMD_NAVIGATE_FORWARD: app_navigate_tabs(1); break;
+    case APP_CMD_NEXT_DOCUMENT: app_cycle_documents(1); break;
+    case APP_CMD_PREVIOUS_DOCUMENT: app_cycle_documents(-1); break;
     case APP_CMD_SAVE:
         if (app_active_document()) app_save_document(app_active_document());
         break;
@@ -7313,6 +7336,10 @@ static u32 app_build_ui(Ui* ui, UiRect screen) {
           dock_history_can_step(&g_app.dock, -1) ? 0u : (u32)UI_MENU_DISABLED, 0, 0 },
         { STR("Navigate For&ward"), STR("Mouse Forward"), APP_CMD_NAVIGATE_FORWARD,
           dock_history_can_step(&g_app.dock, 1) ? 0u : (u32)UI_MENU_DISABLED, 0, 0 },
+        { STR("Next Docu&ment"), STR("Ctrl+Tab"), APP_CMD_NEXT_DOCUMENT,
+          g_app.dock.recent_count > 1 ? 0u : (u32)UI_MENU_DISABLED, 0, 0 },
+        { STR("Pre&vious Document"), STR("Ctrl+Shift+Tab"), APP_CMD_PREVIOUS_DOCUMENT,
+          g_app.dock.recent_count > 1 ? 0u : (u32)UI_MENU_DISABLED, 0, 0 },
         { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
         { STR("&Expand All"), STR(""), APP_CMD_EXPAND_ALL, unless_loaded, 0, 0 },
         { STR("&Collapse All"), STR(""), APP_CMD_COLLAPSE_ALL, unless_loaded, 0, 0 },
@@ -7567,11 +7594,14 @@ static u32 app_build_ui(Ui* ui, UiRect screen) {
 // Shortcuts get the keys nothing else used (in every window).
 static u32 app_shortcuts(Ui* ui) {
     u32 command = 0;
+    app_end_document_cycle();
     if (ui_key(ui, 'O', UI_MOD_CTRL)) command = APP_CMD_OPEN_SOLUTION;
     if (ui_key(ui, 'O', UI_MOD_CTRL | UI_MOD_SHIFT | UI_MOD_ALT)) command = APP_CMD_OPEN_FOLDER;
     if (ui_key(ui, 'W', UI_MOD_CTRL)) command = APP_CMD_CLOSE_TAB;
     if (ui_key(ui, UI_KEY_BACK, 0)) command = APP_CMD_NAVIGATE_BACKWARD;
     if (ui_key(ui, UI_KEY_FORWARD, 0)) command = APP_CMD_NAVIGATE_FORWARD;
+    if (ui_key(ui, UI_KEY_TAB, UI_MOD_CTRL)) command = APP_CMD_NEXT_DOCUMENT;
+    if (ui_key(ui, UI_KEY_TAB, UI_MOD_CTRL | UI_MOD_SHIFT)) command = APP_CMD_PREVIOUS_DOCUMENT;
     if (ui_key(ui, 'O', UI_MOD_ALT | UI_MOD_SHIFT)) command = APP_CMD_OPEN_ANY_FILE;
     if (ui_key(ui, 'O', UI_MOD_ALT)) command = APP_CMD_TOGGLE_HEADER_SOURCE;
     if (ui_key(ui, 'S', UI_MOD_ALT | UI_MOD_SHIFT)) command = APP_CMD_GOTO_SYMBOL;

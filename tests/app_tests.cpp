@@ -768,6 +768,40 @@ static void test_shell_solution(void) {
         SendMessageW(hwnd, WM_APPCOMMAND, (WPARAM)hwnd, MAKELPARAM(0, APPCOMMAND_BROWSER_BACKWARD | FAPPCOMMAND_MOUSE));
         settle_shell();
         CHECK(app_active_document() == user);
+        // Ctrl+Tab goes to the document used before, with the keyboard
+        // focus, and a second Ctrl+Tab comes back, as in Visual Studio.
+        set_key_down(VK_CONTROL, 1);
+        SendMessageW(hwnd, WM_KEYDOWN, VK_TAB, 0);
+        set_key_down(VK_CONTROL, 0);
+        SendMessageW(hwnd, WM_KEYUP, VK_CONTROL, 0);
+        settle_shell();
+        CHECK(g_app.last_command == APP_CMD_NEXT_DOCUMENT && app_active_document() == doc);
+        CHECK(ui_has_focus(&g_app.ui, app_document_id(doc)) && !g_app.dock.recent_cycling);
+        set_key_down(VK_CONTROL, 1);
+        SendMessageW(hwnd, WM_KEYDOWN, VK_TAB, 0);
+        set_key_down(VK_CONTROL, 0);
+        SendMessageW(hwnd, WM_KEYUP, VK_CONTROL, 0);
+        settle_shell();
+        CHECK(app_active_document() == user && ui_has_focus(&g_app.ui, app_document_id(user)));
+        // Holding Ctrl, each Tab goes one further (two documents wrap
+        // around) and the cycle lasts until Ctrl is released.
+        set_key_down(VK_CONTROL, 1);
+        SendMessageW(hwnd, WM_KEYDOWN, VK_TAB, 0);
+        settle_shell();
+        CHECK(app_active_document() == doc && g_app.dock.recent_cycling);
+        SendMessageW(hwnd, WM_KEYDOWN, VK_TAB, 0);
+        settle_shell();
+        CHECK(app_active_document() == user && g_app.dock.recent_cycling);
+        set_key_down(VK_SHIFT, 1);
+        SendMessageW(hwnd, WM_KEYDOWN, VK_TAB, 0);
+        set_key_down(VK_SHIFT, 0);
+        settle_shell();
+        CHECK(g_app.last_command == APP_CMD_PREVIOUS_DOCUMENT && app_active_document() == doc);
+        set_key_down(VK_CONTROL, 0);
+        SendMessageW(hwnd, WM_KEYUP, VK_CONTROL, 0);
+        settle_shell();
+        CHECK(!g_app.dock.recent_cycling && app_active_document() == doc && app_document_count() == 2);
+        CHECK(g_app.dock.recent[0] == doc->panel && g_app.dock.recent[1] == user->panel);
         // Where there is nothing to go to, nothing changes.
         app_activate_panel(user->panel);
         editor_set_caret(&user->editor, 2, 2);   // in "#include"
@@ -2641,14 +2675,15 @@ static void test_shell_window(void) {
     s32 sep = (s32)m->separator_height;
     // Solution Explorer, New Solution Explorer View, Error List, Output,
     // Terminal, Find Results, Git Changes | Navigate Backward, Navigate
-    // Forward | Expand All, Collapse All | Zoom In, Zoom Out, Reset Zoom |
-    // Renderer Statistics, Dark Mode | Reset Layout.
+    // Forward, Next Document, Previous Document | Expand All, Collapse All |
+    // Zoom In, Zoom Out, Reset Zoom | Renderer Statistics, Dark Mode | Reset
+    // Layout.
     const u32 view_heights[] = { (u32)item, (u32)item, (u32)item, (u32)item, (u32)item, (u32)item, (u32)item,
-                                 (u32)sep,  (u32)item, (u32)item, (u32)sep,  (u32)item, (u32)item,
-                                 (u32)sep,  (u32)item, (u32)item, (u32)item, (u32)sep,  (u32)item,
-                                 (u32)item, (u32)sep,  (u32)item };
+                                 (u32)sep,  (u32)item, (u32)item, (u32)item, (u32)item, (u32)sep,
+                                 (u32)item, (u32)item, (u32)sep,  (u32)item, (u32)item, (u32)item,
+                                 (u32)sep,  (u32)item, (u32)item, (u32)sep,  (u32)item };
     s32 ix, iy;
-    shell_popup_item(0, view_heights, 19, &ix, &iy);
+    shell_popup_item(0, view_heights, 21, &ix, &iy);
     CHECK(!g_app.ui.light);
     shell_click(ix, iy);
     CHECK(g_app.ui.light && g_app.last_command == APP_CMD_DARK_MODE);

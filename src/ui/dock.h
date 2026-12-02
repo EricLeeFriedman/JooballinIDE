@@ -22,6 +22,13 @@
 // activating a document other than the current entry drops the entries ahead
 // of it and adds it; stepping back and forward moves along the entries
 // without changing them. A closed document leaves the history.
+//
+// The recent documents list orders every document by when it was last
+// activated, most recent first, for Ctrl+Tab as in Visual Studio. Stepping
+// through it (a cycle, while Ctrl is held) shows each document without
+// reordering anything; ending the cycle (Ctrl released) makes the document
+// shown the most recent. So a quick Ctrl+Tab goes to the previous document
+// and the next one comes back.
 #pragma once
 
 #include "ui/ui.h"
@@ -102,6 +109,12 @@ struct Dock {
     u32    history[DOCK_HISTORY];
     u32    history_count;
     u32    history_position;   // the current entry (below history_count when there is one)
+
+    // Recent documents: document panels, most recently activated first, each once.
+    u32    recent[DOCK_MAX_PANELS];
+    u32    recent_count;
+    u32    recent_cycle;       // the entry shown while cycling (below recent_count)
+    b32    recent_cycling;     // a Ctrl+Tab cycle is under way
 };
 
 void dock_init(Dock* d);
@@ -134,6 +147,17 @@ void dock_activate(Dock* d, u32 panel);
 u32  dock_history_step(Dock* d, s32 step);
 // Whether the tab history goes back (step < 0) or forward (step > 0) by one.
 b32  dock_history_can_step(const Dock* d, s32 step);
+
+// The document `step` entries further (positive) or back (negative) in the
+// recent documents list, wrapping around, from the one the cycle shows (the
+// most recent when no cycle is under way, which starts one). INVALID_INDEX
+// (and nothing changes) when there are fewer than two documents. The caller
+// activates it; activating it keeps the cycle going, activating any other
+// document ends it first.
+u32  dock_recent_step(Dock* d, s32 step);
+// Ends the cycle: the document it shows becomes the most recent and enters
+// the tab history. Does nothing when no cycle is under way.
+void dock_recent_end(Dock* d);
 
 // ---------------------------------------------------------------------------
 // Placing panels. Each moves the panel from wherever it is; returns 0 (and
