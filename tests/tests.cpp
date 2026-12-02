@@ -7319,6 +7319,102 @@ static void test_build_command_lines(void) {
     CHECK(errors == 3 && warnings == 1);
 }
 
+// The Error List reads the errors and warnings of C++ (MSVC) and C# builds
+// from MSBuild's output, and of CMake builds from Clang, GCC and CMake.
+static void test_build_diagnostics(void) {
+    BuildDiagnosticLine g;
+    memset(&g, 0, sizeof(g));
+    // MSVC, with a column and the project MSBuild appends.
+    CHECK(build_parse_diagnostic(STR("  C:\\src\\a.cpp(12,5): error C2065: 'x': undeclared identifier [C:\\src\\a.vcxproj]\r"), &g));
+    CHECK(g.severity == BUILD_SEVERITY_ERROR && g.file == STR("C:\\src\\a.cpp") && g.line == 12 && g.column == 5);
+    CHECK(g.code == STR("C2065") && g.message == STR("'x': undeclared identifier"));
+    CHECK(g.project == STR("C:\\src\\a.vcxproj"));
+    // Without a column; a parallel build's node prefix.
+    CHECK(build_parse_diagnostic(STR("3>a.cpp(3): warning C4100: 'y': unreferenced parameter"), &g));
+    CHECK(g.severity == BUILD_SEVERITY_WARNING && g.file == STR("a.cpp") && g.line == 3 && g.column == 0);
+    CHECK(g.code == STR("C4100") && g.project.len == 0);
+    // C#, with a range.
+    CHECK(build_parse_diagnostic(STR("C:\\p\\Program.cs(10,17,10,20): error CS1002: ; expected [C:\\p\\App.csproj]"), &g));
+    CHECK(g.severity == BUILD_SEVERITY_ERROR && g.file == STR("C:\\p\\Program.cs") && g.line == 10 && g.column == 17);
+    CHECK(g.code == STR("CS1002") && g.message == STR("; expected") && g.project == STR("C:\\p\\App.csproj"));
+    CHECK(build_parse_diagnostic(STR("CSC : error CS5001: Program does not contain a static 'Main' method [C:\\p\\App.csproj]"), &g));
+    CHECK(g.file == STR("CSC") && g.line == 0 && g.code == STR("CS5001"));
+    // The linker, MSBuild and the compiler's command line: no location.
+    CHECK(build_parse_diagnostic(STR("LINK : fatal error LNK1104: cannot open file 'a.exe'"), &g));
+    CHECK(g.severity == BUILD_SEVERITY_ERROR && g.file == STR("LINK") && g.line == 0 && g.code == STR("LNK1104"));
+    CHECK(build_parse_diagnostic(STR("a.obj : error LNK2019: unresolved external symbol f"), &g));
+    CHECK(g.file == STR("a.obj") && g.line == 0 && g.code == STR("LNK2019"));
+    CHECK(build_parse_diagnostic(STR("MSBUILD : error MSB1009: Project file does not exist."), &g));
+    CHECK(g.code == STR("MSB1009") && g.message == STR("Project file does not exist."));
+    CHECK(build_parse_diagnostic(STR("cl : Command line warning D9002 : ignoring unknown option '/foo'"), &g));
+    CHECK(g.severity == BUILD_SEVERITY_WARNING && g.code == STR("D9002") && g.message == STR("ignoring unknown option '/foo'"));
+    CHECK(build_parse_diagnostic(STR("C:\\g\\Game.vcxproj : warning : NMakeBuildCommandLine is not set."), &g));
+    CHECK(g.severity == BUILD_SEVERITY_WARNING && g.code.len == 0 && g.file == STR("C:\\g\\Game.vcxproj"));
+    CHECK(build_parse_diagnostic(STR("C:\\VS\\Microsoft.CppCommon.targets(254,5): error MSB8066: Custom build exited with code 1. [C:\\a.vcxproj]"), &g));
+    CHECK(g.line == 254 && g.column == 5 && g.code == STR("MSB8066"));
+    // Clang and GCC.
+    CHECK(build_parse_diagnostic(STR("/src/a.c:3:9: error: use of undeclared identifier 'x'"), &g));
+    CHECK(g.severity == BUILD_SEVERITY_ERROR && g.file == STR("/src/a.c") && g.line == 3 && g.column == 9);
+    CHECK(g.code.len == 0 && g.message == STR("use of undeclared identifier 'x'"));
+    CHECK(build_parse_diagnostic(STR("C:\\src\\a.c:7: warning: unused variable 'y' [-Wunused-variable]"), &g));
+    CHECK(g.file == STR("C:\\src\\a.c") && g.line == 7 && g.column == 0);
+    // CMake.
+    CHECK(build_parse_diagnostic(STR("CMake Error at CMakeLists.txt:3 (add_executable):"), &g));
+    CHECK(g.severity == BUILD_SEVERITY_ERROR && g.file == STR("CMakeLists.txt") && g.line == 3);
+    CHECK(build_parse_diagnostic(STR("CMake Warning (dev) at sub/CMakeLists.txt:5 (project):"), &g));
+    CHECK(g.severity == BUILD_SEVERITY_WARNING && g.file == STR("sub/CMakeLists.txt") && g.line == 5);
+    // Not diagnostics: notes, ordinary output and the IDE's own lines.
+    CHECK(!build_parse_diagnostic(STR("C:\\src\\a.cpp(4): note: see declaration of 'x'"), &g));
+    CHECK(!build_parse_diagnostic(STR("  Game.vcxproj -> C:\\out\\Game.exe"), &g));
+    CHECK(!build_parse_diagnostic(STR("------ Build started: Project: Game, Configuration: Debug x64 ------"), &g));
+    CHECK(!build_parse_diagnostic(STR("========== Build failed: 1 error, 0 warnings (0.1 s) =========="), &g));
+    CHECK(!build_parse_diagnostic(STR("arg: -p:Configuration=Debug"), &g));
+    CHECK(!build_parse_diagnostic(STR("Time Elapsed 00:00:01.23"), &g));
+    CHECK(!build_parse_diagnostic(STR(""), &g));
+    CHECK(!build_parse_diagnostic(STR(": : : error"), &g));
+    CHECK(!build_parse_diagnostic(STR("a.cpp(99999999999999): error C1: x"), &g) || g.line == 0);
+    CHECK(!build_parse_diagnostic(STR("x: error x y z: w"), &g));
+
+    // The table keeps each diagnostic once, in order; relative files are
+    // relative to the folder the build ran in.
+    static u8 block[MB(2)];
+    Arena arena, scratch;
+    arena_init(&arena, block, MB(1) + KB(512), "diagnostics");
+    arena_init(&scratch, block + MB(1) + KB(512), KB(512), "diagnostics scratch");
+    CHECK(build_diagnostics_memory_required() <= MB(1) + KB(512));
+    static BuildDiagnostics d;
+    CHECK(build_diagnostics_init(&d, &arena));
+    String base = STR("C:\\src\\Game");
+    CHECK(build_parse_diagnostic(STR("..\\Engine\\b.h(7): warning C4244: conversion [C:\\src\\Game\\Game.vcxproj]"), &g));
+    CHECK(build_diagnostics_add(&d, &scratch, &g, base));
+    CHECK(!build_diagnostics_add(&d, &scratch, &g, base));   // the header again, from the next source file
+    CHECK(build_parse_diagnostic(STR("LINK : fatal error LNK1104: cannot open file 'a.exe'"), &g));
+    CHECK(build_diagnostics_add(&d, &scratch, &g, base));
+    CHECK(build_diagnostics_count(&d) == 2);
+    CHECK(path_eq(build_diagnostic_file(&d, &d.items[0]), STR("C:\\src\\Engine\\b.h")));
+    CHECK(build_diagnostic_project(&d, &d.items[0]) == STR("C:\\src\\Game\\Game.vcxproj"));
+    CHECK(build_diagnostic_file(&d, &d.items[1]) == STR("LINK"));   // no location: as written
+    // Full is not fatal: what does not fit is counted.
+    char text[64];
+    for (u32 i = 0; i < BUILD_DIAGNOSTICS_CAPACITY + 10; ++i) {
+        int n = snprintf(text, sizeof(text), "a.cpp(%u): error C1: e", i + 1);
+        CHECK(build_parse_diagnostic(str_make(text, (u32)n), &g));
+        build_diagnostics_add(&d, &scratch, &g, base);
+    }
+    CHECK(build_diagnostics_count(&d) == BUILD_DIAGNOSTICS_CAPACITY && d.dropped == 12);
+    build_diagnostics_clear(&d);
+    CHECK(build_diagnostics_count(&d) == 0 && d.dropped == 0);
+    CHECK(build_parse_diagnostic(STR("a.cpp(1): error C1: e"), &g) && build_diagnostics_add(&d, &scratch, &g, base));
+
+    // The Output panel's double click.
+    String file = str_make("", 0);
+    u32 line = 0, column = 0;
+    CHECK(build_diagnostic_location(&scratch, STR("1>..\\a.cpp(5,2): error C2143: syntax error"), base, &file, &line, &column));
+    CHECK(path_eq(file, STR("C:\\src\\a.cpp")) && line == 5 && column == 2);
+    CHECK(!build_diagnostic_location(&scratch, STR("LINK : fatal error LNK1104: x"), base, &file, &line, &column));
+    CHECK(!build_diagnostic_location(&scratch, STR("Build succeeded."), base, &file, &line, &column));
+}
+
 // Like Visual Studio, projects that need a NuGet restore get one before
 // they build (an SDK-style project without obj/project.assets.json fails
 // with NETSDK1004); other projects do not pay for it.
@@ -7613,7 +7709,7 @@ static void test_build_runner(void) {
     String solution_path = platform_absolute_path(&memory.permanent, &memory.scratch, str_cstr(path));
 
     static BuildRunner runner;
-    static u8 block[MB(36)];
+    static u8 block[MB(40)];
     Arena arena;
     arena_init(&arena, block, sizeof(block), "runner");
     CHECK(build_runner_memory_required() <= sizeof(block));
@@ -7661,6 +7757,24 @@ static void test_build_runner(void) {
     CHECK(runner.result == BUILD_RESULT_FAILED && runner.errors == 1 && runner.warnings == 1);
     CHECK(str_find(str_make(out.text, out.length), STR("error C2065"), 0) != INVALID_INDEX);
     CHECK(str_starts_with(str_cstr(runner.message), STR("Build failed: 1 error, 1 warning")));
+    // The Error List gets both (the streams arrive in either order); a
+    // relative file is relative to the project's folder.
+    {
+        BuildDiagnostics* d = &runner.diagnostics;
+        CHECK(build_diagnostics_count(d) == 2 && d->dropped == 0);
+        if (build_diagnostics_count(d) == 2) {
+            u32 first_error = d->items[0].severity == BUILD_SEVERITY_ERROR ? 0u : 1u;
+            const BuildDiagnostic* e = &d->items[first_error];
+            const BuildDiagnostic* w = &d->items[1 - first_error];
+            CHECK(e->severity == BUILD_SEVERITY_ERROR && e->line == 3 && e->column == 0);
+            CHECK(build_diagnostic_code(d, e) == STR("C2065"));
+            CHECK(build_diagnostic_message(d, e) == STR("'y': undeclared identifier"));
+            CHECK(build_diagnostic_file(d, e) == STR("C:\\src\\a.cpp"));
+            CHECK(w->severity == BUILD_SEVERITY_WARNING && w->line == 9);
+            String expected = path_join_normalize(&memory.permanent, path_directory(project_path), STR("a.cpp"), PATH_SEP);
+            CHECK(path_eq(build_diagnostic_file(d, w), expected));
+        }
+    }
 
     // Cancelling ends MSBuild (and what it started) at once.
     strcpy(request.configuration, "Slow");
@@ -8865,7 +8979,7 @@ static void test_debugger_sync(void) {
 // A missing MSBuild is an error the user can act on, not a hang.
 static void test_build_runner_without_msbuild(void) {
     static BuildRunner runner;
-    static u8 block[MB(36)];
+    static u8 block[MB(40)];
     Arena arena;
     arena_init(&arena, block, sizeof(block), "runner");
     if (!build_runner_init(&runner, &arena, STR(""), STR(""), 0, 0)) {
@@ -9057,7 +9171,7 @@ static void test_build_runner_finds_msbuild(void) {
     test_set_environment("ProgramFiles(x86)", text);
 
     static BuildRunner runner;
-    static u8 runner_block[MB(36)];
+    static u8 runner_block[MB(40)];
     Arena runner_arena;
     static char vs2022[600], vs2026[600];
     test_install(&t, abs_programs, programs, "2022", "Community", 1, vs2022, sizeof(vs2022));
@@ -9381,7 +9495,7 @@ static void test_build_runner_nmake(void) {
     CHECK(test_write_text(path, xml));
 
     static BuildRunner runner;
-    static u8 block[MB(36)];
+    static u8 block[MB(40)];
     Arena arena;
     arena_init(&arena, block, sizeof(block), "runner");
     // On Windows a stand-in MSBuild shows whether MSBuild ran; elsewhere there is none.
@@ -16206,7 +16320,7 @@ static void test_build_runner_cmake(void) {
     CHECK(hello != INVALID_INDEX && broken != INVALID_INDEX && debug != INVALID_INDEX);
 
     static BuildRunner runner;
-    static u8 block[MB(36)];
+    static u8 block[MB(40)];
     Arena arena;
     arena_init(&arena, block, sizeof(block), "runner");
     char cmake[1024];
@@ -16453,6 +16567,7 @@ int main(int argc, char** argv) {
     test_build_selection_persists();
     test_build_command_lines();
     test_build_restores_nuget_projects();
+    test_build_diagnostics();
     test_build_choose_launch();
     test_folder_view();
     test_folder_cmake_targets();

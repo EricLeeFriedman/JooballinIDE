@@ -54,6 +54,7 @@ struct UiEditorResult {
     f32 context_x;
     f32 context_y;
     b32 pressed;           // the mouse was pressed in the text
+    b32 double_clicked;    // ... with a double click (which selected a word)
     b32 caret_visible;     // the primary caret's line is on screen ...
     f32 caret_x;           // ... with the caret drawn here
     f32 caret_y;           // top of its line

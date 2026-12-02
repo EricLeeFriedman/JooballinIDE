@@ -323,6 +323,7 @@ void ui_editor(Ui* ui, UiId id, UiRect r, EditorBuffer* e, UiEditorView* view, c
             editor_word_at(e, at, &from, &to);
             editor_set_caret(e, to, from);
             view->column_drag = 0;
+            out->double_clicked = 1;
         } else if (mods & UI_MOD_SHIFT) {
             u32 anchor = e->carets[e->primary].anchor;
             editor_set_caret(e, at, anchor);
