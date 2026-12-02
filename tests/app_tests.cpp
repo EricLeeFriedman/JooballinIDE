@@ -2267,6 +2267,100 @@ static void test_shell_create(void) {
         CHECK(tools_node < ws->tree.count && ws->tree.nodes[tools_node].label == STR("Tools"));
     }
 
+    printf("shell: delete in the Solution Explorer\n");
+    // Del on a file asks: Remove (from the project), Delete (off the disk)
+    // or Cancel. Escape cancels; Enter deletes and closes its tab.
+    {
+        String core_project = str_make("", 0);
+        for (u32 i = 0; i < ws->sol.project_count; ++i) {
+            if (ws->sol.projects[i].name == STR("Core")) core_project = ws->sol.projects[i].abs_path;
+        }
+        char core_path[1024];
+        snprintf(core_path, sizeof(core_path), "%.*s", (int)core_project.len, core_project.data);
+        char doomed_path[1024];
+        snprintf(doomed_path, sizeof(doomed_path), "%.*s\\Doomed.cpp", (int)path_directory(core_project).len,
+                 core_project.data);
+        char kept_path[1024];
+        snprintf(kept_path, sizeof(kept_path), "%.*s\\Kept.cpp", (int)path_directory(core_project).len,
+                 core_project.data);
+        const char* names[2] = { "Doomed.cpp", "Kept.cpp" };
+        for (u32 k = 0; k < 2; ++k) {
+            u32 core_node = INVALID_INDEX;
+            for (u32 i = 0; i < ws->tree.count; ++i) {
+                if (ws->tree.nodes[i].kind == NODE_PROJECT && ws->tree.nodes[i].label == STR("Core")) core_node = i;
+            }
+            require(core_node != INVALID_INDEX, "Core node");
+            g_app.explorers[g_app.explorer_view].selected_node = core_node;
+            app_execute(APP_CMD_ADD_ITEM);
+            settle_shell();
+            CHECK(g_app.create.open);
+            ui_text_field_set(&g_app.create.name, str_cstr(names[k]));
+            shell_key(VK_RETURN);
+            require(shell_wait_workspace(), "file to delete");
+            CHECK(workspace_ready(ws) && !g_app.error_open);
+        }
+        // Without the Recycle Bin helper nothing is deleted...
+        CHECK(g_app.workspace.recycle.len == 0);
+        u32 documents_before = app_document_count();
+        u32 doomed = INVALID_INDEX;
+        for (u32 i = 0; i < ws->tree.count; ++i) {
+            if (ws->tree.nodes[i].kind == NODE_FILE && ws->tree.nodes[i].label == STR("Doomed.cpp")) doomed = i;
+        }
+        require(doomed != INVALID_INDEX, "Doomed.cpp node");
+        g_app.explorers[g_app.explorer_view].selected_node = doomed;
+        ui_set_focus(&g_app.ui, app_explorer_id(g_app.explorer_view));
+        shell_key(VK_DELETE);
+        CHECK(g_app.delete_open && g_app.delete_choice_count == 3 && strstr(g_app.delete_text, "Recycle Bin") != 0);
+        shell_key(VK_ESCAPE);
+        CHECK(!g_app.delete_open && !ws->thread_running && GetFileAttributesA(doomed_path) != INVALID_FILE_ATTRIBUTES);
+        ui_set_focus(&g_app.ui, app_explorer_id(g_app.explorer_view));
+        shell_key(VK_DELETE);
+        CHECK(g_app.delete_open);
+        shell_key(VK_RETURN);
+        CHECK(!g_app.delete_open && g_app.error_open && !ws->thread_running &&
+              strstr(g_app.error_text, "Recycle Bin") != 0);
+        shell_key(VK_RETURN);
+        CHECK(!g_app.error_open && GetFileAttributesA(doomed_path) != INVALID_FILE_ATTRIBUTES);
+        // ... and a test that says so deletes for good.
+        g_app.delete_for_good = 1;
+        ui_set_focus(&g_app.ui, app_explorer_id(g_app.explorer_view));
+        shell_key(VK_DELETE);
+        CHECK(g_app.delete_open);
+        shell_key(VK_RETURN);
+        require(shell_wait_workspace(), "delete file");
+        CHECK(workspace_ready(ws) && !g_app.error_open);
+        CHECK(GetFileAttributesA(doomed_path) == INVALID_FILE_ATTRIBUTES);
+        b32 tab_left = 0;
+        for (u32 i = 0; i < APP_DOCUMENT_SLOTS; ++i) {
+            const AppDocument* doc = &g_app.documents[i];
+            if (doc->used && str_ends_with_nocase(str_cstr(doc->path), STR("\\Doomed.cpp"))) tab_left = 1;
+        }
+        CHECK(!tab_left && app_document_count() + 1 == documents_before);
+        String core_text = str_make("", 0);
+        CHECK(platform_read_file(&g_arena, &g_app.ui_memory.scratch, str_cstr(core_path), &core_text) &&
+              str_find(core_text, STR("Doomed.cpp"), 0) == INVALID_INDEX &&
+              str_find(core_text, STR("Kept.cpp"), 0) != INVALID_INDEX);
+        // Remove takes it out of the project and leaves the file.
+        u32 kept = INVALID_INDEX;
+        for (u32 i = 0; i < ws->tree.count; ++i) {
+            if (ws->tree.nodes[i].kind == NODE_FILE && ws->tree.nodes[i].label == STR("Kept.cpp")) kept = i;
+        }
+        require(kept != INVALID_INDEX, "Kept.cpp node");
+        g_app.explorers[g_app.explorer_view].selected_node = kept;
+        app_execute(APP_CMD_DELETE_SELECTED);
+        settle_shell();
+        CHECK(g_app.delete_open && g_app.delete_choices[0] == APP_DELETE_REMOVE);
+        g_app.delete_open = 0;
+        app_delete_run(APP_DELETE_REMOVE);
+        require(shell_wait_workspace(), "remove file");
+        CHECK(workspace_ready(ws) && !g_app.error_open);
+        CHECK(GetFileAttributesA(kept_path) != INVALID_FILE_ATTRIBUTES);
+        CHECK(platform_read_file(&g_arena, &g_app.ui_memory.scratch, str_cstr(core_path), &core_text) &&
+              str_find(core_text, STR("Kept.cpp"), 0) == INVALID_INDEX);
+        for (u32 i = 0; i < ws->tree.count; ++i) CHECK(ws->tree.nodes[i].label != STR("Kept.cpp"));
+        g_app.delete_for_good = 0;
+    }
+
     printf("shell: create fails\n");
     // Ctrl+Shift+N; a solution that exists is not overwritten: nothing is
     // open afterwards and a dialog says why.

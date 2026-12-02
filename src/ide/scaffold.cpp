@@ -2930,3 +2930,500 @@ b32 scaffold_rename(Arena* arena, Arena* scratch, String solution_path, String p
     arena_restore(mark);
     return ok;
 }
+
+// ---------------------------------------------------------------------------
+// Deleting.
+
+// Whether every entry of an attribute's list names the file (*matched: how
+// many do). Entries are separated by ';'; blank ones do not count.
+static void scaffold_list_matches(Arena* arena, String raw, String dir, String target, u32* entries, u32* matched) {
+    *entries = 0;
+    *matched = 0;
+    u32 start = 0;
+    while (start <= raw.len) {
+        u32 end = str_find_char(raw, ';', start);
+        if (end == INVALID_INDEX) end = raw.len;
+        String entry = str_trim(str_make(raw.data + start, end - start));
+        if (entry.len) {
+            ++*entries;
+            ArenaMark mark = arena_mark(arena);
+            String decoded = scaffold_msbuild_unescape(arena, xml_decode(arena, entry));
+            if (scaffold_spec_names(arena, dir, decoded, target)) ++*matched;
+            arena_restore(mark);
+        }
+        start = end + 1;
+    }
+}
+
+// The entries of a list that do not name the file, joined by ';' (raw, as
+// written), built in `arena`.
+static String scaffold_list_without(Arena* arena, String raw, String dir, String target) {
+    // The kept entries are found first (decoding uses the arena too).
+    u32 starts[SCAFFOLD_MAX_EDITS];
+    u32 ends[SCAFFOLD_MAX_EDITS];
+    u32 kept = 0;
+    u32 start = 0;
+    while (start <= raw.len && kept < SCAFFOLD_MAX_EDITS) {
+        u32 end = str_find_char(raw, ';', start);
+        if (end == INVALID_INDEX) end = raw.len;
+        String entry = str_trim(str_make(raw.data + start, end - start));
+        if (entry.len) {
+            ArenaMark mark = arena_mark(arena);
+            String decoded = scaffold_msbuild_unescape(arena, xml_decode(arena, entry));
+            b32 names = scaffold_spec_names(arena, dir, decoded, target);
+            arena_restore(mark);
+            if (!names) {
+                starts[kept] = (u32)(entry.data - raw.data);
+                ends[kept] = starts[kept] + entry.len;
+                ++kept;
+            }
+        }
+        start = end + 1;
+    }
+    ScaffoldText t;
+    st_begin(&t, arena);
+    for (u32 i = 0; i < kept; ++i) {
+        if (i) st_cstr(&t, ";");
+        st_put(&t, str_make(raw.data + starts[i], ends[i] - starts[i]));
+    }
+    return st_end(&t);
+}
+
+b32 scaffold_remove_item(Arena* arena, String text, String project_dir, String path, String* out, u32* count,
+                         const char** error) {
+    *out = str_make("", 0);
+    *count = 0;
+    *error = 0;
+    if (!path.len) {
+        *error = "the file has no name";
+        return 0;
+    }
+    ScaffoldEdits edits;
+    edits.count = 0;
+    edits.full = 0;
+    u32 removed = 0;
+    ArenaMark mark = arena_mark(arena);
+    String target = path_join_normalize(arena, path, STR(""), PATH_SEP);
+    // Replacement lists stay in the arena until the text is built.
+    XmlParser parser;
+    xml_init(&parser, text);
+    XmlToken token;
+    memset(&token, 0, sizeof(token));
+    b32 root = 0;
+    b32 group = 0;
+    u32 group_start = 0, group_inner = 0, group_children = 0, group_whole = 0, group_first = 0;
+    while (xml_next(&parser, &token)) {
+        u32 at = token.name.data ? scaffold_offset(text, token.name) : INVALID_INDEX;
+        if (token.kind == XML_TOKEN_CLOSE && token.depth == 2 && group) {
+            group = 0;
+            if (!group_whole || group_whole != group_children || at == INVALID_INDEX || at < 2) continue;
+            // Left without items (nothing but spaces in it), the group goes too.
+            u32 close = at - 2;
+            b32 blank = 1;
+            u32 from = group_inner;
+            for (u32 i = group_first; i < edits.count && blank; ++i) {
+                blank = edits.edits[i].start >= from && scaffold_blank(text, from, edits.edits[i].start);
+                from = edits.edits[i].end;
+            }
+            blank = blank && from <= close && scaffold_blank(text, from, close);
+            if (!blank) continue;
+            u32 start = group_start;
+            u32 end = (u32)(parser.at - text.data);
+            scaffold_widen_to_lines(text, &start, &end);
+            edits.count = group_first;
+            scaffold_edit(&edits, start, end, str_make("", 0), SCAFFOLD_ESCAPE_NONE);
+            continue;
+        }
+        if (token.kind != XML_TOKEN_OPEN) continue;
+        String element = xml_local_name(token.name);
+        if (token.depth == 1) {
+            root = element == STR("Project");
+            if (!root) break;
+            continue;
+        }
+        if (token.depth == 2) {
+            group = element == STR("ItemGroup") && !token.self_closing && at != INVALID_INDEX && at >= 1;
+            if (!group) {
+                xml_skip_element(&parser, &token);
+                continue;
+            }
+            group_start = at - 1;
+            group_inner = (u32)(parser.at - text.data);
+            group_children = 0;
+            group_whole = 0;
+            group_first = edits.count;
+            continue;
+        }
+        if (!group || at == INVALID_INDEX || at < 1) {
+            xml_skip_element(&parser, &token);
+            continue;
+        }
+        ++group_children;
+        u32 start = at - 1;
+        // Whole: one of its attributes names the file and nothing else.
+        b32 whole = 0;
+        u32 partial_count = 0;
+        String partial_raw[3];
+        String attrs = token.attrs;
+        String name = str_make("", 0);
+        String raw = str_make("", 0);
+        while (xml_next_attr(&attrs, &name, &raw)) {
+            if (name != STR("Include") && name != STR("Update") && name != STR("Remove")) continue;
+            if (scaffold_offset(text, raw) == INVALID_INDEX) continue;
+            u32 entries = 0, matched = 0;
+            scaffold_list_matches(arena, raw, project_dir, target, &entries, &matched);
+            if (!matched) continue;
+            if (matched == entries) whole = 1;
+            else if (partial_count < 3) partial_raw[partial_count++] = raw;
+            removed += matched;
+        }
+        xml_skip_element(&parser, &token);
+        if (whole) {
+            u32 end = (u32)(parser.at - text.data);
+            scaffold_widen_to_lines(text, &start, &end);
+            scaffold_edit(&edits, start, end, str_make("", 0), SCAFFOLD_ESCAPE_NONE);
+            ++group_whole;
+            continue;
+        }
+        for (u32 i = 0; i < partial_count; ++i) {
+            u32 raw_at = scaffold_offset(text, partial_raw[i]);
+            String rest = scaffold_list_without(arena, partial_raw[i], project_dir, target);
+            if (!rest.len) {
+                edits.full = 1;
+                break;
+            }
+            scaffold_edit(&edits, raw_at, raw_at + partial_raw[i].len, rest, SCAFFOLD_ESCAPE_NONE);
+        }
+    }
+    if (!root || parser.error) {
+        arena_restore(mark);
+        *error = "it is not an MSBuild project file this can edit";
+        return 0;
+    }
+    if (edits.full) {
+        arena_restore(mark);
+        *error = "it lists the file too many times";
+        return 0;
+    }
+    if (!edits.count) {
+        arena_restore(mark);
+        *out = text;
+        return 1;
+    }
+    // The replacement lists sit in the arena below the new text.
+    *out = scaffold_apply_edits(arena, text, &edits);
+    if (!out->len && text.len) {
+        arena_restore(mark);
+        *error = "there is not enough memory";
+        return 0;
+    }
+    *count = removed;
+    return 1;
+}
+
+// Whether `s` contains `needle`, ignoring ASCII case.
+static b32 scaffold_contains_nocase(String s, String needle) {
+    if (!needle.len || needle.len > s.len) return 0;
+    for (u32 i = 0; i + needle.len <= s.len; ++i) {
+        if (str_eq_nocase(str_make(s.data + i, needle.len), needle)) return 1;
+    }
+    return 0;
+}
+
+// The GUID of a .sln Project line: the quoted string after its path.
+static String sln_project_guid(String line, u32 path_end) {
+    u32 open = str_find_char(line, '"', path_end + 1);
+    if (open == INVALID_INDEX) return str_make("", 0);
+    u32 close = str_find_char(line, '"', open + 1);
+    if (close == INVALID_INDEX) return str_make("", 0);
+    String guid = str_trim(str_make(line.data + open + 1, close - open - 1));
+    return guid.len >= 32 ? guid : str_make("", 0);
+}
+
+b32 scaffold_remove_from_solution(Arena* arena, String text, b32 slnx, String solution_dir, String path, String* out,
+                                  u32* count, const char** error) {
+    *out = str_make("", 0);
+    *count = 0;
+    *error = 0;
+    if (!path.len) {
+        *error = "the file has no name";
+        return 0;
+    }
+    ScaffoldEdits edits;
+    edits.count = 0;
+    edits.full = 0;
+    u32 removed = 0;
+    ArenaMark mark = arena_mark(arena);
+    String target = path_join_normalize(arena, path, STR(""), PATH_SEP);
+    b32 valid = 0;
+    if (slnx) {
+        XmlParser parser;
+        xml_init(&parser, text);
+        XmlToken token;
+        memset(&token, 0, sizeof(token));
+        while (xml_next(&parser, &token)) {
+            if (token.kind != XML_TOKEN_OPEN) continue;
+            String name = xml_local_name(token.name);
+            if (token.depth == 1) {
+                valid = name == STR("Solution");
+                if (!valid) break;
+                continue;
+            }
+            const char* attribute = name == STR("Project") || name == STR("File") ? "Path"
+                                    : name == STR("BuildDependency")              ? "Project"
+                                                                                  : 0;
+            String raw = str_make("", 0);
+            u32 at = scaffold_offset(text, token.name);
+            if (!attribute || at == INVALID_INDEX || at < 1 || !xml_attr(token.attrs, str_cstr(attribute), &raw)) {
+                continue;
+            }
+            ArenaMark inner = arena_mark(arena);
+            String decoded = str_trim(xml_decode(arena, raw));
+            b32 names = decoded.len && scaffold_spec_names(arena, solution_dir, decoded, target);
+            arena_restore(inner);
+            if (!names) continue;
+            u32 start = at - 1;
+            xml_skip_element(&parser, &token);
+            u32 end = (u32)(parser.at - text.data);
+            scaffold_widen_to_lines(text, &start, &end);
+            scaffold_edit(&edits, start, end, str_make("", 0), SCAFFOLD_ESCAPE_NONE);
+            ++removed;
+        }
+        valid = valid && !parser.error;
+    } else {
+        // The project's GUID first: other projects' sections may name it
+        // before its own lines.
+        String guid = str_make("", 0);
+        u32 at = 0;
+        SlnLine line;
+        memset(&line, 0, sizeof(line));
+        while (sln_next_line(text, &at, &line)) {
+            String t = line.trimmed;
+            if (str_starts_with(t, STR("Microsoft Visual Studio Solution File"))) valid = 1;
+            u32 name_start = 0, name_end = 0, path_start = 0, path_end = 0;
+            if (guid.len || !str_starts_with(t, STR("Project(\"")) ||
+                !sln_project_fields(t, &name_start, &name_end, &path_start, &path_end)) {
+                continue;
+            }
+            ArenaMark inner = arena_mark(arena);
+            b32 names = scaffold_spec_names(arena, solution_dir, str_make(t.data + path_start, path_end - path_start),
+                                            target);
+            arena_restore(inner);
+            if (names) {
+                guid = sln_project_guid(t, path_end);
+                if (!guid.len) guid = STR("?");   // its lines go, nothing else matches
+            }
+        }
+        at = 0;
+        b32 items = 0;
+        b32 in_project = 0;
+        while (valid && sln_next_line(text, &at, &line)) {
+            String t = line.trimmed;
+            if (in_project) {
+                // Everything up to and with its EndProject.
+                scaffold_edit(&edits, line.start, line.next, str_make("", 0), SCAFFOLD_ESCAPE_NONE);
+                if (t == STR("EndProject")) in_project = 0;
+                continue;
+            }
+            if (str_starts_with(t, STR("ProjectSection(SolutionItems)"))) {
+                items = 1;
+                continue;
+            }
+            if (str_starts_with(t, STR("EndProjectSection"))) {
+                items = 0;
+                continue;
+            }
+            u32 name_start = 0, name_end = 0, path_start = 0, path_end = 0;
+            if (str_starts_with(t, STR("Project(\"")) &&
+                sln_project_fields(t, &name_start, &name_end, &path_start, &path_end)) {
+                ArenaMark inner = arena_mark(arena);
+                b32 names = scaffold_spec_names(arena, solution_dir,
+                                                str_make(t.data + path_start, path_end - path_start), target);
+                arena_restore(inner);
+                if (names) {
+                    scaffold_edit(&edits, line.start, line.next, str_make("", 0), SCAFFOLD_ESCAPE_NONE);
+                    in_project = 1;
+                    ++removed;
+                }
+                continue;
+            }
+            if (guid.len > 1 && scaffold_contains_nocase(t, guid)) {
+                scaffold_edit(&edits, line.start, line.next, str_make("", 0), SCAFFOLD_ESCAPE_NONE);
+                continue;
+            }
+            if (!items) continue;
+            u32 equals = str_find(t, STR(" = "), 0);
+            if (equals == INVALID_INDEX) continue;
+            String left = str_trim(str_prefix(t, equals));
+            ArenaMark inner = arena_mark(arena);
+            b32 names = left.len && scaffold_spec_names(arena, solution_dir, left, target);
+            arena_restore(inner);
+            if (names) {
+                scaffold_edit(&edits, line.start, line.next, str_make("", 0), SCAFFOLD_ESCAPE_NONE);
+                ++removed;
+            }
+        }
+    }
+    arena_restore(mark);
+    if (!valid) {
+        *error = "it is not a solution file this can edit";
+        return 0;
+    }
+    if (edits.full) {
+        *error = "it lists the file too many times";
+        return 0;
+    }
+    if (!edits.count) {
+        *out = text;
+        return 1;
+    }
+    *out = scaffold_apply_edits(arena, text, &edits);
+    if (!out->len && text.len) {
+        *error = "there is not enough memory";
+        return 0;
+    }
+    *count = removed;
+    return 1;
+}
+
+// How long the Recycle Bin helper may take.
+#define SCAFFOLD_RECYCLE_TIMEOUT_MS 60000
+
+// Moves the file to the Recycle Bin with the `recycle` helper, or deletes it
+// for good when there is none. Returns 1 once the file is gone.
+static b32 scaffold_recycle(Arena* arena, Arena* scratch, String recycle, String path) {
+    if (!recycle.len) return platform_delete_file(scratch, path);
+    u32 capacity = recycle.len + 2 * path.len + 64;
+    char* line = (char*)arena_push(arena, capacity, 1);
+    if (!line) return 0;
+    u32 length = recycle.len;
+    memcpy(line, recycle.data, length);
+    line[length] = 0;
+    if (!platform_append_argument(line, &length, capacity, STR("--recycle")) ||
+        !platform_append_argument(line, &length, capacity, path)) {
+        return 0;
+    }
+    PlatformProcess process;
+    memset(&process, 0, sizeof(process));
+    if (!platform_process_start(&process, scratch, str_make(line, length), str_make("", 0), PLATFORM_PROCESS_GUI)) {
+        return 0;
+    }
+    s32 code = 1;
+    b32 exited = platform_process_wait(&process, SCAFFOLD_RECYCLE_TIMEOUT_MS, &code);
+    if (!exited) platform_process_kill(&process);
+    platform_process_close(&process);
+    return exited && code == 0 && !platform_file_exists(scratch, path);
+}
+
+static b32 scaffold_delete_files(Arena* arena, Arena* scratch, String solution_path, String project_path, String path,
+                                 u32 mode, String recycle, char* error, u32 capacity) {
+    char reason[512];
+    const char* why = 0;
+    if (!path.len) {
+        scaffold_error(error, capacity, "", path, "Nothing to delete.");
+        return 0;
+    }
+    b32 project = project_path.len && path_eq(project_path, path);
+    b32 item = project_path.len && !project;
+    b32 folder = solution_path.len && char_is_sep(solution_path.data[solution_path.len - 1]);
+    b32 edit_solution = !item && !folder && solution_path.len;
+    b32 delete_file = mode == SCAFFOLD_DELETE_FILE && !project;
+    b32 exists = platform_file_exists(scratch, path);
+    if (delete_file && !exists && platform_directory_exists(scratch, path)) {
+        scaffold_error(error, capacity, "", path, " is a folder.");
+        return 0;
+    }
+
+    ScaffoldRewrite rewrites[3];
+    memset(rewrites, 0, sizeof(rewrites));
+    u32 rewrite_count = 0;
+    u32 listed = 0;
+    if (item) {
+        String filters = str_concat(arena, project_path, STR(".filters"));
+        String paths[2] = { project_path, filters };
+        for (u32 i = 0; i < 2; ++i) {
+            if (i == 1 && (!filters.len || !platform_file_exists(scratch, filters))) continue;
+            ScaffoldRewrite* r = &rewrites[rewrite_count];
+            r->path = paths[i];
+            if (!scaffold_read_text(arena, scratch, r->path, "Unable to read ", &r->before, &r->bom, error,
+                                    capacity)) {
+                return 0;
+            }
+            u32 count = 0;
+            if (!scaffold_remove_item(arena, r->before, path_directory(project_path), path, &r->after, &count, &why)) {
+                snprintf(reason, sizeof(reason), ": %s.", why ? why : "there is not enough memory");
+                scaffold_error(error, capacity, "Unable to remove the file from ", r->path, reason);
+                return 0;
+            }
+            if (count) {
+                ++rewrite_count;
+                if (i == 0) listed += count;
+            }
+        }
+    }
+    if (edit_solution) {
+        ScaffoldRewrite* r = &rewrites[rewrite_count];
+        r->path = solution_path;
+        if (!scaffold_read_text(arena, scratch, solution_path, "Unable to read the solution ", &r->before, &r->bom,
+                                error, capacity)) {
+            return 0;
+        }
+        b32 slnx = str_eq_nocase(path_extension(solution_path), STR(".slnx"));
+        u32 count = 0;
+        if (!scaffold_remove_from_solution(arena, r->before, slnx, path_directory(solution_path), path, &r->after,
+                                           &count, &why)) {
+            snprintf(reason, sizeof(reason), ": %s.", why ? why : "there is not enough memory");
+            scaffold_error(error, capacity, "Unable to remove it from ", solution_path, reason);
+            return 0;
+        }
+        if (count) {
+            ++rewrite_count;
+            listed += count;
+        }
+    }
+    if (project && !listed) {
+        scaffold_error(error, capacity, "Unable to remove ", path, ": the solution does not list it.");
+        return 0;
+    }
+    if (!delete_file && !listed) {
+        scaffold_error(error, capacity, "Unable to remove ", path,
+                       ": no project or solution file lists it (it may be included by a wildcard).");
+        return 0;
+    }
+    if (delete_file && !exists && !listed) {
+        scaffold_error(error, capacity, "", path, " does not exist.");
+        return 0;
+    }
+
+    u32 written = 0;
+    for (; written < rewrite_count; ++written) {
+        const ScaffoldRewrite* r = &rewrites[written];
+        if (!scaffold_replace_text(arena, scratch, r->path, r->bom, r->after)) break;
+    }
+    b32 ok = written == rewrite_count;
+    if (!ok) scaffold_error(error, capacity, "Unable to write ", rewrites[written].path, ".");
+    if (ok && delete_file && exists && !scaffold_recycle(arena, scratch, recycle, path)) {
+        ok = 0;
+        scaffold_error(error, capacity, "Unable to delete ", path,
+                       recycle.len ? " (it could not be moved to the Recycle Bin)." : ".");
+    }
+    if (!ok) {
+        for (u32 i = written; i-- > 0;) {
+            scaffold_replace_text(arena, scratch, rewrites[i].path, rewrites[i].bom, rewrites[i].before);
+        }
+        return 0;
+    }
+    return 1;
+}
+
+b32 scaffold_delete(Arena* arena, Arena* scratch, String solution_path, String project_path, String path, u32 mode,
+                    String recycle, char* error, u32 error_capacity) {
+    if (error && error_capacity) error[0] = 0;
+    ArenaMark mark = arena_mark(arena);
+    ArenaMark scratch_mark = arena_mark(scratch);
+    b32 ok = scaffold_delete_files(arena, scratch, solution_path, project_path, path, mode, recycle, error,
+                                   error_capacity);
+    arena_restore(scratch_mark);
+    arena_restore(mark);
+    return ok;
+}

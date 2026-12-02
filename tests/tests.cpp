@@ -3188,6 +3188,244 @@ static void test_scaffold_renames_files(void) {
     memory_shutdown(&memory);
 }
 
+// Deleting removes exactly the entries that name the file: the whole item
+// (and its group when it empties), or its entry of a list; a project goes
+// from the solution with every line about it.
+static void test_scaffold_delete_text(void) {
+    Fixture f;
+    CHECK(fixture_begin(&f, test_capacity()));
+    Arena* a = &f.memory.scratch;
+#if defined(_WIN32)
+    String dir = STR("C:\\src\\Game");
+    String old_path = STR("C:\\src\\Game\\src\\Old.cpp");
+    String solution_dir = STR("C:\\src");
+    String game = STR("C:\\src\\Game\\Game.vcxproj");
+    String readme = STR("C:\\src\\docs\\Readme.md");
+#else
+    String dir = STR("/src/Game");
+    String old_path = STR("/src/Game/src/Old.cpp");
+    String solution_dir = STR("/src");
+    String game = STR("/src/Game/Game.vcxproj");
+    String readme = STR("/src/docs/Readme.md");
+#endif
+    String project = STR(
+        "<Project>\r\n"
+        "  <ItemGroup>\r\n"
+        "    <ClCompile Include=\"src\\Old.cpp\" />\r\n"
+        "    <ClCompile Include=\"src\\Keep.cpp\" />\r\n"
+        "    <None Include=\"a.txt;SRC/old.cpp;b.txt\" />\r\n"
+        "  </ItemGroup>\r\n"
+        "  <ItemGroup>\r\n"
+        "    <ClCompile Include=\"$(ProjectDir)src\\Old.cpp\">\r\n"
+        "      <Filter>Source Files</Filter>\r\n"
+        "    </ClCompile>\r\n"
+        "  </ItemGroup>\r\n"
+        "  <ItemGroup>\r\n"
+        "    <ClCompile Include=\"src\\*.cpp\" />\r\n"
+        "  </ItemGroup>\r\n"
+        "  <Import Project=\"src\\Old.cpp\" />\r\n"
+        "</Project>\r\n");
+    String out = str_make("", 0);
+    u32 count = 0;
+    const char* error = 0;
+    CHECK(scaffold_remove_item(a, project, dir, old_path, &out, &count, &error));
+    CHECK(count == 3 && error == 0);
+    CHECK_STR(out, "<Project>\r\n"
+                   "  <ItemGroup>\r\n"
+                   "    <ClCompile Include=\"src\\Keep.cpp\" />\r\n"
+                   "    <None Include=\"a.txt;b.txt\" />\r\n"
+                   "  </ItemGroup>\r\n"
+                   "  <ItemGroup>\r\n"
+                   "    <ClCompile Include=\"src\\*.cpp\" />\r\n"
+                   "  </ItemGroup>\r\n"
+                   "  <Import Project=\"src\\Old.cpp\" />\r\n"
+                   "</Project>\r\n");
+    String other = STR("<Project>\n  <ItemGroup>\n    <None Include=\"x.txt\" />\n  </ItemGroup>\n</Project>\n");
+    CHECK(scaffold_remove_item(a, other, dir, old_path, &out, &count, &error) && count == 0 && out == other);
+    CHECK(!scaffold_remove_item(a, STR("<Solution />"), dir, old_path, &out, &count, &error) && error);
+    CHECK(!scaffold_remove_item(a, STR("<Project><ItemGroup>"), dir, old_path, &out, &count, &error));
+
+    // A .sln: a project's block and every line with its GUID; a solution item's line.
+    String sln = STR(
+        "\r\nMicrosoft Visual Studio Solution File, Format Version 12.00\r\n"
+        "Project(\"{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}\") = \"App\", \"App\\App.vcxproj\", \"{22222222-2222-2222-2222-222222222222}\"\r\n"
+        "\tProjectSection(ProjectDependencies) = postProject\r\n"
+        "\t\t{11111111-1111-1111-1111-111111111111} = {11111111-1111-1111-1111-111111111111}\r\n"
+        "\tEndProjectSection\r\n"
+        "EndProject\r\n"
+        "Project(\"{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}\") = \"Game\", \"Game\\Game.vcxproj\", \"{11111111-1111-1111-1111-111111111111}\"\r\n"
+        "EndProject\r\n"
+        "Project(\"{2150E333-8FDC-42A3-9474-1A3956D46DE8}\") = \"Docs\", \"Docs\", \"{33333333-3333-3333-3333-333333333333}\"\r\n"
+        "\tProjectSection(SolutionItems) = preProject\r\n"
+        "\t\tdocs\\Readme.md = docs\\Readme.md\r\n"
+        "\t\tdocs\\Other.md = docs\\Other.md\r\n"
+        "\tEndProjectSection\r\n"
+        "EndProject\r\n"
+        "Global\r\n"
+        "\tGlobalSection(ProjectConfigurationPlatforms) = postSolution\r\n"
+        "\t\t{22222222-2222-2222-2222-222222222222}.Debug|x64.ActiveCfg = Debug|x64\r\n"
+        "\t\t{11111111-1111-1111-1111-111111111111}.Debug|x64.ActiveCfg = Debug|x64\r\n"
+        "\t\t{11111111-1111-1111-1111-111111111111}.Debug|x64.Build.0 = Debug|x64\r\n"
+        "\tEndGlobalSection\r\n"
+        "\tGlobalSection(NestedProjects) = preSolution\r\n"
+        "\t\t{11111111-1111-1111-1111-111111111111} = {33333333-3333-3333-3333-333333333333}\r\n"
+        "\tEndGlobalSection\r\n"
+        "EndGlobal\r\n");
+    CHECK(scaffold_remove_from_solution(a, sln, 0, solution_dir, game, &out, &count, &error) && count == 1);
+    CHECK(test_count(out, "11111111") == 0 && test_count(out, "Game") == 0);
+    CHECK(test_count(out, "{22222222-2222") == 2 && test_count(out, "\tProjectSection(ProjectDependencies) = postProject\r\n"
+                                                              "\tEndProjectSection\r\n") == 1);
+    CHECK(test_count(out, "\tGlobalSection(NestedProjects) = preSolution\r\n\tEndGlobalSection\r\n") == 1);
+    CHECK(scaffold_remove_from_solution(a, sln, 0, solution_dir, readme, &out, &count, &error) && count == 1);
+    CHECK(test_count(out, "Readme") == 0 && test_count(out, "\t\tdocs\\Other.md = docs\\Other.md\r\n") == 1);
+    CHECK(out.len == sln.len - STR("\t\tdocs\\Readme.md = docs\\Readme.md\r\n").len);
+    CHECK(scaffold_remove_from_solution(a, sln, 0, solution_dir, old_path, &out, &count, &error) && count == 0);
+    CHECK(!scaffold_remove_from_solution(a, STR("nope"), 0, solution_dir, game, &out, &count, &error) && error);
+
+    // A .slnx: the project, a dependency on it, and a solution item.
+    String slnx = STR(
+        "<Solution>\r\n"
+        "  <Folder Name=\"/Docs/\">\r\n"
+        "    <File Path=\"docs/Readme.md\" />\r\n"
+        "  </Folder>\r\n"
+        "  <Project Path=\"Game/Game.vcxproj\">\r\n"
+        "    <Platform Project=\"x64\" />\r\n"
+        "  </Project>\r\n"
+        "  <Project Path=\"App/App.vcxproj\">\r\n"
+        "    <BuildDependency Project=\"Game/Game.vcxproj\" />\r\n"
+        "  </Project>\r\n"
+        "</Solution>\r\n");
+    CHECK(scaffold_remove_from_solution(a, slnx, 1, solution_dir, game, &out, &count, &error) && count == 2);
+    CHECK_STR(out, "<Solution>\r\n"
+                   "  <Folder Name=\"/Docs/\">\r\n"
+                   "    <File Path=\"docs/Readme.md\" />\r\n"
+                   "  </Folder>\r\n"
+                   "  <Project Path=\"App/App.vcxproj\">\r\n"
+                   "  </Project>\r\n"
+                   "</Solution>\r\n");
+    CHECK(scaffold_remove_from_solution(a, slnx, 1, solution_dir, readme, &out, &count, &error) && count == 1);
+    CHECK(test_count(out, "Readme") == 0 && test_count(out, "<Folder Name=\"/Docs/\">\r\n  </Folder>") == 1);
+
+    // Damaged input never reads out of bounds; a full arena refuses.
+    for (u32 cut = 0; cut < sln.len; cut += 5) {
+        char copy[4096];
+        CHECK(cut < sizeof(copy));
+        memcpy(copy, sln.data, cut);
+        b32 ok = scaffold_remove_from_solution(a, str_make(copy, cut), 0, solution_dir, game, &out, &count, &error);
+        CHECK(ok || error != 0);
+    }
+    for (u32 cut = 0; cut < project.len; cut += 3) {
+        char copy[4096];
+        CHECK(cut < sizeof(copy));
+        memcpy(copy, project.data, cut);
+        b32 ok = scaffold_remove_item(a, str_make(copy, cut), dir, old_path, &out, &count, &error);
+        CHECK(ok || error != 0);
+    }
+    Arena tiny;
+    char tiny_block[64];
+    arena_init(&tiny, tiny_block, sizeof(tiny_block), "tiny");
+    CHECK(!scaffold_remove_item(&tiny, project, dir, old_path, &out, &count, &error) && error);
+    memory_shutdown(&f.memory);
+}
+
+// Deleting on disk: removed from the project (and filters) and gone from
+// the disk, or only removed; a project leaves the solution and keeps its
+// files; what cannot be done changes nothing.
+static void test_scaffold_deletes_files(void) {
+    Memory memory;
+    CHECK(memory_init(&memory, test_budget()));
+    char dir[128];
+    snprintf(dir, sizeof(dir), "jooballin_delete_items_%llu", (unsigned long long)platform_ticks());
+    CHECK(test_make_directory(dir));
+    String root = platform_absolute_path(&memory.permanent, &memory.scratch, str_cstr(dir));
+    char error[512];
+    Arena* files = &memory.files;
+    Arena* scratch = &memory.scratch;
+    Arena* p = &memory.permanent;
+    String none = str_make("", 0);
+    String sol_path = scaffold_path(p, root, STR("Game"), SCAFFOLD_SOLUTION, 1);
+    String sol_dir = path_directory(sol_path);
+    String core = scaffold_path(p, sol_dir, STR("Core"), SCAFFOLD_CPP_PROJECT, 1);
+    String tools = scaffold_path(p, sol_dir, STR("Tools"), SCAFFOLD_CSHARP_PROJECT, 1);
+    CHECK(scaffold_create(files, scratch, SCAFFOLD_SOLUTION, sol_path, none, 0, 1, error, sizeof(error)));
+    CHECK(scaffold_create(files, scratch, SCAFFOLD_CPP_PROJECT, sol_path, core, 0, 2, error, sizeof(error)));
+    CHECK(scaffold_create(files, scratch, SCAFFOLD_CSHARP_PROJECT, sol_path, tools, 0, 3, error, sizeof(error)));
+    String core_dir = path_directory(core);
+    String tools_dir = path_directory(tools);
+    String filters = str_concat(p, core, STR(".filters"));
+    String source = str_concat(p, core_dir, STR(PATH_SEP_STR "Source.cpp"));
+    String header = str_concat(p, core_dir, STR(PATH_SEP_STR "Header.h"));
+    String code = str_concat(p, tools_dir, STR(PATH_SEP_STR "Code.cs"));
+    CHECK(scaffold_create_item(files, scratch, core, source, error, sizeof(error)));
+    CHECK(scaffold_create_item(files, scratch, core, header, error, sizeof(error)));
+    CHECK(scaffold_create_item(files, scratch, tools, code, error, sizeof(error)));
+    String text = str_make("", 0);
+
+    // Delete: out of the project and the filters, and off the disk.
+    CHECK(scaffold_delete(files, scratch, sol_path, core, source, SCAFFOLD_DELETE_FILE, none, error, sizeof(error)));
+    CHECK(error[0] == 0 && files->used == 0 && scratch->used == 0);
+    CHECK(!platform_file_exists(scratch, source));
+    CHECK(platform_read_file(p, scratch, core, &text) && test_count(text, "Source.cpp") == 0 &&
+          test_count(text, "Header.h") == 1);
+    CHECK(platform_read_file(p, scratch, filters, &text) && test_count(text, "Source.cpp") == 0);
+    // Remove: out of the project, still on disk.
+    CHECK(scaffold_delete(files, scratch, sol_path, core, header, SCAFFOLD_DELETE_REMOVE, none, error, sizeof(error)));
+    CHECK(platform_file_exists(scratch, header));
+    CHECK(platform_read_file(p, scratch, core, &text) && test_count(text, "Header.h") == 0);
+    // A file nothing lists cannot be removed, only deleted (an SDK-style
+    // C# project's .cs file).
+    String tools_before = str_make("", 0);
+    CHECK(platform_read_file(p, scratch, tools, &tools_before));
+    CHECK(!scaffold_delete(files, scratch, sol_path, tools, code, SCAFFOLD_DELETE_REMOVE, none, error, sizeof(error)));
+    CHECK(strstr(error, "wildcard") != 0 && platform_file_exists(scratch, code));
+    CHECK(scaffold_delete(files, scratch, sol_path, tools, code, SCAFFOLD_DELETE_FILE, none, error, sizeof(error)));
+    CHECK(!platform_file_exists(scratch, code) && platform_read_file(p, scratch, tools, &text) && text == tools_before);
+    // A missing file nothing lists is refused.
+    CHECK(!scaffold_delete(files, scratch, sol_path, core, source, SCAFFOLD_DELETE_FILE, none, error, sizeof(error)));
+    CHECK(strstr(error, "does not exist") != 0);
+    // A helper that fails leaves the file and puts the project back.
+    String kept = str_concat(p, core_dir, STR(PATH_SEP_STR "Kept.cpp"));
+    CHECK(scaffold_create_item(files, scratch, core, kept, error, sizeof(error)));
+    String core_before = str_make("", 0);
+    CHECK(platform_read_file(p, scratch, core, &core_before));
+    String missing_helper = str_concat(p, root, STR(PATH_SEP_STR "no-such-helper.exe"));
+    CHECK(!scaffold_delete(files, scratch, sol_path, core, kept, SCAFFOLD_DELETE_FILE, missing_helper, error,
+                           sizeof(error)));
+    CHECK(strstr(error, "Recycle Bin") != 0 && platform_file_exists(scratch, kept));
+    CHECK(platform_read_file(p, scratch, core, &text) && text == core_before);
+    CHECK(files->used == 0 && scratch->used == 0);
+
+    // A project leaves the solution; its files stay.
+    CHECK(scaffold_delete(files, scratch, sol_path, tools, tools, SCAFFOLD_DELETE_FILE, none, error, sizeof(error)));
+    CHECK(platform_file_exists(scratch, tools));
+    CHECK(platform_read_file(p, scratch, sol_path, &text) && test_count(text, "Tools") == 0 &&
+          test_count(text, "Core.vcxproj") == 1);
+    CHECK(!scaffold_delete(files, scratch, sol_path, tools, tools, SCAFFOLD_DELETE_REMOVE, none, error, sizeof(error)));
+    CHECK(strstr(error, "does not list") != 0);
+
+    Solution sol;
+    CHECK(solution_load(&memory, sol_path, test_capacity(), &sol));
+    CHECK(sol.project_count == 1 && sol.diagnostic_count == 0);
+    b32 has_kept = 0, has_header = 0;
+    for (u32 i = 0; i < sol.item_count; ++i) {
+        if (path_eq(sol.items[i].abs_path, kept)) has_kept = 1;
+        if (path_eq(sol.items[i].abs_path, header)) has_header = 1;
+    }
+    CHECK(has_kept && !has_header);
+    memory_reset_solution(&memory);
+
+    String remove_files[] = { sol_path, core, filters, header, kept, tools,
+                              str_concat(p, tools_dir, STR(PATH_SEP_STR "NuGet.Config")) };
+    for (u32 i = 0; i < ARRAY_COUNT(remove_files); ++i) CHECK(platform_delete_file(scratch, remove_files[i]));
+    String remove_dirs[] = { core_dir, tools_dir, sol_dir, root };
+    for (u32 i = 0; i < ARRAY_COUNT(remove_dirs); ++i) {
+        char path[1024];
+        snprintf(path, sizeof(path), "%.*s", (int)remove_dirs[i].len, remove_dirs[i].data);
+        test_remove_directory(path);
+    }
+    memory_shutdown(&memory);
+}
+
 static void test_scaffold_creates_items(void) {
     Memory memory;
     CHECK(memory_init(&memory, test_budget()));
@@ -4878,6 +5116,17 @@ static void test_workspace_creates_solutions_and_projects(void) {
     CHECK(!workspace_rename(&ws, STR(""), core, source, renamed));
     CHECK(!workspace_create(&ws, SCAFFOLD_RENAME, sol, core, source, 0, STR("")));
     source = renamed;
+    // A delete takes the file out of the project and off the disk.
+    CHECK(workspace_delete(&ws, sol, core, source, SCAFFOLD_DELETE_FILE));
+    workspace_status(&ws, status, sizeof(status));
+    CHECK(ws.state == WORKSPACE_READY || strcmp(status, "Deleting...") == 0);
+    workspace_wait(&ws);
+    CHECK(workspace_ready(&ws) && !platform_file_exists(&memory.scratch, source));
+    CHECK(workspace_take_creation(&ws, &kind, &error, &node) && kind == SCAFFOLD_DELETE && error == 0);
+    for (u32 i = 0; i < ws.tree.count; ++i) CHECK(ws.tree.nodes[i].label != STR("Renamed.cpp"));
+    CHECK(!workspace_delete(&ws, sol, core, source, 7));
+    CHECK(!workspace_delete(&ws, sol, core, STR(""), SCAFFOLD_DELETE_FILE));
+    CHECK(!workspace_create(&ws, SCAFFOLD_DELETE, sol, core, source, 0, STR("")));
     // Bad requests are refused.
     CHECK(!workspace_create(&ws, SCAFFOLD_ITEM, sol, core, STR(""), 0, STR("")));
     CHECK(!workspace_create(&ws, SCAFFOLD_NONE, sol, core, STR(""), 0, STR("")));
@@ -17466,6 +17715,8 @@ int main(int argc, char** argv) {
     test_scaffold_creates_items();
     test_scaffold_rename_text();
     test_scaffold_renames_files();
+    test_scaffold_delete_text();
+    test_scaffold_deletes_files();
     test_scaffold_csharp_text();
     test_scaffold_removes_references();
     test_scaffold_creates_csharp_programs_and_references();
