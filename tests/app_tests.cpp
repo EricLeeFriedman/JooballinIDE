@@ -7,7 +7,7 @@
 // application's windows are driven with window messages.
 //
 // `jooballin_app_tests --benchmark path\to\Solution.slnx [runs]` measures
-// opening a solution from the recent list instead (see README).
+// opening a solution from the recent list instead (see docs/design.md).
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
