@@ -15185,8 +15185,17 @@ static void test_git_publish_worker(void) {
     static u8 root_block[KB(16)];
     Arena root_arena;
     arena_init(&root_arena, root_block, sizeof(root_block), "root");
-    char name[128];
-    snprintf(name, sizeof(name), "jooballin_git_publish_%llu", (unsigned long long)platform_ticks());
+    // The solution must be in no repository (the test runs inside this
+    // one's checkout): the system's temporary folder.
+    const char* temp = getenv("TEMP");
+    if (!temp || !temp[0]) temp = getenv("TMPDIR");
+#if !defined(_WIN32)
+    if (!temp || !temp[0]) temp = "/tmp";
+#endif
+    if (!temp || !temp[0]) temp = ".";
+    char name[1024];
+    snprintf(name, sizeof(name), "%s%sjooballin_git_publish_%llu", temp, PATH_SEP_STR,
+             (unsigned long long)platform_ticks());
     CHECK(test_make_directory(name));
     String root = platform_absolute_path(&root_arena, &scratch, str_cstr(name));
     const char* version[] = { "--version" };
@@ -15194,6 +15203,17 @@ static void test_git_publish_worker(void) {
         printf("git is not installed: the Create Git Repository worker test is skipped\n");
         test_remove_tree(&scratch, root);
         return;
+    }
+    {
+        static GitRepository above;
+        ArenaMark mark = arena_mark(&scratch);
+        b32 inside = git_find_repository(&scratch, root, &above);
+        arena_restore(mark);
+        if (inside) {
+            printf("the temporary folder is in a Git repository: the Create Git Repository worker test is skipped\n");
+            test_remove_tree(&scratch, root);
+            return;
+        }
     }
     String solution = path_join_normalize(&root_arena, root, STR("Game"), PATH_SEP);
     String api = path_join_normalize(&root_arena, root, STR("api"), PATH_SEP);
