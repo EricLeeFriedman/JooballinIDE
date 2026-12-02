@@ -11463,6 +11463,18 @@ static void test_scaffold_cpp_project_references(void) {
     CHECK(!scaffold_create_reference(files, scratch, tests_project, SCAFFOLD_PROJECT_REFERENCE, engine, STR(""),
                                      error, sizeof(error)) &&
           strstr(error, "Engine already builds on this project"));
+    // A project file that is there but does not fit cannot be checked: the
+    // reference is refused, never written unchecked.
+    String tests_before = str_make("", 0);
+    CHECK(platform_read_file(&memory.permanent, scratch, tests_project, &tests_before));
+    Arena tiny;
+    static char tiny_block[2048];
+    arena_init(&tiny, tiny_block, sizeof(tiny_block), "tiny");
+    CHECK(!scaffold_create_reference(files, &tiny, tests_project, SCAFFOLD_PROJECT_REFERENCE, game, STR(""), error,
+                                     sizeof(error)) &&
+          strstr(error, "Not enough memory to check the references"));
+    String tests_after = str_make("", 0);
+    CHECK(platform_read_file(&memory.permanent, scratch, tests_project, &tests_after) && tests_after == tests_before);
     CHECK(files->used == 0 && scratch->used == 0);
     test_remove_tree(&memory.scratch, root);
     memory_shutdown(&memory);

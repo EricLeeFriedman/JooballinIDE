@@ -1917,7 +1917,8 @@ static void test_shell_create(void) {
         CHECK(platform_read_file(&g_arena, &g_app.ui_memory.scratch, core_path, &core_text) &&
               str_find(core_text, STR("<ProjectReference Include=\"..\\Engine\\Engine.vcxproj\">"), 0) !=
                   INVALID_INDEX);
-        // The other way round would make a cycle: refused in the dialog.
+        // The other way round would make a cycle: refused on the loader
+        // thread, which says why in a dialog once the solution has loaded.
         u32 engine_node = INVALID_INDEX;
         for (u32 i = 0; i < ws->tree.count; ++i) {
             if (ws->tree.nodes[i].kind == NODE_PROJECT && ws->tree.nodes[i].label == STR("Engine")) engine_node = i;

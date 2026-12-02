@@ -1759,7 +1759,8 @@ static String scaffold_offline_nuget_config(Arena* arena, Arena* scratch, String
 // Whether the project at `from` reaches the project at `to` through the
 // ProjectReference items of the project files on disk, directly or through
 // other projects (each file is read once). *full is set when the projects
-// to follow do not fit, or `arena` is full: nothing can be said then.
+// to follow do not fit, a project file that exists cannot be read into
+// `scratch`, or `arena` is full: nothing can be said then.
 // Includes with MSBuild properties ($(SolutionDir)...) are not followed.
 static b32 scaffold_reaches(Arena* arena, Arena* scratch, String from, String to, b32* full) {
     *full = 0;
@@ -1773,9 +1774,20 @@ static b32 scaffold_reaches(Arena* arena, Arena* scratch, String from, String to
     for (u32 next = 0; next < count; ++next) {
         ArenaMark scratch_mark = arena_mark(scratch);
         String text = str_make("", 0);
-        // A project that cannot be read references nothing here; building
-        // it says what is wrong with it.
-        if (platform_read_file(scratch, scratch, paths[next], &text)) text = text_decode_to_utf8(scratch, text);
+        // A project that is not there references nothing here (building
+        // says so); one that is there but does not fit cannot be checked.
+        String raw_text = str_make("", 0);
+        b32 read = platform_read_file(scratch, scratch, paths[next], &raw_text);
+        if (read) text = text_decode_to_utf8(scratch, raw_text);
+        if (!read || (!text.len && raw_text.len)) {
+            b32 exists = platform_file_exists(scratch, paths[next]);
+            arena_restore(scratch_mark);
+            if (exists) {
+                *full = 1;
+                return 0;
+            }
+            continue;
+        }
         if (!text.len) {
             arena_restore(scratch_mark);
             continue;
