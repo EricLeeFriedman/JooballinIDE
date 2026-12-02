@@ -337,6 +337,9 @@ static void shell_held_ctrl_tab(b32 shift) {
     }
     set_key_down(VK_SHIFT, 0);
     set_key_down(VK_CONTROL, 1);
+    printf("shell: held ctrl+tab: command %u, active panel %u, cycling %u, cycle %u, recent %u %u, ctrl %d\n",
+           g_app.last_command, g_app.dock.active_document, (u32)g_app.dock.recent_cycling, g_app.dock.recent_cycle,
+           g_app.dock.recent[0], g_app.dock.recent[1], (int)GetKeyState(VK_CONTROL));
 }
 
 // Center of item `index` of popup `level` as last drawn.
@@ -802,6 +805,8 @@ static void test_shell_solution(void) {
         CHECK(app_active_document() == user && ui_has_focus(&g_app.ui, app_document_id(user)));
         // Holding Ctrl, each Tab goes one further (two documents wrap
         // around) and the cycle lasts until Ctrl is released.
+        printf("shell: before held ctrl+tab: doc panel %u, user panel %u, groups %u %u\n", doc->panel, user->panel,
+               g_app.dock.panel_node[doc->panel], g_app.dock.panel_node[user->panel]);
         shell_held_ctrl_tab(0);
         CHECK(app_active_document() == doc && g_app.dock.recent_cycling);
         shell_held_ctrl_tab(0);
