@@ -444,6 +444,17 @@ software rasterizer.
     scroll bar and the wheel scrolls it; it follows the end while it shows
     the end, so scrolling up keeps the view still while output streams in,
     and scrolling back to the end follows again.
+  * A build that ends with errors or warnings shows them in the **Error
+    List** (**View > Error List**), docked with the Output panel, like
+    Visual Studio's: severity, code, description, project, file and line,
+    each diagnostic once, in the order printed. It reads MSBuild's
+    canonical format, which the C++ (cl, link) and C# (csc) compilers and
+    MSBuild print (`a.cpp(12,5): error C2065: ...`), Clang and GCC's
+    (`a.cpp:12:5: error: ...`) and CMake's `CMake Error at ...`. The
+    **Errors** and **Warnings** buttons hide or show each kind. A double
+    click or `Enter` opens the file at the line and column; `F8` and
+    `Shift+F8` (**Build > Next Error**, **Previous Error**) step through
+    them. A double click on such a line in the Output panel opens it too.
   * MSBuild is looked for when the IDE starts (the toolbar says "Finding
     MSBuild..." meanwhile): with `vswhere`, else in Visual Studio's default
     folders under Program Files and Program Files (x86) (Visual Studio 2026,
@@ -652,7 +663,7 @@ software rasterizer.
     from a pipe, never from its command line. Builds made outside CI are
     version 0: they never update or install themselves.
 * **Docking.** Every panel (documents, the Solution Explorers, Details,
-  Renderer Statistics, the Output, Find Results and Terminal panels, the
+  Renderer Statistics, the Output, Error List, Find Results and Terminal panels, the
   welcome page) lives in a docking layout like
   Visual Studio's: drag a tab along its bar to reorder it, or away from it to
   move the panel; guides over the group under the mouse put it into that
@@ -870,7 +881,10 @@ classes, templates, STL, exceptions or RTTI (a few operator overloads such as
   started (`mspdbsrv.exe`, build servers) keeps the pipe open. Output goes
   through a fixed 1 MiB single-producer ring that the UI drains on a timer
   into the Output panel's read-only document, which drops its oldest lines
-  beyond 4 MiB.
+  beyond 4 MiB. The build thread parses each line for errors and warnings
+  into a fixed table (8192 diagnostics, 1 MiB of text, a hash set to keep
+  each once) that the Error List reads as it grows; what does not fit is
+  counted and the list says so.
 * **Terminal** (`src/ide/terminal.h`, `src/ui/ui_terminal.h`). The shell runs on a
   pseudo terminal (`platform_terminal_*`: ConPTY on Windows, looked up at run
   time, a pty on POSIX) in a job object, so it and what it started end with

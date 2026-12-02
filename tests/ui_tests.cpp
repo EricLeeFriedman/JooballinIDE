@@ -1714,21 +1714,24 @@ static void test_editor_view(void) {
     rig_key(&rig, 'Z', UI_MOD_CTRL);
     build_editor(&rig, &view, 0, 0);
 
-    // A double click selects a word; Shift+click extends.
+    // A double click selects a word (and says so, for the Output panel's
+    // jump to an error); Shift+click extends.
     editor_point(&rig, &view, 7, &x, &y);
     rig_move(&rig, x + 1.0f, y);
     ui_input_button(&rig.vp.input, UI_BUTTON_LEFT, 1, 1);
     rig_release(&rig, UI_BUTTON_LEFT);
-    build_editor(&rig, &view, 0, 0);
+    UiEditorResult clicked = build_editor(&rig, &view, 0, 0);
     CHECK(g_editor.carets[0].anchor == 7 && g_editor.carets[0].head == 11);
+    CHECK(clicked.pressed && clicked.double_clicked);
     editor_point(&rig, &view, 2, &x, &y);
     rig_move(&rig, x, y);
     rig.vp.input.modifiers = UI_MOD_SHIFT;
     rig_press(&rig, UI_BUTTON_LEFT);
     rig_release(&rig, UI_BUTTON_LEFT);
-    build_editor(&rig, &view, 0, 0);
+    clicked = build_editor(&rig, &view, 0, 0);
     rig.vp.input.modifiers = 0;
     CHECK(g_editor.carets[0].anchor == 7 && g_editor.carets[0].head == 2);
+    CHECK(clicked.pressed && !clicked.double_clicked);
     // A drag selects from the press to the mouse.
     editor_point(&rig, &view, 1, &x, &y);
     rig_move(&rig, x, y);

@@ -177,6 +177,97 @@ b32 build_is_console_program(String header);
 void build_count_line(String line, u32* errors, u32* warnings);
 
 // ---------------------------------------------------------------------------
+// Diagnostics: the errors and warnings of a build, for the Error List.
+//
+// A line of build output is a diagnostic when it is in MSBuild's canonical
+// format, which the C++ (cl, link, rc) and C# (csc) compilers and MSBuild
+// itself print:
+//   C:\src\a.cpp(12,5): error C2065: 'x': undeclared identifier [C:\src\a.vcxproj]
+//   C:\src\Program.cs(10,17): warning CS0168: The variable 'e' is declared but never used [C:\src\App.csproj]
+//   LINK : fatal error LNK1104: cannot open file 'a.exe'
+//   cl : Command line warning D9002 : ignoring unknown option '/foo'
+// or in the format of Clang and GCC (CMake builds), "a.cpp:12:5: error: ...",
+// or is CMake's own "CMake Error at CMakeLists.txt:3 (add_executable):".
+// Leading spaces and MSBuild's node prefix ("3>") are skipped. Notes are not
+// diagnostics.
+
+enum BuildSeverity {
+    BUILD_SEVERITY_ERROR = 0,
+    BUILD_SEVERITY_WARNING,
+};
+
+// One parsed line. The strings are slices of the line.
+struct BuildDiagnosticLine {
+    u32    severity;   // BuildSeverity
+    String file;       // as written (may be relative); the tool ("LINK") when there is no location
+    u32    line;       // 1-based; 0 when the diagnostic has no location
+    u32    column;     // 1-based; 0 when not given
+    String code;       // "C2065", "CS1002", "" when none
+    String message;
+    String project;    // the project MSBuild names at the end ("C:\src\a.vcxproj"), "" when none
+};
+
+// Returns 0 when the line is not an error or a warning.
+b32 build_parse_diagnostic(String line, BuildDiagnosticLine* out);
+
+#define BUILD_DIAGNOSTICS_CAPACITY 8192
+#define BUILD_DIAGNOSTICS_SLOTS (BUILD_DIAGNOSTICS_CAPACITY * 2)   // power of two
+#define BUILD_DIAGNOSTICS_TEXT MB(1)
+
+// A kept diagnostic. Its strings are ranges of BuildDiagnostics::text.
+struct BuildDiagnostic {
+    u32 severity;
+    u32 line;
+    u32 column;
+    u32 file, file_length;         // absolute when the diagnostic has a location
+    u32 code, code_length;
+    u32 message, message_length;
+    u32 project, project_length;
+};
+
+// The diagnostics of one build in the order they were printed, each once
+// (a header's warning that every source file repeats is kept once, as in
+// Visual Studio). One thread adds them while another reads: an entry below
+// `count` never changes until the table is cleared. When the table is full,
+// further diagnostics are counted in `dropped` instead.
+struct BuildDiagnostics {
+    BuildDiagnostic* items;   // BUILD_DIAGNOSTICS_CAPACITY
+    u32*             slots;   // BUILD_DIAGNOSTICS_SLOTS: 1 + item index, 0 for empty
+    char*            text;    // BUILD_DIAGNOSTICS_TEXT
+    u32              text_used;
+    volatile u32     count;
+    volatile u32     dropped;
+};
+
+u64    build_diagnostics_memory_required(void);
+b32    build_diagnostics_init(BuildDiagnostics* d, Arena* arena);
+// Only while nothing reads the table.
+void   build_diagnostics_clear(BuildDiagnostics* d);
+// Adds a parsed line. A relative file is taken relative to `base_dir` (the
+// folder the build ran in); `scratch` holds the joined path while it is
+// copied. Returns 1 when the diagnostic was added, 0 when it was already
+// there or did not fit.
+b32    build_diagnostics_add(BuildDiagnostics* d, Arena* scratch, const BuildDiagnosticLine* line, String base_dir);
+inline u32 build_diagnostics_count(BuildDiagnostics* d) { return atomic_load_u32(&d->count); }
+inline String build_diagnostic_file(const BuildDiagnostics* d, const BuildDiagnostic* g) {
+    return str_make(d->text + g->file, g->file_length);
+}
+inline String build_diagnostic_code(const BuildDiagnostics* d, const BuildDiagnostic* g) {
+    return str_make(d->text + g->code, g->code_length);
+}
+inline String build_diagnostic_message(const BuildDiagnostics* d, const BuildDiagnostic* g) {
+    return str_make(d->text + g->message, g->message_length);
+}
+inline String build_diagnostic_project(const BuildDiagnostics* d, const BuildDiagnostic* g) {
+    return str_make(d->text + g->project, g->project_length);
+}
+// The diagnostic printed on a line of output, resolved like
+// build_diagnostics_add (the Output panel's double click). The strings are
+// in `arena`. Returns 0 when the line is not a diagnostic with a location.
+b32    build_diagnostic_location(Arena* arena, String line, String base_dir, String* file, u32* line_number,
+                                 u32* column);
+
+// ---------------------------------------------------------------------------
 // CMake.
 
 // The build tree of a configuration: <folder>/out/build/jooballin-<platform>-<configuration>
@@ -372,8 +463,10 @@ struct BuildRunner {
     Arena           project;
     BuildEvaluation evaluation;
     b32             nmake;     // the request runs NMake command lines
-    char         line[1024];   // partial output line, for counting errors
+    char         line[4096];   // partial output line, for counting errors
     u32          line_length;
+    // The build's errors and warnings (the UI reads them while it runs).
+    BuildDiagnostics diagnostics;
     Arena        scratch;
     b32          started;
 };
@@ -402,6 +495,9 @@ inline b32 build_runner_busy(BuildRunner* r) {
 // Ends the build (and every process it started). The request finishes as
 // cancelled.
 void build_runner_cancel(BuildRunner* r);
+// The folder a request's tools run in, which relative paths in their
+// output are relative to: the project's (the opened folder for CMake).
+String build_request_directory(const BuildRequest* request);
 // Moves output written so far into `out`; returns the bytes copied.
 u32  build_runner_read(BuildRunner* r, char* out, u32 capacity);
 // The program Start ran: whether it still runs, and stopping it.

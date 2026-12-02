@@ -601,6 +601,285 @@ void build_count_line(String line, u32* errors, u32* warnings) {
 }
 
 // ---------------------------------------------------------------------------
+// Diagnostics.
+
+// Reads decimal digits at *at; 0 when there are none or the number is
+// absurdly large.
+static b32 diag_number(String s, u32* at, u32* out) {
+    u32 i = *at, value = 0;
+    while (i < s.len && s.data[i] >= '0' && s.data[i] <= '9') {
+        if (value > 99999999u) return 0;
+        value = value * 10 + (u32)(s.data[i] - '0');
+        ++i;
+    }
+    if (i == *at) return 0;
+    *at = i;
+    *out = value;
+    return 1;
+}
+
+static b32 diag_is_digit(char c) {
+    return c >= '0' && c <= '9';
+}
+
+// Splits an origin into the file and its location: "a.cpp(12)",
+// "a.cpp(12,5)", "a.cpp(12,5,12,9)", "a.cpp(12-14)" (MSBuild), "a.cpp:12"
+// or "a.cpp:12:5" (Clang, GCC, CMake). Without one, the file is the origin.
+static void diag_location(String origin, String* file, u32* line, u32* column) {
+    *file = origin;
+    *line = 0;
+    *column = 0;
+    if (origin.len > 2 && origin.data[origin.len - 1] == ')') {
+        u32 open = str_find_last_char(origin, '(');
+        if (open == INVALID_INDEX || open == 0) return;
+        for (u32 i = open + 1; i + 1 < origin.len; ++i) {
+            char c = origin.data[i];
+            if (!diag_is_digit(c) && c != ',' && c != '-') return;
+        }
+        u32 at = open + 1, l = 0, c = 0;
+        if (!diag_number(origin, &at, &l)) return;
+        if (at < origin.len && origin.data[at] == ',') {
+            ++at;
+            if (!diag_number(origin, &at, &c)) c = 0;
+        }
+        String name = str_trim(str_prefix(origin, open));
+        if (!name.len) return;
+        *file = name;
+        *line = l;
+        *column = c;
+        return;
+    }
+    // Trailing ":<digits>", up to twice.
+    u32 numbers[2] = { 0, 0 };
+    u32 count = 0;
+    u32 end = origin.len;
+    while (count < 2) {
+        u32 i = end;
+        while (i > 0 && diag_is_digit(origin.data[i - 1])) --i;
+        if (i == end || i < 2 || origin.data[i - 1] != ':') break;
+        u32 at = i, value = 0;
+        if (!diag_number(origin, &at, &value)) break;
+        numbers[count++] = value;
+        end = i - 1;
+    }
+    // "C:12" is a drive, not a file and a line.
+    if (count == 0 || end < 2) return;
+    *file = str_prefix(origin, end);
+    *line = numbers[count - 1];
+    *column = count == 2 ? numbers[0] : 0;
+}
+
+static b32 diag_word_is(String word, const char* text) {
+    return str_eq_nocase(word, str_cstr(text));
+}
+
+static b32 diag_code_valid(String code) {
+    if (code.len == 0 || code.len > 32) return 0;
+    for (u32 i = 0; i < code.len; ++i) {
+        char c = code.data[i];
+        b32 ok = diag_is_digit(c) || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';
+        if (!ok) return 0;
+    }
+    return 1;
+}
+
+// The last word of `s` (trimmed), with what comes before it in *before.
+static String diag_last_word(String s, String* before) {
+    s = str_trim(s);
+    u32 i = s.len;
+    while (i > 0 && !char_is_space(s.data[i - 1])) --i;
+    *before = str_trim(str_prefix(s, i));
+    return str_skip(s, i);
+}
+
+// "[subcategory] error|warning [code]": the severity and code, or 0.
+static b32 diag_category(String segment, u32* severity, String* code) {
+    String before = str_make("", 0);
+    String last = diag_last_word(segment, &before);
+    String category = last;
+    *code = str_make("", 0);
+    if (!diag_word_is(last, "error") && !diag_word_is(last, "warning")) {
+        if (!diag_code_valid(last)) return 0;
+        String rest = str_make("", 0);
+        category = diag_last_word(before, &rest);
+        *code = last;
+    }
+    if (diag_word_is(category, "error")) *severity = BUILD_SEVERITY_ERROR;
+    else if (diag_word_is(category, "warning")) *severity = BUILD_SEVERITY_WARNING;
+    else return 0;
+    return 1;
+}
+
+b32 build_parse_diagnostic(String line, BuildDiagnosticLine* out) {
+    memset(out, 0, sizeof(*out));
+    line = str_trim(line);
+    // MSBuild's node prefix in parallel builds ("12>").
+    u32 digits = 0;
+    while (digits < line.len && diag_is_digit(line.data[digits])) ++digits;
+    if (digits && digits < line.len && line.data[digits] == '>') line = str_trim(str_skip(line, digits + 1));
+    if (!line.len) return 0;
+
+    // CMake's own: "CMake Error at CMakeLists.txt:3 (add_executable):",
+    // "CMake Warning (dev) at CMakeLists.txt:5 (project):"; what went wrong
+    // follows on the next lines.
+    if (str_starts_with(line, STR("CMake Error")) || str_starts_with(line, STR("CMake Warning"))) {
+        out->severity = str_starts_with(line, STR("CMake Error")) ? BUILD_SEVERITY_ERROR : BUILD_SEVERITY_WARNING;
+        String message = line;
+        if (message.len && message.data[message.len - 1] == ':') --message.len;
+        out->message = str_trim(message);
+        u32 at = str_find(message, STR(" at "), 0);
+        if (at != INVALID_INDEX) {
+            String where = str_skip(message, at + 4);
+            u32 paren = str_find(where, STR(" ("), 0);
+            if (paren != INVALID_INDEX) where = str_prefix(where, paren);
+            diag_location(str_trim(where), &out->file, &out->line, &out->column);
+            if (!out->line) out->file = str_make("", 0);
+        }
+        return 1;
+    }
+
+    // "origin : [subcategory] category [code] : text". A Windows path
+    // never holds ": ", so the first one ends the origin.
+    u32 colon = str_find(line, STR(": "), 0);
+    if (colon == INVALID_INDEX) return 0;
+    String origin = str_trim(str_prefix(line, colon));
+    String rest = str_skip(line, colon + 2);
+    u32 end = str_find_char(rest, ':', 0);
+    if (end == INVALID_INDEX) return 0;
+    if (!diag_category(str_prefix(rest, end), &out->severity, &out->code)) return 0;
+    // Clang and GCC: "a.cpp:12:5: error: ..." needs a location.
+    diag_location(origin, &out->file, &out->line, &out->column);
+    String message = str_trim(str_skip(rest, end + 1));
+    // MSBuild names the project at the end: "... [C:\src\a.vcxproj]".
+    if (message.len && message.data[message.len - 1] == ']') {
+        u32 open = str_find_last_char(message, '[');
+        if (open != INVALID_INDEX && open > 0 && message.data[open - 1] == ' ') {
+            String project = str_make(message.data + open + 1, message.len - open - 2);
+            if (str_ends_with_nocase(project, STR("proj"))) {
+                out->project = project;
+                message = str_trim(str_prefix(message, open));
+            }
+        }
+    }
+    out->message = message;
+    return 1;
+}
+
+u64 build_diagnostics_memory_required(void) {
+    return (u64)sizeof(BuildDiagnostic) * BUILD_DIAGNOSTICS_CAPACITY + (u64)sizeof(u32) * BUILD_DIAGNOSTICS_SLOTS +
+           BUILD_DIAGNOSTICS_TEXT + 3 * 64;
+}
+
+b32 build_diagnostics_init(BuildDiagnostics* d, Arena* arena) {
+    memset(d, 0, sizeof(*d));
+    d->items = (BuildDiagnostic*)arena_push(arena, (u64)sizeof(BuildDiagnostic) * BUILD_DIAGNOSTICS_CAPACITY, 64);
+    d->slots = (u32*)arena_push(arena, (u64)sizeof(u32) * BUILD_DIAGNOSTICS_SLOTS, 64);
+    d->text = (char*)arena_push(arena, BUILD_DIAGNOSTICS_TEXT, 64);
+    if (!d->items || !d->slots || !d->text) return 0;
+    build_diagnostics_clear(d);
+    return 1;
+}
+
+void build_diagnostics_clear(BuildDiagnostics* d) {
+    if (!d->slots) return;
+    memset(d->slots, 0, sizeof(u32) * BUILD_DIAGNOSTICS_SLOTS);
+    d->text_used = 0;
+    atomic_store_u32(&d->dropped, 0);
+    atomic_store_u32(&d->count, 0);
+}
+
+static u64 diag_hash(u64 hash, String s) {
+    for (u32 i = 0; i < s.len; ++i) hash = (hash ^ (u8)s.data[i]) * 1099511628211ull;
+    return (hash ^ 0xFF) * 1099511628211ull;
+}
+
+static b32 diag_append(BuildDiagnostics* d, String s, u32* offset, u32* length) {
+    if (s.len > BUILD_DIAGNOSTICS_TEXT - d->text_used) return 0;
+    memcpy(d->text + d->text_used, s.data, s.len);
+    *offset = d->text_used;
+    *length = s.len;
+    d->text_used += s.len;
+    return 1;
+}
+
+// A relative file of a diagnostic with a location, relative to `base_dir`.
+static String diag_resolve(Arena* scratch, String file, u32 line, String base_dir) {
+    if (!line || !file.len || path_is_absolute(file) || !base_dir.len) return file;
+    String joined = path_join_normalize(scratch, base_dir, file, PATH_SEP);
+    return joined.len ? joined : file;
+}
+
+b32 build_diagnostics_add(BuildDiagnostics* d, Arena* scratch, const BuildDiagnosticLine* line, String base_dir) {
+    if (!d->items) return 0;
+    ArenaMark mark = arena_mark(scratch);
+    String file = diag_resolve(scratch, line->file, line->line, base_dir);
+    u64 hash = 1469598103934665603ull;
+    hash = (hash ^ line->severity) * 1099511628211ull;
+    hash = (hash ^ line->line) * 1099511628211ull;
+    hash = (hash ^ line->column) * 1099511628211ull;
+    hash = diag_hash(hash, file);
+    hash = diag_hash(hash, line->code);
+    hash = diag_hash(hash, line->message);
+    u32 count = d->count;   // this thread is the only writer
+    u32 mask = BUILD_DIAGNOSTICS_SLOTS - 1;
+    u32 slot = (u32)(hash ^ (hash >> 32)) & mask;
+    for (;;) {
+        u32 held = d->slots[slot];
+        if (held == 0) break;
+        const BuildDiagnostic* g = &d->items[held - 1];
+        if (g->severity == line->severity && g->line == line->line && g->column == line->column &&
+            build_diagnostic_file(d, g) == file && build_diagnostic_code(d, g) == line->code &&
+            build_diagnostic_message(d, g) == line->message) {
+            arena_restore(mark);
+            return 0;
+        }
+        slot = (slot + 1) & mask;
+    }
+    u32 used = d->text_used;
+    BuildDiagnostic* g = count < BUILD_DIAGNOSTICS_CAPACITY ? &d->items[count] : 0;
+    b32 ok = g != 0;
+    if (ok) {
+        memset(g, 0, sizeof(*g));
+        g->severity = line->severity;
+        g->line = line->line;
+        g->column = line->column;
+        ok = diag_append(d, file, &g->file, &g->file_length) &&
+             diag_append(d, line->code, &g->code, &g->code_length) &&
+             diag_append(d, line->message, &g->message, &g->message_length) &&
+             diag_append(d, line->project, &g->project, &g->project_length);
+    }
+    arena_restore(mark);
+    if (!ok) {
+        d->text_used = used;
+        atomic_add_u32(&d->dropped, 1);
+        return 0;
+    }
+    d->slots[slot] = count + 1;
+    atomic_store_u32(&d->count, count + 1);
+    return 1;
+}
+
+b32 build_diagnostic_location(Arena* arena, String line, String base_dir, String* file, u32* line_number,
+                              u32* column) {
+    BuildDiagnosticLine parsed;
+    memset(&parsed, 0, sizeof(parsed));
+    if (!build_parse_diagnostic(line, &parsed) || !parsed.line || !parsed.file.len) return 0;
+    String resolved = path_is_absolute(parsed.file) || !base_dir.len
+                          ? str_copy(arena, parsed.file)
+                          : path_join_normalize(arena, base_dir, parsed.file, PATH_SEP);
+    if (!resolved.len) return 0;
+    *file = resolved;
+    *line_number = parsed.line;
+    *column = parsed.column;
+    return 1;
+}
+
+String build_request_directory(const BuildRequest* request) {
+    return request->kind == PROJECT_KIND_CMAKE ? str_cstr(request->source_dir)
+                                               : path_directory(str_cstr(request->project_path));
+}
+
+// ---------------------------------------------------------------------------
 // Finding MSBuild.
 
 // The major version a Visual Studio folder stands for: years up to 2022,
@@ -753,10 +1032,17 @@ static void runner_output(BuildRunner* r, const char* data, u32 size) {
     for (u32 i = 0; i < size; ++i) {
         char c = data[i];
         if (c == '\n') {
+            String line = str_make(r->line, r->line_length);
+            if (line.len && line.data[line.len - 1] == '\r') --line.len;
             u32 errors = r->errors, warnings = r->warnings;
-            build_count_line(str_make(r->line, r->line_length), &errors, &warnings);
+            build_count_line(line, &errors, &warnings);
             atomic_store_u32(&r->errors, errors);
             atomic_store_u32(&r->warnings, warnings);
+            BuildDiagnosticLine diagnostic;
+            memset(&diagnostic, 0, sizeof(diagnostic));
+            if (build_parse_diagnostic(line, &diagnostic)) {
+                build_diagnostics_add(&r->diagnostics, &r->scratch, &diagnostic, build_request_directory(&r->request));
+            }
             r->line_length = 0;
         } else if (r->line_length < sizeof(r->line)) {
             r->line[r->line_length++] = c;
@@ -1264,7 +1550,7 @@ static void runner_thread(void* data) {
 
 u64 build_runner_memory_required(void) {
     return BUILD_RING_CAPACITY + BUILD_QUERY_CAPACITY + BUILD_SCRATCH_CAPACITY + BUILD_COMMAND_CAPACITY +
-           BUILD_EVAL_CAPACITY + 5 * 64;
+           BUILD_EVAL_CAPACITY + 5 * 64 + build_diagnostics_memory_required();
 }
 
 b32 build_runner_init(BuildRunner* r, Arena* arena, String msbuild_override, String toolchain_file,
@@ -1278,6 +1564,7 @@ b32 build_runner_init(BuildRunner* r, Arena* arena, String msbuild_override, Str
     void* scratch = arena_push(arena, BUILD_SCRATCH_CAPACITY, 64);
     void* project = arena_push(arena, BUILD_EVAL_CAPACITY, 64);
     if (!r->ring || !r->query || !r->command || !scratch || !project) return 0;
+    if (!build_diagnostics_init(&r->diagnostics, arena)) return 0;
     arena_init(&r->scratch, scratch, BUILD_SCRATCH_CAPACITY, "build");
     arena_init(&r->project, project, BUILD_EVAL_CAPACITY, "build project");
     if (msbuild_override.len) {
@@ -1328,6 +1615,7 @@ b32 build_runner_start(BuildRunner* r, const BuildRequest* request) {
     r->program_name[0] = 0;
     r->message[0] = 0;
     r->line_length = 0;
+    build_diagnostics_clear(&r->diagnostics);
     atomic_store_u32(&r->cancel, 0);
     atomic_store_u32(&r->errors, 0);
     atomic_store_u32(&r->warnings, 0);

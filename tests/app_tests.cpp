@@ -2179,7 +2179,13 @@ static int fake_msbuild(int argc, char** argv) {
     }
     for (int i = 2; i < argc; ++i) printf("arg: %s\r\n", argv[i]);
     if (strcmp(configuration, "Broken") == 0) {
-        printf("Game.cpp(3): error C2065: 'y': undeclared identifier\r\n");
+        // MSBuild runs in the project's folder; the warning comes twice, as
+        // a header's does from every source file that includes it.
+        char dir[MAX_PATH];
+        if (!GetCurrentDirectoryA(MAX_PATH, dir)) dir[0] = 0;
+        printf("Game.cpp(2,12): error C2065: 'y': undeclared identifier [%s\\Game.vcxproj]\r\n", dir);
+        printf("Game.cpp(1): warning C4100: 'argc': unreferenced parameter\r\n");
+        printf("Game.cpp(1): warning C4100: 'argc': unreferenced parameter\r\n");
         return 1;
     }
     printf("  Game.vcxproj -> Game.exe\r\n");
@@ -2266,7 +2272,7 @@ static void test_shell_build(void) {
         "</ItemGroup></Project>";
     CHECK(shell_write_file(dir, L"Game.vcxproj", project));
     CHECK(shell_write_file(dir, L"Tool.vcxproj", project));
-    CHECK(shell_write_file(dir, L"Game.cpp", "int main() { return 0; }\n"));
+    CHECK(shell_write_file(dir, L"Game.cpp", "int main() {\n    return y;\n}\n"));
     CHECK(shell_write_file(dir, L"Game.sln",
         "Microsoft Visual Studio Solution File, Format Version 12.00\r\n"
         "Project(\"{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}\") = \"Tool\", \"Tool.vcxproj\", \"{A1}\"\r\nEndProject\r\n"
@@ -2400,6 +2406,60 @@ static void test_shell_build(void) {
     CHECK(g_app.build.result == BUILD_RESULT_FAILED && g_app.build.errors == 1);
     CHECK(shell_output_has("error C2065") && shell_output_has("========== Build failed: 1 error"));
     CHECK(GetFileAttributesW(marker) == INVALID_FILE_ATTRIBUTES);   // nothing was started
+
+    printf("shell: error list\n");
+    // The build ended with errors: the Error List shows them, each once,
+    // docked with the Output panel.
+    u32 errors_panel = dock_find(&g_app.dock, APP_PANEL_ERROR_LIST, 0);
+    CHECK(errors_panel != INVALID_INDEX && dock_panel_shown(&g_app.dock, errors_panel));
+    CHECK(errors_panel != INVALID_INDEX &&
+          g_app.dock.panel_node[errors_panel] == g_app.dock.panel_node[dock_find(&g_app.dock, APP_PANEL_OUTPUT, 0)]);
+    CHECK(g_app.error_row_count == 2 && g_app.error_errors == 1 && g_app.error_warnings == 1);
+    char cell[64];
+    CHECK(app_error_cell(0, 0, 0, cell, sizeof(cell)) == STR("Error"));
+    CHECK(app_error_cell(0, 0, 1, cell, sizeof(cell)) == STR("C2065"));
+    CHECK(app_error_cell(0, 0, 2, cell, sizeof(cell)) == STR("'y': undeclared identifier"));
+    CHECK(app_error_cell(0, 0, 3, cell, sizeof(cell)) == STR("Game"));
+    CHECK(app_error_cell(0, 0, 4, cell, sizeof(cell)) == STR("Game.cpp"));
+    CHECK(app_error_cell(0, 0, 5, cell, sizeof(cell)) == STR("2"));
+    CHECK(app_error_cell(0, 1, 0, cell, sizeof(cell)) == STR("Warning"));
+    // Enter (like a double click) opens the file at the error's line and
+    // column, with the keyboard.
+    settle_shell();
+    ui_set_focus(&g_app.ui, app_error_list_id());
+    g_app.errors_list.selected = 0;
+    shell_key(VK_RETURN);
+    AppDocument* game = app_active_document();
+    CHECK(game && str_ends_with_nocase(str_cstr(game->path), STR("Game.cpp")));
+    CHECK(game && game->editor.carets[0].head == 24 && ui_has_focus(&g_app.ui, app_document_id(game)));
+    // F8 goes to the next entry, Shift+F8 back.
+    shell_key(VK_F8);
+    CHECK(g_app.errors_list.selected == 1 && game && game->editor.carets[0].head == 0);
+    set_key_down(VK_SHIFT, 1);
+    shell_key(VK_F8);
+    set_key_down(VK_SHIFT, 0);
+    CHECK(g_app.errors_list.selected == 0 && game && game->editor.carets[0].head == 24);
+    // The filter buttons hide and show warnings.
+    app_show_error_list(0);
+    settle_shell();
+    require(shell_hit("error list warnings", &x, &y), "warnings filter");
+    shell_click(x, y);
+    CHECK(g_app.error_row_count == 1 && g_app.error_hide_warnings);
+    shell_click(x, y);
+    CHECK(g_app.error_row_count == 2 && !g_app.error_hide_warnings);
+    // A double click on the error in the Output panel opens it there too.
+    if (game) editor_set_caret(&game->editor, 0, 0);
+    String output_text = editor_text(&g_app.output.editor);
+    u32 error_at = str_find(output_text, STR("Game.cpp(2,12)"), 0);
+    CHECK(error_at != INVALID_INDEX);
+    if (error_at != INVALID_INDEX) {
+        editor_set_caret(&g_app.output.editor, error_at + 3, error_at + 3);
+        app_output_open_line();
+        settle_shell();
+        CHECK(app_active_document() == game && game && game->editor.carets[0].head == 24);
+    }
+    app_execute(APP_CMD_CLOSE_TAB);
+    settle_shell();
 
     printf("shell: toolbar choices persist\n");
     selection->config = build_find_config(sol, STR("Release"), STR("x64"));
@@ -2573,16 +2633,16 @@ static void test_shell_window(void) {
     CHECK(w->viewport.menu_bar_open == 2 && w->viewport.popup_count == 1);
     s32 item = (s32)m->popup_item_height;
     s32 sep = (s32)m->separator_height;
-    // Solution Explorer, New Solution Explorer View, Output, Terminal, Find
-    // Results, Git Changes | Navigate Backward, Navigate Forward | Expand
-    // All, Collapse All | Zoom In, Zoom Out, Reset Zoom | Renderer
-    // Statistics, Dark Mode | Reset Layout.
-    const u32 view_heights[] = { (u32)item, (u32)item, (u32)item, (u32)item, (u32)item, (u32)item,
+    // Solution Explorer, New Solution Explorer View, Error List, Output,
+    // Terminal, Find Results, Git Changes | Navigate Backward, Navigate
+    // Forward | Expand All, Collapse All | Zoom In, Zoom Out, Reset Zoom |
+    // Renderer Statistics, Dark Mode | Reset Layout.
+    const u32 view_heights[] = { (u32)item, (u32)item, (u32)item, (u32)item, (u32)item, (u32)item, (u32)item,
                                  (u32)sep,  (u32)item, (u32)item, (u32)sep,  (u32)item, (u32)item,
                                  (u32)sep,  (u32)item, (u32)item, (u32)item, (u32)sep,  (u32)item,
                                  (u32)item, (u32)sep,  (u32)item };
     s32 ix, iy;
-    shell_popup_item(0, view_heights, 18, &ix, &iy);
+    shell_popup_item(0, view_heights, 19, &ix, &iy);
     CHECK(!g_app.ui.light);
     shell_click(ix, iy);
     CHECK(g_app.ui.light && g_app.last_command == APP_CMD_DARK_MODE);

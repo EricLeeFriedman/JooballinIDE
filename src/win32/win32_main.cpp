@@ -215,6 +215,9 @@ enum AppCommand {
     APP_CMD_BUILD_STOP,           // cancel the build, or stop the program started (Shift+F5)
     APP_CMD_SHOW_OUTPUT,          // Ctrl+Alt+O
     APP_CMD_SHOW_FIND_RESULTS,
+    APP_CMD_SHOW_ERROR_LIST,      // View > Error List
+    APP_CMD_NEXT_ERROR,           // the Error List's next entry with a location, opened (F8)
+    APP_CMD_PREVIOUS_ERROR,       // and the one before (Shift+F8)
     APP_CMD_SHOW_TERMINAL,        // Ctrl+`
     APP_CMD_LIST_MEMBERS,         // Ctrl+J (the editor's keys)
     APP_CMD_PARAMETER_INFO,       // Ctrl+Shift+Space
@@ -245,7 +248,7 @@ enum AppCommand {
     APP_CMD_UPDATE_RESTART,       // restart on the new (or installed) build
     APP_CMD_UPDATE_INSTALL,       // copy the IDE to the install folder for this user
     APP_CMD_UPDATE_SHOW_MESSAGE,  // what the updater said last, in a message box
-    APP_CMD_RECENT_BASE = 100,   // + index into the recent list
+    APP_CMD_RECENT_BASE = 150,   // + index into the recent list
     APP_CMD_CLOSE_WINDOW_BASE = 200,   // + floating window: close it and its panels
     APP_CMD_GIT_SIGN_OUT_BASE = 300,   // + index into the GitHub accounts
     APP_CMD_UPDATE_FREQUENCY_BASE = 400,   // + UpdateFrequency
@@ -265,13 +268,14 @@ enum AppPanelKind {
     APP_PANEL_TERMINAL,          // the shell
     APP_PANEL_GIT_DIFF,          // Compare with Remote: the files that differ from the remote branch
     APP_PANEL_GIT_CHANGES,       // Git Changes: what differs from HEAD, to stage, undo and commit
+    APP_PANEL_ERROR_LIST,        // the build's errors and warnings
     APP_PANEL_KINDS,
 };
 
 // Names in the saved layout.
 static const char* const g_panel_names[APP_PANEL_KINDS] = {
     "document", "welcome", "details", "solution-explorer", "statistics", "output", "find-results", "terminal",
-    "git-diff", "git-changes",
+    "git-diff", "git-changes", "error-list",
 };
 
 struct AppDocument;
@@ -552,6 +556,20 @@ struct App {
     AppDocument output;
     char*       output_chunk;        // APP_OUTPUT_CHUNK
     b32         output_cr;           // the last chunk ended with a carriage return
+
+    // The Error List: the build's diagnostics (BuildRunner::diagnostics)
+    // that its filters show, as indexes into them in the order printed.
+    // Rows are added as diagnostics arrive and made again when a filter
+    // changes.
+    UiListView  errors_list;
+    u32*        error_rows;          // BUILD_DIAGNOSTICS_CAPACITY
+    u32         error_row_count;
+    u32         error_seen;          // diagnostics looked at
+    u32         error_errors;        // of those: errors
+    u32         error_warnings;      //           and warnings
+    b32         error_hide_errors;   // the filter buttons, both shown by default
+    b32         error_hide_warnings;
+    b32         error_pending;       // a build started that has not been seen to end
 
     // The terminal: the shell's runner and the screen its output draws. The
     // shell starts when the panel first shows, in the solution's folder (the
@@ -936,7 +954,8 @@ static void app_check_layout(void) {
         u32 kind = d->panel_kind[p];
         b32 ok = (kind == APP_PANEL_EXPLORER && d->panel_instance[p] < APP_EXPLORER_VIEWS) ||
                  ((kind == APP_PANEL_STATISTICS || kind == APP_PANEL_OUTPUT || kind == APP_PANEL_FIND_RESULTS ||
-                   kind == APP_PANEL_TERMINAL || kind == APP_PANEL_GIT_DIFF || kind == APP_PANEL_GIT_CHANGES) &&
+                   kind == APP_PANEL_TERMINAL || kind == APP_PANEL_GIT_DIFF || kind == APP_PANEL_GIT_CHANGES ||
+                   kind == APP_PANEL_ERROR_LIST) &&
                   d->panel_instance[p] == 0);
         if (!ok) dock_panel_remove(d, p);
     }
@@ -2672,7 +2691,7 @@ static void app_build_timer(u32 ms) {
     }
 }
 
-// The one panel of a bottom tool kind (Output, Find Results, Terminal),
+// The one panel of a bottom tool kind (Output, Error List, Find Results, Terminal),
 // shown. A missing one is made where another of them is docked, as another
 // tab of its group, else along the bottom of the main window (the terminal:
 // under the documents, as in the default layout). INVALID_INDEX when the
@@ -2687,7 +2706,8 @@ static u32 app_show_bottom_panel(u32 kind) {
     if (panel == INVALID_INDEX) {
         panel = dock_panel_add(d, kind, 0, 0);
         if (panel == INVALID_INDEX) return INVALID_INDEX;
-        static const u32 companions[] = { APP_PANEL_TERMINAL, APP_PANEL_OUTPUT, APP_PANEL_FIND_RESULTS };
+        static const u32 companions[] = { APP_PANEL_TERMINAL, APP_PANEL_OUTPUT, APP_PANEL_FIND_RESULTS,
+                                          APP_PANEL_ERROR_LIST };
         u32 group = INVALID_INDEX;
         for (u32 i = 0; i < ARRAY_COUNT(companions) && group == INVALID_INDEX; ++i) {
             if (companions[i] != kind) group = app_docked_group(companions[i]);
@@ -2733,6 +2753,232 @@ static void app_output_append(String text) {
     app_dirty();
 }
 
+// ---------------------------------------------------------------------------
+// The Error List: the errors and warnings of the last build, like Visual
+// Studio's, in a tool panel docked with the Output panel. It shows itself
+// when a build ends with any. A double click, Enter or F8 opens the file at
+// the line; so does a double click on such a line in the Output panel.
+
+static UiId app_error_list_id(void) {
+    return ui_id(&g_app.ui, STR("error list"));
+}
+
+// Puts the caret of a document at a 1-based line and column (0: the start
+// of the line) and shows it a few lines below the top.
+static void app_document_go_to(AppDocument* doc, u32 line, u32 column) {
+    EditorBuffer* e = &doc->editor;
+    if (!e->line_count) return;
+    u32 index = MIN(MAX(line, 1u), e->line_count) - 1;
+    String text = editor_line(e, index);
+    u32 at = editor_line_start(e, index) + app_utf16_to_byte(text, column ? column - 1 : 0);
+    editor_set_caret(e, at, at);
+    f32 line_h = MAX(ceilf(g_app.ui.font[UI_FONT_CODE].line_height), 1.0f);
+    doc->view.scroll_y = (f32)(index > 5 ? index - 5 : 0) * line_h;
+    doc->view.reveal = 1;
+    app_dirty();
+}
+
+// Opens a file of a diagnostic at its line (the solution's node when it is
+// one of its files). Returns where the keyboard should go: the document,
+// or where it was when the file could not be opened (which says why).
+static UiId app_open_location(String path, u32 line, u32 column) {
+    u32 node = INVALID_INDEX;
+    if (g_app.search_ready && workspace_ready(&g_app.workspace)) {
+        u32 file = search_file_index(&g_app.search, path);
+        if (file != INVALID_INDEX) node = g_app.search.file_node[file];
+    }
+    const char* error = 0;
+    if (!app_open_file(path, node, &error)) {
+        char first[160];
+        snprintf(first, sizeof(first), "%s\n", error ? error : "Unable to open this file.");
+        app_show_error(first, path);
+        return g_app.ui.focus;
+    }
+    AppDocument* doc = app_active_document();
+    if (!doc) return g_app.ui.focus;
+    app_document_go_to(doc, line, column);
+    return app_document_id(doc);
+}
+
+static b32 app_error_filtered(const BuildDiagnostic* g) {
+    return g->severity == BUILD_SEVERITY_ERROR ? !g_app.error_hide_errors : !g_app.error_hide_warnings;
+}
+
+// Takes the diagnostics that arrived since the last call into the rows;
+// with `refilter` (a filter changed) makes the rows again. Returns 1 when
+// the rows or counts changed.
+static b32 app_error_list_sync(b32 refilter) {
+    if (!g_app.build_ready || !g_app.error_rows) return 0;
+    BuildDiagnostics* d = &g_app.build.diagnostics;
+    u32 count = build_diagnostics_count(d);
+    b32 changed = 0;
+    if (refilter || count < g_app.error_seen) {
+        g_app.error_row_count = 0;
+        g_app.error_seen = 0;
+        g_app.error_errors = 0;
+        g_app.error_warnings = 0;
+        g_app.errors_list.selected = INVALID_INDEX;
+        changed = 1;
+    }
+    for (u32 i = g_app.error_seen; i < count; ++i) {
+        const BuildDiagnostic* g = &d->items[i];
+        if (g->severity == BUILD_SEVERITY_ERROR) ++g_app.error_errors;
+        else ++g_app.error_warnings;
+        if (app_error_filtered(g) && g_app.error_row_count < BUILD_DIAGNOSTICS_CAPACITY) {
+            g_app.error_rows[g_app.error_row_count++] = i;
+        }
+        changed = 1;
+    }
+    g_app.error_seen = count;
+    return changed;
+}
+
+// A new build starts with an empty list.
+static void app_error_list_reset(void) {
+    g_app.error_row_count = 0;
+    g_app.error_seen = 0;
+    g_app.error_errors = 0;
+    g_app.error_warnings = 0;
+    ui_list_view_init(&g_app.errors_list);
+}
+
+static const BuildDiagnostic* app_error_row(u32 row) {
+    if (!g_app.build_ready || row >= g_app.error_row_count) return 0;
+    return &g_app.build.diagnostics.items[g_app.error_rows[row]];
+}
+
+// Opens the file of a row at its line. Returns where the keyboard should
+// go (unchanged for a diagnostic without a location, such as the linker's).
+static UiId app_error_open(u32 row) {
+    const BuildDiagnostic* g = app_error_row(row);
+    if (!g || !g->line || !g->file_length) return g_app.ui.focus;
+    return app_open_location(build_diagnostic_file(&g_app.build.diagnostics, g), g->line, g->column);
+}
+
+static String app_error_cell(void* user, u32 row, u32 column, char* buffer, u32 capacity) {
+    (void)user;
+    const BuildDiagnostic* g = app_error_row(row);
+    const BuildDiagnostics* d = &g_app.build.diagnostics;
+    if (!g) return str_make("", 0);
+    switch (column) {
+    case 0: return g->severity == BUILD_SEVERITY_ERROR ? STR("Error") : STR("Warning");
+    case 1: return build_diagnostic_code(d, g);
+    case 2: return build_diagnostic_message(d, g);
+    case 3: return path_stem(build_diagnostic_project(d, g));
+    case 4: return g->line ? path_file_name(build_diagnostic_file(d, g)) : build_diagnostic_file(d, g);
+    case 5: {
+        if (!g->line || capacity == 0) return str_make("", 0);
+        int n = snprintf(buffer, capacity, "%u", g->line);
+        return str_make(buffer, n > 0 ? MIN((u32)n, capacity - 1) : 0);
+    }
+    default: return str_make("", 0);
+    }
+}
+
+// A filter button: shows "N Errors" or "N Warnings", lit while they are
+// listed. Returns 1 when clicked.
+static b32 app_error_filter(Ui* ui, UiRect* row, String label, const char* key, b32 on) {
+    const UiColors* c = &ui->colors;
+    UiRect b = ui_cut_left(row, ui_text_width(ui, UI_FONT_UI, label) + 2.0f * ui->m.padding);
+    UiResponse resp = ui_interact(ui, ui_id(ui, str_cstr(key)), b, 0);
+    ui_fill(ui, b, resp.held ? c->pressed : resp.hovered ? c->hover : on ? c->button : c->background);
+    if (on) ui_outline(ui, b, 1.0f, c->button_border);
+    ui_text(ui, UI_FONT_UI, b, label, on ? c->text : c->text_dim, UI_ALIGN_CENTER);
+    ui_cut_left(row, ui->m.padding * 0.5f);
+    return resp.clicked;
+}
+
+static void app_error_list_view(Ui* ui, UiRect r) {
+    const UiColors* c = &ui->colors;
+    const UiMetrics* m = &ui->m;
+    ui_fill(ui, r, c->background);
+    app_error_list_sync(0);
+    UiRect body = ui_shrink(r, m->padding * 0.5f);
+    UiRect bar = ui_cut_top(&body, m->button_height);
+    ui_cut_top(&body, m->padding * 0.5f);
+    char text[160];
+    u32 errors = g_app.error_errors, warnings = g_app.error_warnings;
+    int n = snprintf(text, sizeof(text), "%u Error%s", errors, errors == 1 ? "" : "s");
+    b32 refilter = 0;
+    if (app_error_filter(ui, &bar, str_make(text, (u32)MIN(MAX(n, 0), (int)sizeof(text) - 1)), "error list errors",
+                         !g_app.error_hide_errors)) {
+        g_app.error_hide_errors = !g_app.error_hide_errors;
+        refilter = 1;
+    }
+    n = snprintf(text, sizeof(text), "%u Warning%s", warnings, warnings == 1 ? "" : "s");
+    if (app_error_filter(ui, &bar, str_make(text, (u32)MIN(MAX(n, 0), (int)sizeof(text) - 1)), "error list warnings",
+                         !g_app.error_hide_warnings)) {
+        g_app.error_hide_warnings = !g_app.error_hide_warnings;
+        refilter = 1;
+    }
+    if (refilter) app_error_list_sync(1);
+    ui_cut_left(&bar, m->padding);
+    // Full is not fatal: say what was not kept.
+    u32 dropped = g_app.build_ready ? atomic_load_u32(&g_app.build.diagnostics.dropped) : 0;
+    n = 0;
+    if (dropped) {
+        n = snprintf(text, sizeof(text), "%u more not listed (too many)", dropped);
+    } else if (g_app.build_ready && build_runner_busy(&g_app.build)) {
+        n = snprintf(text, sizeof(text), "Building...");
+    }
+    if (n > 0) {
+        ui_set_clip(ui, bar);
+        ui_text(ui, UI_FONT_UI, bar, str_make(text, (u32)MIN(n, (int)sizeof(text) - 1)), c->text_dim, UI_ALIGN_LEFT);
+        ui_reset_clip(ui);
+    }
+    static const UiListColumn columns[] = {
+        { STR(""), 8.0f }, { STR("Code"), 9.0f }, { STR("Description"), 50.0f }, { STR("Project"), 11.0f },
+        { STR("File"), 15.0f }, { STR("Line"), 7.0f },
+    };
+    UiListResult result;
+    ui_list_view(ui, app_error_list_id(), body, &g_app.errors_list, g_app.error_row_count, columns,
+                 ARRAY_COUNT(columns), app_error_cell, 0, 1, &result);
+    if (result.activated != INVALID_INDEX) ui_set_focus(ui, app_error_open(result.activated));
+}
+
+// F8 and Shift+F8: the next (or previous) entry with a location after the
+// selected one, selected and opened, wrapping around like Visual Studio's.
+static void app_error_step(s32 direction) {
+    app_error_list_sync(0);
+    u32 count = g_app.error_row_count;
+    if (!count) return;
+    u32 from = g_app.errors_list.selected;
+    for (u32 i = 1; i <= count; ++i) {
+        u32 row;
+        if (from >= count) row = direction > 0 ? i - 1 : count - i;
+        else row = direction > 0 ? (from + i) % count : (from + count - (i % count)) % count;
+        const BuildDiagnostic* g = app_error_row(row);
+        if (!g || !g->line) continue;
+        g_app.errors_list.selected = row;
+        g_app.errors_list.reveal = row;
+        ui_set_focus(&g_app.ui, app_error_open(row));
+        return;
+    }
+}
+
+// Shows the Error List.
+static void app_show_error_list(b32 focus) {
+    u32 panel = app_show_bottom_panel(APP_PANEL_ERROR_LIST);
+    if (panel != INVALID_INDEX && focus) app_focus_panel(panel);
+}
+
+// A double click on a line of the Output panel that names a file and a
+// line ("a.cpp(12,5): error C2065: ...") opens it there.
+static void app_output_open_line(void) {
+    EditorBuffer* e = &g_app.output.editor;
+    if (!e->line_count) return;
+    String line = editor_line(e, editor_line_of(e, e->carets[e->primary].head));
+    Arena* temp = &g_app.ui_memory.temp;
+    ArenaMark mark = arena_mark(temp);
+    String base = g_app.build_ready ? build_request_directory(&g_app.build.request) : str_make("", 0);
+    String file = str_make("", 0);
+    u32 number = 0, column = 0;
+    if (build_diagnostic_location(temp, line, base, &file, &number, &column)) {
+        ui_set_focus(&g_app.ui, app_open_location(file, number, column));
+    }
+    arena_restore(mark);
+}
+
 // Moves the build's output into the Output panel (app_output_append) and
 // keeps the timer going while there is something to watch.
 static void app_build_poll(void) {
@@ -2762,8 +3008,15 @@ static void app_build_poll(void) {
                (atomic_load_u32(&r->errors) << 17);
     if (seen != g_app.build_seen) changed = 1;
     g_app.build_seen = seen;
+    if (app_error_list_sync(0)) changed = 1;
     // A build restores NuGet packages: their namespaces can now be read.
     if (g_app.build_was_busy && !busy) app_post_references();
+    // Like Visual Studio, a build that ends with errors or warnings shows
+    // them in the Error List (without taking the keyboard).
+    if (g_app.error_pending && !busy) {
+        g_app.error_pending = 0;
+        if (g_app.error_seen) app_show_error_list(0);
+    }
     g_app.build_was_busy = busy;
     app_build_timer(busy ? APP_BUILD_TIMER_MS : running ? 250 : 0);
     if (changed) app_dirty();
@@ -2840,7 +3093,11 @@ static void app_build_run(u32 action) {
     g_app.output.view.read_only = 1;
     g_app.output_cr = 0;
     app_show_output(0);
-    if (build_runner_start(r, g_app.build_request)) app_build_timer(APP_BUILD_TIMER_MS);
+    app_error_list_reset();
+    if (build_runner_start(r, g_app.build_request)) {
+        g_app.error_pending = 1;
+        app_build_timer(APP_BUILD_TIMER_MS);
+    }
     app_dirty();
 }
 
@@ -5312,6 +5569,9 @@ static void app_execute(u32 command) {
     case APP_CMD_BUILD_CLEAN: app_build_run(BUILD_ACTION_CLEAN); break;
     case APP_CMD_BUILD_STOP: app_build_stop(); break;
     case APP_CMD_SHOW_OUTPUT: app_show_output(1); break;
+    case APP_CMD_SHOW_ERROR_LIST: app_show_error_list(1); break;
+    case APP_CMD_NEXT_ERROR: app_error_step(1); break;
+    case APP_CMD_PREVIOUS_ERROR: app_error_step(-1); break;
     case APP_CMD_SHOW_TERMINAL: app_show_terminal(1); break;
     case APP_CMD_DEFENDER_EXCLUDE: app_defender_offer(0); break;
     case APP_CMD_DEFENDER_RUN:
@@ -5618,6 +5878,7 @@ static u32 app_document_view(Ui* ui, UiRect r, AppDocument* doc) {
         app_completion_timer(0);
     }
     if (result.changed) app_dirty();
+    if (result.double_clicked && doc == &g_app.output) app_output_open_line();
     if (result.context) ui_open_context_menu(ui, id, result.context_x, result.context_y, 0);
     if (ui_has_focus(ui, id) && ui_key(ui, UI_KEY_MENU, 0)) {
         ui_open_context_menu(ui, id, r.x0 + ui->m.padding * 4.0f, r.y0 + ui->m.padding * 4.0f, 1);
@@ -6051,6 +6312,9 @@ static u32 app_panel_view(Ui* ui, u32 panel, UiRect r) {
     } else if (kind == APP_PANEL_FIND_RESULTS) {
         app_references_view(ui, r);
         focus_id = ui_has_focus(ui, app_refs_field_id()) ? app_refs_field_id() : app_refs_list_id();
+    } else if (kind == APP_PANEL_ERROR_LIST) {
+        app_error_list_view(ui, r);
+        focus_id = app_error_list_id();
     } else if (kind == APP_PANEL_TERMINAL) {
         app_terminal_view(ui, r);
         focus_id = app_terminal_id();
@@ -6120,6 +6384,7 @@ static void app_dock_panel_info(void* user, u32 panel, UiDockPanel* out) {
     case APP_PANEL_DETAILS: out->label = STR("Details"); break;
     case APP_PANEL_OUTPUT: out->label = STR("Output"); break;
     case APP_PANEL_FIND_RESULTS: out->label = STR("Find Results"); break;
+    case APP_PANEL_ERROR_LIST: out->label = STR("Error List"); break;
     case APP_PANEL_TERMINAL: out->label = STR("Terminal"); break;
     case APP_PANEL_GIT_DIFF: out->label = STR("Compare with Remote"); break;
     case APP_PANEL_GIT_CHANGES: out->label = STR("Git Changes"); break;
@@ -6897,6 +7162,7 @@ static u32 app_build_ui(Ui* ui, UiRect screen) {
         { STR("Solution E&xplorer"), STR("Ctrl+Alt+L"), APP_CMD_SHOW_EXPLORER, 0, 0, 0 },
         { STR("&New Solution Explorer View"), STR(""), APP_CMD_NEW_EXPLORER, every_view ? (u32)UI_MENU_DISABLED : 0u,
           0, 0 },
+        { STR("Error List"), STR(""), APP_CMD_SHOW_ERROR_LIST, 0, 0, 0 },
         { STR("O&utput"), STR("Ctrl+Alt+O"), APP_CMD_SHOW_OUTPUT, 0, 0, 0 },
         { STR("&Terminal"), STR("Ctrl+`"), APP_CMD_SHOW_TERMINAL, 0, 0, 0 },
         { STR("&Find Results"), STR(""), APP_CMD_SHOW_FIND_RESULTS, unless_search, 0, 0 },
@@ -6946,6 +7212,10 @@ static u32 app_build_ui(Ui* ui, UiRect screen) {
           build_busy || program_running ? 0u : (u32)UI_MENU_DISABLED, 0, 0 },
         { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
         { STR("&Output"), STR("Ctrl+Alt+O"), APP_CMD_SHOW_OUTPUT, 0, 0, 0 },
+        { STR("Error L&ist"), STR(""), APP_CMD_SHOW_ERROR_LIST, 0, 0, 0 },
+        { STR("Ne&xt Error"), STR("F8"), APP_CMD_NEXT_ERROR, g_app.error_row_count ? 0u : (u32)UI_MENU_DISABLED, 0, 0 },
+        { STR("Pre&vious Error"), STR("Shift+F8"), APP_CMD_PREVIOUS_ERROR,
+          g_app.error_row_count ? 0u : (u32)UI_MENU_DISABLED, 0, 0 },
     };
     // Git: what the repository holding the solution allows now.
     const GitState* git = &g_app.git_state;
@@ -7200,6 +7470,8 @@ static u32 app_shortcuts(Ui* ui) {
     if (ui_key(ui, UI_KEY_F1 + 4, UI_MOD_CTRL)) command = APP_CMD_BUILD_START;
     if (ui_key(ui, UI_KEY_F1 + 4, 0)) command = APP_CMD_BUILD_DEBUG;
     if (ui_key(ui, UI_KEY_F1 + 8, 0)) command = APP_CMD_TOGGLE_BREAKPOINT;
+    if (ui_key(ui, UI_KEY_F1 + 7, 0)) command = APP_CMD_NEXT_ERROR;
+    if (ui_key(ui, UI_KEY_F1 + 7, UI_MOD_SHIFT)) command = APP_CMD_PREVIOUS_ERROR;
     if (ui_key(ui, UI_KEY_F1 + 4, UI_MOD_SHIFT)) command = APP_CMD_BUILD_STOP;
     if (ui_key(ui, 'B', UI_MOD_CTRL | UI_MOD_SHIFT)) command = APP_CMD_BUILD;
     if (ui_key(ui, 'O', UI_MOD_CTRL | UI_MOD_ALT)) command = APP_CMD_SHOW_OUTPUT;
@@ -7576,7 +7848,8 @@ static u64 app_document_memory(void) {
                 (u64)WORKSPACE_PATH_CAPACITY * sizeof(wchar_t) + APP_LAYOUT_BYTES + 64;
     u64 build = editor_memory_required(APP_OUTPUT_TEXT, APP_OUTPUT_LINES, 0, 0) + APP_OUTPUT_CHUNK +
                 sizeof(BuildRequest) + build_runner_memory_required() +
-                ((u64)solution_default_capacity().projects + 2 * APP_BUILD_CONFIGS) * sizeof(u32) + 8 * 64;
+                ((u64)solution_default_capacity().projects + 2 * APP_BUILD_CONFIGS + BUILD_DIAGNOSTICS_CAPACITY) *
+                    sizeof(u32) + 9 * 64;
     u64 diff = 2 * (editor_memory_required(APP_EDITOR_TEXT, APP_EDITOR_LINES, 0, 0) + APP_DOCUMENT_PATH + 2 * 64);
     u64 terminal = terminal_runner_memory_required() +
                    terminal_screen_memory_required(APP_TERMINAL_COLUMNS, APP_TERMINAL_ROWS, APP_TERMINAL_SCROLLBACK) +
@@ -7647,8 +7920,10 @@ static b32 app_init_documents(void) {
     g_app.build_projects = ARENA_PUSH_ARRAY_NOZERO(arena, u32, solution_default_capacity().projects);
     g_app.build_names = ARENA_PUSH_ARRAY_NOZERO(arena, u32, APP_BUILD_CONFIGS);
     g_app.build_platforms = ARENA_PUSH_ARRAY_NOZERO(arena, u32, APP_BUILD_CONFIGS);
+    g_app.error_rows = ARENA_PUSH_ARRAY_NOZERO(arena, u32, BUILD_DIAGNOSTICS_CAPACITY);
+    ui_list_view_init(&g_app.errors_list);
     if (!g_app.output_chunk || !g_app.build_request || !g_app.build_projects || !g_app.build_names ||
-        !g_app.build_platforms) {
+        !g_app.build_platforms || !g_app.error_rows) {
         return 0;
     }
     b32 kinds_ok = 1;
