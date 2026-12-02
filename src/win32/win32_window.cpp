@@ -516,7 +516,10 @@ LRESULT win32_window_message(Win32Window* window, UINT message, WPARAM wparam, L
             return 0;
         }
         // Releasing Ctrl ends a Ctrl+Tab cycle, which the next frame sees.
-        if (wparam == VK_CONTROL) window->dirty = 1;
+        if (wparam == VK_CONTROL && window->ctrl_up_frame) {
+            window->ctrl_up_frame = 0;
+            window->dirty = 1;
+        }
         if (message == WM_SYSKEYUP && wparam != VK_F4) return 0;
         break;
     case WM_CHAR: {

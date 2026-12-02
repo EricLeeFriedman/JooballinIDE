@@ -1111,7 +1111,13 @@ static void app_cycle_documents(s32 step) {
     app_activate_panel(panel);
     app_focus_panel(panel);
     // Chosen from the menu, or Ctrl already released: nothing more to cycle.
-    if (!(win32_ui_modifiers() & UI_MOD_CTRL)) dock_recent_end(&g_app.dock);
+    if (!(win32_ui_modifiers() & UI_MOD_CTRL)) {
+        dock_recent_end(&g_app.dock);
+        return;
+    }
+    // Whichever window has the keyboard sees Ctrl released and draws the
+    // frame that ends the cycle.
+    for (u32 i = 0; i < DOCK_MAX_WINDOWS; ++i) app_window(i)->ctrl_up_frame = 1;
 }
 
 // Ends a Ctrl+Tab cycle once Ctrl is up (every frame; the window draws one
