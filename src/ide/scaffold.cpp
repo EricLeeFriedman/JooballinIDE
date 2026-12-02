@@ -280,8 +280,8 @@ String scaffold_solution_text(Arena* arena, b32 slnx, ScaffoldGuid solution_guid
 }
 
 // Visual Studio's Empty Project template, or (`static_library`) its Static
-// Library template without the precompiled header. The toolset is the one of the
-// MSBuild that builds it, so the project builds with Visual Studio 2026 as
+// Library template without the precompiled header. The toolset is the one of
+// the MSBuild that builds it, so the project builds with Visual Studio 2026 as
 // well as with an older Visual Studio found instead.
 String scaffold_vcxproj_text(Arena* arena, String name, ScaffoldGuid project_guid, b32 static_library) {
     static const char* const configurations[] = { "Debug", "Release" };

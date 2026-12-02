@@ -9,9 +9,9 @@
 // mapping for every solution configuration (.sln) or the platforms C++ needs
 // (.slnx). A C++ project is an Empty Project (an application) or, with
 // SCAFFOLD_STATIC_LIBRARY, a Static Library (ConfigurationType
-// StaticLibrary: building it makes a .lib). A C# project is a console application, like Visual Studio's
-// Console App, and can get its Program.cs (a top-level statement that prints
-// Hello, World!). It also gets a NuGet.Config without package sources in its
+// StaticLibrary: building it makes a .lib). A C# project is a console
+// application, like Visual Studio's Console App, and can get its Program.cs
+// (a top-level statement that prints Hello, World!). It also gets a NuGet.Config without package sources in its
 // folder (unless the folder has one), so building it never downloads
 // packages; adding a package reference turns nuget.org on in that file, when
 // it is still the one written here. A new item is an empty file added to a
@@ -177,8 +177,9 @@ b32 scaffold_remove_reference(Arena* arena, String text, String item_type, Strin
 // Creates what `kind` names on disk. A solution is created at
 // `solution_path` (with its directory); a project at `project_path` (with
 // its directory, with SCAFFOLD_PROGRAM in `flags` a C# project's Program.cs,
-// and with SCAFFOLD_STATIC_LIBRARY a C++ project that builds a .lib) and added to the solution at `solution_path`, whose file is
-// rewritten through a temporary file. Refuses to overwrite anything. All
+// and with SCAFFOLD_STATIC_LIBRARY a C++ project that builds a .lib) and
+// added to the solution at `solution_path`, whose file is rewritten through
+// a temporary file. Refuses to overwrite anything. All
 // memory comes from `arena` and `scratch` (restored). On failure returns 0
 // and writes a sentence into `error`; files it created are deleted again.
 b32 scaffold_create(Arena* arena, Arena* scratch, u32 kind, String solution_path, String project_path, u32 flags,
