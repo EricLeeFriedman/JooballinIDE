@@ -525,6 +525,10 @@ struct App {
     u32         delete_chosen;
     b32         delete_pending;
     u32         delete_mode;     // ScaffoldDeleteMode of the delete on its way
+    // Deleting needs the Recycle Bin helper (workspace.recycle, named in
+    // wWinMain); only tests that build the application without it delete
+    // files for good, and say so here.
+    b32         delete_for_good;
     char        delete_path[APP_DOCUMENT_PATH];
     char        delete_project[APP_DOCUMENT_PATH];
     // Another program changed the solution's files: the watcher's thread
@@ -5893,6 +5897,12 @@ static void app_delete_run(u32 choice) {
         app_show_error("Unable to delete:\n", path);
         return;
     }
+    // The question promised the Recycle Bin: without its helper nothing is
+    // deleted.
+    if (mode == SCAFFOLD_DELETE_FILE && !ws->recycle.len && !g_app.delete_for_good) {
+        app_show_error("Unable to delete:\n", STR("The Recycle Bin cannot be reached, so nothing was deleted."));
+        return;
+    }
     app_prepare_reload();
     if (!workspace_delete(ws, solution, project, path, mode)) {
         workspace_reload(ws, 0);
@@ -9033,7 +9043,6 @@ static int app_helper_jump_list(const wchar_t* app_id) {
     return ok ? 0 : 1;
 }
 
-// Runs a helper mode named by the command line; returns -1 when there is none.
 // --recycle PATH: moves the file to the Recycle Bin (the shell's file
 // operation, with its COM objects and heap use, runs in this process of its
 // own, never in the IDE's). Exits with 0 once the file is gone.
@@ -9054,6 +9063,7 @@ static int app_helper_recycle(const wchar_t* path) {
     return GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES ? 0 : 1;
 }
 
+// Runs a helper mode named by the command line; returns -1 when there is none.
 static int app_helper(int argc, LPWSTR* argv) {
     if (argv && (argc == 2 || argc == 3) && lstrcmpW(argv[1], L"--jump-list") == 0) {
         return app_helper_jump_list(argc == 3 ? argv[2] : 0);
@@ -9062,7 +9072,7 @@ static int app_helper(int argc, LPWSTR* argv) {
     if (lstrcmpW(argv[1], L"--token-read") == 0) return app_helper_token_read(argv[2]);
     if (lstrcmpW(argv[1], L"--token-write") == 0) return app_helper_token_write(argv[2]);
     if (argc >= 4 && lstrcmpW(argv[1], L"--shortcut") == 0) return app_helper_shortcut(argv[2], argv[3]);
-    if (lstrcmpW(argv[1], L"--recycle") == 0) return app_helper_recycle(argv[2]);
+    if (argc == 3 && lstrcmpW(argv[1], L"--recycle") == 0) return app_helper_recycle(argv[2]);
     return -1;
 }
 

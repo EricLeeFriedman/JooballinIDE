@@ -2299,6 +2299,8 @@ static void test_shell_create(void) {
             require(shell_wait_workspace(), "file to delete");
             CHECK(workspace_ready(ws) && !g_app.error_open);
         }
+        // Without the Recycle Bin helper nothing is deleted...
+        CHECK(g_app.workspace.recycle.len == 0);
         u32 documents_before = app_document_count();
         u32 doomed = INVALID_INDEX;
         for (u32 i = 0; i < ws->tree.count; ++i) {
@@ -2311,6 +2313,16 @@ static void test_shell_create(void) {
         CHECK(g_app.delete_open && g_app.delete_choice_count == 3 && strstr(g_app.delete_text, "Recycle Bin") != 0);
         shell_key(VK_ESCAPE);
         CHECK(!g_app.delete_open && !ws->thread_running && GetFileAttributesA(doomed_path) != INVALID_FILE_ATTRIBUTES);
+        ui_set_focus(&g_app.ui, app_explorer_id(g_app.explorer_view));
+        shell_key(VK_DELETE);
+        CHECK(g_app.delete_open);
+        shell_key(VK_RETURN);
+        CHECK(!g_app.delete_open && g_app.error_open && !ws->thread_running &&
+              strstr(g_app.error_text, "Recycle Bin") != 0);
+        shell_key(VK_RETURN);
+        CHECK(!g_app.error_open && GetFileAttributesA(doomed_path) != INVALID_FILE_ATTRIBUTES);
+        // ... and a test that says so deletes for good.
+        g_app.delete_for_good = 1;
         ui_set_focus(&g_app.ui, app_explorer_id(g_app.explorer_view));
         shell_key(VK_DELETE);
         CHECK(g_app.delete_open);
@@ -2346,6 +2358,7 @@ static void test_shell_create(void) {
         CHECK(platform_read_file(&g_arena, &g_app.ui_memory.scratch, str_cstr(core_path), &core_text) &&
               str_find(core_text, STR("Kept.cpp"), 0) == INVALID_INDEX);
         for (u32 i = 0; i < ws->tree.count; ++i) CHECK(ws->tree.nodes[i].label != STR("Kept.cpp"));
+        g_app.delete_for_good = 0;
     }
 
     printf("shell: create fails\n");
