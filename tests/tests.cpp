@@ -11474,15 +11474,73 @@ static void test_scaffold_cpp_project_references(void) {
                             "    </ProjectReference>\r\n  </ItemGroup>\r\n"
                             "  <Import Project=\"$(VCTargetsPath)\\Microsoft.Cpp.targets\" />"),
                    0) != INVALID_INDEX);
-    // Found by its path or its file name, ignoring case; not as another kind.
+    // Found by its path, ignoring case; not by its file name alone (another
+    // folder may have a project of that name), nor as another kind.
     CHECK(scaffold_has_reference(a, out, SCAFFOLD_PROJECT_REFERENCE, STR("..\\ENGINE\\engine.vcxproj")));
-    CHECK(scaffold_has_reference(a, out, SCAFFOLD_PROJECT_REFERENCE, STR("Engine.vcxproj")));
+    CHECK(scaffold_has_reference(a, out, SCAFFOLD_PROJECT_REFERENCE, STR("../Engine/Engine.vcxproj")));
+    CHECK(!scaffold_has_reference(a, out, SCAFFOLD_PROJECT_REFERENCE, STR("Engine.vcxproj")));
+    CHECK(!scaffold_has_reference(a, out, SCAFFOLD_PROJECT_REFERENCE, STR("..\\Other\\Engine.vcxproj")));
     CHECK(!scaffold_has_reference(a, out, SCAFFOLD_PROJECT_REFERENCE, STR("..\\Other\\Other.vcxproj")));
     CHECK(!scaffold_has_reference(a, out, SCAFFOLD_ASSEMBLY_REFERENCE, STR("Engine")));
     CHECK(!scaffold_has_reference(a, vcxproj, SCAFFOLD_PROJECT_REFERENCE, STR("..\\Engine\\Engine.vcxproj")));
     // Without a GUID the item has no <Project>.
     CHECK(scaffold_add_reference(a, vcxproj, SCAFFOLD_PROJECT_REFERENCE, STR("Lib.vcxproj"), STR(""), &out, &why));
     CHECK(str_find(out, STR("    <ProjectReference Include=\"Lib.vcxproj\" />\r\n"), 0) != INVALID_INDEX);
+
+    // The folder a reference adds to the include directories.
+    CHECK_STR(scaffold_include_directory(a, STR("..\\Engine\\Engine.vcxproj")), "..\\Engine");
+    CHECK_STR(scaffold_include_directory(a, STR(" Libs/Core/Core.vcxproj ")), "Libs/Core");
+    CHECK_STR(scaffold_include_directory(a, STR("Lib.vcxproj")), ".");
+    // It goes in an unconditional item definition after the
+    // configurations' ones, adding to what they set.
+    String included = str_make("", 0);
+    CHECK(scaffold_add_include_directory(a, vcxproj, STR("..\\Engine"), &included, &why));
+    CHECK(str_find(included, STR("  </ItemDefinitionGroup>\r\n  <ItemDefinitionGroup>\r\n    <ClCompile>\r\n"
+                                 "      <AdditionalIncludeDirectories>..\\Engine;%(AdditionalIncludeDirectories)"
+                                 "</AdditionalIncludeDirectories>\r\n    </ClCompile>\r\n  </ItemDefinitionGroup>\r\n"
+                                 "  <Import Project=\"$(VCTargetsPath)\\Microsoft.Cpp.targets\" />"),
+                   0) != INVALID_INDEX);
+    CHECK(scaffold_lists_include_directory(a, included, STR("..\\Engine")));
+    CHECK(scaffold_lists_include_directory(a, included, STR("../engine/")));
+    CHECK(!scaffold_lists_include_directory(a, included, STR("..\\Other")));
+    CHECK(!scaffold_lists_include_directory(a, vcxproj, STR("..\\Engine")));
+    // A folder listed already (by hand, with a trailing separator, for one
+    // configuration) is not added again.
+    String listed = str_make("", 0);
+    CHECK(scaffold_add_include_directory(a, included, STR("..\\Engine\\"), &listed, &why) && listed == included);
+    String by_hand = STR("<Project>\n  <ItemDefinitionGroup Condition=\"'$(Configuration)'=='Debug'\">\n    <ClCompile>\n"
+                         "      <AdditionalIncludeDirectories>inc;..\\Engine\\;%(AdditionalIncludeDirectories)"
+                         "</AdditionalIncludeDirectories>\n    </ClCompile>\n  </ItemDefinitionGroup>\n</Project>\n");
+    CHECK(scaffold_add_include_directory(a, by_hand, STR("..\\Engine"), &listed, &why) && listed == by_hand);
+    // Another folder goes in a group of its own.
+    String both = str_make("", 0);
+    CHECK(scaffold_add_include_directory(a, included, STR("Libs\\Core"), &both, &why));
+    CHECK(test_count(both, "<AdditionalIncludeDirectories>") == 2);
+    // Removing takes out exactly the group written for that folder, with
+    // its lines; the rest of the text stays as it was.
+    String removed = str_make("", 0);
+    CHECK(scaffold_remove_include_directory(a, both, STR("Libs\\Core"), &removed, &why) && removed == included);
+    CHECK(scaffold_remove_include_directory(a, included, STR("..\\Engine\\"), &removed, &why) && removed == vcxproj);
+    // A group that was not written here, or was edited since, is left alone.
+    CHECK(scaffold_remove_include_directory(a, vcxproj, STR("..\\Engine"), &removed, &why) && removed == vcxproj);
+    CHECK(scaffold_remove_include_directory(a, by_hand, STR("..\\Engine"), &removed, &why) && removed == by_hand);
+    String edited_group = STR("<Project>\n  <ItemDefinitionGroup>\n    <ClCompile>\n      <AdditionalIncludeDirectories>"
+                              "..\\Engine;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>\n"
+                              "      <WarningLevel>Level4</WarningLevel>\n    </ClCompile>\n  </ItemDefinitionGroup>\n"
+                              "</Project>\n");
+    CHECK(scaffold_remove_include_directory(a, edited_group, STR("..\\Engine"), &removed, &why) &&
+          removed == edited_group);
+    String conditional = STR("<Project>\n  <ItemDefinitionGroup Condition=\"true\">\n    <ClCompile>\n"
+                             "      <AdditionalIncludeDirectories>..\\Engine;%(AdditionalIncludeDirectories)"
+                             "</AdditionalIncludeDirectories>\n    </ClCompile>\n  </ItemDefinitionGroup>\n</Project>\n");
+    CHECK(scaffold_remove_include_directory(a, conditional, STR("..\\Engine"), &removed, &why) &&
+          removed == conditional);
+    // Not a project, or nothing to add: refused.
+    CHECK(!scaffold_add_include_directory(a, STR("<Solution />"), STR("inc"), &removed, &why) && why);
+    CHECK(!scaffold_add_include_directory(a, vcxproj, STR(" "), &removed, &why) && why);
+    CHECK(!scaffold_remove_include_directory(a, STR("<Solution />"), STR("inc"), &removed, &why) && why);
+    CHECK(!scaffold_remove_include_directory(a, STR("<Project><ItemDefinitionGroup>"), STR("inc"), &removed, &why) &&
+          why);
 
     // The GUID a project declares, in lower case with braces; anything that
     // is not a GUID gives none.
@@ -11539,6 +11597,10 @@ static void test_scaffold_cpp_project_references(void) {
                                       "      <Project>"),
                                   engine_guid, STR("</Project>\r\n    </ProjectReference>\r\n"));
     CHECK(str_find(game_text, expected, 0) != INVALID_INDEX);
+    // The library's folder is an include directory of the project now.
+    CHECK(scaffold_lists_include_directory(&memory.permanent, game_text, STR("..\\Engine")));
+    CHECK(test_count(game_text, "<AdditionalIncludeDirectories>..\\Engine;%(AdditionalIncludeDirectories)"
+                                "</AdditionalIncludeDirectories>") == 1);
     // Refused, leaving the project as it was: the same reference again, the
     // project itself, a C# project, a project that is not there, and a C#
     // project as the one that references.
@@ -11601,11 +11663,42 @@ static void test_scaffold_cpp_project_references(void) {
     memory_reset_solution(&memory);
 
     // Removing it by the path it was written with gives back the project
-    // as it was before.
+    // as it was before, include directory and all.
     CHECK(scaffold_delete_reference(files, scratch, game, STR("ProjectReference"), STR("..\\Engine\\Engine.vcxproj"),
                                     error, sizeof(error)));
     String original = scaffold_vcxproj_text(&memory.permanent, STR("Game"), scaffold_guid(2), 0);
     CHECK(platform_read_file(&memory.permanent, scratch, game, &game_text) && game_text == original);
+
+    // Two projects in one folder share its include directory: it is added
+    // once and stays until the last of them is removed. A project of the
+    // same file name in another folder is a project of its own.
+    String extra = str_concat(&memory.permanent, path_directory(engine), STR(PATH_SEP_STR "Extra.vcxproj"));
+    String other_engine = str_concat(&memory.permanent, sol_dir,
+                                     STR(PATH_SEP_STR "Other" PATH_SEP_STR "Engine.vcxproj"));
+    CHECK(scaffold_create(files, scratch, SCAFFOLD_CPP_PROJECT, sol_path, extra, SCAFFOLD_STATIC_LIBRARY, 7, error,
+                          sizeof(error)));
+    CHECK(scaffold_create(files, scratch, SCAFFOLD_CPP_PROJECT, sol_path, other_engine, SCAFFOLD_STATIC_LIBRARY, 8,
+                          error, sizeof(error)));
+    CHECK(scaffold_create_reference(files, scratch, game, SCAFFOLD_PROJECT_REFERENCE, engine, STR(""), error,
+                                    sizeof(error)));
+    CHECK(scaffold_create_reference(files, scratch, game, SCAFFOLD_PROJECT_REFERENCE, extra, STR(""), error,
+                                    sizeof(error)));
+    CHECK(scaffold_create_reference(files, scratch, game, SCAFFOLD_PROJECT_REFERENCE, other_engine, STR(""), error,
+                                    sizeof(error)));
+    CHECK(platform_read_file(&memory.permanent, scratch, game, &game_text));
+    CHECK(test_count(game_text, "<ProjectReference ") == 3);
+    CHECK(test_count(game_text, "<AdditionalIncludeDirectories>..\\Engine;%(AdditionalIncludeDirectories)") == 1);
+    CHECK(test_count(game_text, "<AdditionalIncludeDirectories>..\\Other;%(AdditionalIncludeDirectories)") == 1);
+    CHECK(scaffold_delete_reference(files, scratch, game, STR("ProjectReference"), STR("..\\Engine\\Engine.vcxproj"),
+                                    error, sizeof(error)));
+    CHECK(platform_read_file(&memory.permanent, scratch, game, &game_text));
+    CHECK(test_count(game_text, "<AdditionalIncludeDirectories>..\\Engine;%(AdditionalIncludeDirectories)") == 1);
+    CHECK(scaffold_delete_reference(files, scratch, game, STR("ProjectReference"), STR("..\\Engine\\Extra.vcxproj"),
+                                    error, sizeof(error)));
+    CHECK(scaffold_delete_reference(files, scratch, game, STR("ProjectReference"), STR("..\\Other\\Engine.vcxproj"),
+                                    error, sizeof(error)));
+    CHECK(platform_read_file(&memory.permanent, scratch, game, &game_text) && game_text == original);
+    CHECK(files->used == 0 && scratch->used == 0);
 
     // A reference that would make a cycle is refused, like Visual Studio
     // refuses it: directly, and through another project.

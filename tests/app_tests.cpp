@@ -1917,6 +1917,9 @@ static void test_shell_create(void) {
         CHECK(platform_read_file(&g_arena, &g_app.ui_memory.scratch, core_path, &core_text) &&
               str_find(core_text, STR("<ProjectReference Include=\"..\\Engine\\Engine.vcxproj\">"), 0) !=
                   INVALID_INDEX);
+        // Engine's folder is one of Core's include directories now.
+        CHECK(str_find(core_text, STR("<AdditionalIncludeDirectories>..\\Engine;%(AdditionalIncludeDirectories)"),
+                       0) != INVALID_INDEX);
         // The other way round would make a cycle: refused on the loader
         // thread, which says why in a dialog once the solution has loaded.
         u32 engine_node = INVALID_INDEX;
@@ -1972,6 +1975,9 @@ static void test_shell_create(void) {
             if (ws->sol.references[i].kind == REFERENCE_PROJECT) still = 1;
         }
         CHECK(!still && ws->sol.project_count == 3);
+        // ... and Engine's folder with it.
+        CHECK(platform_read_file(&g_arena, &g_app.ui_memory.scratch, ws->sol.projects[0].abs_path, &core_text) &&
+              str_find(core_text, STR("AdditionalIncludeDirectories"), 0) == INVALID_INDEX);
     }
 
     printf("shell: add new item\n");

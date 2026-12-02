@@ -23,7 +23,13 @@
 // with the referenced project's GUID, as Visual Studio's Add Reference
 // writes it: MSBuild then builds that project first and links its .lib)
 // added to a C++ project; removing one deletes its item (and the
-// <ItemGroup> it leaves empty). Nothing that exists is ever overwritten.
+// <ItemGroup> it leaves empty). Unlike Visual Studio, a C++ project
+// reference also adds the referenced project's folder to the project's
+// include directories (an unconditional <ItemDefinitionGroup> setting
+// AdditionalIncludeDirectories to that folder, relative to the project,
+// and the inherited ones), so its headers can be included by name; removing
+// the reference removes that group again unless another reference still
+// needs the folder. Nothing that exists is ever overwritten.
 //
 // The text generators and the solution edits are pure functions of their
 // inputs (tests compare their output); scaffold_create does the disk work and
@@ -168,12 +174,33 @@ b32 scaffold_add_reference(Arena* arena, String text, u32 kind, String name, Str
                            const char** error);
 // Whether a project's text has a reference of `kind` to `name` (ignoring
 // case; a Reference's Include is compared up to its first comma, a
-// ProjectReference's as a path or else by its file name).
+// ProjectReference's as a path).
 b32 scaffold_has_reference(Arena* arena, String text, u32 kind, String name);
 // The <ProjectGuid> of a project's text in Visual Studio's ProjectReference
 // form, "{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}" (lower case, built in
 // `arena`), or empty when the text has none that is a GUID.
 String scaffold_project_guid(Arena* arena, String text);
+// The folder a ProjectReference Include (as written, relative to the
+// project) adds to the include directories: its directory, or "." for a
+// project next to this one. Built in `arena`.
+String scaffold_include_directory(Arena* arena, String project_reference);
+// Whether an <ItemDefinitionGroup>'s <ClCompile> in a project's text lists
+// `dir` in its AdditionalIncludeDirectories (ignoring case, the separator
+// and a trailing one).
+b32 scaffold_lists_include_directory(Arena* arena, String text, String dir);
+// Adds an unconditional
+// <ItemDefinitionGroup><ClCompile><AdditionalIncludeDirectories>dir;
+// %(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>... to a
+// project's text where scaffold_add_item puts an <ItemGroup> (after the
+// configurations' item definitions, so it adds to theirs). A text that
+// lists `dir` already is returned as it is. Returns 0 (and why in *error)
+// like scaffold_add_item.
+b32 scaffold_add_include_directory(Arena* arena, String text, String dir, String* out, const char** error);
+// Removes the group scaffold_add_include_directory writes for `dir`, with
+// its lines; a text without it (never written, or edited since) is
+// returned as it is. Returns 0 (and why in *error) when the text is not a
+// project this can edit or `arena` is full.
+b32 scaffold_remove_include_directory(Arena* arena, String text, String dir, String* out, const char** error);
 // Removes the first <item_type Include="name"> item ("PackageReference",
 // "Reference" or "ProjectReference") from an <ItemGroup> of a project's
 // text: a package by its id, an assembly by its name (the Include up to its
@@ -211,8 +238,9 @@ b32 scaffold_create_item(Arena* arena, Arena* scratch, String project_path, Stri
 // with the GUID that project's file declares; `version` is not used),
 // refused when that project already builds on this one through the
 // ProjectReference items of the project files (a cycle, as Visual Studio
-// refuses it) or when that cannot be checked. The project is rewritten
-// through a temporary file; a package
+// refuses it) or when that cannot be checked; its folder is added to the
+// include directories (scaffold_add_include_directory). The project is
+// rewritten through a temporary file; a package
 // also turns nuget.org on in the project folder's NuGet.Config when it is
 // the one scaffold_create wrote. Refuses a reference the project has.
 // Memory and errors as scaffold_create.
@@ -220,6 +248,8 @@ b32 scaffold_create_reference(Arena* arena, Arena* scratch, String project_path,
                               String version, char* error, u32 error_capacity);
 // Removes the reference `name` of `item_type` (scaffold_remove_reference)
 // from the project at `project_path`, which is rewritten through a temporary
-// file. Memory and errors as scaffold_create.
+// file. A C++ project reference takes its include directory with it
+// (scaffold_remove_include_directory) unless another project reference is
+// in the same folder. Memory and errors as scaffold_create.
 b32 scaffold_delete_reference(Arena* arena, Arena* scratch, String project_path, String item_type, String name,
                               char* error, u32 error_capacity);
