@@ -2611,7 +2611,8 @@ static void test_scaffold_edits_solution_files(void) {
     arena_init(&tiny, tiny_block, sizeof(tiny_block), "tiny");
     CHECK(!scaffold_add_to_sln(&tiny, with_game, STR("Lib"), STR("Lib\\Lib.csproj"), SCAFFOLD_CSHARP_PROJECT, lib,
                                &out, &error) && out.len == 0);
-    CHECK(scaffold_vcxproj_text(&tiny, STR("Game"), game).len == 0);
+    CHECK(scaffold_vcxproj_text(&tiny, STR("Game"), game, 0).len == 0);
+    CHECK(scaffold_vcxproj_text(&tiny, STR("Game"), game, 1).len == 0);
     memory_shutdown(&f.memory);
 }
 
@@ -2660,6 +2661,18 @@ static void test_scaffold_creates_solutions_and_projects(void) {
     String tools = scaffold_path(&memory.permanent, root, STR("Tools"), SCAFFOLD_CSHARP_PROJECT, 1);
     CHECK(scaffold_create(files, scratch, SCAFFOLD_CPP_PROJECT, sol_path, core, 0, 3, error, sizeof(error)));
     CHECK(scaffold_create(files, scratch, SCAFFOLD_CSHARP_PROJECT, sol_path, tools, 0, 4, error, sizeof(error)));
+    // A C++ static library: a .vcxproj (with its .filters) that builds a .lib.
+    String engine = scaffold_path(&memory.permanent, sol_dir, STR("Engine"), SCAFFOLD_CPP_PROJECT, 1);
+    CHECK(scaffold_create(files, scratch, SCAFFOLD_CPP_PROJECT, sol_path, engine, SCAFFOLD_STATIC_LIBRARY, 11, error,
+                          sizeof(error)));
+    CHECK(platform_file_exists(scratch, str_concat(&memory.permanent, engine, STR(".filters"))));
+    String engine_text = str_make("", 0);
+    CHECK(platform_read_file(&memory.permanent, scratch, engine, &engine_text) &&
+          test_count(engine_text, "<ConfigurationType>StaticLibrary</ConfigurationType>") == 4 &&
+          test_count(engine_text, "<ConfigurationType>Application</ConfigurationType>") == 0);
+    String core_text = str_make("", 0);
+    CHECK(platform_read_file(&memory.permanent, scratch, core, &core_text) &&
+          test_count(core_text, "<ConfigurationType>Application</ConfigurationType>") == 4);
     String filters = str_concat(&memory.permanent, core, STR(".filters"));
     CHECK(platform_file_exists(scratch, core) && platform_file_exists(scratch, filters) &&
           platform_file_exists(scratch, tools));
@@ -2698,10 +2711,16 @@ static void test_scaffold_creates_solutions_and_projects(void) {
     // configurations build them.
     Solution sol;
     CHECK(solution_load(&memory, sol_path, test_capacity(), &sol));
-    CHECK(sol.project_count == 3 && sol.diagnostic_count == 0 && !sol.truncated);
-    if (sol.project_count == 3) {
+    CHECK(sol.project_count == 4 && sol.diagnostic_count == 0 && !sol.truncated);
+    if (sol.project_count == 4) {
         CHECK_STR(sol.projects[0].name, "Core");
         CHECK_STR(sol.projects[1].name, "Tools");
+        CHECK_STR(sol.projects[2].name, "Engine");
+        // The static library is a C++ project the toolbar builds like any other.
+        CHECK(sol.projects[2].kind == PROJECT_KIND_CPP && (sol.projects[2].flags & PROJECT_FLAG_LOADED));
+        CHECK(build_project_buildable(&sol, 2));
+        test_check_project_config(&sol, 2, "Debug|x86", "Debug", "Win32");
+        test_check_project_config(&sol, 2, "Release|x64", "Release", "x64");
         CHECK(sol.projects[0].kind == PROJECT_KIND_CPP && (sol.projects[0].flags & PROJECT_FLAG_LOADED));
         CHECK(sol.projects[1].kind == PROJECT_KIND_CSHARP && (sol.projects[1].flags & PROJECT_FLAG_LOADED));
         CHECK(sol.projects[1].flags & PROJECT_FLAG_SDK_STYLE);
@@ -2755,8 +2774,10 @@ static void test_scaffold_creates_solutions_and_projects(void) {
     for (u32 i = 0; i < ARRAY_COUNT(remove_files); ++i) CHECK(platform_delete_file(scratch, remove_files[i]));
     String app_filters = str_concat(&memory.permanent, app, STR(".filters"));
     CHECK(platform_delete_file(scratch, app_filters));
-    String remove_dirs[] = { path_directory(core), path_directory(tools), own_dir, path_directory(app),
-                             path_directory(classic), sol_dir, location, path_directory(location), root };
+    CHECK(platform_delete_file(scratch, engine));
+    CHECK(platform_delete_file(scratch, str_concat(&memory.permanent, engine, STR(".filters"))));
+    String remove_dirs[] = { path_directory(core), path_directory(tools), path_directory(engine), own_dir,
+                             path_directory(app), path_directory(classic), sol_dir, location, path_directory(location), root };
     for (u32 i = 0; i < ARRAY_COUNT(remove_dirs); ++i) {
         char path[1024];
         snprintf(path, sizeof(path), "%.*s", (int)remove_dirs[i].len, remove_dirs[i].data);
@@ -2789,15 +2810,29 @@ static void test_scaffold_item_text(void) {
     CHECK(scaffold_is_sdk_project(scaffold_csproj_text(a)));
     CHECK(scaffold_is_sdk_project(STR("<Project>\n  <Sdk Name=\"Microsoft.NET.Sdk\" />\n</Project>")));
     CHECK(scaffold_is_sdk_project(STR("<Project>\n  <Import Project=\"Sdk.props\" Sdk=\"Microsoft.NET.Sdk\" />\n</Project>")));
-    CHECK(!scaffold_is_sdk_project(scaffold_vcxproj_text(a, STR("Game"), scaffold_guid(1))));
+    CHECK(!scaffold_is_sdk_project(scaffold_vcxproj_text(a, STR("Game"), scaffold_guid(1), 0)));
+    CHECK(!scaffold_is_sdk_project(scaffold_vcxproj_text(a, STR("Engine"), scaffold_guid(1), 1)));
     CHECK(!scaffold_is_sdk_project(STR("<Other Sdk=\"x\" />")));
     CHECK(!scaffold_is_sdk_project(STR("")));
 
-    // The new <ItemGroup> goes before the import of the C++ targets, with
-    // the file's line endings.
     String out = str_make("", 0);
     const char* error = 0;
-    String vcxproj = scaffold_vcxproj_text(a, STR("Game"), scaffold_guid(1));
+    String vcxproj = scaffold_vcxproj_text(a, STR("Game"), scaffold_guid(1), 0);
+    // An Empty Project is a console application in every configuration; a
+    // Static Library builds a .lib (no linker subsystem, _LIB like Visual
+    // Studio's template) and is otherwise the same project.
+    String library = scaffold_vcxproj_text(a, STR("Game"), scaffold_guid(1), 1);
+    CHECK(test_count(vcxproj, "<ConfigurationType>Application</ConfigurationType>") == 4);
+    CHECK(test_count(vcxproj, "<SubSystem>Console</SubSystem>") == 4);
+    CHECK(test_count(vcxproj, ";_CONSOLE;") == 4 && test_count(vcxproj, "_LIB") == 0);
+    CHECK(test_count(library, "<ConfigurationType>StaticLibrary</ConfigurationType>") == 4);
+    CHECK(test_count(library, "<ConfigurationType>Application</ConfigurationType>") == 0);
+    CHECK(test_count(library, "<SubSystem>") == 0 && test_count(library, "_CONSOLE") == 0);
+    CHECK(test_count(library, "WIN32;_DEBUG;_LIB;") == 1 && test_count(library, "NDEBUG;_LIB;") == 2);
+    CHECK(str_find(library, STR("<ProjectGuid>{"), 0) != INVALID_INDEX &&
+          str_find(library, STR("<RootNamespace>Game</RootNamespace>"), 0) != INVALID_INDEX);
+    // The new <ItemGroup> goes before the import of the C++ targets, with
+    // the file's line endings.
     CHECK(scaffold_add_item(a, vcxproj, STR("ClCompile"), STR("Source.cpp"), STR(""), &out, &error));
     u32 group = str_find(out, STR("  <ItemGroup>\r\n    <ClCompile Include=\"Source.cpp\" />\r\n  </ItemGroup>\r\n"
                                   "  <Import Project=\"$(VCTargetsPath)\\Microsoft.Cpp.targets\" />"), 0);

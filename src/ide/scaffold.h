@@ -7,17 +7,20 @@
 // <location>\N\N.vcxproj (with its .vcxproj.filters) or <location>\N\N.csproj;
 // adding a project also adds it to the solution file, with a configuration
 // mapping for every solution configuration (.sln) or the platforms C++ needs
-// (.slnx). A C# project is a console application, like Visual Studio's
-// Console App, and can get its Program.cs (a top-level statement that prints
-// Hello, World!). It also gets a NuGet.Config without package sources in its
-// folder (unless the folder has one), so building it never downloads
-// packages; adding a package reference turns nuget.org on in that file, when
-// it is still the one written here. A new item is an empty file added to a
-// C++ project (and to the filter for its kind in the .filters) or to a C#
-// project (SDK-style projects include .cs files by themselves). A reference
-// is a NuGet package (PackageReference) or an assembly file (Reference with
-// a HintPath) added to a C# project; removing one deletes its item (and the
-// <ItemGroup> it leaves empty). Nothing that exists is ever overwritten.
+// (.slnx). A C++ project is an Empty Project (an application) or, with
+// SCAFFOLD_STATIC_LIBRARY, a Static Library (ConfigurationType
+// StaticLibrary: building it makes a .lib). A C# project is a console
+// application, like Visual Studio's Console App, and can get its Program.cs
+// (a top-level statement that prints Hello, World!). It also gets a
+// NuGet.Config without package sources in its folder (unless the folder has
+// one), so building it never downloads packages; adding a package reference
+// turns nuget.org on in that file, when it is still the one written here.
+// A new item is an empty file added to a C++ project (and to the filter for
+// its kind in the .filters) or to a C# project (SDK-style projects include
+// .cs files by themselves). A reference is a NuGet package
+// (PackageReference) or an assembly file (Reference with a HintPath) added
+// to a C# project; removing one deletes its item (and the <ItemGroup> it
+// leaves empty). Nothing that exists is ever overwritten.
 //
 // The text generators and the solution edits are pure functions of their
 // inputs (tests compare their output); scaffold_create does the disk work and
@@ -39,7 +42,8 @@ enum ScaffoldKind {
 };
 
 enum ScaffoldFlags {
-    SCAFFOLD_PROGRAM = 1,      // a new C# project gets its Program.cs
+    SCAFFOLD_PROGRAM = 1,         // a new C# project gets its Program.cs
+    SCAFFOLD_STATIC_LIBRARY = 2,  // a new C++ project is a static library (.lib)
 };
 
 // The file SCAFFOLD_PROGRAM writes next to the project.
@@ -85,7 +89,8 @@ String scaffold_relative_path(Arena* arena, String from_dir, String to, char sep
 // File contents, built in `arena` (empty when it is full). Text uses CRLF
 // line endings like Visual Studio's templates.
 String scaffold_solution_text(Arena* arena, b32 slnx, ScaffoldGuid solution_guid);
-String scaffold_vcxproj_text(Arena* arena, String name, ScaffoldGuid project_guid);
+// A .vcxproj is an application, or a static library when `static_library`.
+String scaffold_vcxproj_text(Arena* arena, String name, ScaffoldGuid project_guid, b32 static_library);
 String scaffold_filters_text(Arena* arena);
 String scaffold_csproj_text(Arena* arena);
 // Program.cs: Console.WriteLine("Hello, World!"); as a top-level statement.
@@ -172,9 +177,10 @@ b32 scaffold_remove_reference(Arena* arena, String text, String item_type, Strin
 
 // Creates what `kind` names on disk. A solution is created at
 // `solution_path` (with its directory); a project at `project_path` (with
-// its directory, and with SCAFFOLD_PROGRAM in `flags` a C# project's
-// Program.cs) and added to the solution at `solution_path`, whose file is
-// rewritten through a temporary file. Refuses to overwrite anything. All
+// its directory, with SCAFFOLD_PROGRAM in `flags` a C# project's Program.cs,
+// and with SCAFFOLD_STATIC_LIBRARY a C++ project that builds a .lib) and
+// added to the solution at `solution_path`, whose file is rewritten through
+// a temporary file. Refuses to overwrite anything. All
 // memory comes from `arena` and `scratch` (restored). On failure returns 0
 // and writes a sentence into `error`; files it created are deleted again.
 b32 scaffold_create(Arena* arena, Arena* scratch, u32 kind, String solution_path, String project_path, u32 flags,

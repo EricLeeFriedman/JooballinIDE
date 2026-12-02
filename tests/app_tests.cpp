@@ -1839,6 +1839,8 @@ static void test_shell_create(void) {
     CHECK(ui_text_field_string(&g_app.create.name) == STR("Project1"));
     shell_shift_tab();
     shell_key(VK_DOWN);
+    shell_key(VK_DOWN);
+    CHECK(g_app.create.choice == 2);
     SendMessageW(w->hwnd, WM_KEYDOWN, VK_TAB, 0);
     settle_shell();
     shell_type("Tools");
@@ -1849,6 +1851,30 @@ static void test_shell_create(void) {
     // Like Visual Studio's Console App it starts with its Program.cs, open.
     CHECK(app_edit_document() &&
           str_ends_with_nocase(str_cstr(app_edit_document()->path), STR("\\Tools\\" SCAFFOLD_PROGRAM_FILE)));
+    // A C++ static library: a project that builds a .lib, shown in the
+    // Solution Explorer like the others.
+    app_execute(APP_CMD_ADD_PROJECT);
+    settle_shell();
+    CHECK(g_app.create.choice == 2);   // the template chosen last
+    shell_shift_tab();
+    shell_key(VK_UP);
+    CHECK(g_app.create.choice == 1);
+    SendMessageW(w->hwnd, WM_KEYDOWN, VK_TAB, 0);
+    settle_shell();
+    shell_type("Engine");
+    shell_key(VK_RETURN);
+    require(shell_wait_workspace(), "C++ static library");
+    CHECK(workspace_ready(ws) && ws->sol.project_count == 3 && !g_app.error_open);
+    if (ws->sol.project_count == 3) {
+        const Project* engine = &ws->sol.projects[2];
+        CHECK(engine->name == STR("Engine") && engine->kind == PROJECT_KIND_CPP && (engine->flags & PROJECT_FLAG_LOADED));
+        String engine_text = str_make("", 0);
+        CHECK(platform_read_file(&g_arena, &g_app.ui_memory.scratch, engine->abs_path, &engine_text) &&
+              str_find(engine_text, STR("<ConfigurationType>StaticLibrary</ConfigurationType>"), 0) != INVALID_INDEX &&
+              str_find(engine_text, STR("<ConfigurationType>Application</ConfigurationType>"), 0) == INVALID_INDEX);
+    }
+    selected = g_app.explorers[g_app.explorer_view].selected_node;
+    CHECK(selected < ws->tree.count && ws->tree.nodes[selected].label == STR("Engine"));
     // A name the solution has is refused in the dialog; Escape cancels.
     app_execute(APP_CMD_ADD_PROJECT);
     settle_shell();
@@ -1857,7 +1883,7 @@ static void test_shell_create(void) {
     shell_key(VK_RETURN);
     CHECK(g_app.create.open && strstr(g_app.create.error, "already has a project") != 0);
     shell_key(VK_ESCAPE);
-    CHECK(!g_app.create.open && w->viewport.modal == 0 && ws->sol.project_count == 2);
+    CHECK(!g_app.create.open && w->viewport.modal == 0 && ws->sol.project_count == 3);
 
     printf("shell: add new item\n");
     // Ctrl+Shift+A adds an empty file to the project holding the selection:
@@ -1876,7 +1902,7 @@ static void test_shell_create(void) {
     settle_shell();
     CHECK(g_app.create.open && g_app.create.choice == 0);
     CHECK(ui_text_field_string(&g_app.create.name) == STR("Source.cpp"));
-    CHECK(ws->sol.project_count == 2 && ui_text_field_string(&g_app.create.location) == ws->sol.projects[0].dir);
+    CHECK(ws->sol.project_count == 3 && ui_text_field_string(&g_app.create.location) == ws->sol.projects[0].dir);
     // Another template brings its own name, and back.
     shell_shift_tab();
     shell_key(VK_DOWN);

@@ -4306,8 +4306,12 @@ static b32 app_file_dialog(const wchar_t* title, const wchar_t* filter, wchar_t*
 // ---------------------------------------------------------------------------
 // New Blank Solution and Add New Project.
 
-// The dialog's choices, in the order of the ScaffoldKind they stand for.
-static const String g_create_templates[] = { STR("Empty Project (C++)"), STR("Console App (C#)") };
+// Add New Project's templates: the dialog's choices, and the ScaffoldKind and
+// ScaffoldFlags each one creates.
+static const String g_create_templates[] = { STR("Empty Project (C++)"), STR("Static Library (C++)"),
+                                             STR("Console App (C#)") };
+static const u32 g_create_template_kinds[] = { SCAFFOLD_CPP_PROJECT, SCAFFOLD_CPP_PROJECT, SCAFFOLD_CSHARP_PROJECT };
+static const u32 g_create_template_flags[] = { 0, SCAFFOLD_STATIC_LIBRARY, 0 };
 static const String g_create_formats[] = { STR("XML Solution File (.slnx)"), STR("Solution File (.sln)") };
 
 // Add New Item's templates: empty files named like Visual Studio's (Source.cpp,
@@ -4654,7 +4658,8 @@ static u32 app_create_frame(Ui* ui) {
         ui_create_dialog_close(ui, d);
         return 0;
     }
-    u32 kind = solution ? (u32)SCAFFOLD_SOLUTION : d->choice == 1 ? (u32)SCAFFOLD_CSHARP_PROJECT : (u32)SCAFFOLD_CPP_PROJECT;
+    u32 template_index = d->choice < ARRAY_COUNT(g_create_templates) ? d->choice : 0;
+    u32 kind = solution ? (u32)SCAFFOLD_SOLUTION : g_create_template_kinds[template_index];
     String name = str_trim(ui_text_field_string(&d->name));
     String location = str_trim(ui_text_field_string(&d->location));
     const char* error = scaffold_check_name(name);
@@ -4703,7 +4708,8 @@ static u32 app_create_frame(Ui* ui) {
             memcpy(g_app.create_project, project.data, project.len);
             g_app.create_project[project.len] = 0;
             g_app.create_request = kind;
-            g_app.create_flags = kind == SCAFFOLD_CSHARP_PROJECT && d->option ? (u32)SCAFFOLD_PROGRAM : 0u;
+            g_app.create_flags = solution ? 0u : g_create_template_flags[template_index];
+            if (kind == SCAFFOLD_CSHARP_PROJECT && d->option) g_app.create_flags |= SCAFFOLD_PROGRAM;
             if (solution) {
                 snprintf(g_app.create_location, sizeof(g_app.create_location), "%.*s", (int)location.len, location.data);
             } else {
@@ -4858,9 +4864,9 @@ static void app_create_run(void) {
         // The solution that is open changes: the documents stay.
         app_prepare_reload();
     }
-    u32 flags = kind == SCAFFOLD_CSHARP_PROJECT     ? g_app.create_flags
-                : kind == SCAFFOLD_REMOVE_REFERENCE ? g_app.remove_kind
-                                                    : 0u;
+    u32 flags = kind == SCAFFOLD_CPP_PROJECT || kind == SCAFFOLD_CSHARP_PROJECT ? g_app.create_flags
+                : kind == SCAFFOLD_REMOVE_REFERENCE                                ? g_app.remove_kind
+                                                                                   : 0u;
     if (!workspace_create(ws, kind, solution, project, item, flags, str_cstr(g_app.create_version))) {
         b32 adds = kind == SCAFFOLD_ITEM || kind == SCAFFOLD_PACKAGE_REFERENCE || kind == SCAFFOLD_ASSEMBLY_REFERENCE ||
                    kind == SCAFFOLD_REMOVE_REFERENCE;
