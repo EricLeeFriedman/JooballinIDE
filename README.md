@@ -617,8 +617,9 @@ software rasterizer.
     1. runs `git init` in the solution's folder when it is in no repository
        (the branch is `main`);
     2. while the branch has no commit, writes GitHub's
-       `VisualStudio.gitignore` and Visual Studio's `.gitattributes` (unless
-       the files are there) and commits every file ("Add project files.");
+       `VisualStudio.gitignore` (plus `.jooballin/`, this IDE's cache) and
+       Visual Studio's `.gitattributes` (unless the files are there) and
+       commits every file ("Add project files.");
     3. asks GitHub for the repository (`POST /user/repos` through
        `curl.exe`, with the token Git Credential Manager keeps for the
        account: `git credential fill` hands it over and it goes to curl on

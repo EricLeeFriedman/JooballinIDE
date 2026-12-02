@@ -14990,6 +14990,7 @@ static void test_git_publish_fields(void) {
     // Visual Studio's .gitignore and .gitattributes.
     String ignore = git_publish_gitignore();
     CHECK(str_find(ignore, STR("\n.vs/\n"), 0) != INVALID_INDEX);
+    CHECK(str_find(ignore, STR("\n.jooballin/\n"), 0) != INVALID_INDEX);   // this IDE's caches
     CHECK(str_find(ignore, STR("\n[Dd]ebug/\n"), 0) != INVALID_INDEX);
     CHECK(str_find(ignore, STR("\n[Rr]elease/\n"), 0) != INVALID_INDEX);
     CHECK(str_find(ignore, STR("\n*.user\n"), 0) != INVALID_INDEX);
@@ -15201,6 +15202,7 @@ static void test_git_publish_worker(void) {
     CHECK(test_git_write(&scratch, solution, "Source/main.cpp", "int main() { return 0; }\n"));
     CHECK(test_git_write(&scratch, solution, "x64/Debug/main.obj", "built\n"));
     CHECK(test_git_write(&scratch, solution, ".vs/Game/state.bin", "ide\n"));
+    CHECK(test_git_write(&scratch, solution, ".jooballin/Game.symbols", "cache\n"));
     CHECK(test_git_write(&scratch, api, "api_github_com_user_repos.txt",
                          "HTTP/1.1 422 Unprocessable Entity\r\nContent-Type: application/json\r\n\r\n"
                          "{\"message\":\"Repository creation failed.\",\"errors\":[{\"resource\":\"Repository\","
@@ -15259,11 +15261,13 @@ static void test_git_publish_worker(void) {
     const char* tracked_ignore[] = { "ls-files", "--error-unmatch", ".gitignore" };
     const char* tracked_obj[] = { "ls-files", "--error-unmatch", "x64/Debug/main.obj" };
     const char* tracked_vs[] = { "ls-files", "--error-unmatch", ".vs/Game/state.bin" };
+    const char* tracked_cache[] = { "ls-files", "--error-unmatch", ".jooballin/Game.symbols" };
     CHECK(test_git_run(&scratch, solution, tracked_sln, ARRAY_COUNT(tracked_sln)));
     CHECK(test_git_run(&scratch, solution, tracked_cpp, ARRAY_COUNT(tracked_cpp)));
     CHECK(test_git_run(&scratch, solution, tracked_ignore, ARRAY_COUNT(tracked_ignore)));
     CHECK(!test_git_run(&scratch, solution, tracked_obj, ARRAY_COUNT(tracked_obj)));   // build output is ignored
     CHECK(!test_git_run(&scratch, solution, tracked_vs, ARRAY_COUNT(tracked_vs)));     // so is .vs
+    CHECK(!test_git_run(&scratch, solution, tracked_cache, ARRAY_COUNT(tracked_cache)));   // and the IDE's cache
     char first_commit[GIT_OID_CAPACITY];
     memcpy(first_commit, state.head_commit, sizeof(first_commit));
     u32 got = git_worker_take_output(&w, output, sizeof(output), &dropped);

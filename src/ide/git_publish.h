@@ -5,7 +5,7 @@
 //   1. Without a repository there, `git init` makes one (on a branch named
 //      "main", as Visual Studio does).
 //   2. While the branch has no commit yet, Visual Studio's .gitignore
-//      (GitHub's VisualStudio.gitignore) and a .gitattributes that
+//      (GitHub's VisualStudio.gitignore, plus this IDE's .jooballin cache) and a .gitattributes that
 //      normalizes line endings are written next to it, unless the files are
 //      there already, and every file is committed ("Add project files.").
 //   3. GitHub makes the repository (POST /user/repos, as the signed in
