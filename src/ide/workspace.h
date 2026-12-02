@@ -80,7 +80,7 @@ struct Workspace {
     char*        create_path;     // the project it creates (UTF-8)
     u32          worker_create;   // owned by the loader while it runs
     char*        worker_create_path;
-    char*        create_item_path;        // the file it adds (SCAFFOLD_ITEM), the package or assembly it references
+    char*        create_item_path;        // the file it adds (SCAFFOLD_ITEM), or what a reference names
     char*        worker_create_item_path;
     u32          create_flags;            // ScaffoldFlags
     u32          worker_create_flags;
@@ -135,7 +135,8 @@ b32  workspace_reload(Workspace* ws, b32 rebuild_index);
 // `item_path` added to the project at `project_path` (SCAFFOLD_ITEM;
 // scaffold.h), or a reference of the project at `project_path` to the
 // package `item_path` at `version` (SCAFFOLD_PACKAGE_REFERENCE) or the
-// assembly file `item_path` (SCAFFOLD_ASSEMBLY_REFERENCE), or removing the
+// assembly file `item_path` (SCAFFOLD_ASSEMBLY_REFERENCE) or the C++
+// project file `item_path` (SCAFFOLD_PROJECT_REFERENCE), or removing the
 // reference named `item_path` of kind `flags` (a ReferenceKind: package,
 // assembly or project; SCAFFOLD_REMOVE_REFERENCE) from the project at
 // `project_path`, then loading that solution. It replaces any request in flight, like workspace_open.

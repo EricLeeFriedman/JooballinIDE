@@ -91,7 +91,8 @@ static void workspace_loader(void* data) {
                                                  str_cstr(ws->worker_create_item_path), ws->create_error,
                                                  sizeof(ws->create_error));
         } else if (ws->worker_create == SCAFFOLD_PACKAGE_REFERENCE ||
-                   ws->worker_create == SCAFFOLD_ASSEMBLY_REFERENCE) {
+                   ws->worker_create == SCAFFOLD_ASSEMBLY_REFERENCE ||
+                   ws->worker_create == SCAFFOLD_PROJECT_REFERENCE) {
             ws->create_ok = scaffold_create_reference(&memory->files, &memory->scratch,
                                                       str_cstr(ws->worker_create_path), ws->worker_create,
                                                       str_cstr(ws->worker_create_item_path),
@@ -272,7 +273,7 @@ b32 workspace_create(Workspace* ws, u32 kind, String solution_path, String proje
                      u32 flags, String version) {
     if (kind == SCAFFOLD_NONE || kind >= SCAFFOLD_KIND_COUNT) return 0;
     b32 adds = kind == SCAFFOLD_ITEM || kind == SCAFFOLD_PACKAGE_REFERENCE || kind == SCAFFOLD_ASSEMBLY_REFERENCE ||
-               kind == SCAFFOLD_REMOVE_REFERENCE;
+               kind == SCAFFOLD_PROJECT_REFERENCE || kind == SCAFFOLD_REMOVE_REFERENCE;
     if (!solution_path.len || solution_path.len >= WORKSPACE_PATH_CAPACITY) return 0;
     if (kind != SCAFFOLD_SOLUTION && (!project_path.len || project_path.len >= WORKSPACE_PATH_CAPACITY)) return 0;
     if (adds && (!item_path.len || item_path.len >= WORKSPACE_PATH_CAPACITY)) return 0;
@@ -461,7 +462,8 @@ u32 workspace_status(Workspace* ws, char* out, u32 capacity) {
                      : ws->worker_create == SCAFFOLD_SOLUTION ? "Creating the solution..."
                      : ws->worker_create == SCAFFOLD_ITEM     ? "Adding the file..."
                      : ws->worker_create == SCAFFOLD_PACKAGE_REFERENCE ||
-                             ws->worker_create == SCAFFOLD_ASSEMBLY_REFERENCE
+                             ws->worker_create == SCAFFOLD_ASSEMBLY_REFERENCE ||
+                             ws->worker_create == SCAFFOLD_PROJECT_REFERENCE
                          ? "Adding the reference..."
                      : ws->worker_create == SCAFFOLD_REMOVE_REFERENCE ? "Removing the reference..."
                      : ws->worker_create != SCAFFOLD_NONE ? "Creating the project..."

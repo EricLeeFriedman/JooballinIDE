@@ -1216,13 +1216,21 @@ b32 scaffold_add_reference(Arena* arena, String text, u32 kind, String name, Str
         return scaffold_add_element(arena, text, STR("Reference"), name, "", str_make("", 0), "HintPath", value, out,
                                     error);
     }
+    if (kind == SCAFFOLD_PROJECT_REFERENCE) {
+        return scaffold_add_element(arena, text, STR("ProjectReference"), name, "", str_make("", 0), "Project", value,
+                                    out, error);
+    }
     *out = str_make("", 0);
     *error = "it is not a kind of reference";
     return 0;
 }
 
+static b32 scaffold_reference_matches(String item_type, String include, String name);
+
 b32 scaffold_has_reference(Arena* arena, String text, u32 kind, String name) {
-    String type = kind == SCAFFOLD_PACKAGE_REFERENCE ? STR("PackageReference") : STR("Reference");
+    String type = kind == SCAFFOLD_PACKAGE_REFERENCE   ? STR("PackageReference")
+                  : kind == SCAFFOLD_PROJECT_REFERENCE ? STR("ProjectReference")
+                                                       : STR("Reference");
     XmlParser parser;
     xml_init(&parser, text);
     XmlToken token;
@@ -1235,13 +1243,49 @@ b32 scaffold_has_reference(Arena* arena, String text, u32 kind, String name) {
         if (token.depth == 2) items = xml_local_name(token.name) == STR("ItemGroup");
         if (token.depth != 3 || !items || xml_local_name(token.name) != type) continue;
         if (!xml_attr(token.attrs, STR("Include"), &raw)) continue;
-        String include = str_trim(xml_decode(arena, raw));
-        // "Name, Version=1.0.0.0, Culture=neutral, ..."
-        u32 comma = kind == SCAFFOLD_ASSEMBLY_REFERENCE ? str_find_char(include, ',', 0) : INVALID_INDEX;
-        if (comma != INVALID_INDEX) include = str_trim(str_prefix(include, comma));
-        if (str_eq_nocase(include, name)) return 1;
+        if (scaffold_reference_matches(type, xml_decode(arena, raw), name)) return 1;
     }
     return 0;
+}
+
+String scaffold_project_guid(Arena* arena, String text) {
+    XmlParser parser;
+    xml_init(&parser, text);
+    XmlToken token;
+    memset(&token, 0, sizeof(token));
+    b32 properties = 0;
+    b32 guid = 0;
+    while (xml_next(&parser, &token)) {
+        if (token.kind == XML_TOKEN_CLOSE) {
+            if (token.depth == 2) properties = 0;
+            if (token.depth == 3) guid = 0;
+            continue;
+        }
+        if (token.kind == XML_TOKEN_OPEN) {
+            if (token.depth == 1 && xml_local_name(token.name) != STR("Project")) break;
+            if (token.depth == 2) properties = xml_local_name(token.name) == STR("PropertyGroup");
+            if (token.depth == 3) guid = properties && xml_local_name(token.name) == STR("ProjectGuid");
+            continue;
+        }
+        if (token.kind != XML_TOKEN_TEXT || !guid) continue;
+        // {XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}, braces optional.
+        String value = str_trim(token.text);
+        if (value.len == 38 && value.data[0] == '{' && value.data[37] == '}') value = str_make(value.data + 1, 36);
+        if (value.len != 36) return str_make("", 0);
+        char out[38];
+        out[0] = '{';
+        for (u32 i = 0; i < 36; ++i) {
+            char c = value.data[i];
+            b32 dash = i == 8 || i == 13 || i == 18 || i == 23;
+            if (dash ? c != '-' : !(scaffold_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
+                return str_make("", 0);
+            }
+            out[i + 1] = (c >= 'A' && c <= 'F') ? (char)(c - 'A' + 'a') : c;
+        }
+        out[37] = '}';
+        return str_copy(arena, str_make(out, 38));
+    }
+    return str_make("", 0);
 }
 
 // Whether the Include of a reference item of `item_type` names `name`: a
@@ -1708,8 +1752,69 @@ static String scaffold_offline_nuget_config(Arena* arena, Arena* scratch, String
     return str_make("", 0);
 }
 
+// Adds the C++ project at `target` to the C++ project at `project_path` as
+// a ProjectReference.
+static b32 scaffold_create_project_reference(Arena* arena, Arena* scratch, String project_path, String target,
+                                             char* error, u32 capacity) {
+    target = str_trim(target);
+    if (!str_eq_nocase(path_extension(project_path), STR(".vcxproj"))) {
+        scaffold_error(error, capacity, "Only C++ projects can have project references added here: ", project_path,
+                       ".");
+        return 0;
+    }
+    if (!path_is_absolute(target) || !str_eq_nocase(path_extension(target), STR(".vcxproj"))) {
+        scaffold_error(error, capacity, "A C++ project can only reference another C++ project (.vcxproj): ", target,
+                       ".");
+        return 0;
+    }
+    if (path_eq(target, project_path)) {
+        scaffold_error(error, capacity, "A project cannot reference itself.", str_make("", 0), "");
+        return 0;
+    }
+    String referenced = str_make("", 0);
+    b32 referenced_bom = 0;
+    if (!scaffold_read_text(arena, scratch, target, "Unable to read the project ", &referenced, &referenced_bom, error,
+                            capacity)) {
+        return 0;
+    }
+    String project = str_make("", 0);
+    b32 project_bom = 0;
+    if (!scaffold_read_text(arena, scratch, project_path, "Unable to read the project ", &project, &project_bom, error,
+                            capacity)) {
+        return 0;
+    }
+    // Visual Studio writes the path relative to the project and the GUID
+    // the referenced project declares (left out when it declares none).
+    String include = scaffold_relative_path(arena, path_directory(project_path), target, '\\');
+    String guid = scaffold_project_guid(arena, referenced);
+    if (!include.len) {
+        scaffold_error(error, capacity, "Not enough memory to add the reference to ", project_path, ".");
+        return 0;
+    }
+    if (scaffold_has_reference(arena, project, SCAFFOLD_PROJECT_REFERENCE, include)) {
+        scaffold_error(error, capacity, "The project already references ", path_stem(target), ".");
+        return 0;
+    }
+    String edited = str_make("", 0);
+    const char* why = 0;
+    if (!scaffold_add_reference(arena, project, SCAFFOLD_PROJECT_REFERENCE, include, guid, &edited, &why)) {
+        char reason[256];
+        snprintf(reason, sizeof(reason), ": %s.", why ? why : "there is not enough memory");
+        scaffold_error(error, capacity, "Unable to add the reference to ", project_path, reason);
+        return 0;
+    }
+    if (!scaffold_replace_text(arena, scratch, project_path, project_bom, edited)) {
+        scaffold_error(error, capacity, "Unable to write the project ", project_path, ".");
+        return 0;
+    }
+    return 1;
+}
+
 static b32 scaffold_create_reference_files(Arena* arena, Arena* scratch, String project_path, u32 kind, String name,
                                            String version, char* error, u32 capacity) {
+    if (kind == SCAFFOLD_PROJECT_REFERENCE) {
+        return scaffold_create_project_reference(arena, scratch, project_path, name, error, capacity);
+    }
     if (!str_eq_nocase(path_extension(project_path), STR(".csproj"))) {
         scaffold_error(error, capacity, "Only C# projects can have references added: ", project_path, ".");
         return 0;

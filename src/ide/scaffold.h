@@ -19,8 +19,11 @@
 // its kind in the .filters) or to a C# project (SDK-style projects include
 // .cs files by themselves). A reference is a NuGet package
 // (PackageReference) or an assembly file (Reference with a HintPath) added
-// to a C# project; removing one deletes its item (and the <ItemGroup> it
-// leaves empty). Nothing that exists is ever overwritten.
+// to a C# project, or another C++ project of the solution (ProjectReference
+// with the referenced project's GUID, as Visual Studio's Add Reference
+// writes it: MSBuild then builds that project first and links its .lib)
+// added to a C++ project; removing one deletes its item (and the
+// <ItemGroup> it leaves empty). Nothing that exists is ever overwritten.
 //
 // The text generators and the solution edits are pure functions of their
 // inputs (tests compare their output); scaffold_create does the disk work and
@@ -37,7 +40,8 @@ enum ScaffoldKind {
     SCAFFOLD_ITEM,             // an empty file added to a project
     SCAFFOLD_PACKAGE_REFERENCE,  // a NuGet package added to a C# project
     SCAFFOLD_ASSEMBLY_REFERENCE, // an assembly file (.dll) added to a C# project
-    SCAFFOLD_REMOVE_REFERENCE,   // a reference removed from a C# project
+    SCAFFOLD_REMOVE_REFERENCE,   // a reference removed from a C# or C++ project
+    SCAFFOLD_PROJECT_REFERENCE,  // a C++ project of the solution added to a C++ project
     SCAFFOLD_KIND_COUNT,
 };
 
@@ -143,8 +147,8 @@ b32 scaffold_is_sdk_project(String text);
 b32 scaffold_add_item(Arena* arena, String text, String item_type, String include, String filter, String* out,
                       const char** error);
 
-// References. `kind` is SCAFFOLD_PACKAGE_REFERENCE or
-// SCAFFOLD_ASSEMBLY_REFERENCE.
+// References. `kind` is SCAFFOLD_PACKAGE_REFERENCE,
+// SCAFFOLD_ASSEMBLY_REFERENCE or SCAFFOLD_PROJECT_REFERENCE.
 //
 // Why `id` cannot name a NuGet package (letters, digits, '.', '_' and '-',
 // at most 100 bytes, not starting or ending with '.' or '-'), or null.
@@ -155,14 +159,21 @@ const char* scaffold_check_package_version(String version);
 // Why `path` cannot name an assembly file to reference (an absolute path to
 // a .dll), or null.
 const char* scaffold_check_assembly(String path);
-// Adds <PackageReference Include="name" Version="value" /> or
-// <Reference Include="name"><HintPath>value</HintPath></Reference> the way
-// scaffold_add_item adds an item. Returns 0 (and why in *error) like it.
+// Adds <PackageReference Include="name" Version="value" />,
+// <Reference Include="name"><HintPath>value</HintPath></Reference> or
+// <ProjectReference Include="name"><Project>value</Project></ProjectReference>
+// (without <Project> when `value` is empty) the way scaffold_add_item adds
+// an item. Returns 0 (and why in *error) like it.
 b32 scaffold_add_reference(Arena* arena, String text, u32 kind, String name, String value, String* out,
                            const char** error);
 // Whether a project's text has a reference of `kind` to `name` (ignoring
-// case; a Reference's Include is compared up to its first comma).
+// case; a Reference's Include is compared up to its first comma, a
+// ProjectReference's as a path or else by its file name).
 b32 scaffold_has_reference(Arena* arena, String text, u32 kind, String name);
+// The <ProjectGuid> of a project's text in Visual Studio's ProjectReference
+// form, "{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}" (lower case, built in
+// `arena`), or empty when the text has none that is a GUID.
+String scaffold_project_guid(Arena* arena, String text);
 // Removes the first <item_type Include="name"> item ("PackageReference",
 // "Reference" or "ProjectReference") from an <ItemGroup> of a project's
 // text: a package by its id, an assembly by its name (the Include up to its
@@ -192,10 +203,13 @@ b32 scaffold_create(Arena* arena, Arena* scratch, u32 kind, String solution_path
 // scaffold_create.
 b32 scaffold_create_item(Arena* arena, Arena* scratch, String project_path, String item_path, char* error,
                          u32 error_capacity);
-// Adds a reference of `kind` to the C# project at `project_path`: the
-// package `name` at `version` (SCAFFOLD_PACKAGE_LATEST when empty), or the
-// assembly file at the absolute path `name` (its HintPath relative to the
-// project). The project is rewritten through a temporary file; a package
+// Adds a reference of `kind` to the project at `project_path`. To a C#
+// project: the package `name` at `version` (SCAFFOLD_PACKAGE_LATEST when
+// empty), or the assembly file at the absolute path `name` (its HintPath
+// relative to the project). To a C++ project: the C++ project at the
+// absolute path `name` (another .vcxproj, written relative to the project,
+// with the GUID that project's file declares; `version` is not used). The
+// project is rewritten through a temporary file; a package
 // also turns nuget.org on in the project folder's NuGet.Config when it is
 // the one scaffold_create wrote. Refuses a reference the project has.
 // Memory and errors as scaffold_create.
