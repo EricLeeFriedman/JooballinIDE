@@ -23,13 +23,15 @@ b32 workspace_init(Workspace* ws, Memory* memory, SearchIndex* search, Workspace
     ws->worker_create_path = (char*)arena_push_zero(&memory->permanent, WORKSPACE_PATH_CAPACITY, 1);
     ws->create_item_path = (char*)arena_push_zero(&memory->permanent, WORKSPACE_PATH_CAPACITY, 1);
     ws->worker_create_item_path = (char*)arena_push_zero(&memory->permanent, WORKSPACE_PATH_CAPACITY, 1);
+    ws->create_new_path = (char*)arena_push_zero(&memory->permanent, WORKSPACE_PATH_CAPACITY, 1);
+    ws->worker_create_new_path = (char*)arena_push_zero(&memory->permanent, WORKSPACE_PATH_CAPACITY, 1);
     ws->dotnet_spec = (char*)arena_push_zero(&memory->permanent, DOTNET_SPEC_CAPACITY, 1);
     ws->keep_path = (char*)arena_push_zero(&memory->permanent, WORKSPACE_PATH_CAPACITY, 1);
     ws->worker_keep_path = (char*)arena_push_zero(&memory->permanent, WORKSPACE_PATH_CAPACITY, 1);
     ws->worker_keep_expanded = ARENA_PUSH_ARRAY(&memory->permanent, u64, WORKSPACE_KEEP_EXPANDED);
     if (!ws->path || !ws->worker_path || !ws->create_path || !ws->worker_create_path || !ws->create_item_path ||
-        !ws->worker_create_item_path || !ws->dotnet_spec || !ws->keep_path || !ws->worker_keep_path ||
-        !ws->worker_keep_expanded) {
+        !ws->worker_create_item_path || !ws->create_new_path || !ws->worker_create_new_path || !ws->dotnet_spec ||
+        !ws->keep_path || !ws->worker_keep_path || !ws->worker_keep_expanded) {
         return 0;
     }
     ws->memory = memory;
@@ -98,6 +100,17 @@ static void workspace_loader(void* data) {
                                                       str_cstr(ws->worker_create_item_path),
                                                       str_cstr(ws->worker_create_version), ws->create_error,
                                                       sizeof(ws->create_error));
+        } else if (ws->worker_create == SCAFFOLD_RENAME) {
+            ws->create_ok = scaffold_rename(&memory->files, &memory->scratch, solution,
+                                            str_cstr(ws->worker_create_path), str_cstr(ws->worker_create_item_path),
+                                            str_cstr(ws->worker_create_new_path), ws->create_error,
+                                            sizeof(ws->create_error));
+            // The file being edited may be the one renamed.
+            String old_path = str_cstr(ws->worker_create_item_path);
+            if (ws->create_ok && ws->worker_keep && path_eq(str_cstr(ws->worker_keep_path), old_path)) {
+                u32 n = (u32)strlen(ws->worker_create_new_path);
+                memcpy(ws->worker_keep_path, ws->worker_create_new_path, n + 1);
+            }
         } else if (ws->worker_create == SCAFFOLD_REMOVE_REFERENCE) {
             ws->create_ok = scaffold_delete_reference(&memory->files, &memory->scratch,
                                                       str_cstr(ws->worker_create_path),
@@ -158,6 +171,9 @@ static void workspace_loader(void* data) {
         }
         arena_restore(mark);
     }
+    if (ok && ws->create_ok && ws->worker_create == SCAFFOLD_RENAME) {
+        ws->created_node = workspace_find_node(ws, str_cstr(ws->worker_create_new_path));
+    }
     // What C# completion reads namespaces from (the UI hands it on).
     ws->dotnet_spec_len = 0;
     ws->dotnet_spec_truncated = 0;
@@ -198,6 +214,7 @@ static void workspace_start(Workspace* ws) {
     ws->create_kind = SCAFFOLD_NONE;
     memcpy(ws->worker_create_path, ws->create_path, strlen(ws->create_path) + 1);
     memcpy(ws->worker_create_item_path, ws->create_item_path, strlen(ws->create_item_path) + 1);
+    memcpy(ws->worker_create_new_path, ws->create_new_path, strlen(ws->create_new_path) + 1);
     ws->worker_create_flags = ws->create_flags;
     memcpy(ws->worker_create_version, ws->create_version, sizeof(ws->create_version));
     ws->worker_keep = ws->keep;
@@ -271,7 +288,7 @@ b32 workspace_open(Workspace* ws, String path) {
 
 b32 workspace_create(Workspace* ws, u32 kind, String solution_path, String project_path, String item_path,
                      u32 flags, String version) {
-    if (kind == SCAFFOLD_NONE || kind >= SCAFFOLD_KIND_COUNT) return 0;
+    if (kind == SCAFFOLD_NONE || kind == SCAFFOLD_RENAME || kind >= SCAFFOLD_KIND_COUNT) return 0;
     b32 adds = kind == SCAFFOLD_ITEM || kind == SCAFFOLD_PACKAGE_REFERENCE || kind == SCAFFOLD_ASSEMBLY_REFERENCE ||
                kind == SCAFFOLD_PROJECT_REFERENCE || kind == SCAFFOLD_REMOVE_REFERENCE;
     if (!solution_path.len || solution_path.len >= WORKSPACE_PATH_CAPACITY) return 0;
@@ -289,6 +306,23 @@ b32 workspace_create(Workspace* ws, u32 kind, String solution_path, String proje
     ws->create_version[version.len] = 0;
     ws->create_flags = flags;
     ws->create_kind = kind;
+    return workspace_request(ws, solution_path);
+}
+
+b32 workspace_rename(Workspace* ws, String solution_path, String project_path, String old_path, String new_path) {
+    if (!solution_path.len || solution_path.len >= WORKSPACE_PATH_CAPACITY) return 0;
+    if (project_path.len >= WORKSPACE_PATH_CAPACITY) return 0;
+    if (!old_path.len || old_path.len >= WORKSPACE_PATH_CAPACITY) return 0;
+    if (!new_path.len || new_path.len >= WORKSPACE_PATH_CAPACITY) return 0;
+    memmove(ws->create_path, project_path.data, project_path.len);
+    ws->create_path[project_path.len] = 0;
+    memmove(ws->create_item_path, old_path.data, old_path.len);
+    ws->create_item_path[old_path.len] = 0;
+    memmove(ws->create_new_path, new_path.data, new_path.len);
+    ws->create_new_path[new_path.len] = 0;
+    ws->create_version[0] = 0;
+    ws->create_flags = 0;
+    ws->create_kind = SCAFFOLD_RENAME;
     return workspace_request(ws, solution_path);
 }
 
@@ -466,6 +500,7 @@ u32 workspace_status(Workspace* ws, char* out, u32 capacity) {
                              ws->worker_create == SCAFFOLD_PROJECT_REFERENCE
                          ? "Adding the reference..."
                      : ws->worker_create == SCAFFOLD_REMOVE_REFERENCE ? "Removing the reference..."
+                     : ws->worker_create == SCAFFOLD_RENAME           ? "Renaming..."
                      : ws->worker_create != SCAFFOLD_NONE ? "Creating the project..."
                                                           : ws->path && solution_path_is_folder(str_cstr(ws->path))
                                                           ? "Loading folder in background..."

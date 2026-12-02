@@ -48,6 +48,7 @@ enum ScaffoldKind {
     SCAFFOLD_ASSEMBLY_REFERENCE, // an assembly file (.dll) added to a C# project
     SCAFFOLD_REMOVE_REFERENCE,   // a reference removed from a C# or C++ project
     SCAFFOLD_PROJECT_REFERENCE,  // a C++ project of the solution added to a C++ project
+    SCAFFOLD_RENAME,             // a file or project renamed on disk and in the files that list it
     SCAFFOLD_KIND_COUNT,
 };
 
@@ -213,6 +214,43 @@ b32 scaffold_remove_include_directory(Arena* arena, String text, String dir, Str
 b32 scaffold_remove_reference(Arena* arena, String text, String item_type, String name, String* out,
                               const char** error);
 
+// Renaming. Why `name` cannot be a file's new name (a sentence for the
+// user), or null when it can: empty, longer than SCAFFOLD_FILE_NAME_MAX
+// bytes, a path separator or a character Windows refuses (: * ? " < > | and
+// control characters), a leading space, a trailing space or period, "." or
+// "..", or a reserved device name (CON, NUL, COM1, ...).
+#define SCAFFOLD_FILE_NAME_MAX 255
+const char* scaffold_check_file_name(String name);
+// Renames every item of a project's (or .filters file's) text that names
+// the file at the absolute path `old_path`, resolved against `project_dir`:
+// the Include, Update and Remove attributes of any element below
+// <Project>, each entry of a list ("a.cpp;b.cpp") on its own, compared
+// ignoring case and the separator. An entry keeps the folder it was written
+// with and gets `new_name` (escaped for MSBuild and XML) as its file name.
+// Entries with wildcards or properties other than the project directory
+// ($(ProjectDir), $(MSBuildProjectDirectory), $(MSBuildThisFileDirectory))
+// are left alone. Writes the text to *out (the text itself when nothing
+// names the file) and how many entries changed to *count. Returns 0 (and why
+// in *error) when the text is not a project this can edit or `arena` is full.
+b32 scaffold_rename_item(Arena* arena, String text, String project_dir, String old_path, String new_name,
+                         String* out, u32* count, const char** error);
+// Renames the file at the absolute path `old_path` in a solution's text
+// (decoded, without a byte order mark; .slnx when `slnx`): a project's path
+// (a .sln Project line, a .slnx <Project Path>, and <BuildDependency
+// Project>) or a solution item's (a .sln SolutionItems line, a .slnx <File
+// Path>), resolved against `solution_dir`. Each keeps the folder it was
+// written with and gets `new_name` as its file name; a .sln project's name
+// becomes `project_name` unless it is empty. Everything else is kept as it
+// was. Writes *out and *count like scaffold_rename_item; returns 0 (and why
+// in *error) when the text is not a solution this can edit or `arena` is
+// full.
+b32 scaffold_rename_in_solution(Arena* arena, String text, b32 slnx, String solution_dir, String old_path,
+                                String new_name, String project_name, String* out, u32* count, const char** error);
+// The absolute paths of the MSBuild project files (names ending in "proj")
+// a solution's text lists, at most `capacity` of them, built in `arena`.
+// Returns how many.
+u32 scaffold_solution_projects(Arena* arena, String text, b32 slnx, String solution_dir, String* out, u32 capacity);
+
 // Creates what `kind` names on disk. A solution is created at
 // `solution_path` (with its directory); a project at `project_path` (with
 // its directory, with SCAFFOLD_PROGRAM in `flags` a C# project's Program.cs,
@@ -246,6 +284,21 @@ b32 scaffold_create_item(Arena* arena, Arena* scratch, String project_path, Stri
 // Memory and errors as scaffold_create.
 b32 scaffold_create_reference(Arena* arena, Arena* scratch, String project_path, u32 kind, String name,
                               String version, char* error, u32 error_capacity);
+// Renames the file at `old_path` to `new_path` (in the same folder) on disk
+// and in the files that list it. `project_path` is the project the file is
+// an item of, or `old_path` itself to rename that project (a .vcxproj or
+// .csproj: its .filters and .user files go with it, the solution file at
+// `solution_path` gets the new path and name, and every project the
+// solution lists that references it gets the new path), or empty for a
+// file no project lists (a solution item, or a file of an opened folder).
+// The solution file is edited for a solution item and a project, unless
+// `solution_path` is an opened folder (ends with a separator). Every text is
+// edited before anything is written, and a failure puts back what was
+// renamed or written (best effort). Refuses a new name that another file or
+// folder has (a change of case alone is fine). Memory and errors as
+// scaffold_create.
+b32 scaffold_rename(Arena* arena, Arena* scratch, String solution_path, String project_path, String old_path,
+                    String new_path, char* error, u32 error_capacity);
 // Removes the reference `name` of `item_type` (scaffold_remove_reference)
 // from the project at `project_path`, which is rewritten through a temporary
 // file. A C++ project reference takes its include directory with it

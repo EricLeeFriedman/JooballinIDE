@@ -19,7 +19,8 @@ C-style C++ with no third-party libraries.
   any directory, with CMake targets on the toolbar. Create blank solutions
   and add C++ empty projects, C++ static libraries and C# console apps, add
   new items, and add project references (a referenced C++ library is linked
-  and its folder added to the include path).
+  and its folder added to the include path). Rename files and projects in
+  place (F2), and the project, filters and solution files follow.
 * **Code editor.** Multiple carets and column selection, auto-indent and
   bracket snapping, syntax highlighting for C/C++, C# and common languages,
   with types, functions and macros colored from the solution's symbol index.

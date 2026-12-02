@@ -2331,3 +2331,602 @@ b32 scaffold_create(Arena* arena, Arena* scratch, u32 kind, String solution_path
     arena_restore(mark);
     return ok;
 }
+
+// ---------------------------------------------------------------------------
+// Renaming.
+
+const char* scaffold_check_file_name(String name) {
+    if (!name.len) return "Enter a name.";
+    if (name.len > SCAFFOLD_FILE_NAME_MAX) return "The name is too long.";
+    for (u32 i = 0; i < name.len; ++i) {
+        u8 c = (u8)name.data[i];
+        if (c < 32 || c == 127) return "File names cannot contain control characters.";
+        if (c < 128 && strchr("/\\:*?\"<>|", (char)c)) {
+            return "File names cannot contain any of these characters: / \\ : * ? \" < > |";
+        }
+    }
+    if (name == STR(".") || name == STR("..")) return "The name is not a file name.";
+    if (name.data[0] == ' ') return "File names cannot start with a space.";
+    char last = name.data[name.len - 1];
+    if (last == ' ' || last == '.') return "File names cannot end with a space or a period.";
+    u32 dot = str_find_char(name, '.', 0);
+    String stem = dot == INVALID_INDEX ? name : str_prefix(name, dot);
+    static const char* const reserved[] = { "CON", "PRN", "AUX", "NUL" };
+    for (u32 i = 0; i < ARRAY_COUNT(reserved); ++i) {
+        if (str_eq_nocase(stem, str_cstr(reserved[i]))) return "The name is reserved by Windows.";
+    }
+    if (stem.len == 4 && (str_starts_with_nocase(stem, STR("COM")) || str_starts_with_nocase(stem, STR("LPT"))) &&
+        stem.data[3] >= '0' && stem.data[3] <= '9') {
+        return "The name is reserved by Windows.";
+    }
+    return 0;
+}
+
+// One change of a text: [start, end) becomes `with`, escaped as `escape` says.
+enum ScaffoldEscape {
+    SCAFFOLD_ESCAPE_NONE = 0,
+    SCAFFOLD_ESCAPE_XML,       // an XML attribute value
+    SCAFFOLD_ESCAPE_ITEM,      // an MSBuild item specification in an XML attribute
+};
+
+struct ScaffoldEdit {
+    u32    start;
+    u32    end;
+    String with;
+    u32    escape;
+};
+
+#define SCAFFOLD_MAX_EDITS 256
+
+struct ScaffoldEdits {
+    ScaffoldEdit edits[SCAFFOLD_MAX_EDITS];
+    u32          count;
+    b32          full;
+};
+
+static void scaffold_edit(ScaffoldEdits* e, u32 start, u32 end, String with, u32 escape) {
+    if (e->count >= SCAFFOLD_MAX_EDITS) {
+        e->full = 1;
+        return;
+    }
+    ScaffoldEdit* edit = &e->edits[e->count++];
+    edit->start = start;
+    edit->end = end;
+    edit->with = with;
+    edit->escape = escape;
+}
+
+// `text` with the edits (in order, not overlapping) applied, or empty when
+// `arena` is full.
+static String scaffold_apply_edits(Arena* arena, String text, const ScaffoldEdits* e) {
+    ScaffoldText t;
+    st_begin(&t, arena);
+    u32 at = 0;
+    for (u32 i = 0; i < e->count; ++i) {
+        const ScaffoldEdit* edit = &e->edits[i];
+        if (edit->start < at || edit->end < edit->start || edit->end > text.len) {
+            t.failed = 1;
+            break;
+        }
+        st_put(&t, str_make(text.data + at, edit->start - at));
+        if (edit->escape == SCAFFOLD_ESCAPE_ITEM) st_item_spec(&t, edit->with);
+        else if (edit->escape == SCAFFOLD_ESCAPE_XML) st_xml(&t, edit->with);
+        else st_put(&t, edit->with);
+        at = edit->end;
+    }
+    st_put(&t, str_skip(text, at));
+    return st_end(&t);
+}
+
+// Where the file name of a path as written starts: after its last separator
+// and after a property in front of it ("$(ProjectDir)a.cpp").
+static u32 scaffold_name_start(String raw) {
+    u32 start = 0;
+    if (str_starts_with(raw, STR("$("))) {
+        u32 close = str_find_char(raw, ')', 0);
+        if (close != INVALID_INDEX) start = close + 1;
+    }
+    for (u32 i = start; i < raw.len; ++i) {
+        if (char_is_sep(raw.data[i])) start = i + 1;
+    }
+    return start;
+}
+
+static b32 scaffold_hex(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+static u32 scaffold_hex_value(char c) {
+    if (c >= '0' && c <= '9') return (u32)(c - '0');
+    if (c >= 'a' && c <= 'f') return (u32)(c - 'a' + 10);
+    return (u32)(c - 'A' + 10);
+}
+
+// An item specification without its MSBuild %XX escapes (built in `arena`
+// when it has any).
+static String scaffold_msbuild_unescape(Arena* arena, String s) {
+    if (str_find_char(s, '%', 0) == INVALID_INDEX) return s;
+    char* out = (char*)arena_push(arena, (u64)s.len + 1, 1);
+    if (!out) return str_make("", 0);
+    u32 len = 0;
+    for (u32 i = 0; i < s.len; ++i) {
+        if (s.data[i] == '%' && i + 2 < s.len && scaffold_hex(s.data[i + 1]) && scaffold_hex(s.data[i + 2])) {
+            out[len++] = (char)((scaffold_hex_value(s.data[i + 1]) << 4) | scaffold_hex_value(s.data[i + 2]));
+            i += 2;
+        } else {
+            out[len++] = s.data[i];
+        }
+    }
+    out[len] = 0;
+    return str_make(out, len);
+}
+
+// Whether `spec` (decoded) names the file at `path` from the folder `dir`.
+static b32 scaffold_spec_names(Arena* arena, String dir, String spec, String path) {
+    spec = str_trim(spec);
+    static const char* const macros[] = {
+        "$(MSBuildThisFileDirectory)", "$(MSBuildProjectDirectory)", "$(ProjectDir)",
+    };
+    for (u32 i = 0; i < ARRAY_COUNT(macros); ++i) {
+        String macro = str_cstr(macros[i]);
+        if (str_starts_with_nocase(spec, macro)) {
+            spec = str_skip(spec, macro.len);
+            while (spec.len && char_is_sep(spec.data[0])) spec = str_skip(spec, 1);
+            break;
+        }
+    }
+    if (!spec.len || str_contains_char(spec, '*') || str_contains_char(spec, '?') || str_contains_char(spec, '$') ||
+        str_contains_char(spec, '@')) {
+        return 0;
+    }
+    String full = path_is_absolute(spec) ? path_join_normalize(arena, spec, STR(""), PATH_SEP)
+                                         : path_join_normalize(arena, dir, spec, PATH_SEP);
+    return full.len && path_eq(full, path);
+}
+
+// The position of a slice of `text` in it, or INVALID_INDEX when it is not one.
+static u32 scaffold_offset(String text, String slice) {
+    if (slice.data < text.data || slice.data + slice.len > text.data + text.len) return INVALID_INDEX;
+    return (u32)(slice.data - text.data);
+}
+
+b32 scaffold_rename_item(Arena* arena, String text, String project_dir, String old_path, String new_name,
+                         String* out, u32* count, const char** error) {
+    *out = str_make("", 0);
+    *count = 0;
+    *error = 0;
+    if (!new_name.len || !old_path.len) {
+        *error = "the file has no name";
+        return 0;
+    }
+    ScaffoldEdits edits;
+    edits.count = 0;
+    edits.full = 0;
+    ArenaMark mark = arena_mark(arena);
+    String target = path_join_normalize(arena, old_path, STR(""), PATH_SEP);
+    XmlParser parser;
+    xml_init(&parser, text);
+    XmlToken token;
+    memset(&token, 0, sizeof(token));
+    b32 root = 0;
+    while (xml_next(&parser, &token)) {
+        if (token.kind != XML_TOKEN_OPEN) continue;
+        if (token.depth == 1) {
+            root = xml_local_name(token.name) == STR("Project");
+            if (!root) break;
+            continue;
+        }
+        if (token.depth < 3) continue;
+        String attrs = token.attrs;
+        String name = str_make("", 0);
+        String raw = str_make("", 0);
+        while (xml_next_attr(&attrs, &name, &raw)) {
+            if (name != STR("Include") && name != STR("Update") && name != STR("Remove")) continue;
+            u32 base = scaffold_offset(text, raw);
+            if (base == INVALID_INDEX) continue;
+            // Each entry of a list on its own.
+            u32 start = 0;
+            while (start <= raw.len) {
+                u32 end = str_find_char(raw, ';', start);
+                if (end == INVALID_INDEX) end = raw.len;
+                String piece = str_make(raw.data + start, end - start);
+                // The entry without the spaces around it.
+                u32 a = 0;
+                while (a < piece.len && char_is_space(piece.data[a])) ++a;
+                u32 b = piece.len;
+                while (b > a && char_is_space(piece.data[b - 1])) --b;
+                String entry = str_make(piece.data + a, b - a);
+                ArenaMark inner = arena_mark(arena);
+                String decoded = scaffold_msbuild_unescape(arena, xml_decode(arena, entry));
+                b32 names = entry.len && scaffold_spec_names(arena, project_dir, decoded, target);
+                arena_restore(inner);
+                if (names) {
+                    u32 name_at = base + start + a + scaffold_name_start(entry);
+                    scaffold_edit(&edits, name_at, base + start + b, new_name, SCAFFOLD_ESCAPE_ITEM);
+                }
+                start = end + 1;
+            }
+        }
+    }
+    arena_restore(mark);
+    if (!root || parser.error) {
+        *error = "it is not an MSBuild project file this can edit";
+        return 0;
+    }
+    if (edits.full) {
+        *error = "it lists the file too many times";
+        return 0;
+    }
+    if (!edits.count) {
+        *out = text;
+        return 1;
+    }
+    *out = scaffold_apply_edits(arena, text, &edits);
+    if (!out->len) {
+        *error = "there is not enough memory";
+        return 0;
+    }
+    *count = edits.count;
+    return 1;
+}
+
+// The quoted strings of a .sln Project line after its '=': the name and the
+// path (positions in the line, without the quotes). Returns 0 when the line
+// does not have them.
+static b32 sln_project_fields(String line, u32* name_start, u32* name_end, u32* path_start, u32* path_end) {
+    u32 equals = str_find(line, STR(") ="), 0);
+    if (equals == INVALID_INDEX) return 0;
+    u32 q[4] = { 0, 0, 0, 0 };
+    u32 found = 0;
+    for (u32 i = equals; i < line.len && found < 4; ++i) {
+        if (line.data[i] == '"') q[found++] = i;
+    }
+    if (found < 4) return 0;
+    *name_start = q[0] + 1;
+    *name_end = q[1];
+    *path_start = q[2] + 1;
+    *path_end = q[3];
+    return 1;
+}
+
+b32 scaffold_rename_in_solution(Arena* arena, String text, b32 slnx, String solution_dir, String old_path,
+                                String new_name, String project_name, String* out, u32* count, const char** error) {
+    *out = str_make("", 0);
+    *count = 0;
+    *error = 0;
+    if (!new_name.len || !old_path.len) {
+        *error = "the file has no name";
+        return 0;
+    }
+    ScaffoldEdits edits;
+    edits.count = 0;
+    edits.full = 0;
+    ArenaMark mark = arena_mark(arena);
+    String target = path_join_normalize(arena, old_path, STR(""), PATH_SEP);
+    b32 valid = 0;
+    if (slnx) {
+        XmlParser parser;
+        xml_init(&parser, text);
+        XmlToken token;
+        memset(&token, 0, sizeof(token));
+        while (xml_next(&parser, &token)) {
+            if (token.kind != XML_TOKEN_OPEN) continue;
+            String name = xml_local_name(token.name);
+            if (token.depth == 1) {
+                valid = name == STR("Solution");
+                if (!valid) break;
+                continue;
+            }
+            const char* attribute = name == STR("Project") || name == STR("File") ? "Path"
+                                    : name == STR("BuildDependency")              ? "Project"
+                                                                                  : 0;
+            String raw = str_make("", 0);
+            if (!attribute || !xml_attr(token.attrs, str_cstr(attribute), &raw)) continue;
+            u32 base = scaffold_offset(text, raw);
+            if (base == INVALID_INDEX) continue;
+            ArenaMark inner = arena_mark(arena);
+            String decoded = str_trim(xml_decode(arena, raw));
+            b32 names = decoded.len && scaffold_spec_names(arena, solution_dir, decoded, target);
+            arena_restore(inner);
+            if (names) scaffold_edit(&edits, base + scaffold_name_start(raw), base + raw.len, new_name,
+                                     SCAFFOLD_ESCAPE_XML);
+        }
+        valid = valid && !parser.error;
+    } else {
+        u32 at = 0;
+        SlnLine line;
+        memset(&line, 0, sizeof(line));
+        b32 items = 0;
+        while (sln_next_line(text, &at, &line)) {
+            String t = line.trimmed;
+            u32 base = scaffold_offset(text, t);
+            if (base == INVALID_INDEX) continue;
+            if (str_starts_with(t, STR("Microsoft Visual Studio Solution File"))) valid = 1;
+            if (str_starts_with(t, STR("ProjectSection(SolutionItems)"))) {
+                items = 1;
+                continue;
+            }
+            if (str_starts_with(t, STR("EndProjectSection"))) {
+                items = 0;
+                continue;
+            }
+            u32 name_start = 0, name_end = 0, path_start = 0, path_end = 0;
+            if (str_starts_with(t, STR("Project(\"")) &&
+                sln_project_fields(t, &name_start, &name_end, &path_start, &path_end)) {
+                String path = str_make(t.data + path_start, path_end - path_start);
+                ArenaMark inner = arena_mark(arena);
+                b32 names = scaffold_spec_names(arena, solution_dir, path, target);
+                arena_restore(inner);
+                if (!names) continue;
+                if (project_name.len) {
+                    scaffold_edit(&edits, base + name_start, base + name_end, project_name, SCAFFOLD_ESCAPE_NONE);
+                }
+                scaffold_edit(&edits, base + path_start + scaffold_name_start(path), base + path_end, new_name,
+                              SCAFFOLD_ESCAPE_NONE);
+                continue;
+            }
+            if (!items) continue;
+            // "path = path"
+            u32 equals = str_find(t, STR(" = "), 0);
+            if (equals == INVALID_INDEX) continue;
+            String left = str_trim(str_prefix(t, equals));
+            String right = str_trim(str_skip(t, equals + 3));
+            ArenaMark inner = arena_mark(arena);
+            b32 names = left.len && scaffold_spec_names(arena, solution_dir, left, target);
+            arena_restore(inner);
+            if (!names) continue;
+            u32 left_at = scaffold_offset(text, left);
+            u32 right_at = scaffold_offset(text, right);
+            scaffold_edit(&edits, left_at + scaffold_name_start(left), left_at + left.len, new_name,
+                          SCAFFOLD_ESCAPE_NONE);
+            if (right.len && path_eq(left, right)) {
+                scaffold_edit(&edits, right_at + scaffold_name_start(right), right_at + right.len, new_name,
+                              SCAFFOLD_ESCAPE_NONE);
+            }
+        }
+    }
+    arena_restore(mark);
+    if (!valid) {
+        *error = "it is not a solution file this can edit";
+        return 0;
+    }
+    if (edits.full) {
+        *error = "it lists the file too many times";
+        return 0;
+    }
+    if (!edits.count) {
+        *out = text;
+        return 1;
+    }
+    *out = scaffold_apply_edits(arena, text, &edits);
+    if (!out->len) {
+        *error = "there is not enough memory";
+        return 0;
+    }
+    *count = edits.count;
+    return 1;
+}
+
+static b32 scaffold_is_project_file(String path) {
+    return str_ends_with_nocase(path, STR("proj"));
+}
+
+u32 scaffold_solution_projects(Arena* arena, String text, b32 slnx, String solution_dir, String* out, u32 capacity) {
+    u32 count = 0;
+    if (slnx) {
+        XmlParser parser;
+        xml_init(&parser, text);
+        XmlToken token;
+        memset(&token, 0, sizeof(token));
+        while (count < capacity && xml_next(&parser, &token)) {
+            if (token.kind != XML_TOKEN_OPEN || xml_local_name(token.name) != STR("Project")) continue;
+            String raw = str_make("", 0);
+            if (!xml_attr(token.attrs, STR("Path"), &raw)) continue;
+            String path = str_trim(xml_decode(arena, raw));
+            if (!scaffold_is_project_file(path) || str_contains_char(path, '$')) continue;
+            String full = path_join_normalize(arena, solution_dir, path, PATH_SEP);
+            if (full.len) out[count++] = full;
+        }
+        return count;
+    }
+    u32 at = 0;
+    SlnLine line;
+    memset(&line, 0, sizeof(line));
+    while (count < capacity && sln_next_line(text, &at, &line)) {
+        String t = line.trimmed;
+        u32 name_start = 0, name_end = 0, path_start = 0, path_end = 0;
+        if (!str_starts_with(t, STR("Project(\"")) ||
+            !sln_project_fields(t, &name_start, &name_end, &path_start, &path_end)) {
+            continue;
+        }
+        String path = str_make(t.data + path_start, path_end - path_start);
+        if (!scaffold_is_project_file(path) || str_contains_char(path, '$')) continue;
+        String full = path_join_normalize(arena, solution_dir, path, PATH_SEP);
+        if (full.len) out[count++] = full;
+    }
+    return count;
+}
+
+// A file written by scaffold_rename, with what it held before.
+struct ScaffoldRewrite {
+    String path;
+    String before;
+    String after;
+    b32    bom;
+};
+
+// The most projects whose references a project's rename updates.
+#define SCAFFOLD_RENAME_MAX_PROJECTS 4096
+
+static b32 scaffold_rename_files(Arena* arena, Arena* scratch, String solution_path, String project_path,
+                                 String old_path, String new_path, char* error, u32 capacity) {
+    String new_name = path_file_name(new_path);
+    const char* why = scaffold_check_file_name(new_name);
+    char reason[512];
+    if (why) {
+        snprintf(reason, sizeof(reason), ": %s", why);
+        scaffold_error(error, capacity, "Unable to rename ", old_path, reason);
+        return 0;
+    }
+    if (!old_path.len || !path_eq(path_directory(old_path), path_directory(new_path))) {
+        scaffold_error(error, capacity, "Unable to rename ", old_path, ": only the name can change.");
+        return 0;
+    }
+    if (old_path == new_path) return 1;
+    b32 project = project_path.len && path_eq(project_path, old_path);
+    b32 item = project_path.len && !project;
+    b32 folder = solution_path.len && char_is_sep(solution_path.data[solution_path.len - 1]);
+    b32 edit_solution = !item && !folder && solution_path.len;
+    if (project) {
+        String extension = path_extension(old_path);
+        if (!str_eq_nocase(extension, STR(".vcxproj")) && !str_eq_nocase(extension, STR(".csproj"))) {
+            scaffold_error(error, capacity, "Only C++ and C# projects can be renamed: ", old_path, ".");
+            return 0;
+        }
+        if (!str_eq_nocase(path_extension(new_path), extension)) {
+            scaffold_error(error, capacity, "Unable to rename ", old_path, ": a project keeps its extension.");
+            return 0;
+        }
+    }
+    if (!platform_file_exists(scratch, old_path)) {
+        scaffold_error(error, capacity, "", old_path, " does not exist.");
+        return 0;
+    }
+    // A change of case alone names the same file.
+    if (!path_eq(old_path, new_path) && scaffold_exists(scratch, new_path)) {
+        scaffold_error(error, capacity, "", new_path, " already exists.");
+        return 0;
+    }
+
+    // Every text is edited before anything is written.
+    ScaffoldRewrite* rewrites = ARENA_PUSH_ARRAY(arena, ScaffoldRewrite, SCAFFOLD_RENAME_MAX_PROJECTS + 4);
+    if (!rewrites) {
+        scaffold_error(error, capacity, "Not enough memory to rename ", old_path, ".");
+        return 0;
+    }
+    u32 rewrite_count = 0;
+    if (item) {
+        String filters = str_concat(arena, project_path, STR(".filters"));
+        String paths[2] = { project_path, filters };
+        for (u32 i = 0; i < 2; ++i) {
+            if (i == 1 && (!filters.len || !platform_file_exists(scratch, filters))) continue;
+            ScaffoldRewrite* r = &rewrites[rewrite_count];
+            r->path = paths[i];
+            if (!scaffold_read_text(arena, scratch, r->path, "Unable to read ", &r->before, &r->bom, error,
+                                    capacity)) {
+                return 0;
+            }
+            u32 count = 0;
+            if (!scaffold_rename_item(arena, r->before, path_directory(project_path), old_path, new_name, &r->after,
+                                      &count, &why)) {
+                snprintf(reason, sizeof(reason), ": %s.", why ? why : "there is not enough memory");
+                scaffold_error(error, capacity, "Unable to rename the file in ", r->path, reason);
+                return 0;
+            }
+            if (count) ++rewrite_count;
+        }
+    }
+    if (edit_solution) {
+        ScaffoldRewrite* r = &rewrites[rewrite_count];
+        r->path = solution_path;
+        if (!scaffold_read_text(arena, scratch, solution_path, "Unable to read the solution ", &r->before, &r->bom,
+                                error, capacity)) {
+            return 0;
+        }
+        b32 slnx = str_eq_nocase(path_extension(solution_path), STR(".slnx"));
+        String solution_dir = path_directory(solution_path);
+        u32 count = 0;
+        if (!scaffold_rename_in_solution(arena, r->before, slnx, solution_dir, old_path, new_name,
+                                         project ? path_stem(new_name) : str_make("", 0), &r->after, &count, &why)) {
+            snprintf(reason, sizeof(reason), ": %s.", why ? why : "there is not enough memory");
+            scaffold_error(error, capacity, "Unable to rename the file in ", solution_path, reason);
+            return 0;
+        }
+        if (project && !count) {
+            scaffold_error(error, capacity, "Unable to rename ", old_path, ": the solution does not list it.");
+            return 0;
+        }
+        String before = r->before;
+        if (count) ++rewrite_count;
+        if (project) {
+            // The projects that reference this one get its new path.
+            String* projects = ARENA_PUSH_ARRAY(arena, String, SCAFFOLD_RENAME_MAX_PROJECTS);
+            u32 project_count = projects ? scaffold_solution_projects(arena, before, slnx, solution_dir, projects,
+                                                                      SCAFFOLD_RENAME_MAX_PROJECTS)
+                                         : 0;
+            for (u32 p = 0; p < project_count; ++p) {
+                if (path_eq(projects[p], old_path)) continue;
+                ScaffoldRewrite* other = &rewrites[rewrite_count];
+                ArenaMark mark = arena_mark(arena);
+                other->path = projects[p];
+                u32 references = 0;
+                // A project that cannot be read or edited is not loaded either.
+                char ignored[16];
+                b32 edited = platform_file_exists(scratch, other->path) &&
+                             scaffold_read_text(arena, scratch, other->path, "", &other->before, &other->bom,
+                                                ignored, sizeof(ignored)) &&
+                             scaffold_rename_item(arena, other->before, path_directory(other->path), old_path,
+                                                  new_name, &other->after, &references, &why);
+                if (edited && references) {
+                    ++rewrite_count;
+                } else {
+                    arena_restore(mark);
+                }
+            }
+        }
+    }
+
+    // The files are renamed, then the texts written; a failure puts back
+    // what was done.
+    String froms[3] = {};
+    String tos[3] = {};
+    u32 rename_count = 0;
+    froms[rename_count] = old_path;
+    tos[rename_count++] = new_path;
+    if (project) {
+        static const String companions[] = { STR(".filters"), STR(".user") };
+        for (u32 i = 0; i < ARRAY_COUNT(companions); ++i) {
+            String from = str_concat(arena, old_path, companions[i]);
+            String to = str_concat(arena, new_path, companions[i]);
+            if (!from.len || !to.len || !platform_file_exists(scratch, from)) continue;
+            if (!path_eq(from, to) && scaffold_exists(scratch, to)) continue;
+            froms[rename_count] = from;
+            tos[rename_count++] = to;
+        }
+    }
+    u32 renamed = 0;
+    for (; renamed < rename_count; ++renamed) {
+        if (!platform_replace_file(scratch, froms[renamed], tos[renamed])) break;
+    }
+    b32 ok = renamed == rename_count;
+    if (!ok) scaffold_error(error, capacity, "Unable to rename ", froms[renamed], ".");
+    u32 written = 0;
+    if (ok) {
+        for (; written < rewrite_count; ++written) {
+            const ScaffoldRewrite* r = &rewrites[written];
+            if (!scaffold_replace_text(arena, scratch, r->path, r->bom, r->after)) break;
+        }
+        ok = written == rewrite_count;
+        if (!ok) scaffold_error(error, capacity, "Unable to write ", rewrites[written].path, ".");
+    }
+    if (!ok) {
+        for (u32 i = written; i-- > 0;) {
+            scaffold_replace_text(arena, scratch, rewrites[i].path, rewrites[i].bom, rewrites[i].before);
+        }
+        for (u32 i = renamed; i-- > 0;) platform_replace_file(scratch, tos[i], froms[i]);
+        return 0;
+    }
+    return 1;
+}
+
+b32 scaffold_rename(Arena* arena, Arena* scratch, String solution_path, String project_path, String old_path,
+                    String new_path, char* error, u32 error_capacity) {
+    if (error && error_capacity) error[0] = 0;
+    ArenaMark mark = arena_mark(arena);
+    ArenaMark scratch_mark = arena_mark(scratch);
+    b32 ok = scaffold_rename_files(arena, scratch, solution_path, project_path, old_path, new_path, error,
+                                   error_capacity);
+    arena_restore(scratch_mark);
+    arena_restore(mark);
+    return ok;
+}

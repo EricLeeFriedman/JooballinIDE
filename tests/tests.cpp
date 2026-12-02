@@ -2881,6 +2881,313 @@ static void test_scaffold_item_text(void) {
     memory_shutdown(&f.memory);
 }
 
+// Renaming rewrites exactly the entries that name the file, wherever and
+// however a project or solution writes them, and nothing else.
+static void test_scaffold_rename_text(void) {
+    Fixture f;
+    CHECK(fixture_begin(&f, test_capacity()));
+    Arena* a = &f.memory.scratch;
+#if defined(_WIN32)
+    String dir = STR("C:\\src\\Game");
+    String old_path = STR("C:\\src\\Game\\src\\Old.cpp");
+    String solution_dir = STR("C:\\src");
+    String project_path = STR("C:\\src\\Game\\Game.vcxproj");
+#else
+    String dir = STR("/src/Game");
+    String old_path = STR("/src/Game/src/Old.cpp");
+    String solution_dir = STR("/src");
+    String project_path = STR("/src/Game/Game.vcxproj");
+#endif
+
+    CHECK(scaffold_check_file_name(STR("New.cpp")) == 0);
+    CHECK(scaffold_check_file_name(STR("Na#me & 100%.cpp")) == 0);
+    CHECK(scaffold_check_file_name(STR("")) != 0);
+    CHECK(scaffold_check_file_name(STR("a/b.cpp")) != 0);
+    CHECK(scaffold_check_file_name(STR("a\\b.cpp")) != 0);
+    CHECK(scaffold_check_file_name(STR("a?.cpp")) != 0);
+    CHECK(scaffold_check_file_name(STR("a.cpp.")) != 0);
+    CHECK(scaffold_check_file_name(STR(" a.cpp")) != 0);
+    CHECK(scaffold_check_file_name(STR("..")) != 0);
+    CHECK(scaffold_check_file_name(STR("con.h")) != 0);
+    CHECK(scaffold_check_file_name(STR("LPT1")) != 0);
+    char long_name[SCAFFOLD_FILE_NAME_MAX + 2];
+    memset(long_name, 'a', sizeof(long_name) - 1);
+    long_name[sizeof(long_name) - 1] = 0;
+    CHECK(scaffold_check_file_name(str_cstr(long_name)) != 0);
+    long_name[SCAFFOLD_FILE_NAME_MAX] = 0;
+    CHECK(scaffold_check_file_name(str_cstr(long_name)) == 0);
+
+    // Every spelling of the item is renamed: case, separators, a ".." that
+    // comes back, the project directory property and a list entry; its
+    // folder stays as written. Other files, wildcards and other properties
+    // are left alone.
+    String project = STR(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n"
+        "<Project DefaultTargets=\"Build\" xmlns=\"http://schemas.microsoft.com/developer/msbuild/2003\">\r\n"
+        "  <ItemGroup>\r\n"
+        "    <ClCompile Include=\"src\\Old.cpp\" />\r\n"
+        "    <ClCompile Include=\"src\\Older.cpp\" />\r\n"
+        "    <ClCompile Include=\"SRC/old.CPP\">\r\n"
+        "      <ExcludedFromBuild>true</ExcludedFromBuild>\r\n"
+        "    </ClCompile>\r\n"
+        "    <None Include=\"a.txt; ..\\Game\\src\\Old.cpp ;b.txt\" />\r\n"
+        "    <ClCompile Include=\"$(ProjectDir)src\\Old.cpp\" />\r\n"
+        "    <ClCompile Include=\"$(Other)src\\Old.cpp\" />\r\n"
+        "    <ClCompile Include=\"src\\*.cpp\" />\r\n"
+        "    <ClCompile Update=\"src\\Old.cpp\" Remove=\"other\\Old.cpp\" />\r\n"
+        "  </ItemGroup>\r\n"
+        "  <Import Project=\"src\\Old.cpp\" />\r\n"
+        "</Project>\r\n");
+    String out = str_make("", 0);
+    u32 count = 0;
+    const char* error = 0;
+    CHECK(scaffold_rename_item(a, project, dir, old_path, STR("New Name.cpp"), &out, &count, &error));
+    CHECK(count == 5 && error == 0);
+    CHECK_STR(out, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n"
+                   "<Project DefaultTargets=\"Build\" xmlns=\"http://schemas.microsoft.com/developer/msbuild/2003\">\r\n"
+                   "  <ItemGroup>\r\n"
+                   "    <ClCompile Include=\"src\\New Name.cpp\" />\r\n"
+                   "    <ClCompile Include=\"src\\Older.cpp\" />\r\n"
+                   "    <ClCompile Include=\"SRC/New Name.cpp\">\r\n"
+                   "      <ExcludedFromBuild>true</ExcludedFromBuild>\r\n"
+                   "    </ClCompile>\r\n"
+                   "    <None Include=\"a.txt; ..\\Game\\src\\New Name.cpp ;b.txt\" />\r\n"
+                   "    <ClCompile Include=\"$(ProjectDir)src\\New Name.cpp\" />\r\n"
+                   "    <ClCompile Include=\"$(Other)src\\Old.cpp\" />\r\n"
+                   "    <ClCompile Include=\"src\\*.cpp\" />\r\n"
+                   "    <ClCompile Update=\"src\\New Name.cpp\" Remove=\"other\\Old.cpp\" />\r\n"
+                   "  </ItemGroup>\r\n"
+                   "  <Import Project=\"src\\Old.cpp\" />\r\n"
+                   "</Project>\r\n");
+    // The new name is escaped for MSBuild and XML; an escaped old name is found.
+    String escaped = STR("<Project>\n  <ItemGroup>\n    <None Include=\"src\\O%6Cd.cpp\" />\n  </ItemGroup>\n</Project>\n");
+    CHECK(scaffold_rename_item(a, escaped, dir, old_path, STR("A&B;100%.cpp"), &out, &count, &error) && count == 1);
+    CHECK(test_count(out, "Include=\"src\\A&amp;B%3B100%25.cpp\"") == 1);
+    // A text without the file comes back as it is; one that is not a project is refused.
+    String other = STR("<Project>\n  <ItemGroup>\n    <None Include=\"x.txt\" />\n  </ItemGroup>\n</Project>\n");
+    CHECK(scaffold_rename_item(a, other, dir, old_path, STR("New.cpp"), &out, &count, &error));
+    CHECK(count == 0 && out == other);
+    CHECK(!scaffold_rename_item(a, STR("<Solution />"), dir, old_path, STR("New.cpp"), &out, &count, &error));
+    CHECK(error != 0);
+    CHECK(!scaffold_rename_item(a, STR("<Project><ItemGroup>"), dir, old_path, STR("New.cpp"), &out, &count, &error));
+    CHECK(!scaffold_rename_item(a, STR("garbage"), dir, old_path, STR("New.cpp"), &out, &count, &error));
+
+    // A .sln: the project's path and name, and a solution item on both sides
+    // of its line; another project with the same file name is left alone.
+#if defined(_WIN32)
+    String renamed_project = STR("C:\\src\\Game\\Game.vcxproj");
+    String readme = STR("C:\\src\\docs\\Readme.md");
+#else
+    String renamed_project = STR("/src/Game/Game.vcxproj");
+    String readme = STR("/src/docs/Readme.md");
+#endif
+    String sln = STR(
+        "\r\nMicrosoft Visual Studio Solution File, Format Version 12.00\r\n"
+        "Project(\"{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}\") = \"Game\", \"Game\\Game.vcxproj\", \"{11111111-1111-1111-1111-111111111111}\"\r\n"
+        "EndProject\r\n"
+        "Project(\"{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}\") = \"Other\", \"Other\\Game.vcxproj\", \"{22222222-2222-2222-2222-222222222222}\"\r\n"
+        "EndProject\r\n"
+        "Project(\"{2150E333-8FDC-42A3-9474-1A3956D46DE8}\") = \"Docs\", \"Docs\", \"{33333333-3333-3333-3333-333333333333}\"\r\n"
+        "\tProjectSection(SolutionItems) = preProject\r\n"
+        "\t\tdocs\\Readme.md = docs\\Readme.md\r\n"
+        "\tEndProjectSection\r\n"
+        "EndProject\r\n"
+        "Global\r\nEndGlobal\r\n");
+    CHECK(scaffold_rename_in_solution(a, sln, 0, solution_dir, renamed_project, STR("Engine.vcxproj"), STR("Engine"),
+                                      &out, &count, &error));
+    CHECK(count == 2);
+    CHECK(test_count(out, "= \"Engine\", \"Game\\Engine.vcxproj\", \"{11111111") == 1);
+    CHECK(test_count(out, "= \"Other\", \"Other\\Game.vcxproj\"") == 1);
+    CHECK(out.len == sln.len + 2 * (STR("Engine").len - STR("Game").len));
+    CHECK(scaffold_rename_in_solution(a, sln, 0, solution_dir, readme, STR("ReadMe2.md"), STR(""), &out, &count,
+                                      &error));
+    CHECK(count == 2 && test_count(out, "\t\tdocs\\ReadMe2.md = docs\\ReadMe2.md\r\n") == 1);
+    CHECK(test_count(out, "= \"Game\", \"Game\\Game.vcxproj\"") == 1);
+    String projects[4];
+    CHECK(scaffold_solution_projects(a, sln, 0, solution_dir, projects, 4) == 2);
+    CHECK(path_eq(projects[0], renamed_project));
+    CHECK(scaffold_solution_projects(a, sln, 0, solution_dir, projects, 1) == 1);
+    CHECK(!scaffold_rename_in_solution(a, STR("not a solution"), 0, solution_dir, readme, STR("x.md"), STR(""), &out,
+                                       &count, &error));
+
+    // A .slnx: the project's path, a dependency on it and a solution item.
+    String slnx = STR(
+        "<Solution>\r\n"
+        "  <Folder Name=\"/Docs/\">\r\n"
+        "    <File Path=\"docs/Readme.md\" />\r\n"
+        "  </Folder>\r\n"
+        "  <Project Path=\"Game/Game.vcxproj\" />\r\n"
+        "  <Project Path=\"Tools/Tools.csproj\">\r\n"
+        "    <BuildDependency Project=\"Game/Game.vcxproj\" />\r\n"
+        "  </Project>\r\n"
+        "</Solution>\r\n");
+    CHECK(scaffold_rename_in_solution(a, slnx, 1, solution_dir, renamed_project, STR("Engine.vcxproj"),
+                                      STR("Engine"), &out, &count, &error));
+    CHECK(count == 2 && test_count(out, "Game/Engine.vcxproj") == 2 && test_count(out, "Game.vcxproj") == 0);
+    CHECK(scaffold_rename_in_solution(a, slnx, 1, solution_dir, readme, STR("A&B.md"), STR(""), &out, &count,
+                                      &error));
+    CHECK(count == 1 && test_count(out, "<File Path=\"docs/A&amp;B.md\" />") == 1);
+    CHECK(scaffold_solution_projects(a, slnx, 1, solution_dir, projects, 4) == 2);
+    CHECK(path_eq(path_file_name(projects[1]), STR("Tools.csproj")));
+    CHECK(!scaffold_rename_in_solution(a, STR("<Project />"), 1, solution_dir, readme, STR("x.md"), STR(""), &out,
+                                       &count, &error));
+    (void)project_path;
+
+    // Damaged input never reads out of bounds; a full arena refuses.
+    for (u32 cut = 0; cut < project.len; cut += 7) {
+        char copy[2048];
+        CHECK(cut < sizeof(copy));
+        memcpy(copy, project.data, cut);
+        b32 ok = scaffold_rename_item(a, str_make(copy, cut), dir, old_path, STR("N.cpp"), &out, &count, &error);
+        CHECK(ok || error != 0);
+    }
+    for (u32 cut = 0; cut < sln.len; cut += 5) {
+        char copy[2048];
+        CHECK(cut < sizeof(copy));
+        memcpy(copy, sln.data, cut);
+        b32 ok = scaffold_rename_in_solution(a, str_make(copy, cut), 0, solution_dir, renamed_project,
+                                             STR("E.vcxproj"), STR("E"), &out, &count, &error);
+        CHECK(ok || error != 0);
+        scaffold_solution_projects(a, str_make(copy, cut), 0, solution_dir, projects, 4);
+    }
+    Arena tiny;
+    char tiny_block[64];
+    arena_init(&tiny, tiny_block, sizeof(tiny_block), "tiny");
+    CHECK(!scaffold_rename_item(&tiny, project, dir, old_path, STR("New.cpp"), &out, &count, &error) && error);
+    memory_shutdown(&f.memory);
+}
+
+// Renaming on disk: the file, the project and solution files that list it,
+// the tabs' paths aside; a refused rename changes nothing.
+static void test_scaffold_renames_files(void) {
+    Memory memory;
+    CHECK(memory_init(&memory, test_budget()));
+    char dir[128];
+    snprintf(dir, sizeof(dir), "jooballin_rename_test_%llu", (unsigned long long)platform_ticks());
+    CHECK(test_make_directory(dir));
+    String root = platform_absolute_path(&memory.permanent, &memory.scratch, str_cstr(dir));
+    char error[512];
+    Arena* files = &memory.files;
+    Arena* scratch = &memory.scratch;
+    Arena* p = &memory.permanent;
+    String sol_path = scaffold_path(p, root, STR("Game"), SCAFFOLD_SOLUTION, 0);
+    String sol_dir = path_directory(sol_path);
+    String core = scaffold_path(p, sol_dir, STR("Core"), SCAFFOLD_CPP_PROJECT, 0);
+    String app = scaffold_path(p, sol_dir, STR("App"), SCAFFOLD_CPP_PROJECT, 0);
+    String tools = scaffold_path(p, sol_dir, STR("Tools"), SCAFFOLD_CSHARP_PROJECT, 0);
+    CHECK(scaffold_create(files, scratch, SCAFFOLD_SOLUTION, sol_path, STR(""), 0, 1, error, sizeof(error)));
+    CHECK(scaffold_create(files, scratch, SCAFFOLD_CPP_PROJECT, sol_path, core, SCAFFOLD_STATIC_LIBRARY, 2, error,
+                          sizeof(error)));
+    CHECK(scaffold_create(files, scratch, SCAFFOLD_CPP_PROJECT, sol_path, app, 0, 3, error, sizeof(error)));
+    CHECK(scaffold_create(files, scratch, SCAFFOLD_CSHARP_PROJECT, sol_path, tools, 0, 4, error, sizeof(error)));
+    CHECK(scaffold_create_reference(files, scratch, app, SCAFFOLD_PROJECT_REFERENCE, core, STR(""), error,
+                                    sizeof(error)));
+    String core_dir = path_directory(core);
+    String source = str_concat(p, core_dir, STR(PATH_SEP_STR "Source.cpp"));
+    String renamed = str_concat(p, core_dir, STR(PATH_SEP_STR "Engine.cpp"));
+    String code = str_concat(p, path_directory(tools), STR(PATH_SEP_STR "Code.cs"));
+    CHECK(scaffold_create_item(files, scratch, core, source, error, sizeof(error)));
+    CHECK(scaffold_create_item(files, scratch, tools, code, error, sizeof(error)));
+    String filters = str_concat(p, core, STR(".filters"));
+
+    // A C++ item: the file, the project and its filters.
+    CHECK(scaffold_rename(files, scratch, sol_path, core, source, renamed, error, sizeof(error)));
+    CHECK(error[0] == 0 && files->used == 0 && scratch->used == 0);
+    CHECK(!platform_file_exists(scratch, source) && platform_file_exists(scratch, renamed));
+    String text = str_make("", 0);
+    CHECK(platform_read_file(p, scratch, core, &text));
+    CHECK(test_count(text, "Include=\"Engine.cpp\"") == 1 && test_count(text, "Source.cpp") == 0);
+    CHECK(str_starts_with(text, STR("\xEF\xBB\xBF")));
+    CHECK(platform_read_file(p, scratch, filters, &text));
+    CHECK(test_count(text, "Include=\"Engine.cpp\"") == 1 && test_count(text, "Source.cpp") == 0);
+    // A change of case alone is a rename too.
+    String cased = str_concat(p, core_dir, STR(PATH_SEP_STR "engine.cpp"));
+    CHECK(scaffold_rename(files, scratch, sol_path, core, renamed, cased, error, sizeof(error)));
+    CHECK(platform_read_file(p, scratch, core, &text) && test_count(text, "Include=\"engine.cpp\"") == 1);
+    // An SDK-style C# project includes its .cs files by itself: only the disk changes.
+    String tools_before = str_make("", 0);
+    CHECK(platform_read_file(p, scratch, tools, &tools_before));
+    String code2 = str_concat(p, path_directory(tools), STR(PATH_SEP_STR "Program2.cs"));
+    CHECK(scaffold_rename(files, scratch, sol_path, tools, code, code2, error, sizeof(error)));
+    CHECK(platform_file_exists(scratch, code2) && platform_read_file(p, scratch, tools, &text) && text == tools_before);
+
+    // Refused: a name another file has, a bad name, another folder, a
+    // missing file. Nothing changes.
+    String core_before = str_make("", 0);
+    CHECK(platform_read_file(p, scratch, core, &core_before));
+    String taken = str_concat(p, core_dir, STR(PATH_SEP_STR "Taken.cpp"));
+    CHECK(scaffold_create_item(files, scratch, core, taken, error, sizeof(error)));
+    CHECK(platform_read_file(p, scratch, core, &core_before));
+    CHECK(!scaffold_rename(files, scratch, sol_path, core, cased, taken, error, sizeof(error)));
+    CHECK(strstr(error, "already exists") != 0 && platform_file_exists(scratch, cased));
+    CHECK(!scaffold_rename(files, scratch, sol_path, core, cased, str_concat(p, core_dir, STR(PATH_SEP_STR "a?.cpp")),
+                           error, sizeof(error)));
+    CHECK(!scaffold_rename(files, scratch, sol_path, core, cased, str_concat(p, root, STR(PATH_SEP_STR "x.cpp")), error,
+                           sizeof(error)));
+    CHECK(strstr(error, "only the name") != 0);
+    CHECK(!scaffold_rename(files, scratch, sol_path, core, source, str_concat(p, core_dir, STR(PATH_SEP_STR "y.cpp")),
+                           error, sizeof(error)));
+    CHECK(strstr(error, "does not exist") != 0);
+    CHECK(platform_read_file(p, scratch, core, &text) && text == core_before);
+    CHECK(files->used == 0 && scratch->used == 0);
+
+    // A project: its file, filters, the solution's path and name, and the
+    // reference of the project that uses it.
+    String engine = str_concat(p, core_dir, STR(PATH_SEP_STR "Engine.vcxproj"));
+    CHECK(scaffold_rename(files, scratch, sol_path, core, core, engine, error, sizeof(error)));
+    CHECK(error[0] == 0 && files->used == 0 && scratch->used == 0);
+    CHECK(!platform_file_exists(scratch, core) && platform_file_exists(scratch, engine));
+    CHECK(!platform_file_exists(scratch, filters) &&
+          platform_file_exists(scratch, str_concat(p, engine, STR(".filters"))));
+    CHECK(platform_read_file(p, scratch, sol_path, &text));
+    CHECK(test_count(text, "\"Engine\", \"Core\\Engine.vcxproj\"") == 1 && test_count(text, "Core.vcxproj") == 0);
+    CHECK(platform_read_file(p, scratch, app, &text));
+    CHECK(test_count(text, "Engine.vcxproj") == 1 && test_count(text, "Core.vcxproj") == 0);
+    // A project keeps its extension; only C++ and C# projects are renamed.
+    CHECK(!scaffold_rename(files, scratch, sol_path, engine, engine, str_concat(p, core_dir, STR(PATH_SEP_STR "E.txt")),
+                           error, sizeof(error)));
+    CHECK(platform_file_exists(scratch, engine));
+
+    // The solution loads with the new names.
+    Solution sol;
+    CHECK(solution_load(&memory, sol_path, test_capacity(), &sol));
+    CHECK(sol.project_count == 3 && sol.diagnostic_count == 0);
+    b32 found_project = 0, found_item = 0;
+    for (u32 i = 0; i < sol.project_count; ++i) {
+        if (path_eq(sol.projects[i].abs_path, engine)) found_project = sol.projects[i].name == STR("Engine");
+    }
+    for (u32 i = 0; i < sol.item_count; ++i) {
+        if (path_eq(sol.items[i].abs_path, cased)) found_item = sol.items[i].virtual_dir == STR("Source Files");
+    }
+    CHECK(found_project && found_item);
+    memory_reset_solution(&memory);
+
+    // A file of an opened folder: only the disk.
+    String folder = str_concat(p, root, STR(PATH_SEP_STR));
+    String loose = str_concat(p, root, STR(PATH_SEP_STR "notes.txt"));
+    String loose2 = str_concat(p, root, STR(PATH_SEP_STR "notes2.txt"));
+    PlatformFile file;
+    memset(&file, 0, sizeof(file));
+    CHECK(platform_file_create(scratch, loose, &file));
+    platform_file_close(&file);
+    CHECK(scaffold_rename(files, scratch, folder, STR(""), loose, loose2, error, sizeof(error)));
+    CHECK(platform_file_exists(scratch, loose2) && !platform_file_exists(scratch, loose));
+
+    String app_dir = path_directory(app);
+    String tools_dir = path_directory(tools);
+    String remove_files[] = { sol_path, engine, str_concat(p, engine, STR(".filters")), cased, taken, app,
+                              str_concat(p, app, STR(".filters")), tools,
+                              str_concat(p, tools_dir, STR(PATH_SEP_STR "NuGet.Config")), code2, loose2 };
+    for (u32 i = 0; i < ARRAY_COUNT(remove_files); ++i) CHECK(platform_delete_file(scratch, remove_files[i]));
+    String remove_dirs[] = { core_dir, app_dir, tools_dir, sol_dir, root };
+    for (u32 i = 0; i < ARRAY_COUNT(remove_dirs); ++i) {
+        char path[1024];
+        snprintf(path, sizeof(path), "%.*s", (int)remove_dirs[i].len, remove_dirs[i].data);
+        test_remove_directory(path);
+    }
+    memory_shutdown(&memory);
+}
+
 static void test_scaffold_creates_items(void) {
     Memory memory;
     CHECK(memory_init(&memory, test_budget()));
@@ -4550,6 +4857,27 @@ static void test_workspace_creates_solutions_and_projects(void) {
     CHECK(workspace_ready(&ws));
     CHECK(workspace_take_creation(&ws, &kind, &error, &node) && kind == SCAFFOLD_ITEM && error &&
           strstr(error, "already exists") && node == INVALID_INDEX);
+    // A rename keeps the user's place: the file being edited is found at
+    // its new name, and the loader finds the renamed node.
+    String renamed = str_concat(&memory.permanent, path_directory(core), STR(PATH_SEP_STR "Renamed.cpp"));
+    workspace_keep(&ws, source);
+    CHECK(workspace_rename(&ws, sol, core, source, renamed));
+    workspace_wait(&ws);
+    CHECK(workspace_ready(&ws) && platform_file_exists(&memory.scratch, renamed));
+    CHECK(workspace_take_creation(&ws, &kind, &error, &node) && kind == SCAFFOLD_RENAME && error == 0);
+    CHECK(node != INVALID_INDEX && ws.tree.nodes[node].label == STR("Renamed.cpp"));
+    u32 kept_node = INVALID_INDEX;
+    CHECK(workspace_take_kept(&ws, &kept_node) && kept_node == node);
+    // A refused rename says why and the solution stays loaded.
+    CHECK(workspace_rename(&ws, sol, core, source, renamed));
+    workspace_wait(&ws);
+    CHECK(workspace_ready(&ws));
+    CHECK(workspace_take_creation(&ws, &kind, &error, &node) && kind == SCAFFOLD_RENAME && error &&
+          strstr(error, "does not exist") && node == INVALID_INDEX);
+    CHECK(!workspace_rename(&ws, sol, core, STR(""), renamed));
+    CHECK(!workspace_rename(&ws, STR(""), core, source, renamed));
+    CHECK(!workspace_create(&ws, SCAFFOLD_RENAME, sol, core, source, 0, STR("")));
+    source = renamed;
     // Bad requests are refused.
     CHECK(!workspace_create(&ws, SCAFFOLD_ITEM, sol, core, STR(""), 0, STR("")));
     CHECK(!workspace_create(&ws, SCAFFOLD_NONE, sol, core, STR(""), 0, STR("")));
@@ -17023,6 +17351,8 @@ int main(int argc, char** argv) {
     test_scaffold_creates_solutions_and_projects();
     test_scaffold_item_text();
     test_scaffold_creates_items();
+    test_scaffold_rename_text();
+    test_scaffold_renames_files();
     test_scaffold_csharp_text();
     test_scaffold_removes_references();
     test_scaffold_creates_csharp_programs_and_references();
