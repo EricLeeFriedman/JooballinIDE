@@ -82,6 +82,8 @@ struct Workspace {
     char*        worker_create_path;
     char*        create_item_path;        // the file it adds (SCAFFOLD_ITEM), or what a reference names
     char*        worker_create_item_path;
+    char*        create_new_path;         // a renamed file's new path (SCAFFOLD_RENAME)
+    char*        worker_create_new_path;
     u32          create_flags;            // ScaffoldFlags
     u32          worker_create_flags;
     char         create_version[WORKSPACE_VERSION_CAPACITY];        // the package's version (may be empty)
@@ -145,11 +147,19 @@ b32  workspace_reload(Workspace* ws, b32 rebuild_index);
 // (WORKSPACE_EMPTY). Returns 0 when the paths cannot be used.
 b32  workspace_create(Workspace* ws, u32 kind, String solution_path, String project_path, String item_path,
                       u32 flags, String version);
+// Requests renaming the file at `old_path` to `new_path` on disk and in
+// the files that list it (scaffold_rename: `project_path` is the project it
+// is an item of, `old_path` itself for a project, or empty), then loading
+// the solution at `solution_path`, like workspace_create (kind
+// SCAFFOLD_RENAME). The load keeps the user's place (workspace_keep) with
+// the renamed file in place of the old one, and its node is the one
+// workspace_take_creation reports. Returns 0 when the paths cannot be used.
+b32  workspace_rename(Workspace* ws, String solution_path, String project_path, String old_path, String new_path);
 // What the last finished load created: 1 once (and never for a load that
 // was superseded or closed) with its ScaffoldKind and, when it failed, a
 // sentence saying why in *error (null when it worked). *node is the tree
 // node of the project or file created (a C# project created with its
-// Program.cs: that file), found by the loader (INVALID_INDEX for a
+// Program.cs: that file; a renamed file or project), found by the loader (INVALID_INDEX for a
 // solution, a reference, a failure or a project or file the tree does not
 // show).
 b32  workspace_take_creation(Workspace* ws, u32* kind, const char** error, u32* node);

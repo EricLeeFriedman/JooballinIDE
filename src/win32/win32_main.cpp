@@ -233,6 +233,7 @@ enum AppCommand {
     APP_CMD_ADD_REFERENCE,        // File > Add > Reference
     APP_CMD_CREATE_RUN,           // create what the dialog asked for
     APP_CMD_REMOVE_REFERENCE,     // the selected reference of a C# project (Del in the Solution Explorer)
+    APP_CMD_RENAME_SELECTED,      // rename the selected file or project in place (F2 in the Solution Explorer)
     APP_CMD_TRACK_ACTIVE,         // turn the Solution Explorer view's Track Active Item on or off
     APP_CMD_RELOAD_CHANGED,       // the solution's files changed on disk
     APP_CMD_GIT_FETCH,
@@ -502,6 +503,17 @@ struct App {
     // Add Reference: the project (an index into the loaded solution).
     u32         reference_project;
     u32         remove_kind;     // the ReferenceKind of the reference APP_CMD_CREATE_RUN removes
+    // Rename in the Solution Explorer (F2): the node being renamed in a
+    // view, its name in an edit box drawn over its row, and the paths of the
+    // rename on its way, so the tabs of the file follow it once it is done.
+    b32         file_rename_open;
+    u32         file_rename_view;
+    u32         file_rename_node;
+    UiTextField file_rename_field;
+    char        file_rename_text[SCAFFOLD_FILE_NAME_MAX + 1];
+    b32         file_rename_pending;
+    char        file_rename_old[APP_DOCUMENT_PATH];
+    char        file_rename_new[APP_DOCUMENT_PATH];
     // Another program changed the solution's files: the watcher's thread
     // noticed, and the reload waits until nothing is in its way.
     SolutionWatcher watch;
@@ -1723,6 +1735,8 @@ static void app_terminal_follow_solution(void);
 static void app_refs_post(void);
 
 static void app_reveal_created(u32 node);
+static void app_reveal_renamed(u32 node);
+static void app_file_rename_done(b32 ok);
 
 // Hands C# completion what the loaded solution's C# projects compile
 // against: it reads their namespaces on its own thread.
@@ -1742,6 +1756,7 @@ static const char* app_create_failure(u32 kind) {
     case SCAFFOLD_ASSEMBLY_REFERENCE:
     case SCAFFOLD_PROJECT_REFERENCE: return "Unable to add the reference:\n";
     case SCAFFOLD_REMOVE_REFERENCE: return "Unable to remove the reference:\n";
+    case SCAFFOLD_RENAME: return "Unable to rename:\n";
     default: return "Unable to create the project:\n";
     }
 }
@@ -1958,6 +1973,9 @@ static void app_workspace_loaded(void) {
     const char* create_error = 0;
     u32 created_node = INVALID_INDEX;
     b32 creation = workspace_take_creation(ws, &created, &create_error, &created_node);
+    // The tree the rename box stood on is gone; a rename's tabs follow the file.
+    g_app.file_rename_open = 0;
+    if (creation && created == SCAFFOLD_RENAME) app_file_rename_done(create_error == 0);
     u32 kept_node = INVALID_INDEX;
     b32 kept = workspace_take_kept(ws, &kept_node);
     app_build_targets_reset();
@@ -2012,7 +2030,10 @@ static void app_workspace_loaded(void) {
         if (g_app.window.hwnd && !g_app.index_timer) {
             g_app.index_timer = SetTimer(g_app.window.hwnd, APP_TIMER_INDEX, APP_INDEX_TIMER_MS, 0) != 0;
         }
-        if (creation && created_node != INVALID_INDEX) app_reveal_created(created_node);
+        if (creation && created_node != INVALID_INDEX) {
+            if (created == SCAFFOLD_RENAME) app_reveal_renamed(created_node);
+            else app_reveal_created(created_node);
+        }
         app_terminal_follow_solution();
     } else if (ws->state == WORKSPACE_FAILED && !(creation && create_error)) {
         app_show_error(solution_path_is_folder(str_cstr(ws->path)) ? "Unable to open folder:\n"
@@ -2039,6 +2060,7 @@ static void app_prepare_reload(void) {
     app_close_finder();
     finder_reset(&g_app.finder);
     for (u32 i = 0; i < APP_DOCUMENT_SLOTS; ++i) g_app.documents[i].node = INVALID_INDEX;
+    g_app.file_rename_open = 0;
     app_reset_views();
     g_app.details_node = INVALID_INDEX;
     // The load's own writes are not news; the files are watched again once
@@ -5422,6 +5444,22 @@ static void app_reveal_created(u32 node) {
     app_show_document_panel(APP_PANEL_DETAILS);
 }
 
+// Selects the file or project just renamed in the Solution Explorer (found
+// by the loader) and gives the view the keyboard back, without opening it.
+static void app_reveal_renamed(u32 node) {
+    u32 view = g_app.explorer_view;
+    Explorer* e = app_view_explorer(view);
+    if (!e || node >= g_app.workspace.tree.count) return;
+    AppExplorerView* v = &g_app.explorers[view];
+    u32 row = explorer_reveal(e, node);
+    v->tree.selected = row;
+    v->tree.reveal = row;
+    v->selected_node = node;
+    g_app.selected_node = node;
+    if (dock_find(&g_app.dock, APP_PANEL_DETAILS, 0) != INVALID_INDEX) app_set_details(node, 0);
+    ui_set_focus(&g_app.ui, app_explorer_id(view));
+}
+
 // The reference selected in the Solution Explorer when it can be removed (a
 // package, assembly or project reference of a loaded C# project, or a
 // project reference of a loaded C++ project), with its project in *project;
@@ -5478,6 +5516,246 @@ static void app_remove_reference(void) {
     g_app.remove_kind = r->kind;
     g_app.create_request = SCAFFOLD_REMOVE_REFERENCE;
     app_create_run();
+}
+
+// ---------------------------------------------------------------------------
+// Rename in the Solution Explorer (F2, or the context menu's Rename): the
+// name is edited in place over the node's row, like Visual Studio's. Enter
+// or leaving the box renames, Escape cancels. The file (or project) is
+// renamed on the loader thread, on disk and in the project and solution
+// files that list it (scaffold_rename), and the solution is shown again; the
+// tabs of a renamed file then follow it to its new path.
+
+// Whether `node` can be renamed: a file of a loaded project (MSBuild, or an
+// opened folder's), a solution item, or a loaded C++ or C# project. Sets
+// *project to the project file the rename edits (the file itself for a
+// project; empty when no project lists it) and *path to the file renamed.
+static b32 app_renamable_node(u32 node, String* project, String* path) {
+    Workspace* ws = &g_app.workspace;
+    *project = str_make("", 0);
+    *path = str_make("", 0);
+    if (!workspace_ready(ws) || ws->thread_running || node >= ws->tree.count) return 0;
+    const TreeNode* n = &ws->tree.nodes[node];
+    if (n->kind == NODE_SOLUTION_FILE) {
+        if (n->ref >= ws->sol.file_count) return 0;
+        *path = ws->sol.files[n->ref].abs_path;
+        return path->len != 0;
+    }
+    if (n->kind == NODE_PROJECT) {
+        if (n->ref >= ws->sol.project_count) return 0;
+        const Project* p = &ws->sol.projects[n->ref];
+        if ((p->kind != PROJECT_KIND_CPP && p->kind != PROJECT_KIND_CSHARP) || !(p->flags & PROJECT_FLAG_LOADED)) {
+            return 0;
+        }
+        *project = p->abs_path;
+        *path = p->abs_path;
+        return path->len != 0;
+    }
+    if (n->kind != NODE_FILE || n->ref >= ws->sol.item_count) return 0;
+    const ProjectItem* item = &ws->sol.items[n->ref];
+    if (item->flags & (ITEM_FLAG_FOLDER | ITEM_FLAG_REMOVED)) return 0;
+    // The project above it (as deep as the tree, not as big as it).
+    u32 owner = INVALID_INDEX;
+    u32 at = n->parent;
+    for (u32 depth = 0; at < ws->tree.count && depth < 256; ++depth) {
+        const TreeNode* up = &ws->tree.nodes[at];
+        if (up->kind == NODE_PROJECT) {
+            owner = up->ref;
+            break;
+        }
+        if (up->parent == at) break;
+        at = up->parent;
+    }
+    if (owner >= ws->sol.project_count) return 0;
+    const Project* p = &ws->sol.projects[owner];
+    if (n->ref < p->first_item || n->ref - p->first_item >= p->item_count) return 0;
+    switch (p->kind) {
+    case PROJECT_KIND_CPP:
+    case PROJECT_KIND_CSHARP:
+    case PROJECT_KIND_VB:
+    case PROJECT_KIND_FSHARP:
+    case PROJECT_KIND_SHARED:
+    case PROJECT_KIND_OTHER_MSBUILD:
+        if (!(p->flags & PROJECT_FLAG_LOADED)) return 0;
+        *project = p->abs_path;
+        break;
+    case PROJECT_KIND_FOLDER: break;   // only the file on disk
+    default: return 0;
+    }
+    *path = item->abs_path;
+    return path->len != 0;
+}
+
+static UiId app_file_rename_id(void) {
+    return ui_id(&g_app.ui, STR("explorer rename field"));
+}
+
+static void app_close_file_rename(void) {
+    if (!g_app.file_rename_open) return;
+    g_app.file_rename_open = 0;
+    if (ui_has_focus(&g_app.ui, app_file_rename_id())) {
+        ui_set_focus(&g_app.ui, app_explorer_id(g_app.file_rename_view));
+    }
+    app_dirty();
+}
+
+// Starts renaming the node selected in the Solution Explorer.
+static void app_open_file_rename(void) {
+    Workspace* ws = &g_app.workspace;
+    u32 view = g_app.explorer_view;
+    if (view >= APP_EXPLORER_VIEWS || g_app.create.open) return;
+    u32 node = g_app.explorers[view].selected_node;
+    String project = str_make("", 0);
+    String path = str_make("", 0);
+    if (!app_renamable_node(node, &project, &path)) {
+        MessageBeep(MB_OK);
+        return;
+    }
+    // A project shows its name; a file its file name, with the part before
+    // the extension selected, like Visual Studio.
+    b32 is_project = ws->tree.nodes[node].kind == NODE_PROJECT;
+    String name = is_project ? path_stem(path) : path_file_name(path);
+    if (name.len >= sizeof(g_app.file_rename_text)) {
+        MessageBeep(MB_OK);
+        return;
+    }
+    ui_text_field_set(&g_app.file_rename_field, name);
+    if (!is_project) {
+        u32 dot = str_find_last_char(name, '.');
+        if (dot != INVALID_INDEX && dot > 0) {
+            g_app.file_rename_field.anchor = 0;
+            g_app.file_rename_field.cursor = dot;
+        }
+    }
+    // The row comes into view so the box can stand on it.
+    Explorer* e = app_view_explorer(view);
+    if (e) {
+        u32 row = explorer_reveal(e, node);
+        g_app.explorers[view].tree.selected = row;
+        g_app.explorers[view].tree.reveal = row;
+    }
+    g_app.file_rename_open = 1;
+    g_app.file_rename_view = view;
+    g_app.file_rename_node = node;
+    ui_set_focus(&g_app.ui, app_file_rename_id());
+    app_dirty();
+}
+
+// Renames the node to the name typed (on the loader thread). A name that
+// cannot be used says why and changes nothing.
+static void app_commit_file_rename(void) {
+    Workspace* ws = &g_app.workspace;
+    u32 node = g_app.file_rename_node;
+    app_close_file_rename();
+    String project = str_make("", 0);
+    String path = str_make("", 0);
+    if (!app_renamable_node(node, &project, &path)) return;
+    b32 is_project = ws->tree.nodes[node].kind == NODE_PROJECT;
+    String typed = str_trim(ui_text_field_string(&g_app.file_rename_field));
+    String extension = path_extension(path);
+    // A project's name may be typed with its extension.
+    if (is_project && str_ends_with_nocase(typed, extension) && typed.len > extension.len) {
+        typed = str_prefix(typed, typed.len - extension.len);
+    }
+    String current = is_project ? path_stem(path) : path_file_name(path);
+    if (typed == current) return;
+    const char* why = is_project ? scaffold_check_name(typed) : scaffold_check_file_name(typed);
+    if (why) {
+        app_show_error("Unable to rename:\n", str_cstr(why));
+        return;
+    }
+    String dir = path_directory(path);
+    char new_path[APP_DOCUMENT_PATH];
+    int n = snprintf(new_path, sizeof(new_path), "%.*s%c%.*s%.*s", (int)dir.len, dir.data, PATH_SEP,
+                     (int)typed.len, typed.data, is_project ? (int)extension.len : 0, extension.data);
+    if (n <= 0 || n >= (int)sizeof(new_path) || path.len >= sizeof(g_app.file_rename_old)) {
+        app_show_error("Unable to rename:\n", str_cstr("The path is too long."));
+        return;
+    }
+    String to = str_make(new_path, (u32)n);
+    if (scaffold_check_file_name(path_file_name(to))) {
+        app_show_error("Unable to rename:\n", str_cstr("The name is too long."));
+        return;
+    }
+    memcpy(g_app.file_rename_old, path.data, path.len);
+    g_app.file_rename_old[path.len] = 0;
+    memcpy(g_app.file_rename_new, new_path, (u32)n + 1);
+    // The paths are copied: the reload resets the solution they point into.
+    String old_path = str_make(g_app.file_rename_old, path.len);
+    String new_path_s = str_make(g_app.file_rename_new, (u32)n);
+    char project_path[APP_DOCUMENT_PATH];
+    if (project.len >= sizeof(project_path)) return;
+    memcpy(project_path, project.data, project.len);
+    project_path[project.len] = 0;
+    String solution = str_cstr(ws->path);
+    // What workspace_rename refuses is refused before the views are reset.
+    if (!solution.len || solution.len >= WORKSPACE_PATH_CAPACITY || old_path.len >= WORKSPACE_PATH_CAPACITY ||
+        new_path_s.len >= WORKSPACE_PATH_CAPACITY) {
+        app_show_error("Unable to rename:\n", old_path);
+        return;
+    }
+    app_prepare_reload();
+    if (!workspace_rename(ws, solution, str_make(project_path, project.len), old_path, new_path_s)) {
+        // The views were reset for a load: show the solution again as it is.
+        workspace_reload(ws, 0);
+        app_show_error("Unable to rename:\n", old_path);
+        return;
+    }
+    g_app.file_rename_pending = 1;
+    app_dirty();
+}
+
+// The edit box over the row of the node being renamed, in the view's tree
+// area `r`. Leaving it renames; a node that scrolled out of the tree (or a
+// tree that changed) ends it.
+static void app_file_rename_field(Ui* ui, UiRect r, u32 view, Explorer* e) {
+    const UiMetrics* m = &ui->m;
+    AppExplorerView* v = &g_app.explorers[view];
+    u32 node = g_app.file_rename_node;
+    u32 row = node < g_app.workspace.tree.count ? explorer_row(e, node) : INVALID_INDEX;
+    if (row == INVALID_INDEX || row >= e->row_count) {
+        app_close_file_rename();
+        return;
+    }
+    UiId field_id = app_file_rename_id();
+    f32 row_h = m->row_height;
+    f32 right = r.x1;
+    if ((f32)e->row_count * row_h > ui_height(r)) right -= m->scrollbar_width;
+    f32 top = r.y0 + (f32)row * row_h - floorf(v->tree.scroll);
+    f32 x = r.x0 + m->padding * 0.5f + (f32)(e->depths[row] + 1) * m->indent + m->icon_size;
+    UiRect box = ui_rect(MIN(x, right), top, right, top + row_h);
+    if (box.y1 <= r.y0 || box.y0 >= r.y1 || ui_width(box) <= 0.0f) {
+        app_close_file_rename();
+        return;
+    }
+    ui_set_clip(ui, r);
+    u32 result = ui_text_field(ui, field_id, box, &g_app.file_rename_field, STR(""));
+    ui_reset_clip(ui);
+    if (result & UI_TEXT_CANCELLED) {
+        app_close_file_rename();
+    } else if ((result & UI_TEXT_SUBMITTED) || !ui_has_focus(ui, field_id)) {
+        app_commit_file_rename();
+    }
+}
+
+// After a rename is done: the tabs showing the renamed file show it at its
+// new path.
+static void app_file_rename_done(b32 ok) {
+    if (!g_app.file_rename_pending) return;
+    g_app.file_rename_pending = 0;
+    if (!ok) return;
+    String old_path = str_cstr(g_app.file_rename_old);
+    String new_path = str_cstr(g_app.file_rename_new);
+    for (u32 i = 0; i < APP_DOCUMENT_SLOTS; ++i) {
+        AppDocument* doc = &g_app.documents[i];
+        if (!doc->used || doc->metadata[0] || !path_eq(str_cstr(doc->path), old_path)) continue;
+        if (doc->live_text && g_app.search_ready) search_live_close(&g_app.search, str_cstr(doc->path));
+        doc->live_text = 0;
+        memcpy(doc->path, new_path.data, new_path.len + 1);
+        doc->language = (u32)syntax_language_from_path(new_path);
+        doc->icon = app_file_icon(new_path);
+    }
+    app_dirty();
 }
 
 static void app_execute(u32 command) {
@@ -5548,6 +5826,7 @@ static void app_execute(u32 command) {
         if (g_app.create_request != SCAFFOLD_NONE) app_create_run();
         break;
     case APP_CMD_REMOVE_REFERENCE: app_remove_reference(); break;
+    case APP_CMD_RENAME_SELECTED: app_open_file_rename(); break;
     case APP_CMD_RELOAD_CHANGED: app_reload_changed(); break;
     case APP_CMD_GIT_FETCH: app_git_command(GIT_OP_FETCH, STR("")); break;
     case APP_CMD_GIT_PULL: app_git_command(GIT_OP_PULL, STR("")); break;
@@ -6124,6 +6403,7 @@ static const UiMenuItem g_explorer_context[] = {
     { STR("Add New &Item..."), STR("Ctrl+Shift+A"), APP_CMD_ADD_ITEM, 0, 0, 0 },
     { STR("Add &Reference..."), STR(""), APP_CMD_ADD_REFERENCE, 0, 0, 0 },
     { STR("Re&move"), STR("Del"), APP_CMD_REMOVE_REFERENCE, 0, 0, 0 },
+    { STR("Rena&me"), STR("F2"), APP_CMD_RENAME_SELECTED, 0, 0, 0 },
     { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
     { STR("&Expand All"), STR(""), APP_CMD_EXPAND_ALL, 0, 0, 0 },
     { STR("&Collapse All"), STR(""), APP_CMD_COLLAPSE_ALL, 0, 0, 0 },
@@ -6210,11 +6490,17 @@ static u32 app_explorer(Ui* ui, UiRect r, u32 view) {
         g_app.explorer_view = view;
         ui_open_context_menu(ui, id, result.context_x, result.context_y, result.context_keyboard);
     }
+    if (g_app.file_rename_open && g_app.file_rename_view == view) app_file_rename_field(ui, r, view, e);
     if (!ui_context_menu_open(ui, id)) {
-        // Del removes the selected reference, like Visual Studio's.
+        // Del removes the selected reference and F2 renames the selected
+        // file or project, like Visual Studio's.
         if (ui_has_focus(ui, id) && ui_key(ui, UI_KEY_DELETE, 0)) {
             g_app.explorer_view = view;
             return APP_CMD_REMOVE_REFERENCE;
+        }
+        if (ui_has_focus(ui, id) && ui_key(ui, UI_KEY_F1 + 1, 0)) {
+            g_app.explorer_view = view;
+            return APP_CMD_RENAME_SELECTED;
         }
         return 0;
     }
@@ -6226,10 +6512,14 @@ static u32 app_explorer(Ui* ui, UiRect r, u32 view) {
     b32 no_path = node >= ws->tree.count || tree_node_path(&ws->tree, &ws->sol, node).len == 0;
     u32 owner = INVALID_INDEX;
     b32 removable = app_selected_reference(&owner) != INVALID_INDEX;
+    String rename_project = str_make("", 0);
+    String rename_path = str_make("", 0);
+    b32 renamable = app_renamable_node(node, &rename_project, &rename_path);
     for (u32 i = 0; i < ARRAY_COUNT(items); ++i) {
         u32 command = items[i].command;
         if ((no_path && (command == APP_CMD_REVEAL_EXPLORER || command == APP_CMD_REVEAL_TERMINAL)) ||
-            (!removable && command == APP_CMD_REMOVE_REFERENCE)) {
+            (!removable && command == APP_CMD_REMOVE_REFERENCE) ||
+            (!renamable && command == APP_CMD_RENAME_SELECTED)) {
             items[i].flags = UI_MENU_DISABLED;
         }
         if (command == APP_CMD_TRACK_ACTIVE && v->track) items[i].flags = UI_MENU_CHECKED;
@@ -8125,6 +8415,7 @@ static b32 app_init_documents(void) {
     ui_list_view_init(&g_app.refs_list);
     ui_text_field_init(&g_app.find_field, g_app.find_text, sizeof(g_app.find_text));
     ui_text_field_init(&g_app.rename_field, g_app.rename_text, sizeof(g_app.rename_text));
+    ui_text_field_init(&g_app.file_rename_field, g_app.file_rename_text, sizeof(g_app.file_rename_text));
     g_app.rename_offsets = ARENA_PUSH_ARRAY_NOZERO(arena, u32, RENAMER_MAX_REFERENCES);
     ui_list_view_init(&g_app.finder_list);
     return kinds_ok && g_app.layout_text && g_app.kinds_wide && g_app.kinds_scratch && g_app.details && g_app.wide && g_app.pending_path &&

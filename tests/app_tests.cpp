@@ -2168,6 +2168,105 @@ static void test_shell_create(void) {
     shell_key(VK_RETURN);
     CHECK(!g_app.error_open && w->viewport.modal == 0);
 
+    printf("shell: rename in the Solution Explorer\n");
+    // F2 in the Solution Explorer edits the file's name in place with the
+    // part before the extension selected; Enter renames it on disk and in
+    // the project, and its tab follows it. Escape cancels.
+    {
+        u32 source_node = INVALID_INDEX;
+        for (u32 i = 0; i < ws->tree.count; ++i) {
+            const TreeNode* n = &ws->tree.nodes[i];
+            if (n->kind == NODE_FILE && n->label == STR("Source.cpp")) source_node = i;
+        }
+        require(source_node != INVALID_INDEX, "Source.cpp node");
+        String core_project = str_make("", 0);
+        for (u32 i = 0; i < ws->sol.project_count; ++i) {
+            if (ws->sol.projects[i].name == STR("Core")) core_project = ws->sol.projects[i].abs_path;
+        }
+        char core_path[1024];
+        snprintf(core_path, sizeof(core_path), "%.*s", (int)core_project.len, core_project.data);
+        u32 documents_before = app_document_count();
+        g_app.explorers[g_app.explorer_view].selected_node = source_node;
+        ui_set_focus(&g_app.ui, app_explorer_id(g_app.explorer_view));
+        shell_key(VK_F2);
+        CHECK(g_app.file_rename_open && ui_text_field_string(&g_app.file_rename_field) == STR("Source.cpp"));
+        CHECK(g_app.file_rename_field.anchor == 0 && g_app.file_rename_field.cursor == 6);
+        shell_key(VK_ESCAPE);
+        CHECK(!g_app.file_rename_open && !ws->thread_running);
+        shell_key(VK_F2);
+        CHECK(g_app.file_rename_open);
+        shell_type("Engine");
+        CHECK(ui_text_field_string(&g_app.file_rename_field) == STR("Engine.cpp"));
+        shell_key(VK_RETURN);
+        CHECK(!g_app.file_rename_open);
+        require(shell_wait_workspace(), "rename file");
+        CHECK(workspace_ready(ws) && !g_app.error_open);
+        u32 renamed = g_app.explorers[g_app.explorer_view].selected_node;
+        CHECK(renamed < ws->tree.count && ws->tree.nodes[renamed].label == STR("Engine.cpp"));
+        b32 tab_moved = 0, tab_left = 0;
+        for (u32 i = 0; i < APP_DOCUMENT_SLOTS; ++i) {
+            const AppDocument* doc = &g_app.documents[i];
+            if (!doc->used) continue;
+            tab_moved |= str_ends_with_nocase(str_cstr(doc->path), STR("\\Core\\Engine.cpp"));
+            tab_left |= str_ends_with_nocase(str_cstr(doc->path), STR("\\Core\\Source.cpp"));
+        }
+        CHECK(tab_moved && !tab_left && app_document_count() == documents_before);
+        String renamed_text = str_make("", 0);
+        CHECK(platform_read_file(&g_arena, &g_app.ui_memory.scratch, str_cstr(core_path), &renamed_text) &&
+              str_find(renamed_text, STR("Include=\"Engine.cpp\""), 0) != INVALID_INDEX &&
+              str_find(renamed_text, STR("Source.cpp"), 0) == INVALID_INDEX);
+        // A name that cannot be a file's says why and changes nothing.
+        app_execute(APP_CMD_RENAME_SELECTED);
+        settle_shell();
+        CHECK(g_app.file_rename_open);
+        ui_text_field_set(&g_app.file_rename_field, STR("a?b.cpp"));
+        shell_key(VK_RETURN);
+        CHECK(!g_app.file_rename_open && g_app.error_open && !ws->thread_running);
+        shell_key(VK_RETURN);
+        CHECK(!g_app.error_open);
+        // ... and back, for what follows.
+        ui_set_focus(&g_app.ui, app_explorer_id(g_app.explorer_view));
+        shell_key(VK_F2);
+        CHECK(g_app.file_rename_open);
+        ui_text_field_set(&g_app.file_rename_field, STR("Source.cpp"));
+        shell_key(VK_RETURN);
+        require(shell_wait_workspace(), "rename file back");
+        CHECK(workspace_ready(ws) && !g_app.error_open);
+        renamed = g_app.explorers[g_app.explorer_view].selected_node;
+        CHECK(renamed < ws->tree.count && ws->tree.nodes[renamed].label == STR("Source.cpp"));
+        // A project: its name (without the extension) is edited; the
+        // solution shows it under the new name.
+        u32 tools_node = INVALID_INDEX;
+        for (u32 i = 0; i < ws->tree.count; ++i) {
+            if (ws->tree.nodes[i].kind == NODE_PROJECT && ws->tree.nodes[i].label == STR("Tools")) tools_node = i;
+        }
+        require(tools_node != INVALID_INDEX, "Tools node");
+        g_app.explorers[g_app.explorer_view].selected_node = tools_node;
+        app_execute(APP_CMD_RENAME_SELECTED);
+        settle_shell();
+        CHECK(g_app.file_rename_open && ui_text_field_string(&g_app.file_rename_field) == STR("Tools"));
+        ui_text_field_set(&g_app.file_rename_field, STR("Utilities"));
+        shell_key(VK_RETURN);
+        require(shell_wait_workspace(), "rename project");
+        CHECK(workspace_ready(ws) && !g_app.error_open && ws->sol.project_count == 3);
+        b32 utilities = 0;
+        for (u32 i = 0; i < ws->sol.project_count; ++i) {
+            utilities |= ws->sol.projects[i].name == STR("Utilities") &&
+                         str_ends_with_nocase(ws->sol.projects[i].abs_path, STR("\\Utilities.csproj"));
+        }
+        CHECK(utilities);
+        tools_node = g_app.explorers[g_app.explorer_view].selected_node;
+        CHECK(tools_node < ws->tree.count && ws->tree.nodes[tools_node].label == STR("Utilities"));
+        app_execute(APP_CMD_RENAME_SELECTED);
+        settle_shell();
+        ui_text_field_set(&g_app.file_rename_field, STR("Tools"));
+        shell_key(VK_RETURN);
+        require(shell_wait_workspace(), "rename project back");
+        CHECK(workspace_ready(ws) && !g_app.error_open);
+        tools_node = g_app.explorers[g_app.explorer_view].selected_node;
+        CHECK(tools_node < ws->tree.count && ws->tree.nodes[tools_node].label == STR("Tools"));
+    }
+
     printf("shell: create fails\n");
     // Ctrl+Shift+N; a solution that exists is not overwritten: nothing is
     // open afterwards and a dialog says why.
