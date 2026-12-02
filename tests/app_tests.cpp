@@ -2085,16 +2085,17 @@ static void test_shell_create(void) {
     app_execute(APP_CMD_REMOVE_REFERENCE);
     settle_shell();
     CHECK(workspace_ready(ws) && !ws->thread_running && !g_app.error_open);
-    // A C++ project cannot have one.
+    // A C++ project gets the C++ Add Reference: another C++ project, not a
+    // package or an assembly.
     for (u32 i = 0; i < ws->tree.count; ++i) {
         if (ws->tree.nodes[i].kind == NODE_PROJECT && ws->tree.nodes[i].label == STR("Core")) core = i;
     }
     g_app.explorers[g_app.explorer_view].selected_node = core;
     app_execute(APP_CMD_ADD_REFERENCE);
     settle_shell();
-    CHECK(!g_app.create.open && g_app.error_open && strstr(g_app.error_text, "C# projects") != 0);
-    shell_key(VK_RETURN);
-    CHECK(!g_app.error_open);
+    CHECK(g_app.create.open && g_app.create_kind == SCAFFOLD_PROJECT_REFERENCE && !g_app.error_open);
+    shell_key(VK_ESCAPE);
+    CHECK(!g_app.create.open && !g_app.error_open);
     // The next name is free once the item name finder has looked at the
     // folder; a file that exists (named without its extension, in another
     // case) is refused when creating, and the solution stays loaded.
