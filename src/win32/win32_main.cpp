@@ -5661,8 +5661,16 @@ static void app_commit_file_rename(void) {
     memcpy(project_path, project.data, project.len);
     project_path[project.len] = 0;
     String solution = str_cstr(ws->path);
+    // What workspace_rename refuses is refused before the views are reset.
+    if (!solution.len || solution.len >= WORKSPACE_PATH_CAPACITY || old_path.len >= WORKSPACE_PATH_CAPACITY ||
+        new_path_s.len >= WORKSPACE_PATH_CAPACITY) {
+        app_show_error("Unable to rename:\n", old_path);
+        return;
+    }
     app_prepare_reload();
     if (!workspace_rename(ws, solution, str_make(project_path, project.len), old_path, new_path_s)) {
+        // The views were reset for a load: show the solution again as it is.
+        workspace_reload(ws, 0);
         app_show_error("Unable to rename:\n", old_path);
         return;
     }
