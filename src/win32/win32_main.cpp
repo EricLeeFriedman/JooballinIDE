@@ -443,8 +443,9 @@ struct App {
     // (created once unsaved changes are settled) and the project to select
     // once the solution shows it.
     UiCreateDialog create;
-    u32         create_kind;     // SCAFFOLD_SOLUTION, SCAFFOLD_ITEM, SCAFFOLD_PACKAGE_REFERENCE (Add Reference),
-                                 // or SCAFFOLD_CPP_PROJECT for any project
+    u32         create_kind;     // SCAFFOLD_SOLUTION, SCAFFOLD_ITEM, SCAFFOLD_PACKAGE_REFERENCE (Add Reference
+                                 // to a C# project), SCAFFOLD_PROJECT_REFERENCE (Add Reference to a C++
+                                 // project), or SCAFFOLD_CPP_PROJECT for any project
     u32         create_request;  // the ScaffoldKind APP_CMD_CREATE_RUN creates, or SCAFFOLD_NONE
     char*       create_solution; // WORKSPACE_PATH_CAPACITY: the solution created or added to
     char*       create_project;  // WORKSPACE_PATH_CAPACITY: the project created or added to (empty for a solution)
@@ -1684,7 +1685,8 @@ static const char* app_create_failure(u32 kind) {
     case SCAFFOLD_SOLUTION: return "Unable to create the solution:\n";
     case SCAFFOLD_ITEM: return "Unable to add the file:\n";
     case SCAFFOLD_PACKAGE_REFERENCE:
-    case SCAFFOLD_ASSEMBLY_REFERENCE: return "Unable to add the reference:\n";
+    case SCAFFOLD_ASSEMBLY_REFERENCE:
+    case SCAFFOLD_PROJECT_REFERENCE: return "Unable to add the reference:\n";
     case SCAFFOLD_REMOVE_REFERENCE: return "Unable to remove the reference:\n";
     default: return "Unable to create the project:\n";
     }
@@ -4559,8 +4561,40 @@ static u32 app_add_item_frame(Ui* ui) {
 // Add Reference's choices, in the order of the ScaffoldKind they stand for.
 static const String g_reference_kinds[] = { STR("NuGet Package"), STR("Assembly File (.dll)") };
 
-// Shows Add Reference for the C# project holding the selection: a NuGet
-// package (by its id, at a version or the latest) or an assembly file.
+// Whether the project at `project_index` can be referenced from a C++ project:
+// a loaded C++ project (.vcxproj).
+static b32 app_cpp_referenceable(u32 project_index) {
+    const Solution* sol = &g_app.workspace.sol;
+    if (project_index >= sol->project_count) return 0;
+    const Project* p = &sol->projects[project_index];
+    return p->kind == PROJECT_KIND_CPP && (p->flags & PROJECT_FLAG_LOADED) &&
+           str_eq_nocase(path_extension(p->abs_path), STR(".vcxproj"));
+}
+
+// The project Add Reference suggests for the C++ project `owner`: the first
+// static library it can reference, else the first other C++ project, in
+// solution order; INVALID_INDEX when there is none.
+static u32 app_default_project_reference(u32 owner) {
+    const Solution* sol = &g_app.workspace.sol;
+    u32 any = INVALID_INDEX;
+    for (u32 i = 0; i < sol->project_count; ++i) {
+        if (i == owner || !app_cpp_referenceable(i)) continue;
+        const Project* p = &sol->projects[i];
+        for (u32 k = 0; k < p->property_count; ++k) {
+            u32 index = p->first_property + k;
+            if (index >= sol->property_count) break;
+            const ProjectProperty* prop = &sol->properties[index];
+            if (prop->name == STR("ConfigurationType") && str_eq_nocase(prop->value, STR("StaticLibrary"))) return i;
+        }
+        if (any == INVALID_INDEX) any = i;
+    }
+    return any;
+}
+
+// Shows Add Reference for the project holding the selection. A C# project
+// gets a NuGet package (by its id, at a version or the latest) or an
+// assembly file; a C++ project gets another C++ project of the solution,
+// named in the dialog.
 static void app_show_add_reference(void) {
     Workspace* ws = &g_app.workspace;
     if (g_app.create.open || !workspace_ready(ws)) return;
@@ -4570,15 +4604,83 @@ static void app_show_add_reference(void) {
         return;
     }
     const Project* p = &ws->sol.projects[project];
-    if (p->kind != PROJECT_KIND_CSHARP || !(p->flags & PROJECT_FLAG_LOADED)) {
-        app_show_error("Unable to add a reference:\n", STR("References can only be added to loaded C# projects."));
+    b32 cpp = app_cpp_referenceable(project);
+    if (!cpp && (p->kind != PROJECT_KIND_CSHARP || !(p->flags & PROJECT_FLAG_LOADED))) {
+        app_show_error("Unable to add a reference:\n",
+                       STR("References can only be added to loaded C# and C++ projects."));
         return;
     }
     app_close_finder();
-    g_app.create_kind = SCAFFOLD_PACKAGE_REFERENCE;
+    g_app.create_kind = cpp ? (u32)SCAFFOLD_PROJECT_REFERENCE : (u32)SCAFFOLD_PACKAGE_REFERENCE;
     g_app.reference_project = project;
-    ui_create_dialog_open(&g_app.create, STR(""), STR(""), 0);
+    u32 suggested = cpp ? app_default_project_reference(project) : INVALID_INDEX;
+    ui_create_dialog_open(&g_app.create, suggested != INVALID_INDEX ? ws->sol.projects[suggested].name : STR(""),
+                          STR(""), 0);
     app_dirty();
+}
+
+// Add Reference's frame for a C++ project: draws the dialog; when Add is
+// chosen with the name of a C++ project the solution has (not the project
+// itself), closes it and returns the command that adds the reference. A
+// reference the project has, or one that would make a cycle, is refused on
+// the loader thread, which reads the project files.
+static u32 app_add_project_reference_frame(Ui* ui) {
+    Workspace* ws = &g_app.workspace;
+    UiCreateDialog* d = &g_app.create;
+    if (!workspace_ready(ws) || g_app.reference_project >= ws->sol.project_count) {
+        // The solution went away (it is being reloaded).
+        ui_create_dialog_close(ui, d);
+        return 0;
+    }
+    u32 owner = g_app.reference_project;
+    const Project* p = &ws->sol.projects[owner];
+    String name = str_trim(ui_text_field_string(&d->name));
+    // What Add makes; the name is looked up only when Add is chosen.
+    char detail[1024];
+    int detail_length = 0;
+    if (name.len) {
+        String project_file = path_file_name(p->abs_path);
+        detail_length = snprintf(detail, sizeof(detail), "Adds a reference to %.*s to %.*s (it builds first and its "
+                                 ".lib is linked)", (int)MIN(name.len, 400u), name.data,
+                                 (int)MIN(project_file.len, 200u), project_file.data);
+    }
+    UiCreateText text;
+    memset(&text, 0, sizeof(text));
+    text.title = STR("Add Reference");
+    text.detail = str_make(detail, (u32)MIN(MAX(detail_length, 0), (int)sizeof(detail) - 1));
+    text.name_label = STR("Project");
+    text.name_hint = STR("A C++ project in the solution");
+    text.no_location = 1;
+    text.button = STR("Add");
+    u32 command = 0;
+    if (ui_create_dialog(ui, ui_id(ui, STR("create")), d, &text) == UI_CREATE_OK) {
+        u32 target = name.len ? app_find_project(name) : INVALID_INDEX;
+        const char* error = !name.len                        ? "Enter the name of a C++ project in the solution."
+                            : target == INVALID_INDEX        ? "The solution has no project with this name."
+                            : target == owner                ? "A project cannot reference itself."
+                            : !app_cpp_referenceable(target) ? "A C++ project can only reference a loaded C++ project."
+                            : ws->sol.projects[target].abs_path.len >= WORKSPACE_PATH_CAPACITY
+                                ? "The path is too long."
+                                : 0;
+        if (error) {
+            snprintf(d->error, sizeof(d->error), "%s", error);
+        } else {
+            String sol_path = str_cstr(ws->path);
+            String target_path = ws->sol.projects[target].abs_path;
+            memcpy(g_app.create_solution, sol_path.data, sol_path.len);
+            g_app.create_solution[sol_path.len] = 0;
+            u32 project_length = MIN(p->abs_path.len, (u32)WORKSPACE_PATH_CAPACITY - 1);
+            memcpy(g_app.create_project, p->abs_path.data, project_length);
+            g_app.create_project[project_length] = 0;
+            memcpy(g_app.create_item, target_path.data, target_path.len);
+            g_app.create_item[target_path.len] = 0;
+            g_app.create_version[0] = 0;
+            g_app.create_request = SCAFFOLD_PROJECT_REFERENCE;
+            ui_create_dialog_close(ui, d);
+            command = APP_CMD_CREATE_RUN;
+        }
+    }
+    return command;
 }
 
 // Add Reference's frame: draws the dialog; when Create is chosen with
@@ -4869,6 +4971,7 @@ static void app_create_run(void) {
                                                                                    : 0u;
     if (!workspace_create(ws, kind, solution, project, item, flags, str_cstr(g_app.create_version))) {
         b32 adds = kind == SCAFFOLD_ITEM || kind == SCAFFOLD_PACKAGE_REFERENCE || kind == SCAFFOLD_ASSEMBLY_REFERENCE ||
+                   kind == SCAFFOLD_PROJECT_REFERENCE ||
                    kind == SCAFFOLD_REMOVE_REFERENCE;
         app_show_error(app_create_failure(kind), kind == SCAFFOLD_SOLUTION ? solution : adds ? item : project);
     }
@@ -4897,8 +5000,9 @@ static void app_reveal_created(u32 node) {
 }
 
 // The reference selected in the Solution Explorer when it can be removed (a
-// package, assembly or project reference of a loaded C# project), with its
-// project in *project; else INVALID_INDEX.
+// package, assembly or project reference of a loaded C# project, or a
+// project reference of a loaded C++ project), with its project in *project;
+// else INVALID_INDEX.
 static u32 app_selected_reference(u32* project) {
     Workspace* ws = &g_app.workspace;
     *project = INVALID_INDEX;
@@ -4912,7 +5016,8 @@ static u32 app_selected_reference(u32* project) {
     u32 p = app_item_target_project();
     if (p >= ws->sol.project_count) return INVALID_INDEX;
     const Project* owner = &ws->sol.projects[p];
-    if (owner->kind != PROJECT_KIND_CSHARP || !(owner->flags & PROJECT_FLAG_LOADED)) return INVALID_INDEX;
+    b32 removable = owner->kind == PROJECT_KIND_CSHARP || (owner->kind == PROJECT_KIND_CPP && kind == REFERENCE_PROJECT);
+    if (!removable || !(owner->flags & PROJECT_FLAG_LOADED)) return INVALID_INDEX;
     if (reference < owner->first_reference || reference - owner->first_reference >= owner->reference_count) {
         return INVALID_INDEX;
     }
@@ -6963,6 +7068,7 @@ static u32 app_build_ui(Ui* ui, UiRect screen) {
         u32 create_command = g_app.create_kind == APP_CREATE_CLONE             ? app_clone_frame(ui)
                              : g_app.create_kind == SCAFFOLD_ITEM              ? app_add_item_frame(ui)
                              : g_app.create_kind == SCAFFOLD_PACKAGE_REFERENCE ? app_add_reference_frame(ui)
+                             : g_app.create_kind == SCAFFOLD_PROJECT_REFERENCE ? app_add_project_reference_frame(ui)
                                                                                : app_create_frame(ui);
         if (create_command) command = create_command;
     } else if (g_app.update_dialog.open) {

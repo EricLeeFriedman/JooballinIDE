@@ -11263,6 +11263,286 @@ static void test_scaffold_creates_csharp_programs_and_references(void) {
     memory_shutdown(&memory);
 }
 
+// A C++ project references another C++ project of the solution the way
+// Visual Studio's Add Reference writes it, so MSBuild builds that project
+// first and links its .lib; the reference shows in the Solution Explorer and
+// can be removed again.
+static void test_scaffold_cpp_project_references(void) {
+    Memory memory;
+    CHECK(memory_init(&memory, test_budget()));
+    Arena* a = &memory.scratch;
+
+    // The text: an <ItemGroup> of its own with the referenced project's GUID.
+    String vcxproj = scaffold_vcxproj_text(a, STR("Game"), scaffold_guid(1), 0);
+    String out = str_make("", 0);
+    const char* why = 0;
+    CHECK(scaffold_add_reference(a, vcxproj, SCAFFOLD_PROJECT_REFERENCE, STR("..\\Engine\\Engine.vcxproj"),
+                                 STR("{0a1b2c3d-0000-4000-8000-00000000abcd}"), &out, &why));
+    CHECK(str_find(out, STR("  <ItemGroup>\r\n    <ProjectReference Include=\"..\\Engine\\Engine.vcxproj\">\r\n"
+                            "      <Project>{0a1b2c3d-0000-4000-8000-00000000abcd}</Project>\r\n"
+                            "    </ProjectReference>\r\n  </ItemGroup>\r\n"
+                            "  <Import Project=\"$(VCTargetsPath)\\Microsoft.Cpp.targets\" />"),
+                   0) != INVALID_INDEX);
+    // Found by its path or its file name, ignoring case; not as another kind.
+    CHECK(scaffold_has_reference(a, out, SCAFFOLD_PROJECT_REFERENCE, STR("..\\ENGINE\\engine.vcxproj")));
+    CHECK(scaffold_has_reference(a, out, SCAFFOLD_PROJECT_REFERENCE, STR("Engine.vcxproj")));
+    CHECK(!scaffold_has_reference(a, out, SCAFFOLD_PROJECT_REFERENCE, STR("..\\Other\\Other.vcxproj")));
+    CHECK(!scaffold_has_reference(a, out, SCAFFOLD_ASSEMBLY_REFERENCE, STR("Engine")));
+    CHECK(!scaffold_has_reference(a, vcxproj, SCAFFOLD_PROJECT_REFERENCE, STR("..\\Engine\\Engine.vcxproj")));
+    // Without a GUID the item has no <Project>.
+    CHECK(scaffold_add_reference(a, vcxproj, SCAFFOLD_PROJECT_REFERENCE, STR("Lib.vcxproj"), STR(""), &out, &why));
+    CHECK(str_find(out, STR("    <ProjectReference Include=\"Lib.vcxproj\" />\r\n"), 0) != INVALID_INDEX);
+
+    // The GUID a project declares, in lower case with braces; anything that
+    // is not a GUID gives none.
+    char guid[39];
+    scaffold_guid_format(scaffold_guid(7), 0, 1, guid);
+    String library = scaffold_vcxproj_text(a, STR("Engine"), scaffold_guid(7), 1);
+    String found = scaffold_project_guid(a, library);
+    CHECK(found.len == 38 && str_eq_nocase(found, str_cstr(guid)));
+    for (u32 i = 0; i < found.len; ++i) CHECK(!(found.data[i] >= 'A' && found.data[i] <= 'F'));
+    CHECK_STR(scaffold_project_guid(a, STR("<Project><PropertyGroup><ProjectGuid>0A1B2C3D-0000-4000-8000-00000000ABCD"
+                                           "</ProjectGuid></PropertyGroup></Project>")),
+              "{0a1b2c3d-0000-4000-8000-00000000abcd}");
+    CHECK(!scaffold_project_guid(a, STR("<Project><PropertyGroup><ProjectGuid>{not-a-guid}</ProjectGuid>"
+                                        "</PropertyGroup></Project>")).len);
+    CHECK(!scaffold_project_guid(a, STR("<Project><ItemGroup><ProjectGuid>{0a1b2c3d-0000-4000-8000-00000000abcd}"
+                                        "</ProjectGuid></ItemGroup></Project>")).len);
+    CHECK(!scaffold_project_guid(a, STR("<Project><PropertyGroup><ProjectGuid>{0a1b2c3d-0000-4000-8000-00000000abcd"
+                                        "</ProjectGuid></PropertyGroup></Project>")).len);
+    CHECK(!scaffold_project_guid(a, STR("<Solution />")).len && !scaffold_project_guid(a, STR("")).len);
+    CHECK(!scaffold_project_guid(a, STR("<Project><PropertyGroup><ProjectGuid>")).len);
+    arena_reset(a);
+
+    // On disk: an application, the static library it references, and a C#
+    // project a C++ project cannot reference.
+    char dir[128];
+    snprintf(dir, sizeof(dir), "jooballin_cpp_reference_test_%llu", (unsigned long long)platform_ticks());
+    CHECK(test_make_directory(dir));
+    String root = platform_absolute_path(&memory.permanent, &memory.scratch, str_cstr(dir));
+    char error[512];
+    Arena* files = &memory.files;
+    Arena* scratch = &memory.scratch;
+    String sol_path = scaffold_path(&memory.permanent, root, STR("Studio"), SCAFFOLD_SOLUTION, 1);
+    String sol_dir = path_directory(sol_path);
+    String game = scaffold_path(&memory.permanent, sol_dir, STR("Game"), SCAFFOLD_CPP_PROJECT, 1);
+    String engine = scaffold_path(&memory.permanent, sol_dir, STR("Engine"), SCAFFOLD_CPP_PROJECT, 1);
+    String tools = scaffold_path(&memory.permanent, sol_dir, STR("Tools"), SCAFFOLD_CSHARP_PROJECT, 1);
+    CHECK(scaffold_create(files, scratch, SCAFFOLD_SOLUTION, sol_path, STR(""), 0, 1, error, sizeof(error)));
+    CHECK(scaffold_create(files, scratch, SCAFFOLD_CPP_PROJECT, sol_path, game, 0, 2, error, sizeof(error)));
+    CHECK(scaffold_create(files, scratch, SCAFFOLD_CPP_PROJECT, sol_path, engine, SCAFFOLD_STATIC_LIBRARY, 3, error,
+                          sizeof(error)));
+    CHECK(scaffold_create(files, scratch, SCAFFOLD_CSHARP_PROJECT, sol_path, tools, 0, 4, error, sizeof(error)));
+    String engine_text = str_make("", 0);
+    CHECK(platform_read_file(&memory.permanent, scratch, engine, &engine_text));
+    String engine_guid = scaffold_project_guid(&memory.permanent, engine_text);
+    CHECK(engine_guid.len == 38);
+
+    CHECK(scaffold_create_reference(files, scratch, game, SCAFFOLD_PROJECT_REFERENCE, engine, STR(""), error,
+                                    sizeof(error)));
+    CHECK(error[0] == 0 && files->used == 0 && scratch->used == 0);
+    String game_text = str_make("", 0);
+    CHECK(platform_read_file(&memory.permanent, scratch, game, &game_text));
+    String expected = str_concat3(&memory.permanent,
+                                  STR("    <ProjectReference Include=\"..\\Engine\\Engine.vcxproj\">\r\n"
+                                      "      <Project>"),
+                                  engine_guid, STR("</Project>\r\n    </ProjectReference>\r\n"));
+    CHECK(str_find(game_text, expected, 0) != INVALID_INDEX);
+    // Refused, leaving the project as it was: the same reference again, the
+    // project itself, a C# project, a project that is not there, and a C#
+    // project as the one that references.
+    String before = game_text;
+    CHECK(!scaffold_create_reference(files, scratch, game, SCAFFOLD_PROJECT_REFERENCE, engine, STR(""), error,
+                                     sizeof(error)) &&
+          strstr(error, "already references Engine"));
+    CHECK(!scaffold_create_reference(files, scratch, game, SCAFFOLD_PROJECT_REFERENCE, game, STR(""), error,
+                                     sizeof(error)) &&
+          strstr(error, "itself"));
+    CHECK(!scaffold_create_reference(files, scratch, game, SCAFFOLD_PROJECT_REFERENCE, tools, STR(""), error,
+                                     sizeof(error)) &&
+          strstr(error, "another C++ project"));
+    String missing = str_concat(&memory.permanent, sol_dir, STR(PATH_SEP_STR "Lost" PATH_SEP_STR "Lost.vcxproj"));
+    CHECK(!scaffold_create_reference(files, scratch, game, SCAFFOLD_PROJECT_REFERENCE, missing, STR(""), error,
+                                     sizeof(error)) &&
+          strstr(error, "Unable to read"));
+    CHECK(!scaffold_create_reference(files, scratch, game, SCAFFOLD_PROJECT_REFERENCE, STR("Engine.vcxproj"), STR(""),
+                                     error, sizeof(error)));
+    CHECK(!scaffold_create_reference(files, scratch, tools, SCAFFOLD_PROJECT_REFERENCE, engine, STR(""), error,
+                                     sizeof(error)) &&
+          strstr(error, "Only C++ projects"));
+    // A C++ project still takes no packages or assemblies.
+    CHECK(!scaffold_create_reference(files, scratch, game, SCAFFOLD_PACKAGE_REFERENCE, STR("A"), STR(""), error,
+                                     sizeof(error)) &&
+          strstr(error, "Only C# projects"));
+    CHECK(platform_read_file(&memory.permanent, scratch, game, &game_text) && game_text == before);
+    CHECK(files->used == 0 && scratch->used == 0);
+
+    // The solution loads with the reference, shown under the project's
+    // References with the referenced project's name.
+    Solution sol;
+    CHECK(solution_load(&memory, sol_path, test_capacity(), &sol));
+    CHECK(sol.project_count == 3 && sol.diagnostic_count == 0);
+    u32 project_references = 0;
+    for (u32 i = 0; i < sol.reference_count; ++i) {
+        const ProjectReference* r = &sol.references[i];
+        if (r->kind == REFERENCE_PROJECT) {
+            ++project_references;
+            CHECK(r->name == STR("Engine") && r->detail == STR("..\\Engine\\Engine.vcxproj"));
+        }
+    }
+    CHECK(project_references == 1);
+    if (sol.project_count == 3) {
+        CHECK(sol.projects[0].name == STR("Game") && sol.projects[0].reference_count == 1);
+        CHECK(sol.projects[1].name == STR("Engine") && sol.projects[1].reference_count == 0);
+    }
+    Tree tree;
+    CHECK(tree_build(&tree, &sol, &memory));
+    u32 reference_node = INVALID_INDEX;
+    for (u32 i = 0; i < tree.count; ++i) {
+        if (tree.nodes[i].kind == NODE_REFERENCE && tree.nodes[i].label == STR("Engine")) reference_node = i;
+    }
+    CHECK(reference_node != INVALID_INDEX);
+    if (reference_node != INVALID_INDEX) {
+        u32 group = tree.nodes[reference_node].parent;
+        CHECK(group < tree.count && tree.nodes[group].label == STR("References"));
+        if (group < tree.count) CHECK(tree.nodes[tree.nodes[group].parent].label == STR("Game"));
+    }
+    memory_reset_solution(&memory);
+
+    // Removing it by the path it was written with gives back the project
+    // as it was before.
+    CHECK(scaffold_delete_reference(files, scratch, game, STR("ProjectReference"), STR("..\\Engine\\Engine.vcxproj"),
+                                    error, sizeof(error)));
+    String original = scaffold_vcxproj_text(&memory.permanent, STR("Game"), scaffold_guid(2), 0);
+    CHECK(platform_read_file(&memory.permanent, scratch, game, &game_text) && game_text == original);
+
+    // A reference that would make a cycle is refused, like Visual Studio
+    // refuses it: directly, and through another project.
+    String core = scaffold_path(&memory.permanent, sol_dir, STR("Core"), SCAFFOLD_CPP_PROJECT, 1);
+    CHECK(scaffold_create(files, scratch, SCAFFOLD_CPP_PROJECT, sol_path, core, SCAFFOLD_STATIC_LIBRARY, 5, error,
+                          sizeof(error)));
+    CHECK(scaffold_create_reference(files, scratch, game, SCAFFOLD_PROJECT_REFERENCE, engine, STR(""), error,
+                                    sizeof(error)));
+    String engine_before = str_make("", 0);
+    CHECK(platform_read_file(&memory.permanent, scratch, engine, &engine_before));
+    CHECK(!scaffold_create_reference(files, scratch, engine, SCAFFOLD_PROJECT_REFERENCE, game, STR(""), error,
+                                     sizeof(error)) &&
+          strstr(error, "Game already builds on this project") && strstr(error, "cycle"));
+    CHECK(platform_read_file(&memory.permanent, scratch, engine, &engine_text) && engine_text == engine_before);
+    CHECK(scaffold_create_reference(files, scratch, engine, SCAFFOLD_PROJECT_REFERENCE, core, STR(""), error,
+                                    sizeof(error)));
+    CHECK(!scaffold_create_reference(files, scratch, core, SCAFFOLD_PROJECT_REFERENCE, game, STR(""), error,
+                                     sizeof(error)) &&
+          strstr(error, "cycle"));
+    // Two projects building on the same library is no cycle.
+    CHECK(scaffold_create_reference(files, scratch, game, SCAFFOLD_PROJECT_REFERENCE, core, STR(""), error,
+                                    sizeof(error)));
+    // Every project of an Include list is followed, past one that is not
+    // there; one named through an MSBuild property is not.
+    String core_text = str_make("", 0);
+    CHECK(platform_read_file(&memory.permanent, scratch, core, &core_text));
+    u32 targets = str_find(core_text, STR("  <Import Project=\"$(VCTargetsPath)\\Microsoft.Cpp.targets\""), 0);
+    CHECK(targets != INVALID_INDEX);
+    if (targets == INVALID_INDEX) targets = 0;
+    String odd = str_concat3(&memory.permanent, str_prefix(core_text, targets),
+                             STR("  <ItemGroup>\r\n    <ProjectReference Include=\"$(SolutionDir)Game\\Game.vcxproj;"
+                                 "..\\Lost\\Lost.vcxproj;..\\Tests\\Tests.vcxproj\" />\r\n  </ItemGroup>\r\n"),
+                             str_skip(core_text, targets));
+    PlatformFile odd_file;
+    memset(&odd_file, 0, sizeof(odd_file));
+    CHECK(platform_delete_file(scratch, core) && platform_file_create(scratch, core, &odd_file));
+    CHECK(platform_file_write(&odd_file, odd.data, odd.len));
+    platform_file_close(&odd_file);
+    String tests_project = scaffold_path(&memory.permanent, sol_dir, STR("Tests"), SCAFFOLD_CPP_PROJECT, 1);
+    CHECK(scaffold_create(files, scratch, SCAFFOLD_CPP_PROJECT, sol_path, tests_project, 0, 6, error,
+                          sizeof(error)));
+    CHECK(!scaffold_create_reference(files, scratch, tests_project, SCAFFOLD_PROJECT_REFERENCE, core, STR(""), error,
+                                     sizeof(error)) &&
+          strstr(error, "Core already builds on this project"));
+    // Engine builds on Core, so on Tests too.
+    CHECK(!scaffold_create_reference(files, scratch, tests_project, SCAFFOLD_PROJECT_REFERENCE, engine, STR(""),
+                                     error, sizeof(error)) &&
+          strstr(error, "Engine already builds on this project"));
+    // A project file that is there but does not fit cannot be checked: the
+    // reference is refused, never written unchecked.
+    String tests_before = str_make("", 0);
+    CHECK(platform_read_file(&memory.permanent, scratch, tests_project, &tests_before));
+    Arena tiny;
+    static char tiny_block[2048];
+    arena_init(&tiny, tiny_block, sizeof(tiny_block), "tiny");
+    CHECK(!scaffold_create_reference(files, &tiny, tests_project, SCAFFOLD_PROJECT_REFERENCE, game, STR(""), error,
+                                     sizeof(error)) &&
+          strstr(error, "Not enough memory to check the references"));
+    String tests_after = str_make("", 0);
+    CHECK(platform_read_file(&memory.permanent, scratch, tests_project, &tests_after) && tests_after == tests_before);
+    CHECK(files->used == 0 && scratch->used == 0);
+    test_remove_tree(&memory.scratch, root);
+    memory_shutdown(&memory);
+}
+
+// Add Reference on a C++ project: the solution loads again with it.
+static void test_workspace_creates_cpp_project_references(void) {
+    Memory memory;
+    CHECK(memory_init(&memory, test_budget()));
+    WorkspaceProbe probe;
+    memset(&probe, 0, sizeof(probe));
+    Workspace ws;
+    CHECK(workspace_init(&ws, &memory, 0, probe_worker, probe_notify, &probe));
+    ws.capacity = test_capacity();
+    char dir[128];
+    snprintf(dir, sizeof(dir), "jooballin_cpp_ref_ws_test_%llu", (unsigned long long)platform_ticks());
+    CHECK(test_make_directory(dir));
+    String root = platform_absolute_path(&memory.permanent, &memory.scratch, str_cstr(dir));
+    u32 kind = 0;
+    const char* error = 0;
+    u32 node = 0;
+    String sol = scaffold_path(&memory.permanent, root, STR("Studio"), SCAFFOLD_SOLUTION, 1);
+    String game = scaffold_path(&memory.permanent, path_directory(sol), STR("Game"), SCAFFOLD_CPP_PROJECT, 1);
+    String engine = scaffold_path(&memory.permanent, path_directory(sol), STR("Engine"), SCAFFOLD_CPP_PROJECT, 1);
+    CHECK(workspace_create(&ws, SCAFFOLD_SOLUTION, sol, STR(""), STR(""), 0, STR("")));
+    workspace_wait(&ws);
+    CHECK(workspace_take_creation(&ws, &kind, &error, &node) && error == 0);
+    CHECK(workspace_create(&ws, SCAFFOLD_CPP_PROJECT, sol, game, STR(""), 0, STR("")));
+    workspace_wait(&ws);
+    CHECK(workspace_take_creation(&ws, &kind, &error, &node) && error == 0);
+    CHECK(workspace_create(&ws, SCAFFOLD_CPP_PROJECT, sol, engine, STR(""), SCAFFOLD_STATIC_LIBRARY, STR("")));
+    workspace_wait(&ws);
+    CHECK(workspace_take_creation(&ws, &kind, &error, &node) && error == 0);
+    CHECK(workspace_ready(&ws) && ws.sol.project_count == 2);
+
+    char status[256];
+    CHECK(workspace_create(&ws, SCAFFOLD_PROJECT_REFERENCE, sol, game, engine, 0, STR("")));
+    workspace_status(&ws, status, sizeof(status));
+    CHECK(ws.state == WORKSPACE_READY || strcmp(status, "Adding the reference...") == 0);
+    workspace_wait(&ws);
+    CHECK(workspace_take_creation(&ws, &kind, &error, &node) && kind == SCAFFOLD_PROJECT_REFERENCE && error == 0);
+    CHECK(workspace_ready(&ws) && ws.sol.project_count == 2);
+    b32 referenced = 0;
+    for (u32 i = 0; i < ws.sol.reference_count; ++i) {
+        if (ws.sol.references[i].kind == REFERENCE_PROJECT && ws.sol.references[i].name == STR("Engine")) referenced = 1;
+    }
+    CHECK(referenced);
+    // Refused once it is there; the solution stays loaded.
+    CHECK(workspace_create(&ws, SCAFFOLD_PROJECT_REFERENCE, sol, game, engine, 0, STR("")));
+    workspace_wait(&ws);
+    CHECK(workspace_ready(&ws) && workspace_take_creation(&ws, &kind, &error, &node) && error &&
+          strstr(error, "already references"));
+    // Removing it, like the Solution Explorer's Remove: by the written path.
+    CHECK(workspace_create(&ws, SCAFFOLD_REMOVE_REFERENCE, sol, game, STR("..\\Engine\\Engine.vcxproj"),
+                           REFERENCE_PROJECT, STR("")));
+    workspace_wait(&ws);
+    CHECK(workspace_take_creation(&ws, &kind, &error, &node) && kind == SCAFFOLD_REMOVE_REFERENCE && error == 0);
+    referenced = 0;
+    for (u32 i = 0; i < ws.sol.reference_count; ++i) {
+        if (ws.sol.references[i].kind == REFERENCE_PROJECT) referenced = 1;
+    }
+    CHECK(workspace_ready(&ws) && !referenced);
+    CHECK(!workspace_create(&ws, SCAFFOLD_PROJECT_REFERENCE, sol, game, STR(""), 0, STR("")));
+    workspace_shutdown(&ws);
+    test_remove_tree(&memory.scratch, root);
+    memory_shutdown(&memory);
+}
+
 // Add New Project's Program.cs opens; Add Reference reloads with it.
 static void test_workspace_creates_programs_and_references(void) {
     Memory memory;
@@ -16039,6 +16319,8 @@ int main(int argc, char** argv) {
     test_scaffold_removes_references();
     test_scaffold_creates_csharp_programs_and_references();
     test_workspace_creates_programs_and_references();
+    test_scaffold_cpp_project_references();
+    test_workspace_creates_cpp_project_references();
     test_watch_notices_changed_project_files();
     test_dotnet_namespaces();
     test_dotnet_reads_assemblies();

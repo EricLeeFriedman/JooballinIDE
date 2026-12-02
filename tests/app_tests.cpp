@@ -1885,6 +1885,95 @@ static void test_shell_create(void) {
     shell_key(VK_ESCAPE);
     CHECK(!g_app.create.open && w->viewport.modal == 0 && ws->sol.project_count == 3);
 
+    printf("shell: add C++ project reference\n");
+    // Add Reference on a C++ project suggests the solution's static library;
+    // Enter adds it and the solution shows it under Core's References.
+    {
+        u32 core_node = INVALID_INDEX;
+        for (u32 i = 0; i < ws->tree.count; ++i) {
+            if (ws->tree.nodes[i].kind == NODE_PROJECT && ws->tree.nodes[i].label == STR("Core")) core_node = i;
+        }
+        require(core_node != INVALID_INDEX, "Core node");
+        g_app.explorers[g_app.explorer_view].selected_node = core_node;
+        app_execute(APP_CMD_ADD_REFERENCE);
+        settle_shell();
+        CHECK(g_app.create.open && g_app.create_kind == SCAFFOLD_PROJECT_REFERENCE);
+        CHECK(ui_text_field_string(&g_app.create.name) == STR("Engine"));
+        shell_key(VK_RETURN);
+        CHECK(!g_app.create.open);
+        require(shell_wait_workspace(), "C++ project reference");
+        CHECK(workspace_ready(ws) && !g_app.error_open && ws->sol.project_count == 3);
+        u32 reference_node = INVALID_INDEX;
+        for (u32 i = 0; i < ws->tree.count; ++i) {
+            const TreeNode* n = &ws->tree.nodes[i];
+            if (n->kind == NODE_REFERENCE && n->label == STR("Engine") && n->ref < ws->sol.reference_count &&
+                ws->sol.references[n->ref].kind == REFERENCE_PROJECT) {
+                reference_node = i;
+            }
+        }
+        CHECK(reference_node != INVALID_INDEX);
+        String core_path = ws->sol.projects[0].abs_path;
+        String core_text = str_make("", 0);
+        CHECK(platform_read_file(&g_arena, &g_app.ui_memory.scratch, core_path, &core_text) &&
+              str_find(core_text, STR("<ProjectReference Include=\"..\\Engine\\Engine.vcxproj\">"), 0) !=
+                  INVALID_INDEX);
+        // The other way round would make a cycle: refused on the loader
+        // thread, which says why in a dialog once the solution has loaded.
+        u32 engine_node = INVALID_INDEX;
+        for (u32 i = 0; i < ws->tree.count; ++i) {
+            if (ws->tree.nodes[i].kind == NODE_PROJECT && ws->tree.nodes[i].label == STR("Engine")) engine_node = i;
+        }
+        require(engine_node != INVALID_INDEX, "Engine node");
+        g_app.explorers[g_app.explorer_view].selected_node = engine_node;
+        app_execute(APP_CMD_ADD_REFERENCE);
+        settle_shell();
+        CHECK(g_app.create.open && g_app.create_kind == SCAFFOLD_PROJECT_REFERENCE);
+        CHECK(ui_text_field_string(&g_app.create.name) == STR("Core"));
+        shell_key(VK_RETURN);
+        CHECK(!g_app.create.open);
+        require(shell_wait_workspace(), "cyclic C++ project reference");
+        CHECK(workspace_ready(ws) && g_app.error_open && strstr(g_app.error_text, "cycle") != 0);
+        shell_key(VK_RETURN);
+        CHECK(!g_app.error_open);
+        // Neither the project itself nor a C# project can be referenced.
+        for (u32 i = 0; i < ws->tree.count; ++i) {
+            if (ws->tree.nodes[i].kind == NODE_PROJECT && ws->tree.nodes[i].label == STR("Engine")) engine_node = i;
+        }
+        g_app.explorers[g_app.explorer_view].selected_node = engine_node;
+        app_execute(APP_CMD_ADD_REFERENCE);
+        settle_shell();
+        CHECK(g_app.create.open && g_app.create_kind == SCAFFOLD_PROJECT_REFERENCE);
+        ui_text_field_set(&g_app.create.name, STR("Engine"));
+        shell_key(VK_RETURN);
+        CHECK(g_app.create.open && strstr(g_app.create.error, "itself") != 0);
+        ui_text_field_set(&g_app.create.name, STR("Tools"));
+        shell_key(VK_RETURN);
+        CHECK(g_app.create.open && strstr(g_app.create.error, "loaded C++ project") != 0);
+        shell_key(VK_ESCAPE);
+        CHECK(!g_app.create.open && w->viewport.modal == 0);
+        // Remove (Del) on the reference takes it out of Core again (the
+        // solution loaded again since it was found).
+        reference_node = INVALID_INDEX;
+        for (u32 i = 0; i < ws->tree.count; ++i) {
+            const TreeNode* n = &ws->tree.nodes[i];
+            if (n->kind == NODE_REFERENCE && n->label == STR("Engine") && n->ref < ws->sol.reference_count &&
+                ws->sol.references[n->ref].kind == REFERENCE_PROJECT) {
+                reference_node = i;
+            }
+        }
+        require(reference_node != INVALID_INDEX, "Engine reference node");
+        g_app.explorers[g_app.explorer_view].selected_node = reference_node;
+        ui_set_focus(&g_app.ui, app_explorer_id(g_app.explorer_view));
+        shell_key(VK_DELETE);
+        require(shell_wait_workspace(), "remove C++ project reference");
+        CHECK(workspace_ready(ws) && !g_app.error_open && g_app.last_command == APP_CMD_REMOVE_REFERENCE);
+        b32 still = 0;
+        for (u32 i = 0; i < ws->sol.reference_count; ++i) {
+            if (ws->sol.references[i].kind == REFERENCE_PROJECT) still = 1;
+        }
+        CHECK(!still && ws->sol.project_count == 3);
+    }
+
     printf("shell: add new item\n");
     // Ctrl+Shift+A adds an empty file to the project holding the selection:
     // a C++ file in Core, named like Visual Studio's, in the project's folder.
@@ -1997,16 +2086,17 @@ static void test_shell_create(void) {
     app_execute(APP_CMD_REMOVE_REFERENCE);
     settle_shell();
     CHECK(workspace_ready(ws) && !ws->thread_running && !g_app.error_open);
-    // A C++ project cannot have one.
+    // A C++ project gets the C++ Add Reference: another C++ project, not a
+    // package or an assembly.
     for (u32 i = 0; i < ws->tree.count; ++i) {
         if (ws->tree.nodes[i].kind == NODE_PROJECT && ws->tree.nodes[i].label == STR("Core")) core = i;
     }
     g_app.explorers[g_app.explorer_view].selected_node = core;
     app_execute(APP_CMD_ADD_REFERENCE);
     settle_shell();
-    CHECK(!g_app.create.open && g_app.error_open && strstr(g_app.error_text, "C# projects") != 0);
-    shell_key(VK_RETURN);
-    CHECK(!g_app.error_open);
+    CHECK(g_app.create.open && g_app.create_kind == SCAFFOLD_PROJECT_REFERENCE && !g_app.error_open);
+    shell_key(VK_ESCAPE);
+    CHECK(!g_app.create.open && !g_app.error_open);
     // The next name is free once the item name finder has looked at the
     // folder; a file that exists (named without its extension, in another
     // case) is refused when creating, and the solution stays loaded.

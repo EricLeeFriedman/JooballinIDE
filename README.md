@@ -129,8 +129,17 @@ software rasterizer.
   the next build restores the package. A reference the project has is
   refused; like Add New Item, the project is rewritten on the loader thread
   and the solution loads again.
+  On a C++ project it adds another C++ project of the solution, typed by
+  name (the first static library is suggested), written as Visual Studio
+  writes it: `<ProjectReference Include="..\Engine\Engine.vcxproj">` with
+  the referenced project's `<Project>{guid}</Project>`, so MSBuild builds
+  that project first and links its `.lib`. The project itself and a
+  project that is not a loaded C++ project are refused in the dialog; one
+  that already builds on this project (a cycle, found by following the
+  project files' references on the loader thread) is refused when adding.
 * **Remove** (`Del`, or the Solution Explorer's context menu on a reference)
-  removes a package, assembly or project reference from its C# project:
+  removes a package, assembly or project reference from its C# project, or
+  a project reference from its C++ project:
   its item goes from the project file, with its lines and the `<ItemGroup>`
   it leaves empty, and the rest of the file is kept as it was. A reference
   the project file does not list itself (one from an imported `.props`, or
