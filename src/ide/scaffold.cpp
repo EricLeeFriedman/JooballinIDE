@@ -1779,10 +1779,11 @@ static b32 scaffold_reaches(Arena* arena, Arena* scratch, String from, String to
         String raw_text = str_make("", 0);
         b32 read = platform_read_file(scratch, scratch, paths[next], &raw_text);
         if (read) text = text_decode_to_utf8(scratch, raw_text);
-        if (!read || (!text.len && raw_text.len)) {
-            b32 exists = platform_file_exists(scratch, paths[next]);
+        // (A file holding no more than a byte order mark decodes to nothing.)
+        if (!read || (!text.len && raw_text.len > 3)) {
+            // The room the file took is given back before the path is.
             arena_restore(scratch_mark);
-            if (exists) {
+            if (platform_file_exists(scratch, paths[next])) {
                 *full = 1;
                 return 0;
             }
