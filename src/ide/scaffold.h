@@ -49,6 +49,7 @@ enum ScaffoldKind {
     SCAFFOLD_REMOVE_REFERENCE,   // a reference removed from a C# or C++ project
     SCAFFOLD_PROJECT_REFERENCE,  // a C++ project of the solution added to a C++ project
     SCAFFOLD_RENAME,             // a file or project renamed on disk and in the files that list it
+    SCAFFOLD_DELETE,             // a file removed from the files that list it (and deleted), or a project removed
     SCAFFOLD_KIND_COUNT,
 };
 
@@ -251,6 +252,31 @@ b32 scaffold_rename_in_solution(Arena* arena, String text, b32 slnx, String solu
 // Returns how many.
 u32 scaffold_solution_projects(Arena* arena, String text, b32 slnx, String solution_dir, String* out, u32 capacity);
 
+// Deleting (the Solution Explorer's Delete, Del). Removes every item of a
+// project's (or .filters file's) text that names the file at `path`
+// (matched like scaffold_rename_item): an item element in an <ItemGroup>
+// whose Include, Update or Remove names it goes with its lines (and its
+// <ItemGroup> when nothing else is left in it); in a list ("a.cpp;b.cpp")
+// only its entry goes. Writes *out (the text itself when nothing names the
+// file) and how many entries went to *count. Returns 0 (and why in *error)
+// when the text is not a project this can edit or `arena` is full.
+b32 scaffold_remove_item(Arena* arena, String text, String project_dir, String path, String* out, u32* count,
+                         const char** error);
+// Removes the file at `path` from a solution's text (.slnx when `slnx`): a
+// solution item's line (.sln SolutionItems) or <File> element, or a
+// project: its Project ... EndProject lines and every line of the Global
+// sections that names its GUID (.sln), or its <Project> element and the
+// <BuildDependency> elements on it (.slnx). Writes *out and *count like
+// scaffold_remove_item; returns 0 (and why in *error) when the text is not a
+// solution this can edit or `arena` is full.
+b32 scaffold_remove_from_solution(Arena* arena, String text, b32 slnx, String solution_dir, String path, String* out,
+                                  u32* count, const char** error);
+
+enum ScaffoldDeleteMode {
+    SCAFFOLD_DELETE_REMOVE = 0,  // only from the files that list it
+    SCAFFOLD_DELETE_FILE = 1,    // ... and the file goes to the Recycle Bin
+};
+
 // Creates what `kind` names on disk. A solution is created at
 // `solution_path` (with its directory); a project at `project_path` (with
 // its directory, with SCAFFOLD_PROGRAM in `flags` a C# project's Program.cs,
@@ -299,6 +325,18 @@ b32 scaffold_create_reference(Arena* arena, Arena* scratch, String project_path,
 // scaffold_create.
 b32 scaffold_rename(Arena* arena, Arena* scratch, String solution_path, String project_path, String old_path,
                     String new_path, char* error, u32 error_capacity);
+// Removes the file at `path` from the files that list it, like
+// scaffold_rename names them (`project_path`: the project it is an item of,
+// `path` itself for a project, or empty), and with SCAFFOLD_DELETE_FILE
+// deletes it: `recycle` is the command line prefix of a program that moves
+// the file named after it to the Recycle Bin (this exe's --recycle helper
+// mode) and exits with 0; when it is empty the file is deleted for good. A
+// project is only removed from the solution file: its files stay. The
+// texts are edited and written before the file goes, and put back (best
+// effort) when it cannot go. Removing a file nothing lists is refused.
+// Memory and errors as scaffold_create.
+b32 scaffold_delete(Arena* arena, Arena* scratch, String solution_path, String project_path, String path, u32 mode,
+                    String recycle, char* error, u32 error_capacity);
 // Removes the reference `name` of `item_type` (scaffold_remove_reference)
 // from the project at `project_path`, which is rewritten through a temporary
 // file. A C++ project reference takes its include directory with it

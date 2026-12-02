@@ -111,6 +111,11 @@ static void workspace_loader(void* data) {
                 u32 n = (u32)strlen(ws->worker_create_new_path);
                 memcpy(ws->worker_keep_path, ws->worker_create_new_path, n + 1);
             }
+        } else if (ws->worker_create == SCAFFOLD_DELETE) {
+            ws->create_ok = scaffold_delete(&memory->files, &memory->scratch, solution,
+                                            str_cstr(ws->worker_create_path), str_cstr(ws->worker_create_item_path),
+                                            ws->worker_create_flags, ws->recycle, ws->create_error,
+                                            sizeof(ws->create_error));
         } else if (ws->worker_create == SCAFFOLD_REMOVE_REFERENCE) {
             ws->create_ok = scaffold_delete_reference(&memory->files, &memory->scratch,
                                                       str_cstr(ws->worker_create_path),
@@ -288,7 +293,9 @@ b32 workspace_open(Workspace* ws, String path) {
 
 b32 workspace_create(Workspace* ws, u32 kind, String solution_path, String project_path, String item_path,
                      u32 flags, String version) {
-    if (kind == SCAFFOLD_NONE || kind == SCAFFOLD_RENAME || kind >= SCAFFOLD_KIND_COUNT) return 0;
+    if (kind == SCAFFOLD_NONE || kind == SCAFFOLD_RENAME || kind == SCAFFOLD_DELETE || kind >= SCAFFOLD_KIND_COUNT) {
+        return 0;
+    }
     b32 adds = kind == SCAFFOLD_ITEM || kind == SCAFFOLD_PACKAGE_REFERENCE || kind == SCAFFOLD_ASSEMBLY_REFERENCE ||
                kind == SCAFFOLD_PROJECT_REFERENCE || kind == SCAFFOLD_REMOVE_REFERENCE;
     if (!solution_path.len || solution_path.len >= WORKSPACE_PATH_CAPACITY) return 0;
@@ -323,6 +330,22 @@ b32 workspace_rename(Workspace* ws, String solution_path, String project_path, S
     ws->create_version[0] = 0;
     ws->create_flags = 0;
     ws->create_kind = SCAFFOLD_RENAME;
+    return workspace_request(ws, solution_path);
+}
+
+b32 workspace_delete(Workspace* ws, String solution_path, String project_path, String path, u32 mode) {
+    if (!solution_path.len || solution_path.len >= WORKSPACE_PATH_CAPACITY) return 0;
+    if (project_path.len >= WORKSPACE_PATH_CAPACITY) return 0;
+    if (!path.len || path.len >= WORKSPACE_PATH_CAPACITY) return 0;
+    if (mode != SCAFFOLD_DELETE_REMOVE && mode != SCAFFOLD_DELETE_FILE) return 0;
+    memmove(ws->create_path, project_path.data, project_path.len);
+    ws->create_path[project_path.len] = 0;
+    memmove(ws->create_item_path, path.data, path.len);
+    ws->create_item_path[path.len] = 0;
+    ws->create_new_path[0] = 0;
+    ws->create_version[0] = 0;
+    ws->create_flags = mode;
+    ws->create_kind = SCAFFOLD_DELETE;
     return workspace_request(ws, solution_path);
 }
 
@@ -501,6 +524,7 @@ u32 workspace_status(Workspace* ws, char* out, u32 capacity) {
                          ? "Adding the reference..."
                      : ws->worker_create == SCAFFOLD_REMOVE_REFERENCE ? "Removing the reference..."
                      : ws->worker_create == SCAFFOLD_RENAME           ? "Renaming..."
+                     : ws->worker_create == SCAFFOLD_DELETE           ? "Deleting..."
                      : ws->worker_create != SCAFFOLD_NONE ? "Creating the project..."
                                                           : ws->path && solution_path_is_folder(str_cstr(ws->path))
                                                           ? "Loading folder in background..."

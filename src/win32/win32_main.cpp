@@ -234,6 +234,8 @@ enum AppCommand {
     APP_CMD_CREATE_RUN,           // create what the dialog asked for
     APP_CMD_REMOVE_REFERENCE,     // the selected reference of a C# project (Del in the Solution Explorer)
     APP_CMD_RENAME_SELECTED,      // rename the selected file or project in place (F2 in the Solution Explorer)
+    APP_CMD_DELETE_SELECTED,      // remove or delete the selected file or project (Del in the Solution Explorer)
+    APP_CMD_DELETE_RUN,           // do what the delete question's answer chose
     APP_CMD_TRACK_ACTIVE,         // turn the Solution Explorer view's Track Active Item on or off
     APP_CMD_RELOAD_CHANGED,       // the solution's files changed on disk
     APP_CMD_GIT_FETCH,
@@ -514,6 +516,17 @@ struct App {
     b32         file_rename_pending;
     char        file_rename_old[APP_DOCUMENT_PATH];
     char        file_rename_new[APP_DOCUMENT_PATH];
+    // Delete in the Solution Explorer (Del): the question, its answers (an
+    // AppDeleteChoice per button), the one chosen and the paths it is about.
+    b32         delete_open;
+    char        delete_text[1024];
+    u32         delete_choices[3];
+    u32         delete_choice_count;
+    u32         delete_chosen;
+    b32         delete_pending;
+    u32         delete_mode;     // ScaffoldDeleteMode of the delete on its way
+    char        delete_path[APP_DOCUMENT_PATH];
+    char        delete_project[APP_DOCUMENT_PATH];
     // Another program changed the solution's files: the watcher's thread
     // noticed, and the reload waits until nothing is in its way.
     SolutionWatcher watch;
@@ -889,6 +902,18 @@ static void app_jump_list_poll(void) {
     if (kept && !g_app.jump_list_kept) {
         g_app.jump_list_kept = 1;
         app_jump_list_sync();
+    }
+}
+
+static String app_command_prefix(Arena* arena, String program);
+
+// Names this exe's --recycle helper for deleting files (at start-up, from
+// wWinMain, so tests that build the application delete for good instead).
+static void app_start_recycler(void) {
+    Arena* arena = &g_app.memory.permanent;
+    String exe = str_make("", 0);
+    if (platform_executable_path(arena, &g_app.ui_memory.temp, &exe)) {
+        g_app.workspace.recycle = app_command_prefix(arena, exe);
     }
 }
 
@@ -1737,6 +1762,7 @@ static void app_refs_post(void);
 static void app_reveal_created(u32 node);
 static void app_reveal_renamed(u32 node);
 static void app_file_rename_done(b32 ok);
+static void app_delete_done(b32 ok);
 
 // Hands C# completion what the loaded solution's C# projects compile
 // against: it reads their namespaces on its own thread.
@@ -1757,6 +1783,7 @@ static const char* app_create_failure(u32 kind) {
     case SCAFFOLD_PROJECT_REFERENCE: return "Unable to add the reference:\n";
     case SCAFFOLD_REMOVE_REFERENCE: return "Unable to remove the reference:\n";
     case SCAFFOLD_RENAME: return "Unable to rename:\n";
+    case SCAFFOLD_DELETE: return "Unable to delete:\n";
     default: return "Unable to create the project:\n";
     }
 }
@@ -1976,6 +2003,7 @@ static void app_workspace_loaded(void) {
     // The tree the rename box stood on is gone; a rename's tabs follow the file.
     g_app.file_rename_open = 0;
     if (creation && created == SCAFFOLD_RENAME) app_file_rename_done(create_error == 0);
+    if (creation && created == SCAFFOLD_DELETE) app_delete_done(create_error == 0);
     u32 kept_node = INVALID_INDEX;
     b32 kept = workspace_take_kept(ws, &kept_node);
     app_build_targets_reset();
@@ -5758,6 +5786,138 @@ static void app_file_rename_done(b32 ok) {
     app_dirty();
 }
 
+// ---------------------------------------------------------------------------
+// Delete in the Solution Explorer (Del, or the context menu's Delete), like
+// Visual Studio: a file a project or the solution lists can be removed from
+// it or deleted (moved to the Recycle Bin); a file a wildcard includes, or
+// a file of an opened folder, can only be deleted; a project is removed from
+// the solution and its files stay. A question says which first. The work
+// runs on the loader thread (scaffold_delete) and the solution is shown
+// again; the tabs of a deleted file close.
+
+enum AppDeleteChoice {
+    APP_DELETE_CANCEL = 0,
+    APP_DELETE_REMOVE,    // from the project or solution only
+    APP_DELETE_FILE,      // ... and to the Recycle Bin
+};
+
+// Whether `node` can be deleted (or removed): what app_renamable_node takes,
+// and any loaded or unloaded project of a solution. *project and *path as
+// there; *remove says whether a project or solution file lists it (so it
+// can be removed without deleting it), *file whether it can be deleted.
+static b32 app_deletable_node(u32 node, String* project, String* path, b32* remove, b32* file) {
+    Workspace* ws = &g_app.workspace;
+    *remove = 0;
+    *file = 0;
+    *project = str_make("", 0);
+    *path = str_make("", 0);
+    if (!workspace_ready(ws) || ws->thread_running || node >= ws->tree.count) return 0;
+    const TreeNode* n = &ws->tree.nodes[node];
+    b32 folder = solution_path_is_folder(str_cstr(ws->path));
+    if (n->kind == NODE_PROJECT || n->kind == NODE_PROJECT_UNAVAILABLE) {
+        if (folder || n->ref >= ws->sol.project_count) return 0;
+        const Project* p = &ws->sol.projects[n->ref];
+        if (p->kind == PROJECT_KIND_FOLDER || p->kind == PROJECT_KIND_CMAKE || !p->abs_path.len) return 0;
+        *project = p->abs_path;
+        *path = p->abs_path;
+        *remove = 1;
+        return 1;
+    }
+    if (!app_renamable_node(node, project, path)) return 0;
+    *file = 1;
+    if (n->kind == NODE_SOLUTION_FILE) {
+        *remove = !folder;
+    } else {
+        const ProjectItem* item = &ws->sol.items[n->ref];
+        *remove = project->len && !(item->flags & ITEM_FLAG_IMPLICIT);
+    }
+    return 1;
+}
+
+// Asks what to do with the node selected in the Solution Explorer.
+static void app_ask_delete(void) {
+    Workspace* ws = &g_app.workspace;
+    u32 view = g_app.explorer_view;
+    if (view >= APP_EXPLORER_VIEWS || g_app.create.open || g_app.delete_open) return;
+    u32 node = g_app.explorers[view].selected_node;
+    String project = str_make("", 0);
+    String path = str_make("", 0);
+    b32 remove = 0, file = 0;
+    if (!app_deletable_node(node, &project, &path, &remove, &file) || path.len >= sizeof(g_app.delete_path) ||
+        project.len >= sizeof(g_app.delete_project)) {
+        MessageBeep(MB_OK);
+        return;
+    }
+    memcpy(g_app.delete_path, path.data, path.len);
+    g_app.delete_path[path.len] = 0;
+    memcpy(g_app.delete_project, project.data, project.len);
+    g_app.delete_project[project.len] = 0;
+    const TreeNode* n = &ws->tree.nodes[node];
+    String name = path_file_name(path);
+    int w = (int)MIN(name.len, 300u);
+    u32 count = 0;
+    if (!file) {
+        String label = n->label;
+        snprintf(g_app.delete_text, sizeof(g_app.delete_text),
+                 "'%.*s' will be removed from the solution. Its files stay on disk.", (int)MIN(label.len, 300u),
+                 label.data);
+        g_app.delete_choices[count++] = APP_DELETE_REMOVE;
+    } else if (remove) {
+        String owner = n->kind == NODE_SOLUTION_FILE ? STR("the solution") : path_file_name(project);
+        snprintf(g_app.delete_text, sizeof(g_app.delete_text),
+                 "Choose Remove to remove '%.*s' from '%.*s'.\nChoose Delete to move '%.*s' to the Recycle Bin.", w,
+                 name.data, (int)MIN(owner.len, 300u), owner.data, w, name.data);
+        g_app.delete_choices[count++] = APP_DELETE_REMOVE;
+        g_app.delete_choices[count++] = APP_DELETE_FILE;
+    } else {
+        snprintf(g_app.delete_text, sizeof(g_app.delete_text), "'%.*s' will be moved to the Recycle Bin.", w,
+                 name.data);
+        g_app.delete_choices[count++] = APP_DELETE_FILE;
+    }
+    g_app.delete_choices[count++] = APP_DELETE_CANCEL;
+    g_app.delete_choice_count = count;
+    g_app.delete_open = 1;
+    app_dirty();
+}
+
+// Removes or deletes what the question was about (on the loader thread).
+static void app_delete_run(u32 choice) {
+    Workspace* ws = &g_app.workspace;
+    if (choice != APP_DELETE_REMOVE && choice != APP_DELETE_FILE) return;
+    if (!workspace_ready(ws) || ws->thread_running) return;
+    String path = str_cstr(g_app.delete_path);
+    String project = str_cstr(g_app.delete_project);
+    String solution = str_cstr(ws->path);
+    u32 mode = choice == APP_DELETE_FILE ? (u32)SCAFFOLD_DELETE_FILE : (u32)SCAFFOLD_DELETE_REMOVE;
+    if (!solution.len || solution.len >= WORKSPACE_PATH_CAPACITY || !path.len) {
+        app_show_error("Unable to delete:\n", path);
+        return;
+    }
+    app_prepare_reload();
+    if (!workspace_delete(ws, solution, project, path, mode)) {
+        workspace_reload(ws, 0);
+        app_show_error("Unable to delete:\n", path);
+        return;
+    }
+    g_app.delete_pending = 1;
+    g_app.delete_mode = mode;
+    app_dirty();
+}
+
+// After a delete is done: the tabs of a file that went close (unsaved
+// changes too: the file is gone).
+static void app_delete_done(b32 ok) {
+    if (!g_app.delete_pending) return;
+    g_app.delete_pending = 0;
+    if (!ok || g_app.delete_mode != SCAFFOLD_DELETE_FILE) return;
+    String path = str_cstr(g_app.delete_path);
+    for (u32 i = 0; i < APP_DOCUMENT_SLOTS; ++i) {
+        AppDocument* doc = &g_app.documents[i];
+        if (doc->used && !doc->metadata[0] && path_eq(str_cstr(doc->path), path)) app_close_document(doc);
+    }
+    app_dirty();
+}
+
 static void app_execute(u32 command) {
     g_app.last_command = command;
     HWND hwnd = g_app.window.hwnd;
@@ -5827,6 +5987,8 @@ static void app_execute(u32 command) {
         break;
     case APP_CMD_REMOVE_REFERENCE: app_remove_reference(); break;
     case APP_CMD_RENAME_SELECTED: app_open_file_rename(); break;
+    case APP_CMD_DELETE_SELECTED: app_ask_delete(); break;
+    case APP_CMD_DELETE_RUN: app_delete_run(g_app.delete_chosen); break;
     case APP_CMD_RELOAD_CHANGED: app_reload_changed(); break;
     case APP_CMD_GIT_FETCH: app_git_command(GIT_OP_FETCH, STR("")); break;
     case APP_CMD_GIT_PULL: app_git_command(GIT_OP_PULL, STR("")); break;
@@ -6403,7 +6565,8 @@ static const UiMenuItem g_explorer_context[] = {
     { STR("Add New &Item..."), STR("Ctrl+Shift+A"), APP_CMD_ADD_ITEM, 0, 0, 0 },
     { STR("Add &Reference..."), STR(""), APP_CMD_ADD_REFERENCE, 0, 0, 0 },
     { STR("Re&move"), STR("Del"), APP_CMD_REMOVE_REFERENCE, 0, 0, 0 },
-    { STR("Rena&me"), STR("F2"), APP_CMD_RENAME_SELECTED, 0, 0, 0 },
+    { STR("&Delete"), STR("Del"), APP_CMD_DELETE_SELECTED, 0, 0, 0 },
+    { STR("Re&name"), STR("F2"), APP_CMD_RENAME_SELECTED, 0, 0, 0 },
     { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
     { STR("&Expand All"), STR(""), APP_CMD_EXPAND_ALL, 0, 0, 0 },
     { STR("&Collapse All"), STR(""), APP_CMD_COLLAPSE_ALL, 0, 0, 0 },
@@ -6492,11 +6655,14 @@ static u32 app_explorer(Ui* ui, UiRect r, u32 view) {
     }
     if (g_app.file_rename_open && g_app.file_rename_view == view) app_file_rename_field(ui, r, view, e);
     if (!ui_context_menu_open(ui, id)) {
-        // Del removes the selected reference and F2 renames the selected
-        // file or project, like Visual Studio's.
+        // Del removes the selected reference, or asks to remove or delete
+        // the selected file or project, and F2 renames the selected file or
+        // project, like Visual Studio's.
         if (ui_has_focus(ui, id) && ui_key(ui, UI_KEY_DELETE, 0)) {
             g_app.explorer_view = view;
-            return APP_CMD_REMOVE_REFERENCE;
+            u32 reference_owner = INVALID_INDEX;
+            return app_selected_reference(&reference_owner) != INVALID_INDEX ? APP_CMD_REMOVE_REFERENCE
+                                                                             : APP_CMD_DELETE_SELECTED;
         }
         if (ui_has_focus(ui, id) && ui_key(ui, UI_KEY_F1 + 1, 0)) {
             g_app.explorer_view = view;
@@ -6515,11 +6681,14 @@ static u32 app_explorer(Ui* ui, UiRect r, u32 view) {
     String rename_project = str_make("", 0);
     String rename_path = str_make("", 0);
     b32 renamable = app_renamable_node(node, &rename_project, &rename_path);
+    b32 delete_remove = 0, delete_file = 0;
+    b32 deletable = app_deletable_node(node, &rename_project, &rename_path, &delete_remove, &delete_file);
     for (u32 i = 0; i < ARRAY_COUNT(items); ++i) {
         u32 command = items[i].command;
         if ((no_path && (command == APP_CMD_REVEAL_EXPLORER || command == APP_CMD_REVEAL_TERMINAL)) ||
             (!removable && command == APP_CMD_REMOVE_REFERENCE) ||
-            (!renamable && command == APP_CMD_RENAME_SELECTED)) {
+            (!renamable && command == APP_CMD_RENAME_SELECTED) ||
+            (!deletable && command == APP_CMD_DELETE_SELECTED)) {
             items[i].flags = UI_MENU_DISABLED;
         }
         if (command == APP_CMD_TRACK_ACTIVE && v->track) items[i].flags = UI_MENU_CHECKED;
@@ -7871,6 +8040,21 @@ static u32 app_build_ui(Ui* ui, UiRect screen) {
             g_app.git_undo_open = 0;
             if (chosen == 1) app_git_command(GIT_OP_UNDO, str_cstr(g_app.git_undo_arg));
         }
+    } else if (g_app.delete_open) {
+        static const String delete_labels[] = { STR("Cancel"), STR("Remove"), STR("Delete") };
+        String buttons[3];
+        u32 button_count = MIN(g_app.delete_choice_count, 3u);
+        for (u32 i = 0; i < button_count; ++i) buttons[i] = delete_labels[MIN(g_app.delete_choices[i], 2u)];
+        // Enter deletes (the Recycle Bin can give the file back), or removes
+        // a project; Escape cancels.
+        u32 default_button = button_count >= 2 ? button_count - 2 : 0;
+        u32 chosen = ui_message_box(ui, ui_id(ui, STR("delete")), STR("Jooballin IDE"), str_cstr(g_app.delete_text),
+                                    buttons, button_count, default_button);
+        if (chosen) {
+            g_app.delete_open = 0;
+            g_app.delete_chosen = chosen <= button_count ? g_app.delete_choices[chosen - 1] : (u32)APP_DELETE_CANCEL;
+            if (g_app.delete_chosen != APP_DELETE_CANCEL) command = APP_CMD_DELETE_RUN;
+        }
     } else if (g_app.error_open) {
         u32 chosen = ui_message_box(ui, ui_id(ui, STR("error")), STR("Jooballin IDE"), str_cstr(g_app.error_text), ok,
                                     1, 0);
@@ -8591,6 +8775,8 @@ static b32 app_init(HINSTANCE instance, b32 force_software, const wchar_t* path,
 //   JooballinIDE.exe --token-write PATH    encrypts standard input into PATH
 //   JooballinIDE.exe --shortcut TARGET LINK   makes a Start menu shortcut
 // and the IDE runs it as
+//   JooballinIDE.exe --recycle PATH        moves a deleted file to the
+//                                          Recycle Bin (scaffold_delete)
 //   JooballinIDE.exe --jump-list [APPID]   writes the taskbar's Jump List
 //                                          (jumplist.h); the tests name an
 //                                          AppUserModelID of their own so
@@ -8848,6 +9034,26 @@ static int app_helper_jump_list(const wchar_t* app_id) {
 }
 
 // Runs a helper mode named by the command line; returns -1 when there is none.
+// --recycle PATH: moves the file to the Recycle Bin (the shell's file
+// operation, with its COM objects and heap use, runs in this process of its
+// own, never in the IDE's). Exits with 0 once the file is gone.
+static int app_helper_recycle(const wchar_t* path) {
+    static wchar_t from[32770];
+    u32 n = (u32)lstrlenW(path);
+    if (!n || n + 2 > ARRAY_COUNT(from)) return 2;
+    memcpy(from, path, n * sizeof(wchar_t));
+    from[n] = 0;
+    from[n + 1] = 0;   // a list of paths ends with an empty one
+    SHFILEOPSTRUCTW op;
+    memset(&op, 0, sizeof(op));
+    op.wFunc = FO_DELETE;
+    op.pFrom = from;
+    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT;
+    int result = SHFileOperationW(&op);
+    if (result != 0 || op.fAnyOperationsAborted) return 1;
+    return GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES ? 0 : 1;
+}
+
 static int app_helper(int argc, LPWSTR* argv) {
     if (argv && (argc == 2 || argc == 3) && lstrcmpW(argv[1], L"--jump-list") == 0) {
         return app_helper_jump_list(argc == 3 ? argv[2] : 0);
@@ -8856,6 +9062,7 @@ static int app_helper(int argc, LPWSTR* argv) {
     if (lstrcmpW(argv[1], L"--token-read") == 0) return app_helper_token_read(argv[2]);
     if (lstrcmpW(argv[1], L"--token-write") == 0) return app_helper_token_write(argv[2]);
     if (argc >= 4 && lstrcmpW(argv[1], L"--shortcut") == 0) return app_helper_shortcut(argv[2], argv[3]);
+    if (lstrcmpW(argv[1], L"--recycle") == 0) return app_helper_recycle(argv[2]);
     return -1;
 }
 
@@ -8927,6 +9134,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR command_line, int 
     if (!app_init(instance, force_software, path, app_start_show(show))) return 1;
     app_start_updater();
     app_start_jump_list();
+    app_start_recycler();
     Win32Window* windows[DOCK_MAX_WINDOWS];
     for (u32 i = 0; i < DOCK_MAX_WINDOWS; ++i) windows[i] = app_window(i);
     return win32_run(windows, DOCK_MAX_WINDOWS);

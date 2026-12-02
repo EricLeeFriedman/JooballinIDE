@@ -83,6 +83,7 @@ struct Workspace {
     char*        create_item_path;        // the file it adds (SCAFFOLD_ITEM), or what a reference names
     char*        worker_create_item_path;
     char*        create_new_path;         // a renamed file's new path (SCAFFOLD_RENAME)
+    String       recycle;                 // command line prefix of the Recycle Bin helper (scaffold_delete)
     char*        worker_create_new_path;
     u32          create_flags;            // ScaffoldFlags
     u32          worker_create_flags;
@@ -155,6 +156,14 @@ b32  workspace_create(Workspace* ws, u32 kind, String solution_path, String proj
 // the renamed file in place of the old one, and its node is the one
 // workspace_take_creation reports. Returns 0 when the paths cannot be used.
 b32  workspace_rename(Workspace* ws, String solution_path, String project_path, String old_path, String new_path);
+// Requests removing the file at `path` from the files that list it, and
+// with SCAFFOLD_DELETE_FILE (`mode`, a ScaffoldDeleteMode) deleting it, or
+// removing a project from the solution (scaffold_delete: `project_path` as
+// for workspace_rename), then loading the solution at `solution_path`, like
+// workspace_create (kind SCAFFOLD_DELETE). Files go to the Recycle Bin
+// through `ws->recycle` (set once at start-up; empty deletes them for good).
+// Returns 0 when the paths cannot be used.
+b32  workspace_delete(Workspace* ws, String solution_path, String project_path, String path, u32 mode);
 // What the last finished load created: 1 once (and never for a load that
 // was superseded or closed) with its ScaffoldKind and, when it failed, a
 // sentence saying why in *error (null when it worked). *node is the tree
