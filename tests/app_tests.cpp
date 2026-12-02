@@ -322,6 +322,17 @@ static void shell_key(WPARAM vk) {
     settle_shell();
 }
 
+// Tab (Shift+Tab) with Ctrl held down. Peeking at the message queue can sync
+// the key state with the real keyboard, where Ctrl is up, so Ctrl is set
+// down again before each press.
+static void shell_held_ctrl_tab(b32 shift) {
+    set_key_down(VK_CONTROL, 1);
+    set_key_down(VK_SHIFT, shift);
+    SendMessageW(g_app.window.hwnd, WM_KEYDOWN, VK_TAB, 0);
+    set_key_down(VK_SHIFT, 0);
+    settle_shell();
+}
+
 // Center of item `index` of popup `level` as last drawn.
 static void shell_popup_item(u32 level, const u32* heights, u32 index, s32* x, s32* y) {
     const UiPopup* popup = &g_app.window.viewport.popups[level];
@@ -768,6 +779,38 @@ static void test_shell_solution(void) {
         SendMessageW(hwnd, WM_APPCOMMAND, (WPARAM)hwnd, MAKELPARAM(0, APPCOMMAND_BROWSER_BACKWARD | FAPPCOMMAND_MOUSE));
         settle_shell();
         CHECK(app_active_document() == user);
+        // Ctrl+Tab goes to the document used before, with the keyboard
+        // focus, and a second Ctrl+Tab comes back, as in Visual Studio.
+        set_key_down(VK_CONTROL, 1);
+        SendMessageW(hwnd, WM_KEYDOWN, VK_TAB, 0);
+        set_key_down(VK_CONTROL, 0);
+        SendMessageW(hwnd, WM_KEYUP, VK_CONTROL, 0);
+        settle_shell();
+        CHECK(g_app.last_command == APP_CMD_NEXT_DOCUMENT && app_active_document() == doc);
+        CHECK(ui_has_focus(&g_app.ui, app_document_id(doc)) && !g_app.dock.recent_cycling);
+        set_key_down(VK_CONTROL, 1);
+        SendMessageW(hwnd, WM_KEYDOWN, VK_TAB, 0);
+        set_key_down(VK_CONTROL, 0);
+        SendMessageW(hwnd, WM_KEYUP, VK_CONTROL, 0);
+        settle_shell();
+        CHECK(app_active_document() == user && ui_has_focus(&g_app.ui, app_document_id(user)));
+        // Holding Ctrl, each Tab goes one further back in the order the
+        // documents were used (the third is the tab opened before them), and
+        // the cycle lasts until Ctrl is released.
+        CHECK(g_app.dock.recent_count >= 3);
+        u32 third = g_app.dock.recent[2];
+        shell_held_ctrl_tab(0);
+        CHECK(app_active_document() == doc && g_app.dock.recent_cycling);
+        shell_held_ctrl_tab(0);
+        CHECK(g_app.dock.active_document == third && g_app.dock.recent_cycling);
+        shell_held_ctrl_tab(1);
+        CHECK(g_app.last_command == APP_CMD_PREVIOUS_DOCUMENT && app_active_document() == doc);
+        CHECK(g_app.dock.recent_cycling);
+        set_key_down(VK_CONTROL, 0);
+        SendMessageW(hwnd, WM_KEYUP, VK_CONTROL, 0);
+        settle_shell();
+        CHECK(!g_app.dock.recent_cycling && app_active_document() == doc && app_document_count() == 2);
+        CHECK(g_app.dock.recent[0] == doc->panel && g_app.dock.recent[1] == user->panel);
         // Where there is nothing to go to, nothing changes.
         app_activate_panel(user->panel);
         editor_set_caret(&user->editor, 2, 2);   // in "#include"
@@ -2641,14 +2684,15 @@ static void test_shell_window(void) {
     s32 sep = (s32)m->separator_height;
     // Solution Explorer, New Solution Explorer View, Error List, Output,
     // Terminal, Find Results, Git Changes | Navigate Backward, Navigate
-    // Forward | Expand All, Collapse All | Zoom In, Zoom Out, Reset Zoom |
-    // Renderer Statistics, Dark Mode | Reset Layout.
+    // Forward, Next Document, Previous Document | Expand All, Collapse All |
+    // Zoom In, Zoom Out, Reset Zoom | Renderer Statistics, Dark Mode | Reset
+    // Layout.
     const u32 view_heights[] = { (u32)item, (u32)item, (u32)item, (u32)item, (u32)item, (u32)item, (u32)item,
-                                 (u32)sep,  (u32)item, (u32)item, (u32)sep,  (u32)item, (u32)item,
-                                 (u32)sep,  (u32)item, (u32)item, (u32)item, (u32)sep,  (u32)item,
-                                 (u32)item, (u32)sep,  (u32)item };
+                                 (u32)sep,  (u32)item, (u32)item, (u32)item, (u32)item, (u32)sep,
+                                 (u32)item, (u32)item, (u32)sep,  (u32)item, (u32)item, (u32)item,
+                                 (u32)sep,  (u32)item, (u32)item, (u32)sep,  (u32)item };
     s32 ix, iy;
-    shell_popup_item(0, view_heights, 19, &ix, &iy);
+    shell_popup_item(0, view_heights, 21, &ix, &iy);
     CHECK(!g_app.ui.light);
     shell_click(ix, iy);
     CHECK(g_app.ui.light && g_app.last_command == APP_CMD_DARK_MODE);

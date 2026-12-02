@@ -6835,6 +6835,119 @@ static void test_dock_tab_history(void) {
     CHECK(dock_history_step(d, DOCK_HISTORY) == INVALID_INDEX && dock_history_step(d, -1000000) == INVALID_INDEX);
 }
 
+// Ctrl+Tab goes back to the document used before, as in Visual Studio:
+// each press while Ctrl is held goes one further back in the order the
+// documents were last used, Ctrl+Shift+Tab goes the other way, and releasing
+// Ctrl makes the document shown the most recent.
+static void test_dock_recent_documents(void) {
+    Dock* d = &g_dock;
+    u32 explorer, documents;
+    test_dock_default(d, &explorer, &documents);
+    // Nothing to switch to without two documents.
+    CHECK(dock_recent_step(d, 1) == INVALID_INDEX && !d->recent_cycling);
+    u32 a = dock_panel_add(d, TEST_PANEL_DOCUMENT, 1, DOCK_PANEL_DOCUMENT);
+    u32 b = dock_panel_add(d, TEST_PANEL_DOCUMENT, 2, DOCK_PANEL_DOCUMENT);
+    u32 c = dock_panel_add(d, TEST_PANEL_DOCUMENT, 3, DOCK_PANEL_DOCUMENT);
+    CHECK(dock_place_document(d, a));
+    dock_activate(d, a);
+    CHECK(dock_recent_step(d, 1) == INVALID_INDEX && !d->recent_cycling);
+    CHECK(dock_place_document(d, b) && dock_place_document(d, c));
+    dock_activate(d, a);
+    dock_activate(d, b);
+    dock_activate(d, c);
+    // Tool windows are not documents and change nothing.
+    dock_activate(d, explorer);
+    CHECK(d->recent_count == 3 && d->recent[0] == c && d->recent[1] == b && d->recent[2] == a);
+    CHECK(dock_validate(d));
+
+    // A quick Ctrl+Tab goes to the document used before, and another one
+    // comes back: c, b, c, b.
+    u32 panel = dock_recent_step(d, 1);
+    CHECK(panel == b && d->recent_cycling);
+    dock_activate(d, panel);
+    CHECK(d->active_document == b && d->recent[0] == c && dock_validate(d));
+    dock_recent_end(d);
+    CHECK(!d->recent_cycling && d->recent[0] == b && d->recent[1] == c && d->recent[2] == a);
+    CHECK(d->history[d->history_position] == b);
+    panel = dock_recent_step(d, 1);
+    dock_activate(d, panel);
+    dock_recent_end(d);
+    CHECK(panel == c && d->active_document == c && d->recent[0] == c && d->recent[1] == b);
+    dock_recent_end(d);   // no cycle: nothing changes
+    CHECK(d->recent[0] == c && d->recent[1] == b && d->recent[2] == a);
+
+    // Holding Ctrl, each Tab goes one further back, wrapping around, without
+    // reordering or adding to the tab history until Ctrl is released.
+    u32 history_count = d->history_count;
+    u32 history_position = d->history_position;
+    panel = dock_recent_step(d, 1);
+    dock_activate(d, panel);
+    CHECK(panel == b);
+    panel = dock_recent_step(d, 1);
+    dock_activate(d, panel);
+    CHECK(panel == a && d->active_document == a);
+    CHECK(d->recent[0] == c && d->recent[1] == b && d->recent[2] == a && dock_validate(d));
+    CHECK(d->history_count == history_count && d->history_position == history_position);
+    panel = dock_recent_step(d, 1);
+    CHECK(panel == c);
+    // Ctrl+Shift+Tab goes the other way, wrapping around too.
+    panel = dock_recent_step(d, -1);
+    CHECK(panel == a);
+    dock_activate(d, panel);
+    dock_recent_end(d);
+    CHECK(d->recent[0] == a && d->recent[1] == c && d->recent[2] == b && d->history[d->history_position] == a);
+    CHECK(dock_validate(d));
+    // Ctrl+Shift+Tab from the start goes to the least recent document.
+    panel = dock_recent_step(d, -1);
+    dock_activate(d, panel);
+    dock_recent_end(d);
+    CHECK(panel == b && d->recent[0] == b && d->recent[1] == a && d->recent[2] == c);
+
+    // Clicking another tab during a cycle ends it: the document shown counts
+    // as used, then the one clicked.
+    panel = dock_recent_step(d, 1);
+    dock_activate(d, panel);
+    CHECK(panel == a);
+    dock_activate(d, c);
+    CHECK(!d->recent_cycling && d->recent[0] == c && d->recent[1] == a && d->recent[2] == b && dock_validate(d));
+
+    // Closing a document takes it out, even in the middle of a cycle.
+    panel = dock_recent_step(d, 1);
+    dock_activate(d, panel);
+    CHECK(panel == a);
+    dock_panel_remove(d, a);
+    CHECK(!d->recent_cycling && d->recent_count == 2 && dock_validate(d));
+    for (u32 i = 0; i < d->recent_count; ++i) CHECK(d->recent[i] != a);
+    CHECK(d->recent[0] == d->active_document);
+    // A new document reusing the handle starts as the most recent.
+    u32 e = dock_panel_add(d, TEST_PANEL_DOCUMENT, 4, DOCK_PANEL_DOCUMENT);
+    CHECK(dock_place_document(d, e));
+    dock_activate(d, e);
+    CHECK(d->recent_count == 3 && d->recent[0] == e && dock_validate(d));
+    // Closing every document empties it.
+    dock_panel_remove(d, b);
+    dock_panel_remove(d, c);
+    dock_panel_remove(d, e);
+    CHECK(d->recent_count == 0 && dock_recent_step(d, 1) == INVALID_INDEX && dock_validate(d));
+
+    // Every document fits (one entry per panel): full is not fatal.
+    u32 added = 0;
+    for (u32 i = 0; i < DOCK_MAX_PANELS; ++i) {
+        u32 p = dock_panel_add(d, TEST_PANEL_DOCUMENT, 100 + i, DOCK_PANEL_DOCUMENT);
+        if (p == INVALID_INDEX) break;
+        if (!dock_place_document(d, p)) {
+            dock_panel_remove(d, p);
+            break;
+        }
+        dock_activate(d, p);
+        ++added;
+    }
+    CHECK(added > 2 && d->recent_count == added && dock_validate(d));
+    for (u32 i = 0; i < added * 2; ++i) dock_activate(d, dock_recent_step(d, (i & 1) ? -1 : 1));
+    dock_recent_end(d);
+    CHECK(d->recent_count == added && dock_validate(d));
+}
+
 static void test_dock_hide_and_float(void) {
     Dock* d = &g_dock;
     u32 explorer, documents;
@@ -17077,6 +17190,7 @@ int main(int argc, char** argv) {
     test_completion_worker_assembly_reference();
     test_dock_layout_and_moves();
     test_dock_tab_history();
+    test_dock_recent_documents();
     test_dock_hide_and_float();
     test_dock_save_load();
     test_build_configurations_sln_unreal();
