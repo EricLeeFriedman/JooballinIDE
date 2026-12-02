@@ -55,9 +55,11 @@ software rasterizer.
 * **File > New > Blank Solution...** (`Ctrl+Shift+N`) creates an empty
   solution and opens it, and **File > Add > New Project...** (also in the
   Solution Explorer's context menu) adds an empty project to the open one,
-  as Visual Studio's Blank Solution, Empty Project and Console App templates
-  do. A dialog asks for the format (`.slnx`, the default, or `.sln`) or the
-  template (an empty C++ project, or an SDK-style C# console application
+  as Visual Studio's Blank Solution, Empty Project, Static Library and
+  Console App templates do. A dialog asks for the format (`.slnx`, the
+  default, or `.sln`) or the template (an empty C++ project, a C++ static
+  library, `<ConfigurationType>StaticLibrary</ConfigurationType>`, which
+  builds a `.lib`, or an SDK-style C# console application
   for `net10.0`, `<OutputType>Exe</OutputType>`, which Start runs), the
   name and the location (typed or pasted; there is no Browse button,
   because a native folder picker would make the UI thread wait), and says

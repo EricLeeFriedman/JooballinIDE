@@ -279,10 +279,11 @@ String scaffold_solution_text(Arena* arena, b32 slnx, ScaffoldGuid solution_guid
     return st_end(&t);
 }
 
-// Visual Studio's Empty Project template. The toolset is the one of the
+// Visual Studio's Empty Project template, or (`static_library`) its Static
+// Library template without the precompiled header. The toolset is the one of the
 // MSBuild that builds it, so the project builds with Visual Studio 2026 as
 // well as with an older Visual Studio found instead.
-String scaffold_vcxproj_text(Arena* arena, String name, ScaffoldGuid project_guid) {
+String scaffold_vcxproj_text(Arena* arena, String name, ScaffoldGuid project_guid, b32 static_library) {
     static const char* const configurations[] = { "Debug", "Release" };
     static const char* const platforms[] = { "Win32", "x64" };
     char guid[39];
@@ -332,13 +333,14 @@ String scaffold_vcxproj_text(Arena* arena, String name, ScaffoldGuid project_gui
             char block[1024];
             snprintf(block, sizeof(block),
                      "  <PropertyGroup Condition=\"'$(Configuration)|$(Platform)'=='%s|%s'\" Label=\"Configuration\">\n"
-                     "    <ConfigurationType>Application</ConfigurationType>\n"
+                     "    <ConfigurationType>%s</ConfigurationType>\n"
                      "    <UseDebugLibraries>%s</UseDebugLibraries>\n"
                      "    <PlatformToolset>$(DefaultPlatformToolset)</PlatformToolset>\n"
                      "%s"
                      "    <CharacterSet>Unicode</CharacterSet>\n"
                      "  </PropertyGroup>\n",
-                     configurations[c], platforms[p], debug ? "true" : "false",
+                     configurations[c], platforms[p], static_library ? "StaticLibrary" : "Application",
+                     debug ? "true" : "false",
                      debug ? "" : "    <WholeProgramOptimization>true</WholeProgramOptimization>\n");
             st_lines(&t, block, k_crlf);
         }
@@ -374,11 +376,11 @@ String scaffold_vcxproj_text(Arena* arena, String name, ScaffoldGuid project_gui
                      "      <WarningLevel>Level3</WarningLevel>\n"
                      "%s"
                      "      <SDLCheck>true</SDLCheck>\n"
-                     "      <PreprocessorDefinitions>%s%s;_CONSOLE;%%(PreprocessorDefinitions)</PreprocessorDefinitions>\n"
+                     "      <PreprocessorDefinitions>%s%s;%s;%%(PreprocessorDefinitions)</PreprocessorDefinitions>\n"
                      "      <ConformanceMode>true</ConformanceMode>\n"
                      "    </ClCompile>\n"
                      "    <Link>\n"
-                     "      <SubSystem>Console</SubSystem>\n"
+                     "%s"
                      "%s"
                      "      <GenerateDebugInformation>true</GenerateDebugInformation>\n"
                      "    </Link>\n"
@@ -386,7 +388,8 @@ String scaffold_vcxproj_text(Arena* arena, String name, ScaffoldGuid project_gui
                      configurations[c], platforms[p],
                      debug ? "" : "      <FunctionLevelLinking>true</FunctionLevelLinking>\n"
                                   "      <IntrinsicFunctions>true</IntrinsicFunctions>\n",
-                     p == 0 ? "WIN32;" : "", debug ? "_DEBUG" : "NDEBUG",
+                     p == 0 ? "WIN32;" : "", debug ? "_DEBUG" : "NDEBUG", static_library ? "_LIB" : "_CONSOLE",
+                     static_library ? "" : "      <SubSystem>Console</SubSystem>\n",
                      debug ? "" : "      <EnableCOMDATFolding>true</EnableCOMDATFolding>\n"
                                   "      <OptimizeReferences>true</OptimizeReferences>\n");
             st_lines(&t, block, k_crlf);
@@ -1531,7 +1534,8 @@ static b32 scaffold_create_project(Arena* arena, Arena* scratch, u32 kind, Strin
         scaffold_error(error, capacity, "Unable to add the project to ", solution_path, reason);
         return 0;
     }
-    String project = kind == SCAFFOLD_CPP_PROJECT ? scaffold_vcxproj_text(arena, path_stem(project_path), guid)
+    String project = kind == SCAFFOLD_CPP_PROJECT ? scaffold_vcxproj_text(arena, path_stem(project_path), guid,
+                                                                          (flags & SCAFFOLD_STATIC_LIBRARY) != 0)
                                                   : scaffold_csproj_text(arena);
     String filters_text = kind == SCAFFOLD_CPP_PROJECT ? scaffold_filters_text(arena) : str_make("", 0);
     String program_text = program.len ? scaffold_program_text(arena) : str_make("", 0);
