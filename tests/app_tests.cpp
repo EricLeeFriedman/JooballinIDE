@@ -331,6 +331,9 @@ static void shell_held_ctrl_tab(b32 shift) {
     SendMessageW(g_app.window.hwnd, WM_KEYDOWN, VK_TAB, 0);
     set_key_down(VK_SHIFT, 0);
     settle_shell();
+    printf("shell: held ctrl+tab: command %u, active panel %u, cycling %u, cycle %u, ctrl %d\n", g_app.last_command,
+           g_app.dock.active_document, (u32)g_app.dock.recent_cycling, g_app.dock.recent_cycle,
+           (int)GetKeyState(VK_CONTROL));
 }
 
 // Center of item `index` of popup `level` as last drawn.
