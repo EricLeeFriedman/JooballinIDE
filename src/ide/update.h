@@ -155,6 +155,7 @@ struct UpdateRequest {
     String accept;           // the Accept header, "" for curl's
     String etag;             // If-None-Match, "" for none
     String form;             // POST body (application/x-www-form-urlencoded), "" for GET
+    String json;             // POST body (application/json, sent as it is), "" for none; not with `form`
     String output;           // a file the body goes to (then only the status code is printed), "" for stdout
     b32    follow;           // follow redirects (https only, credentials dropped)
     b32    github_api;       // the GitHub API's Accept and version headers

@@ -1,5 +1,7 @@
 // git.cpp - the Git repository that holds the open solution, and GitHub sign-in.
 #include "ide/git.h"
+#include "ide/git_publish.h"
+#include "ide/update.h"
 #include "ide/workspace.h"
 #include "base/hash.h"
 
@@ -975,6 +977,7 @@ const char* git_op_progress(u32 op) {
     case GIT_OP_UNDO: return "Undoing changes";
     case GIT_OP_COMMIT:
     case GIT_OP_COMMIT_ALL: return "Committing";
+    case GIT_OP_PUBLISH: return "Creating the GitHub repository";
     default: return "";
     }
 }
@@ -993,6 +996,17 @@ const char* git_op_check(u32 op, const GitState* s, String arg) {
     if (op == GIT_OP_CLONE) {
         char url[GIT_URL_CAPACITY];
         return git_clone_url(arg, url, sizeof(url)) ? 0 : "That is not the URL of a repository.";
+    }
+    if (op == GIT_OP_PUBLISH) {
+        // Without a repository one is made; one that has commits pushes its branch.
+        GitPublish p;
+        if (!git_publish_parse(arg, &p)) return "The repository's name or description cannot be sent to GitHub.";
+        if (!s->found) return 0;
+        if (str_make(s->push_remote, s->push_remote_len) == STR("origin")) {
+            return "The repository already has a remote named origin: Git > Push publishes the branch to it.";
+        }
+        if (s->detached) return "No branch is checked out (HEAD is detached).";
+        return 0;
     }
     if (!s->found) return "The solution is not in a Git repository.";
     b32 upstream = s->upstream_remote_len && s->upstream_branch_len;
@@ -1344,6 +1358,8 @@ enum GitCapture {
     GIT_CAPTURE_CLONE,      // Clone: whole lines shown, progress lines kept for the status bar
     GIT_CAPTURE_CHANGES,    // Git Changes' git status, then its diff text
     GIT_CAPTURE_CHANGES_DIFF,
+    GIT_CAPTURE_CREDENTIAL, // git credential fill: kept in `secret`, never shown or kept as a line
+    GIT_CAPTURE_RESPONSE,   // curl's answer: kept in status_text, never shown
 };
 
 static void git_lock(GitWorker* w) {
@@ -1431,12 +1447,19 @@ static void git_output(GitWorker* w, const char* data, u32 size) {
         slot->text_len += n;
         if (n < size) slot->truncated = 1;
     }
-    if (w->capture == GIT_CAPTURE_CHANGES) {
+    if (w->capture == GIT_CAPTURE_CHANGES || w->capture == GIT_CAPTURE_RESPONSE) {
         u32 n = MIN(size, (u32)GIT_STATUS_CAPACITY - w->status_len);
         memcpy(w->status_text + w->status_len, data, n);
         w->status_len += n;
         if (n < size) w->status_truncated = 1;
     }
+    if (w->capture == GIT_CAPTURE_CREDENTIAL) {
+        u32 n = MIN(size, (u32)sizeof(w->secret) - w->secret_len);
+        memcpy(w->secret + w->secret_len, data, n);
+        w->secret_len += n;
+        return;
+    }
+    if (w->capture == GIT_CAPTURE_RESPONSE) return;
     for (u32 i = 0; i < size; ++i) {
         char c = data[i];
         if (c == '\n' || c == '\r') {
@@ -1452,16 +1475,19 @@ static void git_output(GitWorker* w, const char* data, u32 size) {
     }
 }
 
-// Runs git with `args` in `dir`. Returns 0 when Git could not be started;
-// otherwise *exit_code is its exit code (nonzero when it was cancelled).
-static b32 git_run(GitWorker* w, const String* args, u32 count, String dir, u32 capture, s32* exit_code) {
+// Runs the command line `program` followed by `args` in `dir`, writing
+// `input` to its standard input (none when empty). Returns 0 when it could
+// not be started; otherwise *exit_code is its exit code (nonzero when it was
+// cancelled).
+static b32 git_run_command(GitWorker* w, String program, const String* args, u32 count, String dir, u32 capture,
+                           String input, s32* exit_code) {
     *exit_code = 1;
     u32 length = 0;
     w->line[0] = 0;
-    b32 fits = w->git_len < sizeof(w->line);
+    b32 fits = program.len < sizeof(w->line);
     if (fits) {
-        memcpy(w->line, w->git, w->git_len);
-        length = w->git_len;
+        memcpy(w->line, program.data, program.len);
+        length = program.len;
         w->line[length] = 0;
     }
     for (u32 i = 0; fits && i < count; ++i) fits = platform_append_argument(w->line, &length, sizeof(w->line), args[i]);
@@ -1492,14 +1518,20 @@ static b32 git_run(GitWorker* w, const String* args, u32 count, String dir, u32 
     // sees it once it is published, and a Cancel that came meanwhile ends
     // it right after.
     ArenaMark mark = arena_mark(&w->scratch);
-    b32 started = platform_process_start(&w->process, &w->scratch, str_make(w->line, length), dir,
-                                         PLATFORM_PROCESS_CAPTURE);
+    u32 flags = PLATFORM_PROCESS_CAPTURE | (input.len ? (u32)PLATFORM_PROCESS_INPUT : 0u);
+    b32 started = platform_process_start(&w->process, &w->scratch, str_make(w->line, length), dir, flags);
     arena_restore(mark);
     if (!started) return 0;
     git_process_lock(w);
     atomic_store_u32(&w->process_live, 1);
     if (git_cancelled(w)) platform_process_kill(&w->process);
     git_process_unlock(w);
+    if (input.len) {
+        // Small (a credential request, curl's configuration): the pipe takes
+        // it whole, so the program's output is read after.
+        platform_process_write(&w->process, input.data, input.len);
+        platform_process_close_input(&w->process);
+    }
     char buffer[4096];
     for (;;) {
         b32 finished = 0;
@@ -1511,6 +1543,7 @@ static b32 git_run(GitWorker* w, const String* args, u32 count, String dir, u32 
         if (finished) break;
         if (atomic_load_u32(&w->quit)) platform_process_kill(&w->process);
     }
+    memset(buffer, 0, sizeof(buffer));   // it may have held a credential
     if (w->out_line_len) {
         String line = str_make(w->out_line, w->out_line_len);
         if (capture == GIT_CAPTURE_CLONE) git_clone_line(w, line, '\n');
@@ -1526,6 +1559,10 @@ static b32 git_run(GitWorker* w, const String* args, u32 count, String dir, u32 
     git_process_unlock(w);
     *exit_code = git_cancelled(w) ? (code ? code : 1) : code;
     return 1;
+}
+
+static b32 git_run(GitWorker* w, const String* args, u32 count, String dir, u32 capture, s32* exit_code) {
+    return git_run_command(w, str_make(w->git, w->git_len), args, count, dir, capture, str_make("", 0), exit_code);
 }
 
 // Reads the repository holding w->folder into w->state (and git status
@@ -1659,6 +1696,166 @@ static b32 git_changes_command(u32 op) {
            op == GIT_OP_COMMIT_ALL;
 }
 
+// Runs one of Create Git Repository's Git steps (shown in the Output panel)
+// in `dir`. Returns a GitResult.
+static u32 git_step(GitWorker* w, const String* args, u32 count, String dir) {
+    s32 exit_code = 1;
+    b32 ran = git_run(w, args, count, dir, GIT_CAPTURE_SHOW, &exit_code);
+    if (!ran) return GIT_RESULT_NO_GIT;
+    if (git_cancelled(w)) return GIT_RESULT_CANCELLED;
+    return exit_code == 0 ? (u32)GIT_RESULT_OK : (u32)GIT_RESULT_FAILED;
+}
+
+// Writes `text` to `name` in `work_tree` unless a file is there already.
+// Returns 0 when it cannot be written.
+static b32 git_write_missing(GitWorker* w, String work_tree, String name, String text) {
+    ArenaMark mark = arena_mark(&w->arena);
+    String path = git_path(&w->arena, work_tree, name);
+    b32 ok = path.len != 0;
+    if (ok && !platform_file_exists(&w->scratch, path)) {
+        PlatformFile file;
+        memset(&file, 0, sizeof(file));
+        ok = platform_file_create(&w->scratch, path, &file);
+        if (ok) {
+            ok = platform_file_write(&file, text.data, text.len);
+            platform_file_close(&file);
+        }
+    }
+    arena_restore(mark);
+    return ok;
+}
+
+// Create Git Repository (git_publish.h), on the repository in w->state (read
+// for `folder`; none yet is fine). Returns a GitResult; the report's message
+// says how it went (a failure of Git's is left for the caller, which quotes
+// Git's last line). `web` gets the new repository's page.
+static u32 git_publish(GitWorker* w, String folder, String arg, GitReport* report, char* web, u32 web_capacity) {
+    web[0] = 0;
+    GitPublish p;
+    if (!git_publish_parse(arg, &p)) return GIT_RESULT_REFUSED;   // git_op_check said so already
+    if (!folder.len) {
+        git_report_message(report, "Open a solution first: its folder becomes the repository.", STR(""));
+        return GIT_RESULT_REFUSED;
+    }
+    GitState* s = &w->state;
+    s32 exit_code = 1;
+    u32 code = GIT_RESULT_OK;
+    // 1. The repository.
+    if (!s->found) {
+        String args[] = { STR("-c"), STR("init.defaultBranch=" GIT_PUBLISH_BRANCH), STR("init") };
+        code = git_step(w, args, ARRAY_COUNT(args), folder);
+        if (code != GIT_RESULT_OK) return code;
+        git_refresh(w, folder, 0);
+        if (!s->found) {
+            git_report_message(report, "Git did not make a repository in ", folder);
+            return GIT_RESULT_REFUSED;
+        }
+    }
+    String work_tree = str_make(s->repo.work_tree, s->repo.work_tree_len);
+    // 2. The first commit, with Visual Studio's .gitignore and .gitattributes.
+    if (!s->head_commit_len) {
+        if (!git_write_missing(w, work_tree, STR(".gitignore"), git_publish_gitignore()) ||
+            !git_write_missing(w, work_tree, STR(".gitattributes"), git_publish_gitattributes())) {
+            git_report_message(report, "The .gitignore file could not be written in ", work_tree);
+            return GIT_RESULT_REFUSED;
+        }
+        String add[] = { STR("add"), STR("--all") };
+        code = git_step(w, add, ARRAY_COUNT(add), work_tree);
+        if (code != GIT_RESULT_OK) return code;
+        String commit[] = { STR("commit"), STR("-m"), STR(GIT_PUBLISH_COMMIT_MESSAGE) };
+        code = git_step(w, commit, ARRAY_COUNT(commit), work_tree);
+        if (code != GIT_RESULT_OK) return code;
+        git_refresh(w, folder, 0);
+    }
+    String branch = str_make(s->head, s->head_len);
+    if (!s->found || s->detached || !s->head_commit_len || !git_branch_name_usable(branch)) {
+        git_report_message(report, "The repository has no branch with a commit to push.", STR(""));
+        return GIT_RESULT_REFUSED;
+    }
+    char branch_text[GIT_NAME_CAPACITY];
+    memcpy(branch_text, branch.data, branch.len);
+    branch = str_make(branch_text, branch.len);
+
+    // 3. GitHub makes the repository, with Git Credential Manager's token.
+    char shown[GIT_PUBLISH_NAME_CAPACITY + 128];
+    int shown_len = snprintf(shown, sizeof(shown), "> Creating the %s GitHub repository %.*s\n",
+                             p.is_private ? "private" : "public", (int)p.name_len, p.name);
+    git_show(w, str_make(shown, (u32)MIN(MAX(shown_len, 0), (int)sizeof(shown) - 1)));
+    git_notify(w);
+    char input[256];
+    u32 input_len = git_publish_credential_input(str_make(p.account, p.account_len), input, sizeof(input));
+    String fill[] = { STR("credential"), STR("fill") };
+    w->secret_len = 0;
+    b32 ran = input_len && git_run_command(w, str_make(w->git, w->git_len), fill, ARRAY_COUNT(fill), work_tree,
+                                           GIT_CAPTURE_CREDENTIAL, str_make(input, input_len), &exit_code);
+    char token[GIT_PUBLISH_TOKEN_CAPACITY];
+    u32 token_len = ran && exit_code == 0 && !git_cancelled(w)
+                        ? git_publish_credential_token(str_make(w->secret, w->secret_len), token, sizeof(token))
+                        : 0u;
+    memset(w->secret, 0, sizeof(w->secret));
+    w->secret_len = 0;
+    if (!ran && input_len) return GIT_RESULT_NO_GIT;
+    if (git_cancelled(w)) return GIT_RESULT_CANCELLED;
+    if (!token_len) {
+        git_report_message(report, "Git Credential Manager gave no GitHub sign-in: sign in to GitHub (Git menu) and "
+                                   "try again.", STR(""));
+        return GIT_RESULT_REFUSED;
+    }
+    char json[GIT_PUBLISH_NAME_CAPACITY + 2 * GIT_PUBLISH_DESCRIPTION_CAPACITY + 96];
+    UpdateRequest r;
+    memset(&r, 0, sizeof(r));
+    r.url = STR("https://api.github.com/user/repos");
+    r.token = str_make(token, token_len);
+    r.json = str_make(json, git_publish_json(&p, json, sizeof(json)));
+    r.github_api = 1;
+    r.max_seconds = 120;
+    u32 config_len = 0;
+    b32 configured = r.json.len && update_curl_config(&r, w->config, sizeof(w->config), &config_len);
+    memset(token, 0, sizeof(token));
+    if (!configured) {
+        memset(w->config, 0, sizeof(w->config));
+        git_report_message(report, "The request to GitHub could not be made.", STR(""));
+        return GIT_RESULT_REFUSED;
+    }
+    // -q first: the user's .curlrc is not read.
+    String curl_args[] = { STR("-q"), STR("-K"), STR("-") };
+    w->status_len = 0;
+    w->status_truncated = 0;
+    ran = git_run_command(w, str_make(w->curl, w->curl_len), curl_args, ARRAY_COUNT(curl_args), str_make("", 0),
+                          GIT_CAPTURE_RESPONSE, str_make(w->config, config_len), &exit_code);
+    memset(w->config, 0, sizeof(w->config));
+    if (git_cancelled(w)) return GIT_RESULT_CANCELLED;
+    UpdateHttp http;
+    memset(&http, 0, sizeof(http));
+    b32 answered = ran && exit_code == 0 && !w->status_truncated &&
+                   update_parse_http(str_make(w->status_text, w->status_len), &http);
+    char url[GIT_URL_CAPACITY];
+    char message[GIT_MESSAGE_CAPACITY];
+    b32 made = git_publish_response(&w->arena, answered ? http.status : 0u, answered ? http.body : str_make("", 0), url,
+                                    sizeof(url), web, web_capacity, message, sizeof(message));
+    w->status_len = 0;
+    if (!made) {
+        git_report_message(report, message, STR(""));
+        return GIT_RESULT_REFUSED;
+    }
+    git_show(w, STR("Created "));
+    git_show(w, str_cstr(web[0] ? web : url));
+    git_show(w, STR("\n"));
+
+    // 4. origin, and the branch pushed to it.
+    String remote[] = { STR("remote"), STR("add"), STR("origin"), str_cstr(url) };
+    code = git_step(w, remote, ARRAY_COUNT(remote), work_tree);
+    if (code == GIT_RESULT_OK) {
+        String push[] = { STR("push"), STR("--set-upstream"), STR("origin"), branch };
+        code = git_step(w, push, ARRAY_COUNT(push), work_tree);
+    }
+    if (code == GIT_RESULT_OK) {
+        snprintf(report->message, sizeof(report->message), "Created %.500s and pushed %.*s.", web[0] ? web : url,
+                 (int)MIN(branch.len, 200u), branch.data);
+    }
+    return code;
+}
+
 static void git_run_op(GitWorker* w, u32 op, String folder, String arg, String target) {
     GitReport report;
     git_lock(w);
@@ -1702,8 +1899,14 @@ static void git_run_op(GitWorker* w, u32 op, String folder, String arg, String t
             remote->truncated = 0;
         }
         if (op == GIT_OP_CHANGES && code == GIT_RESULT_OK) code = git_collect_changes(w, work_tree);
+        // Create Git Repository runs its own steps (and keeps its own message,
+        // except for Git's failures, which are said below).
+        char published[GIT_URL_CAPACITY];
+        published[0] = 0;
+        b32 publish = op == GIT_OP_PUBLISH;
+        if (publish && code == GIT_RESULT_OK) code = git_publish(w, folder, arg, &report, published, sizeof(published));
         u32 capture = op == GIT_OP_DIFF ? (u32)GIT_CAPTURE_DIFF : clone ? (u32)GIT_CAPTURE_CLONE : (u32)GIT_CAPTURE_SHOW;
-        for (u32 step = 0; code == GIT_RESULT_OK && op != GIT_OP_CHANGES; ++step) {
+        for (u32 step = 0; code == GIT_RESULT_OK && op != GIT_OP_CHANGES && !publish; ++step) {
             String args[GIT_MAX_ARGUMENTS];
             u32 count = !clone ? git_op_arguments(op, step, s, arg, args, ARRAY_COUNT(args))
                         : step == 0 ? git_clone_arguments(str_make(url, url_len), target, args, ARRAY_COUNT(args))
@@ -1737,6 +1940,11 @@ static void git_run_op(GitWorker* w, u32 op, String folder, String arg, String t
             git_report_message(&report, "Cancelled. Part of the repository may be left in ", target);
         } else if (code == GIT_RESULT_CANCELLED) {
             git_report_message(&report, "Cancelled.", STR(""));
+        } else if (code == GIT_RESULT_FAILED && publish && published[0]) {
+            // GitHub made the repository; adding it or pushing to it failed.
+            String why = last.len ? last : STR("see the Output panel.");
+            snprintf(report.message, sizeof(report.message), "Created %.500s, but Git failed: %.*s", published,
+                     (int)MIN(why.len, 400u), why.data);
         } else if (code == GIT_RESULT_FAILED) {
             const char* first = account_op ? "Signing in to GitHub needs Git Credential Manager, which comes with "
                                              "Git for Windows: "
@@ -1784,6 +1992,11 @@ static void git_run_op(GitWorker* w, u32 op, String folder, String arg, String t
             case GIT_OP_COMMIT_ALL: git_report_message(&report, "Committed.", STR("")); break;
             default: break;
             }
+        }
+        if (publish && published[0]) {
+            u32 published_len = 0;
+            git_set(report.published, &published_len, sizeof(report.published), str_cstr(published));
+            if (!++report.publishes) ++report.publishes;
         }
         if (account_op) w->accounts_tried = 0;
     }
@@ -1884,14 +2097,17 @@ u64 git_worker_memory_required(void) {
     return (u64)GIT_WORKER_MEMORY;
 }
 
-b32 git_worker_init(GitWorker* w, Arena* arena, String git, void (*notify)(void* user), void* user) {
+b32 git_worker_init(GitWorker* w, Arena* arena, String git, String curl, void (*notify)(void* user), void* user) {
     memset(w, 0, sizeof(*w));
     w->notify = notify;
     w->user = user;
     if (!git.len) git = STR("git");
-    if (git.len >= sizeof(w->git)) return 0;
+    if (!curl.len) curl = STR("curl");
+    if (git.len >= sizeof(w->git) || curl.len >= sizeof(w->curl)) return 0;
     memcpy(w->git, git.data, git.len);
     w->git_len = git.len;
+    memcpy(w->curl, curl.data, curl.len);
+    w->curl_len = curl.len;
     void* block = arena_push(arena, GIT_ARENA_SIZE, 64);
     w->read_text = (char*)arena_push(arena, GIT_READ_MAX_BYTES, 64);
     for (u32 i = 0; i < GIT_DIFF_SLOTS; ++i) {

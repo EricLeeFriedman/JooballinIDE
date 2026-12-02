@@ -43,6 +43,7 @@
 #include "ide/exclusions.h"
 #include "code/finder.h"
 #include "ide/git.h"
+#include "ide/git_publish.h"
 #include "ide/jumplist.h"
 #include "ide/update.h"
 #include "base/jobs.h"
@@ -242,6 +243,7 @@ enum AppCommand {
     APP_CMD_GIT_CLONE,            // Git > Clone Repository (and File's): a URL into a folder
     APP_CMD_GIT_COMPARE,          // Compare with Remote: show its panel and compare again
     APP_CMD_GIT_CHANGES,          // Git Changes: show its panel and list the changes again
+    APP_CMD_GIT_CREATE,           // Git > Create Git Repository: the solution's folder on GitHub
     APP_CMD_UPDATE_CHECK,         // Help > Check for Updates
     APP_CMD_UPDATE_SIGN_IN,       // Help > Sign In to GitHub for Updates (the dialog)
     APP_CMD_UPDATE_SIGN_OUT,
@@ -487,6 +489,11 @@ struct App {
     char        clone_location[UI_CREATE_LOCATION_CAPACITY];   // the folder above the last clone
     b32         clone_open;
     u32         git_clones;      // the report's clone count already acted on
+    // Create Git Repository: the signed in GitHub accounts it offers, copied
+    // when it opens (the report's list can change while it is shown).
+    char        publish_accounts[GIT_MAX_ACCOUNTS][GIT_NAME_CAPACITY];
+    String      publish_choices[GIT_MAX_ACCOUNTS];
+    u32         publish_choice_count;
     char        create_location[UI_CREATE_LOCATION_CAPACITY];   // where the last solution went
     u32         create_flags;    // ScaffoldFlags of the project created
     char        create_version[WORKSPACE_VERSION_CAPACITY];     // the package's version (Add Reference)
@@ -3641,6 +3648,20 @@ static String app_command_prefix(Arena* arena, String program) {
     return str_copy(arena, str_make(line, length));
 }
 
+// The command that runs curl: JOOBALLIN_CURL (a command line prefix), else
+// %SystemRoot%\System32\curl.exe. Empty when neither can be found.
+static String app_curl_command(Arena* arena, Arena* scratch) {
+    String curl = str_make("", 0);
+    platform_environment(arena, scratch, "JOOBALLIN_CURL", &curl);
+    if (!curl.len) {
+        wchar_t folder[MAX_PATH];
+        UINT n = GetSystemDirectoryW(folder, MAX_PATH);
+        String system = n && n < MAX_PATH ? app_to_utf8(arena, folder) : str_make("", 0);
+        if (system.len) curl = app_command_prefix(arena, str_concat(arena, system, STR("\\curl.exe")));
+    }
+    return curl;
+}
+
 // Starts the updater (at start-up, from wWinMain). Network access runs
 // %SystemRoot%\System32\curl.exe (JOOBALLIN_CURL replaces it, a command
 // line prefix); the token and the shortcut are this exe's helper modes.
@@ -3659,15 +3680,8 @@ static void app_start_updater(void) {
     if (!platform_executable_path(arena, scratch, &exe)) return;
     c.exe = exe;
     c.helper = app_command_prefix(arena, exe);
-    String curl = str_make("", 0);
-    platform_environment(arena, scratch, "JOOBALLIN_CURL", &curl);
+    c.curl = app_curl_command(arena, scratch);
     wchar_t folder[MAX_PATH];
-    if (!curl.len) {
-        UINT n = GetSystemDirectoryW(folder, MAX_PATH);
-        String system = n && n < MAX_PATH ? app_to_utf8(arena, folder) : str_make("", 0);
-        if (system.len) curl = app_command_prefix(arena, str_concat(arena, system, STR("\\curl.exe")));
-    }
-    c.curl = curl;
     UINT n = GetWindowsDirectoryW(folder, MAX_PATH);
     String windows = n && n < MAX_PATH ? app_to_utf8(arena, folder) : str_make("", 0);
     if (windows.len) c.browser = app_command_prefix(arena, str_concat(arena, windows, STR("\\explorer.exe")));
@@ -5189,6 +5203,127 @@ static u32 app_clone_frame(Ui* ui) {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// Create Git Repository.
+
+// The create dialog's kind while it asks how to put the solution on GitHub.
+#define APP_CREATE_PUBLISH ((u32)SCAFFOLD_KIND_COUNT + 1)
+
+// Whether Git > Create Git Repository can be chosen: a solution (or folder)
+// is open, and it is in no repository or one without an origin remote yet.
+static b32 app_git_can_publish(void) {
+    const GitState* git = &g_app.git_state;
+    if (!g_app.git_ready || !g_app.git_folder[0]) return 0;
+    return !git->found || str_make(git->push_remote, git->push_remote_len) != STR("origin");
+}
+
+// Git > Create Git Repository: like Visual Studio's, it asks for the GitHub
+// account, the repository's name (the solution's), a description and
+// whether it is private (it starts private, as in Visual Studio).
+static void app_show_publish(void) {
+    if (g_app.create.open) return;
+    if (!app_git_can_publish()) {
+        app_show_error(g_app.git_folder[0] ? "The repository already has a remote named origin: Git > Push publishes "
+                                             "the branch to it."
+                                           : "Open a solution first: its folder becomes the repository.",
+                       STR(""));
+        return;
+    }
+    app_close_finder();
+    const GitReport* r = &g_app.git_report;
+    g_app.publish_choice_count = 0;
+    for (u32 i = 0; i < r->account_count && i < GIT_MAX_ACCOUNTS; ++i) {
+        app_set_text(g_app.publish_accounts[i], GIT_NAME_CAPACITY, str_cstr(r->accounts[i]));
+        g_app.publish_choices[g_app.publish_choice_count++] = str_cstr(g_app.publish_accounts[i]);
+    }
+    char name[GIT_PUBLISH_NAME_CAPACITY];
+    Workspace* ws = &g_app.workspace;
+    u32 name_len = workspace_ready(ws) ? git_publish_default_name(ws->sol.name, name, sizeof(name)) : 0u;
+    g_app.create_kind = APP_CREATE_PUBLISH;
+    ui_create_dialog_open(&g_app.create, str_make(name, name_len), STR(""), 0);
+    app_dirty();
+}
+
+// Create Git Repository's frame: draws the dialog; when Create and Push is
+// chosen with usable fields, closes it and posts the op to the Git worker,
+// which does every step off the UI thread. Returns no command.
+static u32 app_publish_frame(Ui* ui) {
+    UiCreateDialog* d = &g_app.create;
+    const GitState* git = &g_app.git_state;
+    GitPublish p;
+    memset(&p, 0, sizeof(p));
+    p.is_private = d->option;
+    String account = g_app.publish_choice_count ? g_app.publish_choices[MIN(d->choice, g_app.publish_choice_count - 1)]
+                                                : str_make("", 0);
+    String name = str_trim(ui_text_field_string(&d->name));
+    String description = str_trim(ui_text_field_string(&d->location));
+    const char* error = git_publish_fields_check(account, name, description);
+    char arg[GIT_ARG_CAPACITY];
+    arg[0] = 0;
+    u32 arg_len = 0;
+    if (!error) {
+        p.account_len = MIN(account.len, (u32)sizeof(p.account) - 1);
+        memcpy(p.account, account.data, p.account_len);
+        p.name_len = MIN(name.len, (u32)sizeof(p.name) - 1);
+        memcpy(p.name, name.data, p.name_len);
+        p.description_len = MIN(description.len, (u32)sizeof(p.description) - 1);
+        memcpy(p.description, description.data, p.description_len);
+        arg_len = git_publish_format(&p, arg, sizeof(arg));
+        if (!arg_len) error = "The repository's name or description cannot be sent to GitHub.";
+    }
+    if (!error) error = git_op_check(GIT_OP_PUBLISH, git, str_make(arg, arg_len));
+    // What Create and Push does, step by step.
+    char detail[1024];
+    int detail_length = 0;
+    if (!error) {
+        const char* owner = account.len ? g_app.publish_choices[MIN(d->choice, g_app.publish_choice_count - 1)].data
+                                        : "your GitHub account";
+        const char* visibility = p.is_private ? "private" : "public";
+        if (!git->found || !git->head_commit_len) {
+            detail_length = snprintf(detail, sizeof(detail),
+                                     "%s %.*s, commits its files with Visual Studio's .gitignore, makes the %s "
+                                     "repository %s/%.*s on GitHub and pushes to it",
+                                     git->found ? "Uses the repository in" : "Makes a Git repository in",
+                                     (int)MIN(strlen(g_app.git_folder), (size_t)400), g_app.git_folder, visibility,
+                                     owner, (int)name.len, name.data);
+        } else {
+            detail_length = snprintf(detail, sizeof(detail),
+                                     "Makes the %s repository %s/%.*s on GitHub and pushes %s (what is committed) "
+                                     "to it",
+                                     visibility, owner, (int)name.len, name.data, git->head);
+        }
+    }
+    UiCreateText text;
+    memset(&text, 0, sizeof(text));
+    text.title = STR("Create a Git Repository");
+    text.choice_label = STR("Account");
+    text.choices = g_app.publish_choices;
+    text.choice_count = g_app.publish_choice_count;
+    text.detail = str_make(detail, (u32)MIN(MAX(detail_length, 0), (int)sizeof(detail) - 1));
+    text.name_label = STR("Repository name");
+    text.location_label = STR("Description");
+    text.location_hint = STR("Optional");
+    text.option = STR("Private repository");
+    text.button = STR("Create and Push");
+    if (ui_create_dialog(ui, ui_id(ui, STR("create")), d, &text) == UI_CREATE_OK) {
+        if (!error && !g_app.git_ready) error = "Git cannot be used: its thread did not start.";
+        if (!error && app_any_unsaved()) {
+            error = "Save the open documents first (File > Save All): Git commits the files on disk.";
+        }
+        if (!error && !git_worker_post(&g_app.git, GIT_OP_PUBLISH, str_cstr(g_app.git_folder), str_make(arg, arg_len))) {
+            error = "The request is too long.";
+        }
+        if (error) {
+            snprintf(d->error, sizeof(d->error), "%s", error);
+        } else {
+            ui_create_dialog_close(ui, d);
+            // Git's messages go to the Output panel.
+            app_show_output(0);
+        }
+    }
+    return 0;
+}
+
 // A clone is done: its folder opens (asking about unsaved changes first),
 // like Visual Studio's, which shows the folder after cloning.
 static void app_open_cloned(String folder) {
@@ -5394,6 +5529,7 @@ static void app_execute(u32 command) {
     case APP_CMD_GIT_REFRESH: app_git_command(GIT_OP_STATUS, STR("")); break;
     case APP_CMD_GIT_SIGN_IN: app_git_command(GIT_OP_SIGN_IN, STR("")); break;
     case APP_CMD_GIT_CLONE: app_show_clone(); break;
+    case APP_CMD_GIT_CREATE: app_show_publish(); break;
     case APP_CMD_UPDATE_CHECK:
         g_app.update_check_asked = g_app.update_ready;
         g_app.update_check_ops = g_app.update_report.op_count;
@@ -7237,6 +7373,8 @@ static u32 app_build_ui(Ui* ui, UiRect screen) {
     UiMenuItem git_items[24];
     u32 git_count = 0;
     app_menu_item(&git_items[git_count++], STR("Clo&ne Repository..."), APP_CMD_GIT_CLONE, unless_git);
+    app_menu_item(&git_items[git_count++], STR("Create &Git Repository..."), APP_CMD_GIT_CREATE,
+                  app_git_can_publish() ? 0u : (u32)UI_MENU_DISABLED);
     app_menu_item(&git_items[git_count++], STR(""), 0, UI_MENU_SEPARATOR);
     app_menu_item(&git_items[git_count++], STR("&Fetch"), APP_CMD_GIT_FETCH, unless_fetch);
     app_menu_item(&git_items[git_count++], STR("&Pull"), APP_CMD_GIT_PULL, unless_pull);
@@ -7340,6 +7478,7 @@ static u32 app_build_ui(Ui* ui, UiRect screen) {
     static const String ok[] = { STR("OK") };
     if (g_app.create.open) {
         u32 create_command = g_app.create_kind == APP_CREATE_CLONE             ? app_clone_frame(ui)
+                             : g_app.create_kind == APP_CREATE_PUBLISH         ? app_publish_frame(ui)
                              : g_app.create_kind == SCAFFOLD_ITEM              ? app_add_item_frame(ui)
                              : g_app.create_kind == SCAFFOLD_PACKAGE_REFERENCE ? app_add_reference_frame(ui)
                              : g_app.create_kind == SCAFFOLD_PROJECT_REFERENCE ? app_add_project_reference_frame(ui)
@@ -8051,7 +8190,8 @@ static b32 app_init(HINSTANCE instance, b32 force_software, const wchar_t* path,
     temp_mark = arena_mark(&g_app.ui_memory.temp);
     String git = str_make("", 0);
     platform_environment(&g_app.ui_memory.temp, &g_app.ui_memory.scratch, "JOOBALLIN_GIT", &git);
-    g_app.git_ready = git_worker_init(&g_app.git, &g_app.memory.permanent, git, app_git_notify, 0);
+    String curl = app_curl_command(&g_app.ui_memory.temp, &g_app.ui_memory.scratch);
+    g_app.git_ready = git_worker_init(&g_app.git, &g_app.memory.permanent, git, curl, app_git_notify, 0);
     arena_restore(temp_mark);
     app_git_branch_menu();
     app_debugger_find();

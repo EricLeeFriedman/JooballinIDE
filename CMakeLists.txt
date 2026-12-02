@@ -123,6 +123,8 @@ set(JOOBALLIN_CORE_SOURCES
     src/ide/terminal.cpp
     src/ide/git.h
     src/ide/git.cpp
+    src/ide/git_publish.h
+    src/ide/git_publish.cpp
     src/ide/update.h
     src/ide/update.cpp
     src/ide/session.h
