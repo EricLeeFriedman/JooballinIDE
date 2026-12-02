@@ -795,7 +795,7 @@ static u64 diag_hash(u64 hash, String s) {
 
 static b32 diag_append(BuildDiagnostics* d, String s, u32* offset, u32* length) {
     if (s.len > BUILD_DIAGNOSTICS_TEXT - d->text_used) return 0;
-    memcpy(d->text + d->text_used, s.data, s.len);
+    if (s.len) memcpy(d->text + d->text_used, s.data, s.len);   // an empty string may have no data
     *offset = d->text_used;
     *length = s.len;
     d->text_used += s.len;
