@@ -11,15 +11,16 @@
 // SCAFFOLD_STATIC_LIBRARY, a Static Library (ConfigurationType
 // StaticLibrary: building it makes a .lib). A C# project is a console
 // application, like Visual Studio's Console App, and can get its Program.cs
-// (a top-level statement that prints Hello, World!). It also gets a NuGet.Config without package sources in its
-// folder (unless the folder has one), so building it never downloads
-// packages; adding a package reference turns nuget.org on in that file, when
-// it is still the one written here. A new item is an empty file added to a
-// C++ project (and to the filter for its kind in the .filters) or to a C#
-// project (SDK-style projects include .cs files by themselves). A reference
-// is a NuGet package (PackageReference) or an assembly file (Reference with
-// a HintPath) added to a C# project; removing one deletes its item (and the
-// <ItemGroup> it leaves empty). Nothing that exists is ever overwritten.
+// (a top-level statement that prints Hello, World!). It also gets a
+// NuGet.Config without package sources in its folder (unless the folder has
+// one), so building it never downloads packages; adding a package reference
+// turns nuget.org on in that file, when it is still the one written here.
+// A new item is an empty file added to a C++ project (and to the filter for
+// its kind in the .filters) or to a C# project (SDK-style projects include
+// .cs files by themselves). A reference is a NuGet package
+// (PackageReference) or an assembly file (Reference with a HintPath) added
+// to a C# project; removing one deletes its item (and the <ItemGroup> it
+// leaves empty). Nothing that exists is ever overwritten.
 //
 // The text generators and the solution edits are pure functions of their
 // inputs (tests compare their output); scaffold_create does the disk work and
