@@ -4999,6 +4999,83 @@ static void test_editor_lines_cut_indent(void) {
 
 // Typing braces: Enter after "{" indents one level deeper, and a closing
 // bracket typed after only blanks snaps back to its opener's indentation.
+// Tab and Shift+Tab act on every selected line, however many: more lines
+// than there can be carets still indent whole and undo in one step.
+static void test_editor_indent_many_lines(void) {
+    u8* block = (u8*)malloc(MB(4));
+    Arena arena;
+    arena_init(&arena, block, MB(4), "editor");
+    const u32 lines = 3000;   // well over EDITOR_MAX_CARETS
+    CHECK(lines > EDITOR_MAX_CARETS);
+    static char plain[2 * 3000];
+    static char indented[6 * 3000];
+    for (u32 i = 0; i < lines; ++i) {
+        memcpy(plain + 2 * i, "x\n", 2);
+        memcpy(indented + 6 * i, "    x\n", 6);
+    }
+    String plain_text = str_make(plain, 2 * lines - 1);
+    String indented_text = str_make(indented, 6 * lines - 1);
+
+    EditorBuffer e;
+    CHECK(editor_init(&e, &arena, 32768, 4096, 4096, 32768));
+    CHECK(editor_set_text(&e, plain_text));
+    editor_select_all(&e);
+    CHECK(editor_indent(&e, 0, 4) && editor_text(&e) == indented_text && editor_lines_ok(&e));
+    // The selection still covers every line.
+    CHECK(e.caret_count == 1 && editor_caret_start(&e.carets[0]) == 0 &&
+          editor_caret_end(&e.carets[0]) == indented_text.len);
+    // One undo puts every line back; one redo indents them all again.
+    CHECK(editor_undo(&e) && editor_text(&e) == plain_text && editor_lines_ok(&e));
+    // Too many lines for a caret each: the lines come back selected.
+    CHECK(e.caret_count == 1 && editor_caret_start(&e.carets[0]) == 0 &&
+          editor_caret_end(&e.carets[0]) == plain_text.len);
+    CHECK(!editor_undo(&e));
+    CHECK(editor_redo(&e) && editor_text(&e) == indented_text && editor_lines_ok(&e));
+    CHECK(e.caret_count == 1 && editor_caret_start(&e.carets[0]) == 0 &&
+          editor_caret_end(&e.carets[0]) == indented_text.len);
+    // Shift+Tab takes the level off every line.
+    editor_select_all(&e);
+    CHECK(editor_indent(&e, 1, 4) && editor_text(&e) == plain_text && editor_lines_ok(&e));
+    CHECK(editor_undo(&e) && editor_text(&e) == indented_text);
+
+    // Carets whose selections share lines indent each line once, and lines
+    // between the selections stay as they are.
+    CHECK(editor_set_text(&e, plain_text));
+    editor_set_caret(&e, 0, 2 * 1500 + 1);           // lines 0..1500
+    CHECK(editor_add_caret(&e, 2 * 1500, 2 * 2000));   // lines 1500..1999 (ends at line 2000's start)
+    CHECK(editor_add_caret(&e, 2 * 2500, 2 * 2999 + 1));   // lines 2500..2999
+    CHECK(editor_indent(&e, 0, 4) && editor_lines_ok(&e));
+    {
+        String t = editor_text(&e);
+        b32 ok = t.len == plain_text.len + 4 * 2500;
+        u32 at = 0;
+        for (u32 i = 0; i < lines && ok; ++i) {
+            b32 in = i < 2000 || i >= 2500;
+            String want = in ? STR("    x") : STR("x");
+            ok = at + want.len <= t.len && str_make(t.data + at, want.len) == want;
+            at += want.len + 1;
+        }
+        CHECK(ok);
+    }
+    CHECK(editor_undo(&e) && editor_text(&e) == plain_text && editor_lines_ok(&e));
+
+    // A history too small for the command ends it; every line still changes.
+    EditorBuffer small;
+    CHECK(editor_init(&small, &arena, 32768, 4096, 64, 1024));
+    CHECK(editor_set_text(&small, plain_text));
+    editor_select_all(&small);
+    CHECK(editor_indent(&small, 0, 4) && editor_text(&small) == indented_text && editor_lines_ok(&small));
+    CHECK(!editor_undo(&small) && editor_text(&small) == indented_text);
+
+    // Text that would not fit is refused whole: no line changes.
+    EditorBuffer tight;
+    CHECK(editor_init(&tight, &arena, 8192, 4096, 4096, 32768));
+    CHECK(editor_set_text(&tight, plain_text));
+    editor_select_all(&tight);
+    CHECK(!editor_indent(&tight, 0, 4) && tight.overflowed && editor_text(&tight) == plain_text);
+    free(block);
+}
+
 static void test_editor_braces(void) {
     u8* block = (u8*)malloc(MB(4));
     Arena arena;
@@ -16341,6 +16418,7 @@ int main(int argc, char** argv) {
     test_rename_rewrites_files_on_disk();
     test_editor_multi_caret();
     test_editor_lines_cut_indent();
+    test_editor_indent_many_lines();
     test_editor_braces();
     test_editor_bracket_budget();
     test_editor_undo_limits();

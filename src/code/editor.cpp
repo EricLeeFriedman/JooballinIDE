@@ -433,6 +433,30 @@ static void editor_replace_raw(EditorBuffer* e, u32 from, u32 to, String text) {
     ++e->version;
 }
 
+// Replaces [from, to) with `text` when neither holds a line break, leaving
+// the line index for editor_relines to bring up to date once for many edits
+// (one by one it would shift every later line each time).
+static void editor_replace_text(EditorBuffer* e, u32 from, u32 to, String text) {
+    editor_move_gap(e, from);
+    e->gap_end += to - from;
+    memcpy(e->data + e->gap_start, text.data, text.len);
+    e->gap_start += text.len;
+    ++e->version;
+}
+
+// Brings the line index up to date after editor_replace_text calls that
+// changed only [lo, hi) (in the new text), growing it by `delta` bytes.
+// Line starts up to `lo` hold; those inside are found again; later ones shift.
+static void editor_relines(EditorBuffer* e, u32 lo, u32 hi, s64 delta) {
+    u32 line = editor_line_of(e, lo);
+    u32 length = editor_length(e);
+    hi = MIN(hi, length);
+    for (u32 p = lo; p < hi; ++p) {
+        if (editor_byte(e, p) == '\n' && line + 1 < e->line_count) e->line_starts[++line] = p + 1;
+    }
+    for (u32 i = line + 1; i < e->line_count; ++i) e->line_starts[i] = (u32)((s64)e->line_starts[i] + delta);
+}
+
 u32 editor_append(EditorBuffer* e, String text) {
     // A text too large for half the buffer keeps its newest whole lines (or
     // the end of a line longer than that).
@@ -577,9 +601,19 @@ static u32 editor_map(const EditorEditList* list, u32 p, b32 selection_end) {
     return (u32)((s64)p + delta);
 }
 
+// How editor_apply_list logs: by default each list is a new undo group (or
+// joins open typing). A command too large for one list applies several:
+// the later ones join the first's group, and when the whole command cannot
+// be logged none of them is.
+enum EditorApplyFlags {
+    EDITOR_APPLY_JOIN = 1,       // add to the newest group
+    EDITOR_APPLY_UNLOGGED = 2,   // the history was already ended for this command
+    EDITOR_APPLY_KEEP_LINES = 4, // no line breaks change; the caller calls editor_relines once
+};
+
 // Applies an edit list as one undo group, moving every caret through it.
 // Returns 0 (changing nothing) when it does not fit.
-static b32 editor_apply_list(EditorBuffer* e, const EditorEditList* list, u32 kind) {
+static b32 editor_apply_list(EditorBuffer* e, const EditorEditList* list, u32 kind, u32 flags) {
     u32 count = list->count;
     if (count == 0) return 1;
     // Does it fit?
@@ -587,13 +621,19 @@ static b32 editor_apply_list(EditorBuffer* e, const EditorEditList* list, u32 ki
     s64 lines = 0;
     u64 undo_bytes = 0;
     b32 any = 0;
+    b32 breaks = 0;   // an edit adds or removes a line break
     for (u32 i = 0; i < count; ++i) {
         EditorEdit edit = editor_edit_at(list, i);
         growth += (s64)edit.text.len - (s64)(edit.to - edit.from);
         for (u32 k = 0; k < edit.text.len; ++k) {
-            if (edit.text.data[k] == '\n') ++lines;
+            if (edit.text.data[k] == '\n') {
+                ++lines;
+                breaks = 1;
+            }
         }
-        lines -= editor_count_breaks(e, edit.from, edit.to);
+        u32 removed_breaks = editor_count_breaks(e, edit.from, edit.to);
+        lines -= removed_breaks;
+        if (removed_breaks) breaks = 1;
         undo_bytes += (u64)(edit.to - edit.from) + edit.text.len;
         if (edit.to > edit.from || edit.text.len) any = 1;
     }
@@ -606,8 +646,10 @@ static b32 editor_apply_list(EditorBuffer* e, const EditorEditList* list, u32 ki
     b32 join = e->group_open && e->group_kind == kind && kind != EDITOR_GROUP_OTHER && e->undo_position == e->undo_count &&
                e->undo_position > 0;
     // (A log too small for it ends the history; the edit is still made.)
-    b32 logged = e->undo_capacity && editor_undo_room(e, count, (u32)MIN(undo_bytes, (u64)0xFFFFFFFFu));
+    b32 logged = !(flags & EDITOR_APPLY_UNLOGGED) && e->undo_capacity &&
+                 editor_undo_room(e, count, (u32)MIN(undo_bytes, (u64)0xFFFFFFFFu));
     if (join && (!logged || e->undo_count == 0 || e->undo[e->undo_count - 1].group != e->group)) join = 0;
+    if (flags & EDITOR_APPLY_JOIN) join = 1;
     if (!join) ++e->group;
     // New caret places, computed in the old coordinates.
     for (u32 i = 0; i < e->caret_count; ++i) {
@@ -632,8 +674,10 @@ static b32 editor_apply_list(EditorBuffer* e, const EditorEditList* list, u32 ki
             memcpy(e->undo_text + e->undo_text_used + record->removed, edit.text.data, edit.text.len);
             e->undo_text_used += record->removed + record->inserted;
         }
-        editor_replace_raw(e, edit.from, edit.to, edit.text);
+        if (breaks) editor_replace_raw(e, edit.from, edit.to, edit.text);
+        else editor_replace_text(e, edit.from, edit.to, edit.text);
     }
+    if (!breaks && !(flags & EDITOR_APPLY_KEEP_LINES)) editor_relines(e, editor_edit_at(list, 0).from, (u32)((s64)editor_edit_at(list, count - 1).to + growth), growth);
     if (logged) e->undo_position = e->undo_count;
     e->group_kind = kind;
     e->group_open = kind != EDITOR_GROUP_OTHER;
@@ -646,7 +690,16 @@ static b32 editor_apply(EditorBuffer* e, EditorEdit* edits, u32 count, u32 kind)
     memset(&list, 0, sizeof(list));
     list.edits = edits;
     list.count = count;
-    return editor_apply_list(e, &list, kind);
+    return editor_apply_list(e, &list, kind, 0);
+}
+
+// One part of a command split over several edit lists (see EditorApplyFlags).
+static void editor_apply_part(EditorBuffer* e, EditorEdit* edits, u32 count, u32 flags) {
+    EditorEditList list;
+    memset(&list, 0, sizeof(list));
+    list.edits = edits;
+    list.count = count;
+    editor_apply_list(e, &list, EDITOR_GROUP_OTHER, flags);
 }
 
 b32 editor_replace_ranges(EditorBuffer* e, const u32* starts, u32 count, u32 length, String text) {
@@ -668,12 +721,22 @@ b32 editor_replace_ranges(EditorBuffer* e, const u32* starts, u32 count, u32 len
     list.text = text;
     list.count = count;
     e->group_open = 0;
-    return editor_apply_list(e, &list, EDITOR_GROUP_OTHER);
+    return editor_apply_list(e, &list, EDITOR_GROUP_OTHER, 0);
 }
+
+// What a group's replay changed, for editor_relines when no record holds a
+// line break: [lo, hi) of the new text, grown by `delta` bytes.
+struct EditorReplayRange {
+    b32 text_only;
+    b32 one_caret;   // too many records for a caret each: select [lo, hi) after
+    u32 lo;
+    u32 hi;
+    s64 delta;
+};
 
 // Applies one undo record backwards (undo) or forwards (redo), shifting the
 // carets and adding one where the change happened.
-static void editor_replay(EditorBuffer* e, const EditorUndo* r, b32 undo) {
+static void editor_replay(EditorBuffer* e, const EditorUndo* r, b32 undo, EditorReplayRange* range) {
     String removed = str_make(e->undo_text + r->text, r->removed);
     String inserted = str_make(e->undo_text + r->text + r->removed, r->inserted);
     String put = undo ? removed : inserted;
@@ -681,7 +744,7 @@ static void editor_replay(EditorBuffer* e, const EditorUndo* r, b32 undo) {
     s64 delta = (s64)put.len - (s64)take;
     // Carets after the change shift; carets inside it (or right at an
     // insertion) end up after the new text.
-    for (u32 i = 0; i < e->caret_count; ++i) {
+    for (u32 i = 0; i < e->caret_count && !range->one_caret; ++i) {
         EditorCaret* c = &e->carets[i];
         u32* ends[2] = { &c->head, &c->anchor };
         for (u32 k = 0; k < 2; ++k) {
@@ -690,41 +753,85 @@ static void editor_replay(EditorBuffer* e, const EditorUndo* r, b32 undo) {
             *ends[k] = p >= r->position + take ? (u32)((s64)p + delta) : r->position + put.len;
         }
     }
-    editor_replace_raw(e, r->position, r->position + take, put);
-    if (e->caret_count < EDITOR_MAX_CARETS) {
+    if (range->text_only) {
+        editor_replace_text(e, r->position, r->position + take, put);
+        u32 end = r->position + put.len;
+        if (range->hi > r->position && r->position + take <= range->hi) {
+            range->hi = (u32)MAX((s64)range->hi + delta, (s64)end);
+        } else {
+            range->hi = MAX(range->hi, end);
+        }
+        range->lo = MIN(range->lo, r->position);
+        range->delta += delta;
+    } else {
+        editor_replace_raw(e, r->position, r->position + take, put);
+    }
+    if (e->caret_count < EDITOR_MAX_CARETS && !range->one_caret) {
         EditorCaret* c = &e->carets[e->caret_count++];
         c->head = c->anchor = r->position + put.len;
         c->goal_x = -1.0f;
     }
 }
 
-b32 editor_undo(EditorBuffer* e) {
-    if (e->undo_position == 0) return 0;
-    u32 group = e->undo[e->undo_position - 1].group;
+// Replays the newest done group backwards (undo) or the next one forwards
+// (redo).
+static void editor_replay_group(EditorBuffer* e, b32 undo) {
+    u32 first = e->undo_position;
+    u32 end = e->undo_position;
+    if (undo) {
+        u32 group = e->undo[end - 1].group;
+        while (first > 0 && e->undo[first - 1].group == group) --first;
+    } else {
+        u32 group = e->undo[first].group;
+        while (end < e->undo_count && e->undo[end].group == group) ++end;
+    }
+    // Without a line break in any record, the line index is fixed once.
+    EditorReplayRange range;
+    memset(&range, 0, sizeof(range));
+    range.text_only = 1;
+    range.lo = INVALID_INDEX;
+    for (u32 i = first; i < end && range.text_only; ++i) {
+        const EditorUndo* r = &e->undo[i];
+        const char* text = e->undo_text + r->text;
+        for (u32 k = 0; k < r->removed + r->inserted; ++k) {
+            if (text[k] == '\n') {
+                range.text_only = 0;
+                break;
+            }
+        }
+    }
+    // A group with more records than carets (indenting thousands of lines)
+    // comes back as one selection of everything it changed.
+    range.one_caret = range.text_only && end - first > EDITOR_MAX_CARETS;
     e->caret_count = 0;
     e->primary = 0;
-    while (e->undo_position > 0 && e->undo[e->undo_position - 1].group == group) {
-        editor_replay(e, &e->undo[--e->undo_position], 1);
+    if (undo) {
+        for (u32 i = end; i-- > first;) editor_replay(e, &e->undo[i], 1, &range);
+        e->undo_position = first;
+    } else {
+        for (u32 i = first; i < end; ++i) editor_replay(e, &e->undo[i], 0, &range);
+        e->undo_position = end;
+    }
+    if (range.text_only && range.lo != INVALID_INDEX) editor_relines(e, range.lo, range.hi, range.delta);
+    if (range.one_caret && range.lo != INVALID_INDEX) {
+        u32 hi = MIN(range.hi, editor_length(e));
+        editor_set_caret(e, editor_line_end(e, editor_line_of(e, hi)), range.lo);
     }
     e->primary = e->caret_count ? e->caret_count - 1 : 0;
     if (e->caret_count == 0) editor_set_caret(e, 0, 0);
     e->group_open = 0;
     editor_normalize(e);
+}
+
+b32 editor_undo(EditorBuffer* e) {
+    if (e->undo_position == 0) return 0;
+    editor_replay_group(e, 1);
     return 1;
 }
 
 b32 editor_redo(EditorBuffer* e) {
     if (e->undo_position >= e->undo_count) return 0;
-    u32 group = e->undo[e->undo_position].group;
-    e->caret_count = 0;
-    e->primary = 0;
-    while (e->undo_position < e->undo_count && e->undo[e->undo_position].group == group) {
-        editor_replay(e, &e->undo[e->undo_position++], 0);
-    }
-    e->primary = e->caret_count ? e->caret_count - 1 : 0;
-    if (e->caret_count == 0) editor_set_caret(e, 0, 0);
-    e->group_open = 0;
-    editor_normalize(e);
+    editor_replay_group(e, 0);
     return 1;
 }
 
@@ -1295,36 +1402,92 @@ b32 editor_indent(EditorBuffer* e, b32 outdent, u32 tab_size) {
         return editor_apply(e, edits, count, EDITOR_GROUP_OTHER);
     }
     // Every line touched by a caret (a selection ending at a line start does
-    // not touch that line), each once.
-    u32 last_line = INVALID_INDEX;
-    for (u32 i = 0; i < e->caret_count && count < EDITOR_MAX_CARETS; ++i) {
+    // not touch that line), each once: [first, last] per caret, in the
+    // scratch area. Indenting keeps every line number, so these hold while
+    // the edits are made.
+    u32* ranges = (u32*)e->scratch;
+    for (u32 i = 0; i < e->caret_count; ++i) {
         const EditorCaret* c = &e->carets[i];
         u32 first = editor_line_of(e, editor_caret_start(c));
         u32 last = editor_line_of(e, editor_caret_end(c));
         if (last > first && editor_line_start(e, last) == editor_caret_end(c)) --last;
-        for (u32 line = first; line <= last && count < EDITOR_MAX_CARETS; ++line) {
-            if (line == last_line && last_line != INVALID_INDEX) continue;
-            last_line = line;
-            u32 start = editor_line_start(e, line);
-            if (outdent) {
-                u32 end = editor_line_end(e, line);
-                u32 p = start;
-                if (p < end && editor_byte(e, p) == '\t') {
-                    ++p;
-                } else {
-                    while (p < end && p - start < tab_size && editor_byte(e, p) == ' ') ++p;
+        ranges[2 * i] = first;
+        ranges[2 * i + 1] = last;
+    }
+    // First count the lines that change and the bytes involved, so that the
+    // whole command is checked (and refused whole) before anything changes.
+    // The edit list holds EDITOR_MAX_CARETS edits, so more lines are made in
+    // parts; the line index is brought up to date once at the end, and until
+    // then a line's start is its old start plus what earlier parts added.
+    u64 lines = 0;
+    u64 bytes = 0;
+    u32 flags = EDITOR_APPLY_KEEP_LINES;
+    s64 shift = 0;   // bytes the parts made so far added (or removed)
+    s64 part = 0;    // bytes the part being built adds (or removes)
+    u32 first_from = INVALID_INDEX;   // old offsets of the first and last edits
+    u32 last_to = 0;
+    for (u32 pass = 0; pass < 2; ++pass) {
+        u32 next_line = 0;
+        count = 0;
+        b32 started = 0;
+        for (u32 i = 0; i < e->caret_count; ++i) {
+            for (u32 line = MAX(ranges[2 * i], next_line); line <= ranges[2 * i + 1]; ++line) {
+                u32 old_start = e->line_starts[line];
+                u32 start = (u32)((s64)old_start + shift);
+                u32 end = editor_length(e);
+                if (line + 1 < e->line_count) {
+                    end = (u32)((s64)e->line_starts[line + 1] + shift) - 1;   // the '\n'
+                    if (end > start && editor_byte(e, end - 1) == '\r') --end;
                 }
-                if (p == start) continue;
+                u32 p = start;
+                if (outdent) {
+                    if (p < end && editor_byte(e, p) == '\t') {
+                        ++p;
+                    } else {
+                        while (p < end && p - start < tab_size && editor_byte(e, p) == ' ') ++p;
+                    }
+                    if (p == start) continue;
+                } else if (end == start) {
+                    continue;   // empty lines stay empty
+                }
+                if (pass == 0) {
+                    ++lines;
+                    bytes += outdent ? p - start : tab_size;
+                    continue;
+                }
+                if (first_from == INVALID_INDEX) first_from = old_start;
+                last_to = old_start + (p - start);
                 edits[count].from = start;
                 edits[count].to = p;
-                edits[count].text = str_make("", 0);
-            } else {
-                if (editor_line_end(e, line) == start) continue;   // empty lines stay empty
-                edits[count].from = edits[count].to = start;
-                edits[count].text = str_make(spaces, tab_size);
+                edits[count].text = outdent ? str_make("", 0) : str_make(spaces, tab_size);
+                part += outdent ? -(s64)(p - start) : (s64)tab_size;
+                if (++count == EDITOR_MAX_CARETS) {
+                    // The edit list is full: make these and go on in the same
+                    // undo group.
+                    editor_apply_part(e, edits, count, started ? flags | EDITOR_APPLY_JOIN : flags);
+                    started = 1;
+                    count = 0;
+                    shift += part;
+                    part = 0;
+                }
             }
-            ++count;
+            next_line = MAX(next_line, ranges[2 * i + 1] + 1);
+        }
+        if (pass == 0) {
+            if (lines == 0) return 1;
+            if (!outdent && bytes > editor_gap(e)) {
+                e->overflowed = 1;
+                return 0;
+            }
+            // One undo group for the whole command, or no history at all.
+            b32 logged = e->undo_capacity && lines <= 0xFFFFFFFFu && bytes <= 0xFFFFFFFFu &&
+                         editor_undo_room(e, (u32)lines, (u32)bytes);
+            if (!logged) flags |= EDITOR_APPLY_UNLOGGED;
+        } else if (count) {
+            editor_apply_part(e, edits, count, started ? flags | EDITOR_APPLY_JOIN : flags);
+            shift += part;
         }
     }
-    return editor_apply(e, edits, count, EDITOR_GROUP_OTHER);
+    if (first_from != INVALID_INDEX) editor_relines(e, first_from, (u32)((s64)last_to + shift), shift);
+    return 1;
 }
