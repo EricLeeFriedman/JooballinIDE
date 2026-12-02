@@ -564,6 +564,7 @@ struct App {
     UiListView  errors_list;
     u32*        error_rows;          // BUILD_DIAGNOSTICS_CAPACITY
     u32         error_row_count;
+    u32         error_located;       // rows with a file and line (what F8 can open)
     u32         error_seen;          // diagnostics looked at
     u32         error_errors;        // of those: errors
     u32         error_warnings;      //           and warnings
@@ -2814,6 +2815,7 @@ static b32 app_error_list_sync(b32 refilter) {
     b32 changed = 0;
     if (refilter || count < g_app.error_seen) {
         g_app.error_row_count = 0;
+        g_app.error_located = 0;
         g_app.error_seen = 0;
         g_app.error_errors = 0;
         g_app.error_warnings = 0;
@@ -2826,6 +2828,7 @@ static b32 app_error_list_sync(b32 refilter) {
         else ++g_app.error_warnings;
         if (app_error_filtered(g) && g_app.error_row_count < BUILD_DIAGNOSTICS_CAPACITY) {
             g_app.error_rows[g_app.error_row_count++] = i;
+            if (g->line) ++g_app.error_located;
         }
         changed = 1;
     }
@@ -2836,6 +2839,7 @@ static b32 app_error_list_sync(b32 refilter) {
 // A new build starts with an empty list.
 static void app_error_list_reset(void) {
     g_app.error_row_count = 0;
+    g_app.error_located = 0;
     g_app.error_seen = 0;
     g_app.error_errors = 0;
     g_app.error_warnings = 0;
@@ -7213,9 +7217,9 @@ static u32 app_build_ui(Ui* ui, UiRect screen) {
         { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
         { STR("&Output"), STR("Ctrl+Alt+O"), APP_CMD_SHOW_OUTPUT, 0, 0, 0 },
         { STR("Error L&ist"), STR(""), APP_CMD_SHOW_ERROR_LIST, 0, 0, 0 },
-        { STR("Ne&xt Error"), STR("F8"), APP_CMD_NEXT_ERROR, g_app.error_row_count ? 0u : (u32)UI_MENU_DISABLED, 0, 0 },
+        { STR("Ne&xt Error"), STR("F8"), APP_CMD_NEXT_ERROR, g_app.error_located ? 0u : (u32)UI_MENU_DISABLED, 0, 0 },
         { STR("Pre&vious Error"), STR("Shift+F8"), APP_CMD_PREVIOUS_ERROR,
-          g_app.error_row_count ? 0u : (u32)UI_MENU_DISABLED, 0, 0 },
+          g_app.error_located ? 0u : (u32)UI_MENU_DISABLED, 0, 0 },
     };
     // Git: what the repository holding the solution allows now.
     const GitState* git = &g_app.git_state;

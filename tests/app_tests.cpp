@@ -2414,7 +2414,7 @@ static void test_shell_build(void) {
     CHECK(errors_panel != INVALID_INDEX && dock_panel_shown(&g_app.dock, errors_panel));
     CHECK(errors_panel != INVALID_INDEX &&
           g_app.dock.panel_node[errors_panel] == g_app.dock.panel_node[dock_find(&g_app.dock, APP_PANEL_OUTPUT, 0)]);
-    CHECK(g_app.error_row_count == 2 && g_app.error_errors == 1 && g_app.error_warnings == 1);
+    CHECK(g_app.error_row_count == 2 && g_app.error_located == 2 && g_app.error_errors == 1 && g_app.error_warnings == 1);
     char cell[64];
     CHECK(app_error_cell(0, 0, 0, cell, sizeof(cell)) == STR("Error"));
     CHECK(app_error_cell(0, 0, 1, cell, sizeof(cell)) == STR("C2065"));
