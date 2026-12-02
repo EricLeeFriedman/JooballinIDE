@@ -331,9 +331,6 @@ static void shell_held_ctrl_tab(b32 shift) {
     SendMessageW(g_app.window.hwnd, WM_KEYDOWN, VK_TAB, 0);
     set_key_down(VK_SHIFT, 0);
     settle_shell();
-    printf("shell: held ctrl+tab: command %u, active panel %u, cycling %u, cycle %u, ctrl %d\n", g_app.last_command,
-           g_app.dock.active_document, (u32)g_app.dock.recent_cycling, g_app.dock.recent_cycle,
-           (int)GetKeyState(VK_CONTROL));
 }
 
 // Center of item `index` of popup `level` as last drawn.
@@ -797,12 +794,15 @@ static void test_shell_solution(void) {
         SendMessageW(hwnd, WM_KEYUP, VK_CONTROL, 0);
         settle_shell();
         CHECK(app_active_document() == user && ui_has_focus(&g_app.ui, app_document_id(user)));
-        // Holding Ctrl, each Tab goes one further (two documents wrap
-        // around) and the cycle lasts until Ctrl is released.
+        // Holding Ctrl, each Tab goes one further back in the order the
+        // documents were used (the third is the tab opened before them), and
+        // the cycle lasts until Ctrl is released.
+        CHECK(g_app.dock.recent_count >= 3);
+        u32 third = g_app.dock.recent[2];
         shell_held_ctrl_tab(0);
         CHECK(app_active_document() == doc && g_app.dock.recent_cycling);
         shell_held_ctrl_tab(0);
-        CHECK(app_active_document() == user && g_app.dock.recent_cycling);
+        CHECK(g_app.dock.active_document == third && g_app.dock.recent_cycling);
         shell_held_ctrl_tab(1);
         CHECK(g_app.last_command == APP_CMD_PREVIOUS_DOCUMENT && app_active_document() == doc);
         CHECK(g_app.dock.recent_cycling);
