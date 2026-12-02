@@ -68,6 +68,11 @@
 // to run. Paths go to Git as literal paths, after "--", so a file's name is
 // never taken for an option or a pattern.
 //
+// Create Git Repository (git_publish.h): the worker makes a repository for
+// the solution's folder when there is none, commits it with Visual Studio's
+// .gitignore, has GitHub make the repository (through curl, with Git
+// Credential Manager's sign-in) and pushes to it.
+//
 // The worker also reads files for the UI (the open documents, again, after
 // a command changed the working tree), so the UI never touches the disk.
 //
@@ -221,6 +226,7 @@ enum GitOp {
     GIT_OP_UNDO,         // undo a file's changes: back to HEAD, or deleted when untracked
     GIT_OP_COMMIT,       // commit what is staged
     GIT_OP_COMMIT_ALL,   // stage every change, then commit
+    GIT_OP_PUBLISH,      // Create Git Repository: the argument is git_publish_format's text
     GIT_OP_COUNT,
 };
 
@@ -392,6 +398,8 @@ struct GitReport {
     b32  accounts_known;     // Git Credential Manager answered
     u32  clones;             // counts the clones that succeeded
     char cloned[GIT_PATH_CAPACITY];   // the folder the last of them went into
+    u32  publishes;          // counts the repositories Create Git Repository made on GitHub
+    char published[GIT_URL_CAPACITY];   // the last one's page (https://github.com/owner/name)
 };
 
 // The diffs the worker makes, each with its own text.
@@ -419,6 +427,8 @@ struct GitWorker {
     void*             user;
     char              git[GIT_PATH_CAPACITY];   // the git command line prefix
     u32               git_len;
+    char              curl[GIT_PATH_CAPACITY];  // the curl command line prefix (Create Git Repository)
+    u32               curl_len;
 
     // Under `lock`: the newest request.
     u32   request_op;
@@ -469,6 +479,9 @@ struct GitWorker {
     char* status_text;       // Git Changes' git status output (GIT_STATUS_CAPACITY)
     u32   status_len;
     b32   status_truncated;
+    char  secret[2048];      // git credential fill's output (wiped after use)
+    u32   secret_len;
+    char  config[8192];      // curl's configuration, with the token (wiped after use)
     char  out_last[512];     // the last line of output that was not empty
     u32   out_last_len;
     u32   capture;           // what the output lines feed (the worker's GitCapture)
@@ -490,9 +503,9 @@ struct GitWorker {
 // The memory git_worker_init carves from its arena.
 u64  git_worker_memory_required(void);
 // Carves the worker's memory from `arena` and starts the thread (at
-// start-up). `git` is the command that runs Git (empty: "git"). `notify`
-// may be null.
-b32  git_worker_init(GitWorker* w, Arena* arena, String git, void (*notify)(void* user), void* user);
+// start-up). `git` is the command that runs Git (empty: "git"), `curl` the
+// one that runs curl (empty: "curl"). `notify` may be null.
+b32  git_worker_init(GitWorker* w, Arena* arena, String git, String curl, void (*notify)(void* user), void* user);
 void git_worker_shutdown(GitWorker* w);
 // Posts an op on the repository holding `folder` (the solution's; empty
 // for none: the state becomes "no repository"). GIT_OP_REFRESH does not

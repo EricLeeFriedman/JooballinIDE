@@ -438,6 +438,11 @@ b32 update_curl_config(const UpdateRequest* r, char* out, u32 capacity, u32* len
     if (ok && r->github_api) ok = update_put_header(out, capacity, length, STR("X-GitHub-Api-Version"), STR("2022-11-28"));
     if (ok && r->etag.len) ok = update_put_header(out, capacity, length, STR("If-None-Match"), r->etag);
     if (ok && r->form.len) ok = update_put_value(out, capacity, length, STR("data"), r->form);
+    if (ok && r->json.len) {
+        // data-raw: a body starting with '@' is never taken for a file name.
+        ok = !r->form.len && update_put_header(out, capacity, length, STR("Content-Type"), STR("application/json")) &&
+             update_put_value(out, capacity, length, STR("data-raw"), r->json);
+    }
     if (ok && r->output.len) {
         ok = update_put_value(out, capacity, length, STR("output"), r->output) &&
              update_put_value(out, capacity, length, STR("write-out"), STR("%{http_code}"));

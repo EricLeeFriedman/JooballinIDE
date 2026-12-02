@@ -46,6 +46,7 @@
 #include "ide/build.h"
 #include "ide/debugger.h"
 #include "ide/scaffold.h"
+#include "ide/git_publish.h"
 #include "code/dotnet.h"
 #include "render/draw.h"
 #include "ide/reveal.h"
@@ -14567,7 +14568,7 @@ static void test_git_worker(void) {
     Arena scratch;
     arena_init(&scratch, scratch_block, sizeof(scratch_block), "scratch");
     static GitWorker w;
-    CHECK(git_worker_init(&w, &arena, STR(""), test_git_notify, 0));
+    CHECK(git_worker_init(&w, &arena, STR(""), STR(""), test_git_notify, 0));
     static GitState state;
     static GitReport report;
     u32 version = 0;
@@ -14860,7 +14861,7 @@ static void test_git_worker(void) {
     // still come from the repository's files.
     static GitWorker missing;
     arena_init(&arena, block, sizeof(block), "git worker 2");
-    CHECK(git_worker_init(&missing, &arena, STR("jooballin-no-such-git-program"), 0, 0));
+    CHECK(git_worker_init(&missing, &arena, STR("jooballin-no-such-git-program"), STR(""), 0, 0));
     CHECK(git_worker_post(&missing, GIT_OP_SWITCH, folder, STR("feature/login")));
     CHECK(test_git_wait(&missing));
     u32 missing_version = 0;
@@ -14893,7 +14894,7 @@ static void test_git_worker_cancel(void) {
     CHECK(platform_append_argument(git, &length, sizeof(git), g_self));
     CHECK(platform_append_argument(git, &length, sizeof(git), STR("--fake-git")));
     static GitWorker w;
-    CHECK(git_worker_init(&w, &arena, str_make(git, length), 0, 0));
+    CHECK(git_worker_init(&w, &arena, str_make(git, length), STR(""), 0, 0));
     CHECK(!git_worker_busy(&w));
     CHECK(git_worker_post(&w, GIT_OP_SIGN_IN, STR(""), STR("")));
     for (u32 i = 0; i < 1000 && !atomic_load_u32(&w.process_live); ++i) platform_sleep_ms(5);
@@ -14925,6 +14926,404 @@ static void test_git_worker_cancel(void) {
     CHECK(git_worker_take(&w, &version, &state, &report));
     CHECK(report.op == GIT_OP_SIGN_IN && report.code == GIT_RESULT_OK);
     git_worker_shutdown(&w);
+}
+
+// ---------------------------------------------------------------------------
+// Create Git Repository (git_publish.h).
+
+static void test_git_publish_fields(void) {
+    // The request survives the trip to the worker; anything else is refused.
+    GitPublish p;
+    memset(&p, 0, sizeof(p));
+    p.is_private = 1;
+    memcpy(p.account, "octo", 4);
+    p.account_len = 4;
+    memcpy(p.name, "Game", 4);
+    p.name_len = 4;
+    const char* description = "A game \"with\" quotes \\ and UTF-8 \xC3\xA9";
+    p.description_len = (u32)strlen(description);
+    memcpy(p.description, description, p.description_len);
+    char arg[GIT_ARG_CAPACITY];
+    u32 arg_len = git_publish_format(&p, arg, sizeof(arg));
+    CHECK(arg_len > 0);
+    static GitPublish back;
+    CHECK(git_publish_parse(str_make(arg, arg_len), &back));
+    CHECK(back.is_private && str_make(back.account, back.account_len) == STR("octo"));
+    CHECK(str_make(back.name, back.name_len) == STR("Game"));
+    CHECK(str_make(back.description, back.description_len) == str_cstr(description));
+    CHECK(git_publish_parse(STR("public\n\nGame\n"), &back) && !back.is_private && back.account_len == 0 &&
+          back.description_len == 0);
+    CHECK(!git_publish_parse(STR("public\n\nGame"), &back));             // a line missing
+    CHECK(!git_publish_parse(STR("secret\n\nGame\n"), &back));           // not public or private
+    CHECK(!git_publish_parse(STR("public\n\nmy game\n"), &back));        // GitHub allows no spaces
+    CHECK(!git_publish_parse(STR("public\n\nGame\nline\nbreak"), &back)); // one line of description
+    CHECK(!git_publish_parse(STR("public\n-octo\nGame\n"), &back));      // not a login
+    CHECK(!git_publish_parse(str_make("", 0), &back));
+    CHECK(back.name_len == 0);   // a refused request leaves nothing
+
+    CHECK(git_publish_fields_check(STR(""), STR("Game.Core_2-x"), STR("")) == 0);
+    CHECK(git_publish_fields_check(STR(""), STR(""), STR("")) != 0);
+    CHECK(git_publish_fields_check(STR(""), STR("."), STR("")) != 0);
+    CHECK(git_publish_fields_check(STR(""), STR(".."), STR("")) != 0);
+    CHECK(git_publish_fields_check(STR(""), STR("a/b"), STR("")) != 0);
+    CHECK(git_publish_fields_check(STR("not a login"), STR("Game"), STR("")) != 0);
+    char long_name[101];
+    memset(long_name, 'a', sizeof(long_name));
+    CHECK(git_publish_fields_check(STR(""), str_make(long_name, 100), STR("")) == 0);
+    CHECK(git_publish_fields_check(STR(""), str_make(long_name, 101), STR("")) != 0);
+    static char long_description[400];
+    memset(long_description, 'd', sizeof(long_description));
+    CHECK(git_publish_fields_check(STR(""), STR("Game"), str_make(long_description, 350)) == 0);
+    CHECK(git_publish_fields_check(STR(""), STR("Game"), str_make(long_description, 351)) != 0);
+    CHECK(git_publish_fields_check(STR(""), STR("Game"), STR("tab\there")) != 0);
+
+    // The default name is the solution's, as GitHub would make it.
+    char name[GIT_PUBLISH_NAME_CAPACITY];
+    CHECK(git_publish_default_name(STR("Game"), name, sizeof(name)) == 4 && str_cstr(name) == STR("Game"));
+    CHECK(git_publish_default_name(STR("My Cool  Game!"), name, sizeof(name)) && str_cstr(name) == STR("My-Cool-Game"));
+    CHECK(git_publish_default_name(STR("  (Engine) "), name, sizeof(name)) && str_cstr(name) == STR("Engine"));
+    CHECK(git_publish_default_name(STR("\xE6\xB8\xB8\xE6\x88\x8F"), name, sizeof(name)) == 0 && name[0] == 0);
+    CHECK(git_publish_default_name(STR(".."), name, sizeof(name)) == 0);
+    CHECK(git_publish_default_name(str_make(long_name, 101), name, sizeof(name)) == 100);
+    CHECK(git_publish_default_name(STR("Game"), name, 3) == 2 && str_cstr(name) == STR("Ga"));
+
+    // Visual Studio's .gitignore and .gitattributes.
+    String ignore = git_publish_gitignore();
+    CHECK(str_find(ignore, STR("\n.vs/\n"), 0) != INVALID_INDEX);
+    CHECK(str_find(ignore, STR("\n[Dd]ebug/\n"), 0) != INVALID_INDEX);
+    CHECK(str_find(ignore, STR("\n[Rr]elease/\n"), 0) != INVALID_INDEX);
+    CHECK(str_find(ignore, STR("\n*.user\n"), 0) != INVALID_INDEX);
+    CHECK(str_find(ignore, STR("\nipch/\n"), 0) != INVALID_INDEX);
+    CHECK(ignore.len > 4000 && ignore.data[ignore.len - 1] == '\n');
+    CHECK(str_find(git_publish_gitattributes(), STR("* text=auto\n"), 0) != INVALID_INDEX);
+}
+
+static void test_git_publish_credentials_and_api(void) {
+    char text[512];
+    u32 n = git_publish_credential_input(STR("octo"), text, sizeof(text));
+    CHECK(str_make(text, n) == STR("protocol=https\nhost=github.com\nusername=octo\n\n"));
+    n = git_publish_credential_input(STR(""), text, sizeof(text));
+    CHECK(str_make(text, n) == STR("protocol=https\nhost=github.com\n\n"));
+    CHECK(git_publish_credential_input(STR("evil\nhost=x"), text, sizeof(text)) == 0);
+    CHECK(git_publish_credential_input(STR("octo"), text, 8) == 0);
+
+    char token[GIT_PUBLISH_TOKEN_CAPACITY];
+    n = git_publish_credential_token(STR("protocol=https\r\nhost=github.com\r\nusername=octo\r\npassword=gho_Abc_123\r\n"),
+                                     token, sizeof(token));
+    CHECK(str_make(token, n) == STR("gho_Abc_123"));
+    CHECK(git_publish_credential_token(STR("username=octo\n"), token, sizeof(token)) == 0);
+    CHECK(git_publish_credential_token(STR("password=\n"), token, sizeof(token)) == 0);
+    CHECK(git_publish_credential_token(STR("password=a b\n"), token, sizeof(token)) == 0);   // not a token
+    CHECK(git_publish_credential_token(STR("password=abc\n"), token, 3) == 0);               // does not fit
+    CHECK(git_publish_credential_token(str_make("", 0), token, sizeof(token)) == 0 && token[0] == 0);
+
+    GitPublish p;
+    memset(&p, 0, sizeof(p));
+    memcpy(p.name, "Game", 4);
+    p.name_len = 4;
+    memcpy(p.description, "say \"hi\" \\o/", 12);
+    p.description_len = 12;
+    char json[1024];
+    n = git_publish_json(&p, json, sizeof(json));
+    CHECK(str_make(json, n) == STR("{\"name\":\"Game\",\"description\":\"say \\\"hi\\\" \\\\o/\",\"private\":false}"));
+    p.is_private = 1;
+    n = git_publish_json(&p, json, sizeof(json));
+    CHECK(str_find(str_make(json, n), STR(",\"private\":true}"), 0) != INVALID_INDEX);
+    CHECK(git_publish_json(&p, json, 20) == 0 && json[0] == 0);
+    n = git_publish_json(&p, json, sizeof(json));
+
+    // curl gets the body as it is, as JSON.
+    UpdateRequest r;
+    memset(&r, 0, sizeof(r));
+    r.url = STR("https://api.github.com/user/repos");
+    r.token = STR("gho_abc");
+    r.github_api = 1;
+    r.json = str_make(json, n);
+    char config[UPDATE_CONFIG_CAPACITY];
+    u32 length = 0;
+    CHECK(update_curl_config(&r, config, sizeof(config), &length));
+    String c = str_make(config, length);
+    CHECK(str_find(c, STR("header = \"Content-Type: application/json\"\n"), 0) != INVALID_INDEX);
+    CHECK(str_find(c, STR("data-raw = \"{\\\"name\\\":\\\"Game\\\""), 0) != INVALID_INDEX);
+    CHECK(str_find(c, STR("header = \"Authorization: Bearer gho_abc\"\n"), 0) != INVALID_INDEX);
+    r.form = STR("a=b");   // one body only
+    CHECK(!update_curl_config(&r, config, sizeof(config), &length) && length == 0);
+
+    // GitHub's answers.
+    static u8 arena_block[KB(64)];
+    Arena arena;
+    arena_init(&arena, arena_block, sizeof(arena_block), "publish");
+    char url[GIT_URL_CAPACITY], web[GIT_URL_CAPACITY], message[GIT_MESSAGE_CAPACITY];
+    CHECK(git_publish_response(&arena, 201,
+                               STR("{\"id\":1,\"html_url\":\"https://github.com/octo/Game\",\"clone_url\":"
+                                   "\"https://github.com/octo/Game.git\",\"private\":true}"),
+                               url, sizeof(url), web, sizeof(web), message, sizeof(message)));
+    CHECK(str_cstr(url) == STR("https://github.com/octo/Game.git") && str_cstr(web) == STR("https://github.com/octo/Game"));
+    CHECK(arena.used == 0);   // restored
+    // A clone URL anywhere but github.com over https is not given to Git.
+    CHECK(!git_publish_response(&arena, 201, STR("{\"clone_url\":\"https://evil.example/octo/Game.git\"}"), url,
+                                sizeof(url), web, sizeof(web), message, sizeof(message)));
+    CHECK(url[0] == 0 && message[0] != 0);
+    CHECK(!git_publish_response(&arena, 201, STR("{\"clone_url\":\"https://github.com/a b.git\"}"), url, sizeof(url), web,
+                                sizeof(web), message, sizeof(message)));
+    CHECK(!git_publish_response(&arena, 201, STR("{\"clone_url\":\"--upload-pack=x.git\"}"), url, sizeof(url), web,
+                                sizeof(web), message, sizeof(message)));
+    CHECK(!git_publish_response(&arena, 201, STR("{\"clone_url"), url, sizeof(url), web, sizeof(web), message,
+                                sizeof(message)));
+    CHECK(!git_publish_response(&arena, 422,
+                                STR("{\"message\":\"Repository creation failed.\",\"errors\":[{\"resource\":"
+                                    "\"Repository\",\"code\":\"custom\",\"field\":\"name\",\"message\":\"name already "
+                                    "exists on this account\"}]}"),
+                                url, sizeof(url), web, sizeof(web), message, sizeof(message)));
+    CHECK(str_find(str_cstr(message), STR("name already exists on this account"), 0) != INVALID_INDEX);
+    CHECK(!git_publish_response(&arena, 401, STR("{\"message\":\"Bad credentials\"}"), url, sizeof(url), web, sizeof(web),
+                                message, sizeof(message)));
+    CHECK(str_find(str_cstr(message), STR("sign in"), 0) != INVALID_INDEX);
+    CHECK(!git_publish_response(&arena, 0, str_make("", 0), url, sizeof(url), web, sizeof(web), message, sizeof(message)));
+    CHECK(message[0] != 0);
+    // GitHub's words never bring control characters along.
+    CHECK(!git_publish_response(&arena, 500, STR("{\"message\":\"bad\\nline\\u0007\"}"), url, sizeof(url), web,
+                                sizeof(web), message, sizeof(message)));
+    for (const char* m = message; *m; ++m) CHECK((u8)*m >= 0x20);
+    CHECK(arena.used == 0);
+
+    // When it can run: no repository yet, or one without an origin remote.
+    static GitState s;
+    memset(&s, 0, sizeof(s));
+    String arg = STR("private\n\nGame\n");
+    CHECK(git_op_check(GIT_OP_PUBLISH, &s, arg) == 0);
+    CHECK(git_op_check(GIT_OP_PUBLISH, &s, STR("private\n\nmy game\n")) != 0);
+    CHECK(git_op_progress(GIT_OP_PUBLISH)[0] != 0);
+    String args[GIT_MAX_ARGUMENTS];
+    CHECK(git_op_arguments(GIT_OP_PUBLISH, 0, &s, arg, args, ARRAY_COUNT(args)) == 0);   // the worker's own steps
+    s.found = 1;
+    memcpy(s.head, "main", 5);
+    s.head_len = 4;
+    CHECK(git_op_check(GIT_OP_PUBLISH, &s, arg) == 0);
+    memcpy(s.push_remote, "upstream", 9);
+    s.push_remote_len = 8;
+    CHECK(git_op_check(GIT_OP_PUBLISH, &s, arg) == 0);   // origin is free
+    memcpy(s.push_remote, "origin", 7);
+    s.push_remote_len = 6;
+    CHECK(git_op_check(GIT_OP_PUBLISH, &s, arg) != 0);
+    s.push_remote_len = 0;
+    s.detached = 1;
+    CHECK(git_op_check(GIT_OP_PUBLISH, &s, arg) != 0);
+}
+
+static void fake_binary_stdio(void);
+
+// Stands in for Git with GitHub behind it: `--fake-github-git ARGS` answers
+// git credential fill with a token, Git Credential Manager's account list
+// with "octo" and push with a line; everything else runs the real Git
+// (with an identity to commit with).
+static int fake_github_git(int argc, char** argv) {
+    fake_binary_stdio();
+    b32 credential = 0, fill = 0;
+    for (int i = 2; i < argc; ++i) {
+        if (strcmp(argv[i], "credential") == 0) credential = 1;
+        if (credential && strcmp(argv[i], "fill") == 0) fill = 1;
+    }
+    if (fill) {
+        static char input[4096];
+        u32 got = (u32)fread(input, 1, sizeof(input) - 1, stdin);
+        input[got] = 0;
+        if (!strstr(input, "host=github.com\n")) return 1;
+        fputs("protocol=https\nhost=github.com\nusername=octo\npassword=gho_faketoken42\n", stdout);
+        return 0;
+    }
+    if (argc > 2 && strcmp(argv[2], "credential-manager") == 0) {
+        fputs("octo\n", stdout);
+        return 0;
+    }
+    if (argc > 2 && strcmp(argv[2], "push") == 0) {
+        fputs("fake push to GitHub\n", stdout);
+        return 0;
+    }
+    static char line[8192];
+    u32 length = 0;
+    memcpy(line, "git", 4);
+    length = 3;
+    const char* identity[] = { "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false" };
+    for (u32 i = 0; i < ARRAY_COUNT(identity); ++i) {
+        if (!platform_append_argument(line, &length, sizeof(line), str_cstr(identity[i]))) return 2;
+    }
+    for (int i = 2; i < argc; ++i) {
+        if (!platform_append_argument(line, &length, sizeof(line), str_cstr(argv[i]))) return 2;
+    }
+    static u8 scratch_block[KB(256)];
+    Arena scratch;
+    arena_init(&scratch, scratch_block, sizeof(scratch_block), "fake git");
+    PlatformProcess p;
+    memset(&p, 0, sizeof(p));
+    if (!platform_process_start(&p, &scratch, str_make(line, length), str_make("", 0), PLATFORM_PROCESS_CAPTURE)) return 3;
+    char buffer[4096];
+    for (;;) {
+        b32 finished = 0;
+        u32 got = platform_process_read(&p, buffer, sizeof(buffer), 100, &finished);
+        if (got) fwrite(buffer, 1, got, stdout);
+        if (finished) break;
+    }
+    s32 code = 1;
+    platform_process_wait(&p, 0xFFFFFFFFu, &code);
+    platform_process_close(&p);
+    fflush(stdout);
+    return code;
+}
+
+// Create Git Repository from a folder with a solution and no repository:
+// the repository is made with Visual Studio's .gitignore and committed,
+// GitHub is asked (curl gets the token on its input), then origin is added
+// and pushed. A name GitHub refuses leaves the commit, so trying again
+// with another name only asks GitHub again.
+static void test_git_publish_worker(void) {
+    if (g_self.len == 0) return;
+    static u8 scratch_block[KB(256)];
+    Arena scratch;
+    arena_init(&scratch, scratch_block, sizeof(scratch_block), "scratch");
+    static u8 root_block[KB(16)];
+    Arena root_arena;
+    arena_init(&root_arena, root_block, sizeof(root_block), "root");
+    char name[128];
+    snprintf(name, sizeof(name), "jooballin_git_publish_%llu", (unsigned long long)platform_ticks());
+    CHECK(test_make_directory(name));
+    String root = platform_absolute_path(&root_arena, &scratch, str_cstr(name));
+    const char* version[] = { "--version" };
+    if (!test_git_run(&scratch, root, version, ARRAY_COUNT(version))) {
+        printf("git is not installed: the Create Git Repository worker test is skipped\n");
+        test_remove_tree(&scratch, root);
+        return;
+    }
+    String solution = path_join_normalize(&root_arena, root, STR("Game"), PATH_SEP);
+    String api = path_join_normalize(&root_arena, root, STR("api"), PATH_SEP);
+    CHECK(test_make_directory(solution.data) && test_make_directory(api.data));
+    CHECK(test_git_write(&scratch, solution, "Game.sln", "\n"));
+    CHECK(test_git_write(&scratch, solution, "Source/main.cpp", "int main() { return 0; }\n"));
+    CHECK(test_git_write(&scratch, solution, "x64/Debug/main.obj", "built\n"));
+    CHECK(test_git_write(&scratch, solution, ".vs/Game/state.bin", "ide\n"));
+    CHECK(test_git_write(&scratch, api, "api_github_com_user_repos.txt",
+                         "HTTP/1.1 422 Unprocessable Entity\r\nContent-Type: application/json\r\n\r\n"
+                         "{\"message\":\"Repository creation failed.\",\"errors\":[{\"resource\":\"Repository\","
+                         "\"code\":\"custom\",\"field\":\"name\",\"message\":\"name already exists on this account\"}]}"));
+
+    char git[2048], curl[2048];
+    u32 git_len = 0, curl_len = 0;
+    git[0] = curl[0] = 0;
+    CHECK(platform_append_argument(git, &git_len, sizeof(git), g_self));
+    CHECK(platform_append_argument(git, &git_len, sizeof(git), STR("--fake-github-git")));
+    CHECK(platform_append_argument(curl, &curl_len, sizeof(curl), g_self));
+    CHECK(platform_append_argument(curl, &curl_len, sizeof(curl), STR("--fake-curl")));
+    CHECK(platform_append_argument(curl, &curl_len, sizeof(curl), api));
+    static u8 block[GIT_WORKER_MEMORY + KB(64)];
+    Arena arena;
+    arena_init(&arena, block, sizeof(block), "git publish");
+    static GitWorker w;
+    CHECK(git_worker_init(&w, &arena, str_make(git, git_len), str_make(curl, curl_len), 0, 0));
+    static GitState state;
+    static GitReport report;
+    u32 version_seen = 0;
+    char output[GIT_OUTPUT_CAPACITY];
+    u32 dropped = 0;
+
+    // GitHub refuses the name: the repository and its first commit stay.
+    GitPublish p;
+    memset(&p, 0, sizeof(p));
+    p.is_private = 1;
+    memcpy(p.name, "Game", 4);
+    p.name_len = 4;
+    char arg[GIT_ARG_CAPACITY];
+    u32 arg_len = git_publish_format(&p, arg, sizeof(arg));
+    CHECK(arg_len > 0);
+    CHECK(git_worker_post(&w, GIT_OP_PUBLISH, solution, str_make(arg, arg_len)));
+    CHECK(test_git_wait(&w));
+    CHECK(git_worker_take(&w, &version_seen, &state, &report));
+    CHECK(report.op == GIT_OP_PUBLISH && report.code == GIT_RESULT_REFUSED);
+    CHECK(str_find(str_cstr(report.message), STR("name already exists on this account"), 0) != INVALID_INDEX);
+    CHECK(report.publishes == 0);
+    CHECK(state.found && str_make(state.repo.work_tree, state.repo.work_tree_len) == solution);
+    CHECK_STR(str_make(state.head, state.head_len), "main");
+    CHECK(state.head_commit_len > 0);
+    {
+        ArenaMark mark = arena_mark(&scratch);
+        static u8 read_block[KB(64)];
+        Arena read_arena;
+        arena_init(&read_arena, read_block, sizeof(read_block), "read");
+        String text = str_make("", 0);
+        CHECK(platform_read_file(&read_arena, &scratch, path_join_normalize(&scratch, solution, STR(".gitignore"), PATH_SEP),
+                                 &text));
+        CHECK(text == git_publish_gitignore());
+        arena_restore(mark);
+    }
+    const char* tracked_sln[] = { "ls-files", "--error-unmatch", "Game.sln" };
+    const char* tracked_cpp[] = { "ls-files", "--error-unmatch", "Source/main.cpp" };
+    const char* tracked_ignore[] = { "ls-files", "--error-unmatch", ".gitignore" };
+    const char* tracked_obj[] = { "ls-files", "--error-unmatch", "x64/Debug/main.obj" };
+    const char* tracked_vs[] = { "ls-files", "--error-unmatch", ".vs/Game/state.bin" };
+    CHECK(test_git_run(&scratch, solution, tracked_sln, ARRAY_COUNT(tracked_sln)));
+    CHECK(test_git_run(&scratch, solution, tracked_cpp, ARRAY_COUNT(tracked_cpp)));
+    CHECK(test_git_run(&scratch, solution, tracked_ignore, ARRAY_COUNT(tracked_ignore)));
+    CHECK(!test_git_run(&scratch, solution, tracked_obj, ARRAY_COUNT(tracked_obj)));   // build output is ignored
+    CHECK(!test_git_run(&scratch, solution, tracked_vs, ARRAY_COUNT(tracked_vs)));     // so is .vs
+    char first_commit[GIT_OID_CAPACITY];
+    memcpy(first_commit, state.head_commit, sizeof(first_commit));
+    u32 got = git_worker_take_output(&w, output, sizeof(output), &dropped);
+    String shown = str_make(output, got);
+    CHECK(str_find(shown, STR("> git -c init.defaultBranch=main init"), 0) != INVALID_INDEX);
+    CHECK(str_find(shown, STR("> git commit -m Add project files."), 0) != INVALID_INDEX);
+    CHECK(str_find(shown, STR("gho_faketoken42"), 0) == INVALID_INDEX);   // the token is never shown
+
+    // GitHub makes it: origin is added and the branch pushed, without
+    // another commit.
+    CHECK(test_git_write(&scratch, api, "api_github_com_user_repos.txt",
+                         "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\n\r\n"
+                         "{\"full_name\":\"octo/Game\",\"html_url\":\"https://github.com/octo/Game\","
+                         "\"clone_url\":\"https://github.com/octo/Game.git\",\"private\":true}"));
+    CHECK(git_worker_post(&w, GIT_OP_PUBLISH, solution, str_make(arg, arg_len)));
+    CHECK(test_git_wait(&w));
+    CHECK(git_worker_take(&w, &version_seen, &state, &report));
+    CHECK(report.op == GIT_OP_PUBLISH && report.code == GIT_RESULT_OK);
+    CHECK(report.publishes == 1 && str_cstr(report.published) == STR("https://github.com/octo/Game"));
+    CHECK(str_find(str_cstr(report.message), STR("https://github.com/octo/Game"), 0) != INVALID_INDEX);
+    CHECK_STR(str_make(state.push_remote, state.push_remote_len), "origin");
+    CHECK_STR(str_make(state.remote_url, state.remote_url_len), "https://github.com/octo/Game.git");
+    CHECK(state.github);
+    CHECK(str_cstr(state.head_commit) == str_cstr(first_commit));
+    got = git_worker_take_output(&w, output, sizeof(output), &dropped);
+    shown = str_make(output, got);
+    CHECK(str_find(shown, STR("> git remote add origin https://github.com/octo/Game.git"), 0) != INVALID_INDEX);
+    CHECK(str_find(shown, STR("> git push --set-upstream origin main"), 0) != INVALID_INDEX);
+    CHECK(str_find(shown, STR("fake push to GitHub"), 0) != INVALID_INDEX);
+    CHECK(str_find(shown, STR("gho_faketoken42"), 0) == INVALID_INDEX);
+    CHECK(str_find(shown, STR("> git commit"), 0) == INVALID_INDEX);
+    {
+        // curl got the token, the URL and the body on its input.
+        char log[16384];
+        u32 log_len = 0;
+        char log_path[4096];
+        snprintf(log_path, sizeof(log_path), "%.*s/log.txt", (int)api.len, api.data);
+        CHECK(fake_read_file(log_path, log, sizeof(log), &log_len));
+        String text = str_make(log, log_len);
+        CHECK(str_find(text, STR("url = \"https://api.github.com/user/repos\""), 0) != INVALID_INDEX);
+        CHECK(str_find(text, STR("header = \"Authorization: Bearer gho_faketoken42\""), 0) != INVALID_INDEX);
+        CHECK(str_find(text, STR("data-raw = \"{\\\"name\\\":\\\"Game\\\",\\\"description\\\":\\\"\\\",\\\"private\\\":true}\""),
+                       0) != INVALID_INDEX);
+    }
+
+    // Now it has origin: Push is the way, and it says so without running anything.
+    CHECK(git_worker_post(&w, GIT_OP_PUBLISH, solution, str_make(arg, arg_len)));
+    CHECK(test_git_wait(&w));
+    CHECK(git_worker_take(&w, &version_seen, &state, &report));
+    CHECK(report.code == GIT_RESULT_REFUSED && report.publishes == 1);
+    CHECK(str_find(str_cstr(report.message), STR("origin"), 0) != INVALID_INDEX);
+
+    // Without a solution there is no folder to make a repository of.
+    CHECK(git_worker_post(&w, GIT_OP_PUBLISH, STR(""), str_make(arg, arg_len)));
+    CHECK(test_git_wait(&w));
+    CHECK(git_worker_take(&w, &version_seen, &state, &report));
+    CHECK(report.code == GIT_RESULT_REFUSED && report.message[0]);
+
+    git_worker_shutdown(&w);
+    test_remove_tree(&scratch, root);
 }
 
 // ---------------------------------------------------------------------------
@@ -16322,6 +16721,7 @@ int main(int argc, char** argv) {
     if (argc > 1 && strcmp(argv[1], "--fake-nmake") == 0) return fake_nmake(argc, argv);
     if (argc > 1 && strcmp(argv[1], "--fake-shell") == 0) return fake_shell();
     if (argc > 1 && strcmp(argv[1], "--fake-git") == 0) return fake_git();
+    if (argc > 1 && strcmp(argv[1], "--fake-github-git") == 0) return fake_github_git(argc, argv);
     if (argc > 1 && strcmp(argv[1], "--fake-curl") == 0) return fake_curl(argc, argv);
     if (argc > 1 && strcmp(argv[1], "--fake-helper") == 0) return fake_helper(argc, argv);
     test_syntax_large_identifier_buffer();
@@ -16471,6 +16871,8 @@ int main(int argc, char** argv) {
     test_update_json();
     test_update_http();
     test_update_curl_config();
+    test_git_publish_fields();
+    test_git_publish_credentials_and_api();
     test_update_token_and_settings();
     test_update_parsers_survive_garbage();
     test_git_changes();
@@ -16488,6 +16890,7 @@ int main(int argc, char** argv) {
     test_build_runner_cmake();
     test_build_runner_without_msbuild();
     test_git_worker_cancel();
+    test_git_publish_worker();
     test_update_worker();
     test_jump_list_worker();
     test_platform_environment_one_arena();

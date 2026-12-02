@@ -608,6 +608,27 @@ software rasterizer.
     ends it (which can leave part of the repository in the folder). When
     it is done the folder opens, unless you unchecked that in the dialog.
     A private repository signs in through Git Credential Manager.
+  * **Git > Create Git Repository...** puts the open solution (or folder)
+    on GitHub, as Visual Studio's does. The dialog asks for the GitHub
+    account (the ones signed in), the repository's name (the solution's,
+    with characters GitHub does not allow turned into `-`), an optional
+    description and whether it is private (checked to begin with). Create
+    and Push then, on the Git thread:
+    1. runs `git init` in the solution's folder when it is in no repository
+       (the branch is `main`);
+    2. while the branch has no commit, writes GitHub's
+       `VisualStudio.gitignore` and Visual Studio's `.gitattributes` (unless
+       the files are there) and commits every file ("Add project files.");
+    3. asks GitHub for the repository (`POST /user/repos` through
+       `curl.exe`, with the token Git Credential Manager keeps for the
+       account: `git credential fill` hands it over and it goes to curl on
+       its standard input, never on a command line);
+    4. adds it as `origin` and runs `git push --set-upstream origin <branch>`.
+    A repository that has commits already skips step 2 and pushes what is
+    committed. One that has an `origin` remote is refused (Push publishes
+    to it). If GitHub refuses (a name that exists already, say) the
+    repository and its commit stay, so trying again with another name only
+    asks GitHub again. Each step's output goes to the Output panel.
   * **Git > Sign In to GitHub...** runs Git Credential Manager
     (`git credential-manager github login`, which comes with Git for
     Windows): it offers the browser, a device code or a token, and keeps
