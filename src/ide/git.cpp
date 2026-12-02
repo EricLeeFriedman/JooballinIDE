@@ -1475,19 +1475,19 @@ static void git_output(GitWorker* w, const char* data, u32 size) {
     }
 }
 
-// Runs the command line `prefix` followed by `args` in `dir`, writing
+// Runs the command line `program` followed by `args` in `dir`, writing
 // `input` to its standard input (none when empty). Returns 0 when it could
 // not be started; otherwise *exit_code is its exit code (nonzero when it was
 // cancelled).
-static b32 git_run_command(GitWorker* w, String prefix, const String* args, u32 count, String dir, u32 capture,
+static b32 git_run_command(GitWorker* w, String program, const String* args, u32 count, String dir, u32 capture,
                            String input, s32* exit_code) {
     *exit_code = 1;
     u32 length = 0;
     w->line[0] = 0;
-    b32 fits = prefix.len < sizeof(w->line);
+    b32 fits = program.len < sizeof(w->line);
     if (fits) {
-        memcpy(w->line, prefix.data, prefix.len);
-        length = prefix.len;
+        memcpy(w->line, program.data, program.len);
+        length = program.len;
         w->line[length] = 0;
     }
     for (u32 i = 0; fits && i < count; ++i) fits = platform_append_argument(w->line, &length, sizeof(w->line), args[i]);
