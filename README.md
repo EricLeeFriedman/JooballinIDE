@@ -133,9 +133,10 @@ software rasterizer.
   name (the first static library is suggested), written as Visual Studio
   writes it: `<ProjectReference Include="..\Engine\Engine.vcxproj">` with
   the referenced project's `<Project>{guid}</Project>`, so MSBuild builds
-  that project first and links its `.lib`. The project itself, a project
-  that is not a loaded C++ project, and one that already builds on this
-  project (a cycle) are refused in the dialog.
+  that project first and links its `.lib`. The project itself and a
+  project that is not a loaded C++ project are refused in the dialog; one
+  that already builds on this project (a cycle, found by following the
+  project files' references on the loader thread) is refused when adding.
 * **Remove** (`Del`, or the Solution Explorer's context menu on a reference)
   removes a package, assembly or project reference from its C# project, or
   a project reference from its C++ project:

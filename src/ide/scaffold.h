@@ -208,8 +208,11 @@ b32 scaffold_create_item(Arena* arena, Arena* scratch, String project_path, Stri
 // empty), or the assembly file at the absolute path `name` (its HintPath
 // relative to the project). To a C++ project: the C++ project at the
 // absolute path `name` (another .vcxproj, written relative to the project,
-// with the GUID that project's file declares; `version` is not used). The
-// project is rewritten through a temporary file; a package
+// with the GUID that project's file declares; `version` is not used),
+// refused when that project already builds on this one through the
+// ProjectReference items of the project files (a cycle, as Visual Studio
+// refuses it) or when that cannot be checked. The project is rewritten
+// through a temporary file; a package
 // also turns nuget.org on in the project folder's NuGet.Config when it is
 // the one scaffold_create wrote. Refuses a reference the project has.
 // Memory and errors as scaffold_create.

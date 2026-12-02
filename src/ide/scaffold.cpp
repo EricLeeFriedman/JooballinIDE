@@ -1752,6 +1752,81 @@ static String scaffold_offline_nuget_config(Arena* arena, Arena* scratch, String
     return str_make("", 0);
 }
 
+// At most this many projects are followed when looking for a cycle; a chain
+// of references longer than that is refused rather than left unchecked.
+#define SCAFFOLD_MAX_CYCLE_PROJECTS 4096
+
+// Whether the project at `from` reaches the project at `to` through the
+// ProjectReference items of the project files on disk, directly or through
+// other projects (each file is read once). *full is set when the projects
+// to follow do not fit, or `arena` is full: nothing can be said then.
+// Includes with MSBuild properties ($(SolutionDir)...) are not followed.
+static b32 scaffold_reaches(Arena* arena, Arena* scratch, String from, String to, b32* full) {
+    *full = 0;
+    String* paths = ARENA_PUSH_ARRAY(arena, String, SCAFFOLD_MAX_CYCLE_PROJECTS);
+    if (!paths) {
+        *full = 1;
+        return 0;
+    }
+    u32 count = 0;
+    paths[count++] = from;
+    for (u32 next = 0; next < count; ++next) {
+        ArenaMark scratch_mark = arena_mark(scratch);
+        String text = str_make("", 0);
+        // A project that cannot be read references nothing here; building
+        // it says what is wrong with it.
+        if (platform_read_file(scratch, scratch, paths[next], &text)) text = text_decode_to_utf8(scratch, text);
+        if (!text.len) {
+            arena_restore(scratch_mark);
+            continue;
+        }
+        String dir = path_directory(paths[next]);
+        XmlParser parser;
+        xml_init(&parser, text);
+        XmlToken token;
+        memset(&token, 0, sizeof(token));
+        String raw = str_make("", 0);
+        b32 items = 0;
+        b32 found = 0;
+        while (!found && !*full && xml_next(&parser, &token)) {
+            if (token.kind == XML_TOKEN_CLOSE && token.depth == 2) items = 0;
+            if (token.kind != XML_TOKEN_OPEN) continue;
+            if (token.depth == 1 && xml_local_name(token.name) != STR("Project")) break;
+            if (token.depth == 2) items = xml_local_name(token.name) == STR("ItemGroup");
+            if (token.depth != 3 || !items || xml_local_name(token.name) != STR("ProjectReference")) continue;
+            if (!xml_attr(token.attrs, STR("Include"), &raw)) continue;
+            String list = xml_decode(scratch, raw);
+            String piece = str_make("", 0);
+            while (!found && !*full && str_next_token(&list, ';', &piece)) {
+                piece = str_trim(piece);
+                if (!piece.len || str_find(piece, STR("$("), 0) != INVALID_INDEX) continue;
+                String path = path_is_absolute(piece) ? path_join_normalize(arena, piece, STR(""), PATH_SEP)
+                                                      : path_join_normalize(arena, dir, piece, PATH_SEP);
+                if (!path.len) {
+                    *full = 1;
+                    break;
+                }
+                if (path_eq(path, to)) {
+                    found = 1;
+                    break;
+                }
+                b32 seen = 0;
+                for (u32 i = 0; i < count && !seen; ++i) seen = path_eq(paths[i], path);
+                if (seen) continue;
+                if (count == SCAFFOLD_MAX_CYCLE_PROJECTS) {
+                    *full = 1;
+                    break;
+                }
+                paths[count++] = path;
+            }
+        }
+        arena_restore(scratch_mark);
+        if (found) return 1;
+        if (*full) return 0;
+    }
+    return 0;
+}
+
 // Adds the C++ project at `target` to the C++ project at `project_path` as
 // a ProjectReference.
 static b32 scaffold_create_project_reference(Arena* arena, Arena* scratch, String project_path, String target,
@@ -1793,6 +1868,18 @@ static b32 scaffold_create_project_reference(Arena* arena, Arena* scratch, Strin
     }
     if (scaffold_has_reference(arena, project, SCAFFOLD_PROJECT_REFERENCE, include)) {
         scaffold_error(error, capacity, "The project already references ", path_stem(target), ".");
+        return 0;
+    }
+    // Like Visual Studio, a reference that would make a cycle is refused,
+    // and so is one that cannot be checked.
+    b32 full = 0;
+    if (scaffold_reaches(arena, scratch, target, project_path, &full)) {
+        scaffold_error(error, capacity, "", path_stem(target),
+                       " already builds on this project: the reference would make a cycle.");
+        return 0;
+    }
+    if (full) {
+        scaffold_error(error, capacity, "Not enough memory to check the references of ", target, " for a cycle.");
         return 0;
     }
     String edited = str_make("", 0);

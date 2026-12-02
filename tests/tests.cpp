@@ -11415,6 +11415,55 @@ static void test_scaffold_cpp_project_references(void) {
                                     error, sizeof(error)));
     String original = scaffold_vcxproj_text(&memory.permanent, STR("Game"), scaffold_guid(2), 0);
     CHECK(platform_read_file(&memory.permanent, scratch, game, &game_text) && game_text == original);
+
+    // A reference that would make a cycle is refused, like Visual Studio
+    // refuses it: directly, and through another project.
+    String core = scaffold_path(&memory.permanent, sol_dir, STR("Core"), SCAFFOLD_CPP_PROJECT, 1);
+    CHECK(scaffold_create(files, scratch, SCAFFOLD_CPP_PROJECT, sol_path, core, SCAFFOLD_STATIC_LIBRARY, 5, error,
+                          sizeof(error)));
+    CHECK(scaffold_create_reference(files, scratch, game, SCAFFOLD_PROJECT_REFERENCE, engine, STR(""), error,
+                                    sizeof(error)));
+    String engine_before = str_make("", 0);
+    CHECK(platform_read_file(&memory.permanent, scratch, engine, &engine_before));
+    CHECK(!scaffold_create_reference(files, scratch, engine, SCAFFOLD_PROJECT_REFERENCE, game, STR(""), error,
+                                     sizeof(error)) &&
+          strstr(error, "Game already builds on this project") && strstr(error, "cycle"));
+    CHECK(platform_read_file(&memory.permanent, scratch, engine, &engine_text) && engine_text == engine_before);
+    CHECK(scaffold_create_reference(files, scratch, engine, SCAFFOLD_PROJECT_REFERENCE, core, STR(""), error,
+                                    sizeof(error)));
+    CHECK(!scaffold_create_reference(files, scratch, core, SCAFFOLD_PROJECT_REFERENCE, game, STR(""), error,
+                                     sizeof(error)) &&
+          strstr(error, "cycle"));
+    // Two projects building on the same library is no cycle.
+    CHECK(scaffold_create_reference(files, scratch, game, SCAFFOLD_PROJECT_REFERENCE, core, STR(""), error,
+                                    sizeof(error)));
+    // Every project of an Include list is followed, past one that is not
+    // there; one named through an MSBuild property is not.
+    String core_text = str_make("", 0);
+    CHECK(platform_read_file(&memory.permanent, scratch, core, &core_text));
+    u32 targets = str_find(core_text, STR("  <Import Project=\"$(VCTargetsPath)\\Microsoft.Cpp.targets\""), 0);
+    CHECK(targets != INVALID_INDEX);
+    if (targets == INVALID_INDEX) targets = 0;
+    String odd = str_concat3(&memory.permanent, str_prefix(core_text, targets),
+                             STR("  <ItemGroup>\r\n    <ProjectReference Include=\"$(SolutionDir)Game\\Game.vcxproj;"
+                                 "..\\Lost\\Lost.vcxproj;..\\Tests\\Tests.vcxproj\" />\r\n  </ItemGroup>\r\n"),
+                             str_skip(core_text, targets));
+    PlatformFile odd_file;
+    memset(&odd_file, 0, sizeof(odd_file));
+    CHECK(platform_delete_file(scratch, core) && platform_file_create(scratch, core, &odd_file));
+    CHECK(platform_file_write(&odd_file, odd.data, odd.len));
+    platform_file_close(&odd_file);
+    String tests_project = scaffold_path(&memory.permanent, sol_dir, STR("Tests"), SCAFFOLD_CPP_PROJECT, 1);
+    CHECK(scaffold_create(files, scratch, SCAFFOLD_CPP_PROJECT, sol_path, tests_project, 0, 6, error,
+                          sizeof(error)));
+    CHECK(!scaffold_create_reference(files, scratch, tests_project, SCAFFOLD_PROJECT_REFERENCE, core, STR(""), error,
+                                     sizeof(error)) &&
+          strstr(error, "Core already builds on this project"));
+    // Engine builds on Core, so on Tests too.
+    CHECK(!scaffold_create_reference(files, scratch, tests_project, SCAFFOLD_PROJECT_REFERENCE, engine, STR(""),
+                                     error, sizeof(error)) &&
+          strstr(error, "Engine already builds on this project"));
+    CHECK(files->used == 0 && scratch->used == 0);
     test_remove_tree(&memory.scratch, root);
     memory_shutdown(&memory);
 }

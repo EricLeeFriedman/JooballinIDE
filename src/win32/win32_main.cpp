@@ -4571,55 +4571,6 @@ static b32 app_cpp_referenceable(u32 project_index) {
            str_eq_nocase(path_extension(p->abs_path), STR(".vcxproj"));
 }
 
-// The project a project reference of `owner` names (resolved against the
-// owner's folder, compared ignoring case), or INVALID_INDEX.
-static u32 app_referenced_project(Arena* temp, u32 owner, const ProjectReference* r) {
-    const Solution* sol = &g_app.workspace.sol;
-    if (r->kind != REFERENCE_PROJECT || owner >= sol->project_count) return INVALID_INDEX;
-    String path = path_join_normalize(temp, path_directory(sol->projects[owner].abs_path), r->detail, PATH_SEP);
-    if (!path.len) return INVALID_INDEX;
-    for (u32 i = 0; i < sol->project_count; ++i) {
-        if (path_eq(sol->projects[i].abs_path, path)) return i;
-    }
-    return INVALID_INDEX;
-}
-
-// Whether `from` already builds on `to` through its project references,
-// directly or through other projects: a reference from `to` to `from` would
-// make a cycle, which Visual Studio refuses. Walks each project once.
-static b32 app_project_depends_on(u32 from, u32 to) {
-    const Solution* sol = &g_app.workspace.sol;
-    if (from >= sol->project_count || to >= sol->project_count) return 0;
-    Arena* temp = &g_app.ui_memory.temp;
-    ArenaMark mark = arena_mark(temp);
-    u32 count = sol->project_count;
-    u8* seen = ARENA_PUSH_ARRAY(temp, u8, count);
-    u32* stack = ARENA_PUSH_ARRAY_NOZERO(temp, u32, count);
-    b32 found = 0;
-    if (seen && stack) {
-        u32 top = 0;
-        stack[top++] = from;
-        seen[from] = 1;
-        while (top && !found) {
-            u32 p = stack[--top];
-            const Project* project = &sol->projects[p];
-            for (u32 i = 0; i < project->reference_count && !found; ++i) {
-                u32 r = project->first_reference + i;
-                if (r >= sol->reference_count) break;
-                ArenaMark path_mark = arena_mark(temp);
-                u32 next = app_referenced_project(temp, p, &sol->references[r]);
-                arena_restore(path_mark);
-                if (next == INVALID_INDEX || seen[next]) continue;
-                if (next == to) found = 1;
-                seen[next] = 1;
-                stack[top++] = next;   // each project is pushed once: top < count
-            }
-        }
-    }
-    arena_restore(mark);
-    return found;
-}
-
 // The project Add Reference suggests for the C++ project `owner`: the first
 // static library it can reference, else the first other C++ project, in
 // solution order; INVALID_INDEX when there is none.
@@ -4668,10 +4619,11 @@ static void app_show_add_reference(void) {
     app_dirty();
 }
 
-// Add Reference's frame for a C++ project: draws the dialog; when Create is
+// Add Reference's frame for a C++ project: draws the dialog; when Add is
 // chosen with the name of a C++ project the solution has (not the project
-// itself, and not one that builds on it), closes it and returns the command
-// that adds the reference.
+// itself), closes it and returns the command that adds the reference. A
+// reference the project has, or one that would make a cycle, is refused on
+// the loader thread, which reads the project files.
 static u32 app_add_project_reference_frame(Ui* ui) {
     Workspace* ws = &g_app.workspace;
     UiCreateDialog* d = &g_app.create;
@@ -4683,20 +4635,13 @@ static u32 app_add_project_reference_frame(Ui* ui) {
     u32 owner = g_app.reference_project;
     const Project* p = &ws->sol.projects[owner];
     String name = str_trim(ui_text_field_string(&d->name));
-    u32 target = name.len ? app_find_project(name) : INVALID_INDEX;
-    const char* error = !name.len                         ? "Enter the name of a C++ project in the solution."
-                        : target == INVALID_INDEX         ? "The solution has no project with this name."
-                        : target == owner                 ? "A project cannot reference itself."
-                        : !app_cpp_referenceable(target)  ? "A C++ project can only reference a loaded C++ project."
-                        : ws->sol.projects[target].abs_path.len >= WORKSPACE_PATH_CAPACITY ? "The path is too long."
-                                                                                           : 0;
+    // What Add makes; the name is looked up only when Add is chosen.
     char detail[1024];
     int detail_length = 0;
-    if (!error) {
-        String shown = ws->sol.projects[target].name;
+    if (name.len) {
         String project_file = path_file_name(p->abs_path);
         detail_length = snprintf(detail, sizeof(detail), "Adds a reference to %.*s to %.*s (it builds first and its "
-                                 ".lib is linked)", (int)MIN(shown.len, 400u), shown.data,
+                                 ".lib is linked)", (int)MIN(name.len, 400u), name.data,
                                  (int)MIN(project_file.len, 200u), project_file.data);
     }
     UiCreateText text;
@@ -4709,12 +4654,14 @@ static u32 app_add_project_reference_frame(Ui* ui) {
     text.button = STR("Add");
     u32 command = 0;
     if (ui_create_dialog(ui, ui_id(ui, STR("create")), d, &text) == UI_CREATE_OK) {
-        // A cycle is looked for only when the reference is asked for.
-        if (!error && app_project_depends_on(target, owner)) {
-            error = "The project builds on this project already: the reference would make a cycle.";
-        }
-        // A reference the project has is refused when adding, on the
-        // loader thread, which reads the project file.
+        u32 target = name.len ? app_find_project(name) : INVALID_INDEX;
+        const char* error = !name.len                        ? "Enter the name of a C++ project in the solution."
+                            : target == INVALID_INDEX        ? "The solution has no project with this name."
+                            : target == owner                ? "A project cannot reference itself."
+                            : !app_cpp_referenceable(target) ? "A C++ project can only reference a loaded C++ project."
+                            : ws->sol.projects[target].abs_path.len >= WORKSPACE_PATH_CAPACITY
+                                ? "The path is too long."
+                                : 0;
         if (error) {
             snprintf(d->error, sizeof(d->error), "%s", error);
         } else {
