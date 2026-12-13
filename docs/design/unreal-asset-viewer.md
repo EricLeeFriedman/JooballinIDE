@@ -292,8 +292,12 @@ pass rather than bending the quad pipeline:
   ("Starting Unreal Engine 5.4 in the background...") without blocking input.
 - **Go to asset from code.** A string literal like
   `TEXT("/Game/Props/SM_Chair.SM_Chair")` or a `ConstructorHelpers` path in
-  the editor gets "Open Asset" (Alt+Enter or F12), which is something the
-  Unreal Editor can't do from Visual Studio.
+  the editor gets an "Open Asset" item in the editor's context menu and in
+  its Quick Actions list (Alt+Enter, the IDE's existing Quick Actions key,
+  which is Visual Studio's editor binding too). No key changes meaning: F12
+  stays Go To Definition everywhere, including on an asset path, where it
+  does what it does today. This is something the Unreal Editor can't do
+  from Visual Studio.
 - **Host status.** The status bar shows the host's state (off, starting,
   ready, failed) with its log one click away in the Output panel.
 
@@ -320,6 +324,16 @@ pass rather than bending the quad pipeline:
   fixed and reserved at start-up; to avoid costing non-Unreal users, it
   could be reserved as address space and committed only when a UE solution
   opens (open question).
+  Two more processes come with it, both started through the existing build
+  runner (`build.h`) like any build, so they add no new process code:
+  `Build.bat` (building the game's editor target is already an Unreal NMake
+  build the IDE runs today, so it is covered by the existing build
+  exception) and `RunUAT BuildPlugin` for plugin option A (new: it is a
+  build, but it is a process the IDE does not start today, so it is listed
+  here as an addition). Their output reaches the IDE the way every build's
+  does: through the build runner's fixed 1 MiB ring into the Output panel's
+  read-only document, and errors into the Error List's fixed table, so no
+  heap is used on our side. The host's own log uses the same kind of ring.
 - **5 and 7.** Covered by budgets in requests and full validation of
   replies.
 - **9. Deterministic, reference renderer.** The mesh pass needs a tolerance
