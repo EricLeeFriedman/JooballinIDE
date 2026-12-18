@@ -191,7 +191,7 @@ static b32 source_watch_rebuild(SourceWatcher* w) {
             u32 end = MIN(f + 4096, count);
             u32 last = INVALID_INDEX;
             for (; f < end; ++f) {
-                if (x->file_lang[f] == SOURCE_NONE) continue;
+                if (x->file_lang[f] == SOURCE_NONE || search_file_external(x, f)) continue;   // not the SDK's folders
                 String dir = source_folder(search_file_path(x, f));
                 // Neighbouring files share folders: the root that took the last one usually holds this one.
                 if (last < w->roots.count && source_under(dir, w->roots.root[last], w->roots.length[last])) continue;

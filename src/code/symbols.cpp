@@ -35,6 +35,7 @@ struct Scope {
     u32 name_len;
     ScopeKind kind;
     u8  typedef_body; // "typedef struct { ... } Name;"
+    u8  anonymous;    // ... without a tag: `symbol` is named by its first declarator
 };
 
 #define SCANNER_MAX_SCOPES 64
@@ -67,6 +68,7 @@ struct Scanner {
     b32   in_operator;
     b32   after_type_body;
     b32   after_typedef_body;
+    u32   anonymous_body; // the symbol of an untagged typedef body just closed, or INVALID_INDEX
     b32   enum_expect;
 };
 
@@ -659,6 +661,7 @@ static void push_scope(Scanner* sc, ScopeKind kind, u32 symbol, u32 name_start, 
     scope->name_start = name_start;
     scope->name_len = name_len;
     scope->typedef_body = (u8)typedef_body;
+    scope->anonymous = 0;
     if (kind == SCOPE_ENUM) sc->enum_expect = 1;
 }
 
@@ -668,6 +671,7 @@ static void pop_scope(Scanner* sc) {
     if (scope->kind == SCOPE_CLASS || scope->kind == SCOPE_ENUM) {
         sc->after_type_body = 1;
         sc->after_typedef_body = scope->typedef_body;
+        sc->anonymous_body = scope->anonymous ? scope->symbol : INVALID_INDEX;
     }
 }
 
@@ -742,10 +746,16 @@ static b32 finish_class_like(Scanner* sc, u32 i, u32 end, char term, b32 typedef
     if (!head) return 0; // elaborated type in another declaration: "struct stat st;"
     if (term == '{') {
         u32 symbol = name != INVALID_INDEX ? emit_token(sc, kind, &s[name]) : INVALID_INDEX;
+        // `typedef struct { ... } Name;` is the type Name, as in C: it is
+        // named by the class key until its first declarator is read.
+        b32 anonymous = name == INVALID_INDEX && typedef_stmt && sc->lang == SOURCE_C_FAMILY;
+        if (anonymous) symbol = emit_token(sc, kind, &s[key]);
         stmt_reset(sc);
+        u32 depth = sc->depth;
         push_scope(sc, kind == SYMBOL_ENUM ? SCOPE_ENUM : SCOPE_CLASS, symbol,
                    name != INVALID_INDEX ? s[name].start : 0, name != INVALID_INDEX ? s[name].len : 0,
                    typedef_stmt);
+        if (anonymous && symbol != INVALID_INDEX && sc->depth > depth) sc->scopes[sc->depth - 1].anonymous = 1;
         return 1;
     }
     // ';': forward declarations are not symbols, except C# positional records.
@@ -831,7 +841,8 @@ static b32 finish_function(Scanner* sc, u32 i, u32 end, char term, b32 typedef_s
 
 // Variables, fields and properties ending in ';' (several declarators may be
 // separated by commas).
-static void finish_variables(Scanner* sc, u32 i, b32 typedef_stmt, b32 after_type, b32 after_typedef) {
+static void finish_variables(Scanner* sc, u32 i, b32 typedef_stmt, b32 after_type, b32 after_typedef,
+                             u32 anonymous) {
     Token* s = sc->stmt;
     u32 n = sc->n;
     u32 seg = i;
@@ -856,6 +867,16 @@ static void finish_variables(Scanner* sc, u32 i, b32 typedef_stmt, b32 after_typ
                 !tok_in(sc, name, k_not_variable_names, ARRAY_COUNT(k_not_variable_names))) {
                 u32 kind = SYMBOL_VARIABLE;
                 if (typedef_stmt || after_typedef) kind = SYMBOL_TYPEDEF;
+                if (first && after_typedef && anonymous < sc->count && stop - 1 == seg) {
+                    // The untagged body takes the name: `} Name, *PName;`
+                    ScannedSymbol* body = &sc->out[anonymous];
+                    body->name_start = name->start;
+                    body->name_len = name->len;
+                    body->line = name->line;
+                    first = 0;
+                    seg = k + 1;
+                    continue;
+                }
                 else if (sc->lang == SOURCE_CSHARP && stop + 1 < k && tok_punct(&s[stop], '=') &&
                          tok_punct(&s[stop + 1], '>')) kind = SYMBOL_PROPERTY;
                 emit_token(sc, kind, name);
@@ -873,8 +894,10 @@ static void finish_statement(Scanner* sc, char term) {
     u32 n = sc->n;
     b32 after_type = sc->after_type_body;
     b32 after_typedef = sc->after_typedef_body;
+    u32 anonymous = sc->anonymous_body;
     sc->after_type_body = 0;
     sc->after_typedef_body = 0;
+    sc->anonymous_body = INVALID_INDEX;
     u32 end = sc->has_equals ? sc->equals_index : n;
     b32 has_equals = sc->has_equals;
     u32 i = 0;
@@ -971,7 +994,7 @@ static void finish_statement(Scanner* sc, char term) {
         skip_braces(sc);
         return;
     }
-    finish_variables(sc, i, typedef_stmt, after_type, after_typedef);
+    finish_variables(sc, i, typedef_stmt, after_type, after_typedef, anonymous);
     stmt_reset(sc);
 }
 
@@ -1008,6 +1031,7 @@ u32 symbols_scan(String text, SourceLanguage language, ScannedSymbol* out, u32 c
     sc.depth = 1;
     sc.scopes[0].kind = SCOPE_DECL;
     sc.scopes[0].symbol = INVALID_INDEX;
+    sc.anonymous_body = INVALID_INDEX;
     if (language != SOURCE_NONE && text.len) {
         Token t;
         for (;;) {
@@ -1564,4 +1588,49 @@ u32 symbols_find_identifier(String text, SourceLanguage language, String name, u
     ref_code(&rs, 0);
     if (truncated) *truncated = rs.full;
     return rs.count;
+}
+
+// ---------------------------------------------------------------------------
+// Include scanning
+
+u32 symbols_scan_includes(String text, ScannedInclude* out, u32 capacity, b32* truncated) {
+    const char* s = text.data;
+    u32 n = text.len;
+    u32 count = 0;
+    u32 p = 0;
+    while (p < n) {
+        const char* hash = (const char*)memchr(s + p, '#', n - p);
+        if (!hash) break;
+        u32 at = (u32)(hash - s);
+        p = at + 1;
+        // At the start of its line (after spaces).
+        u32 b = at;
+        while (b > 0 && hspace(s[b - 1])) --b;
+        if (b > 0 && s[b - 1] != '\n') continue;
+        u32 q = p;
+        while (q < n && hspace(s[q])) ++q;
+        u32 word = q;
+        while (q < n && ident_char(s[q])) ++q;
+        if (!word_eq(s, word, q - word, "include") && !word_eq(s, word, q - word, "include_next") &&
+            !word_eq(s, word, q - word, "import")) {
+            continue;
+        }
+        while (q < n && hspace(s[q])) ++q;
+        if (q >= n || (s[q] != '<' && s[q] != '"')) continue;
+        char close = s[q] == '<' ? '>' : '"';
+        u32 start = q + 1;
+        u32 e = start;
+        while (e < n && s[e] != close && s[e] != '\n') ++e;
+        if (e >= n || s[e] != close || e == start) continue;
+        p = e + 1;
+        if (count >= capacity) {
+            *truncated = 1;
+            break;
+        }
+        out[count].start = start;
+        out[count].len = e - start;
+        out[count].quoted = close == '"';
+        ++count;
+    }
+    return count;
 }
