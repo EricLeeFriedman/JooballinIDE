@@ -58,12 +58,26 @@
 // when live updates have used up the room an update needs, the live thread
 // starts the index over from its cache (only changed files are read again),
 // which also bumps live_generation.
+//
+// External Dependencies. The system headers (system_headers.h: the MSVC
+// toolset's and the Windows SDK's) that the solution's C and C++ files
+// include, and the headers those include, are indexed too, as Visual
+// Studio's IntelliSense reads them: after a file is scanned its #include
+// lines are looked up in the header table and each header not yet indexed
+// is appended to the file list, where the index threads (or the live thread,
+// for an edit) pick it up, so `#include <Windows.h>` brings WNDCLASS,
+// CreateWindowExW and the rest to completion. External files have symbols
+// but no references, no tree node and no project, and file and text
+// searches leave them out. They are cached like the solution's files, so a
+// load that finds the cache unchanged reads none of them. The table is
+// listed once, at the first index run (again on a rebuild).
 #pragma once
 
 #include "solution/tree.h"
 #include "base/hash.h"
 #include "base/platform.h"
 #include "code/symbols.h"
+#include "code/system_headers.h"
 
 #define SEARCH_MAX_THREADS 32
 #define SEARCH_MAX_RESULTS 256
@@ -140,6 +154,8 @@ struct SearchProgress {
     u32 files_without_references; // source files whose references did not fit
     u32 live_updates;   // files scanned again by live updates since the index started
     u32 live_pending;   // live updates waiting
+    u32 external_files; // system headers the solution includes (External Dependencies)
+    u32 system_headers; // files in the include directories
 };
 
 struct SearchIndex;
@@ -200,6 +216,7 @@ struct SearchIndex {
     u8*   file_lang;        // SourceLanguage
     u8*   file_tier;        // classified once when the solution is loaded
     u8*   file_incomplete;  // its symbols or references did not fit (not cached)
+    u32*  file_header;      // the file's system header (External Dependencies), or INVALID_INDEX
     u32*  find_order;       // stable file indices, grouped by content-search tier
     u32   find_tier_begin[4];
     volatile u32* file_state;
@@ -256,6 +273,25 @@ struct SearchIndex {
     u32*  ref_pos;          // reference_pos(line, column)
     volatile u64* file_refs;     // (first << 32) | count of the live references
     volatile u32 ref_count;      // published
+
+    // External Dependencies: the header table, each header's file
+    // (INVALID_INDEX until it is included, SEARCH_HEADER_DROPPED when it did
+    // not fit) and what appending them takes. Files are appended under
+    // ext_lock and published with a release store of file_count; index
+    // threads finish only once no thread is scanning a file that may add
+    // more (scanning).
+    SystemHeaders headers;
+    volatile u32* header_file;
+    volatile u32  ext_lock;
+    volatile u32  scanning;
+    volatile u32  external_files;
+    u32           external_label;  // "External Dependencies" in file_chars
+    u32           external_label_len;
+    volatile u32  headers_ready;   // the table was listed (by index thread 1 while thread 0 loads the cache)
+    b32           headers_explicit;// search_set_include_dirs chose the directories
+    u32           include_dir_count;
+    String        include_dirs[SYSTEM_HEADER_MAX_DIRS];
+    char          include_dir_chars[SYSTEM_HEADER_DIR_CHARS];
 
     // Indexing control and progress.
     char          cache_path[1024];
@@ -398,6 +434,19 @@ void search_index_cancel(SearchIndex* index);
 // Waits until the index threads are idle.
 void search_index_wait(SearchIndex* index);
 void search_index_clear(SearchIndex* index);
+
+#define SEARCH_HEADER_DROPPED (INVALID_INDEX - 1)
+
+// Chooses the include directories whose headers the solution's #include
+// lines bring in (External Dependencies) instead of finding them
+// (system_headers_default_dirs); no directories turns them off. Takes
+// effect at the next search_index_begin, which lists them again. Not while
+// indexing runs.
+void search_set_include_dirs(SearchIndex* index, const String* dirs, u32 count);
+// Whether file `f` is a system header the solution includes, not one of its files.
+inline b32 search_file_external(const SearchIndex* index, u32 f) {
+    return f < index->file_count && index->file_header[f] != INVALID_INDEX;
+}
 void search_progress(SearchIndex* index, SearchProgress* out);
 
 // Live updates (see the top of this file). Each returns 0 when nothing was

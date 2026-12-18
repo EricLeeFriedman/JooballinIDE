@@ -2576,7 +2576,9 @@ static void app_defender_roots(Arena* arena, ExclusionRoots* roots) {
     exclusion_roots_begin(roots, path_directory(str_cstr(g_app.workspace.path)), protected_dirs, protected_count);
     SearchIndex* x = &g_app.search;
     for (u32 f = 0; f < x->file_count; ++f) {
-        if (x->file_lang[f] != SOURCE_NONE) exclusion_roots_add_file(roots, search_file_path(x, f));
+        if (x->file_lang[f] != SOURCE_NONE && !search_file_external(x, f)) {
+            exclusion_roots_add_file(roots, search_file_path(x, f));
+        }
     }
     exclusion_roots_finish(roots);
 }

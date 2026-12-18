@@ -28,7 +28,9 @@ C-style C++ with no third-party libraries.
   with types, functions and macros colored from the solution's symbol index.
 * **IntelliSense.** Completion for C/C++ and C#, including members after
   `.`, `->` and `::`, and C# namespaces, types and members read straight from
-  .NET and NuGet assemblies. Parameter info with overloads, Go To Definition
+  .NET and NuGet assemblies. The Windows SDK and MSVC headers your files
+  `#include` (`<Windows.h>`, `<vector>`) are indexed too, as Visual Studio's
+  External Dependencies. Parameter info with overloads, Go To Definition
   (`F12`), Rename across the solution (`Alt+Shift+R`), and Quick Actions and
   Refactorings (`Alt+Enter`).
 * **Navigation and search.** Go To Symbol, Open Any File, Toggle

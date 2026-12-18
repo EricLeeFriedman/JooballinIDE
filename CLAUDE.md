@@ -26,8 +26,8 @@ Follow it for every task.
     - `base/` - types, arenas, hash map, text, XML, JSON, SHA-256, memory, jobs, OS
       layer.
     - `solution/` - the solution model, its loaders and the explorer tree.
-    - `code/` - indexing, search, syntax, completion, .NET metadata, finder
-      and the editor's document model.
+    - `code/` - indexing, search, syntax, completion, .NET metadata, system
+      headers (External Dependencies), finder and the editor's document model.
     - `ide/` - what the IDE does without UI: workspace, file watching,
       build, debugger, new items, terminal, Open Containing Folder, Git,
       updates.

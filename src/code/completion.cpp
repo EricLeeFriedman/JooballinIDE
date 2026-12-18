@@ -2016,6 +2016,44 @@ static b32 cpl_alias_target(CplResolver* r, u32 symbol, CplType* out) {
            !cpl_name_is_raw(out->name, out->len, name.data, name.len);
 }
 
+// The struct, class, union or enum whose body a typedef names, as in
+// `typedef struct tagName { ... } Name, *PName;`, or INVALID_INDEX. The
+// declarator must follow the body's '}' (other declarators and pointers
+// between them); the body is the closest type before it in the same scope.
+static u32 cpl_typedef_body(CplResolver* r, u32 symbol) {
+    SearchIndex* x = r->x;
+    String text;
+    u32 pos;
+    if (!cpl_symbol_text(x, r->src, symbol, &text, &pos) || pos > text.len) return INVALID_INDEX;
+    u32 p = pos;
+    u32 floor = pos > 1024 ? pos - 1024 : 0;
+    b32 body = 0;
+    while (p > floor) {
+        char c = text.data[p - 1];
+        if (c == '}') {
+            body = 1;
+            break;
+        }
+        b32 word = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+        if (!(word || c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '*' || c == '&' || c == ',')) break;
+        --p;
+    }
+    if (!body) return INVALID_INDEX;
+    u32 first, count;
+    u32 file = x->symbol_file[symbol];
+    if (!cpl_file_range(x, file, &first, &count) || symbol < first || symbol >= first + count) return INVALID_INDEX;
+    u32 parent = x->symbol_parent[symbol];
+    u32 floor_symbol = symbol - first > 4096 ? symbol - 4096 : first;   // a body's members, bounded
+    for (u32 s = symbol; s > floor_symbol;) {
+        --s;
+        if (x->symbol_parent[s] != parent) continue;   // the body's members
+        u32 kind = x->symbol_kind[s];
+        if (kind == SYMBOL_TYPEDEF) continue;          // an earlier declarator
+        return cpl_type_kind(kind) ? s : INVALID_INDEX;
+    }
+    return INVALID_INDEX;
+}
+
 static b32 cpl_symbol_is(SearchIndex* x, u32 s, const char* name, u32 len) {
     return x->symbol_name_len[s] == len && memcmp(x->name_chars + x->symbol_name[s], name, len) == 0;
 }
@@ -2044,6 +2082,9 @@ static u32 cpl_find_type(CplResolver* r, const char* name, u32 len, u32 depth) {
         }
     }
     if (found != INVALID_INDEX && x->symbol_kind[found] == SYMBOL_TYPEDEF) {
+        // typedef struct tagName { ... } Name, *PName;  (winuser.h's WNDCLASSW)
+        u32 body = cpl_typedef_body(r, found);
+        if (body != INVALID_INDEX) return body;
         CplType target;
         memset(&target, 0, sizeof(target));
         if (cpl_alias_target(r, found, &target)) {

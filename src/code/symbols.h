@@ -100,3 +100,20 @@ b32 symbols_is_keyword(String name, SourceLanguage language);
 // sets *truncated when the text holds more. Never allocates.
 u32 symbols_find_identifier(String text, SourceLanguage language, String name, u32* offsets, u32 capacity,
                             b32* truncated);
+
+// ---------------------------------------------------------------------------
+// Include scanning (External Dependencies).
+//
+// The files a C or C++ text includes: every #include, #include_next and
+// #import line, in every #if branch, as written between the quotes or angle
+// brackets. Lines are recognized lexically: one inside a block comment may
+// be reported too.
+struct ScannedInclude {
+    u32 start;    // byte range of the name in the text
+    u32 len;
+    u8  quoted;   // "name" (searched next to the including file first), not <name>
+};
+
+// Writes up to `capacity` includes in source order and returns the number
+// written; sets *truncated when the text holds more. Never allocates.
+u32 symbols_scan_includes(String text, ScannedInclude* out, u32 capacity, b32* truncated);

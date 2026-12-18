@@ -1185,7 +1185,10 @@ static void test_symbol_scanner_cpp(void) {
     CHECK_SYMBOL(&r, "AHero", SYMBOL_CLASS);
     CHECK_SYMBOL(&r, "Health", SYMBOL_VARIABLE, "AHero");
     CHECK_SYMBOL(&r, "Heal", SYMBOL_FUNCTION, "AHero");
-    CHECK_SYMBOL(&r, "FileHandle", SYMBOL_TYPEDEF);
+    // An untagged typedef body is the type its first declarator names, as in C.
+    CHECK_SYMBOL(&r, "FileHandle", SYMBOL_STRUCT);
+    CHECK_SYMBOL(&r, "handle", SYMBOL_VARIABLE, "FileHandle");
+    CHECK(find_scanned(&r, "FileHandle", SYMBOL_TYPEDEF) == INVALID_INDEX);
     CHECK_SYMBOL(&r, "u32_alias", SYMBOL_TYPEDEF);
     CHECK_SYMBOL(&r, "StringList", SYMBOL_TYPEDEF);
     CHECK_SYMBOL(&r, "c_api_function", SYMBOL_FUNCTION);
@@ -17852,6 +17855,351 @@ static void test_build_runner_cmake(void) {
     memory_shutdown(&memory);
 }
 
+
+// ---------------------------------------------------------------------------
+// External Dependencies: system headers the solution includes
+
+// Files made under a test folder, removed in reverse.
+struct HeaderTree {
+    char dirs[96][512];
+    u32  dir_count;
+    char files[96][512];
+    u32  file_count;
+};
+
+// Writes `rel` under `root`, making its folders.
+static void header_tree_file(HeaderTree* t, const char* root, const char* rel, const char* text) {
+    char path[512];
+    snprintf(path, sizeof(path), "%s/%s", root, rel);
+    for (char* p = path + strlen(root) + 1; *p; ++p) {
+        if (*p != '/') continue;
+        *p = 0;
+        if (test_make_directory(path) && t->dir_count < ARRAY_COUNT(t->dirs)) {
+            snprintf(t->dirs[t->dir_count++], sizeof(t->dirs[0]), "%s", path);
+        }
+        *p = '/';
+    }
+    CHECK(test_write_file(path, text));
+    if (t->file_count < ARRAY_COUNT(t->files)) snprintf(t->files[t->file_count++], sizeof(t->files[0]), "%s", path);
+}
+
+static void header_tree_remove(HeaderTree* t) {
+    for (u32 i = t->file_count; i > 0; --i) remove(t->files[i - 1]);
+    for (u32 i = t->dir_count; i > 0; --i) test_remove_directory(t->dirs[i - 1]);
+    t->file_count = 0;
+    t->dir_count = 0;
+}
+
+// Visual Studio's include folders: the newest Visual Studio (2026 is "18"),
+// its fullest edition and its newest toolset, then the newest Windows SDK
+// that has Windows.h.
+static void test_system_header_folders(void) {
+    static HeaderTree t;
+    memset(&t, 0, sizeof(t));
+    char root[160];
+    snprintf(root, sizeof(root), "jooballin_sdk_find_%llu", (unsigned long long)platform_ticks());
+    CHECK(test_make_directory(root));
+    static u8 block[KB(64)], scratch_block[KB(512)];
+    Arena arena, scratch;
+    arena_init(&arena, block, sizeof(block), "find");
+    arena_init(&scratch, scratch_block, sizeof(scratch_block), "scratch");
+    header_tree_file(&t, root, "pf/Microsoft Visual Studio/2022/Enterprise/VC/Tools/MSVC/14.44.1/include/vector", "");
+    header_tree_file(&t, root, "pf/Microsoft Visual Studio/18/Professional/VC/Tools/MSVC/14.9.0/include/vector", "");
+    header_tree_file(&t, root, "pf/Microsoft Visual Studio/18/Professional/VC/Tools/MSVC/14.50.2/include/vector", "");
+    header_tree_file(&t, root, "pf/Microsoft Visual Studio/18/Professional/VC/Tools/MSVC/14.50.2/atlmfc/include/atlbase.h", "");
+    header_tree_file(&t, root, "pf/Microsoft Visual Studio/18/Professional/VC/Tools/MSVC/14.60.0/lib/x.lib", "");   // no include
+    header_tree_file(&t, root, "x86/Microsoft Visual Studio/18/BuildTools/VC/Tools/MSVC/14.70.0/include/vector", "");
+    header_tree_file(&t, root, "x86/Windows Kits/10/Include/10.0.19041.0/um/Windows.h", "");
+    header_tree_file(&t, root, "x86/Windows Kits/10/Include/10.0.22621.0/um/Windows.h", "");
+    header_tree_file(&t, root, "x86/Windows Kits/10/Include/10.0.22621.0/ucrt/stdio.h", "");
+    header_tree_file(&t, root, "x86/Windows Kits/10/Include/10.0.22621.0/shared/windef.h", "");
+    header_tree_file(&t, root, "x86/Windows Kits/10/Include/10.0.26100.0/ucrt/stdio.h", "");   // no Windows.h
+    String base = platform_absolute_path(&arena, &scratch, str_cstr(root));
+    String roots[2] = { str_concat(&arena, base, STR(PATH_SEP_STR "pf")), str_concat(&arena, base, STR(PATH_SEP_STR "x86")) };
+    String dirs[SYSTEM_HEADER_MAX_DIRS];
+    u32 n = system_headers_find_dirs(&arena, &scratch, roots, 2, dirs, SYSTEM_HEADER_MAX_DIRS);
+    char want[5][600];
+    const char* msvc = PATH_SEP_STR "pf" PATH_SEP_STR "Microsoft Visual Studio" PATH_SEP_STR "18" PATH_SEP_STR
+                       "Professional" PATH_SEP_STR "VC" PATH_SEP_STR "Tools" PATH_SEP_STR "MSVC" PATH_SEP_STR "14.50.2";
+    const char* sdk = PATH_SEP_STR "x86" PATH_SEP_STR "Windows Kits" PATH_SEP_STR "10" PATH_SEP_STR "Include" PATH_SEP_STR
+                      "10.0.22621.0" PATH_SEP_STR;
+    snprintf(want[0], sizeof(want[0]), "%.*s%s" PATH_SEP_STR "include", (int)base.len, base.data, msvc);
+    snprintf(want[1], sizeof(want[1]), "%.*s%s" PATH_SEP_STR "atlmfc" PATH_SEP_STR "include", (int)base.len, base.data, msvc);
+    snprintf(want[2], sizeof(want[2]), "%.*s%sucrt", (int)base.len, base.data, sdk);
+    snprintf(want[3], sizeof(want[3]), "%.*s%sum", (int)base.len, base.data, sdk);
+    snprintf(want[4], sizeof(want[4]), "%.*s%sshared", (int)base.len, base.data, sdk);
+    CHECK(n == 5);
+    for (u32 i = 0; i < 5 && i < n; ++i) CHECK(dirs[i] == str_cstr(want[i]));
+    // Nothing installed: no folders.
+    String nowhere = str_concat(&arena, base, STR(PATH_SEP_STR "missing"));
+    CHECK(system_headers_find_dirs(&arena, &scratch, &nowhere, 1, dirs, SYSTEM_HEADER_MAX_DIRS) == 0);
+    header_tree_remove(&t);
+    test_remove_directory(root);
+}
+
+// The header table: what an #include names, as a compiler searches.
+static void test_system_header_table(void) {
+    static HeaderTree t;
+    memset(&t, 0, sizeof(t));
+    char root[160];
+    snprintf(root, sizeof(root), "jooballin_sdk_table_%llu", (unsigned long long)platform_ticks());
+    CHECK(test_make_directory(root));
+    header_tree_file(&t, root, "msvc/vector", "");
+    header_tree_file(&t, root, "msvc/foo.h", "");
+    header_tree_file(&t, root, "msvc/sys/stat.h", "");
+    header_tree_file(&t, root, "um/Windows.h", "");
+    header_tree_file(&t, root, "um/foo.h", "");                // the first folder's wins
+    header_tree_file(&t, root, "um/sub/inner.h", "");
+    header_tree_file(&t, root, "um/sub/sibling.h", "");
+    header_tree_file(&t, root, "um/sibling.h", "");
+    static u8 block[MB(16)];
+    static u8 scratch_block[KB(512)];
+    Arena arena, scratch;
+    arena_init(&arena, block, sizeof(block), "table");
+    arena_init(&scratch, scratch_block, sizeof(scratch_block), "scratch");
+    CHECK(system_headers_memory_required() <= sizeof(block));
+    static SystemHeaders h;
+    CHECK(system_headers_init(&h, &arena));
+    String base = platform_absolute_path(&arena, &scratch, str_cstr(root));
+    String dirs[3] = { str_concat(&arena, base, STR(PATH_SEP_STR "msvc")),
+                       str_concat(&arena, base, STR(PATH_SEP_STR "um" PATH_SEP_STR)),   // a trailing separator is fine
+                       str_concat(&arena, base, STR(PATH_SEP_STR "absent")) };
+    system_headers_scan(&h, &scratch, dirs, 3);
+    CHECK(h.count == 7 && h.dir_count == 3 && !h.truncated);
+    char path[1024];
+    u32 windows = system_headers_find(&h, STR("windows.h"), 0, INVALID_INDEX);   // case does not matter
+    CHECK(windows != INVALID_INDEX && system_headers_path(&h, windows, path, sizeof(path)) &&
+          path_file_name(str_cstr(path)) == STR("Windows.h"));
+    CHECK(system_headers_at_path(&h, str_cstr(path)) == windows);
+    u32 foo = system_headers_find(&h, STR("foo.h"), 1, INVALID_INDEX);
+    CHECK(foo != INVALID_INDEX && h.dir[foo] == 0);
+    CHECK(system_headers_find(&h, STR("vector"), 0, INVALID_INDEX) != INVALID_INDEX);
+    CHECK(system_headers_find(&h, STR("sys\\stat.h"), 0, INVALID_INDEX) == system_headers_find(&h, STR("sys/stat.h"), 0, INVALID_INDEX));
+    CHECK(system_headers_find(&h, STR("sys/stat.h"), 0, INVALID_INDEX) != INVALID_INDEX);
+    CHECK(system_headers_find(&h, STR("./sub/../sub/inner.h"), 0, INVALID_INDEX) != INVALID_INDEX);
+    CHECK(system_headers_find(&h, STR("../um/foo.h"), 0, INVALID_INDEX) == INVALID_INDEX);   // out of its folder
+    CHECK(system_headers_find(&h, STR("/usr/include/stdio.h"), 0, INVALID_INDEX) == INVALID_INDEX);
+    CHECK(system_headers_find(&h, STR("C:\\stdio.h"), 0, INVALID_INDEX) == INVALID_INDEX);
+    CHECK(system_headers_find(&h, STR("missing.h"), 0, INVALID_INDEX) == INVALID_INDEX);
+    CHECK(system_headers_find(&h, STR(""), 0, INVALID_INDEX) == INVALID_INDEX);
+    // "sibling.h" from sub/inner.h is the one next to it; <sibling.h> is not.
+    u32 inner = system_headers_find(&h, STR("sub/inner.h"), 0, INVALID_INDEX);
+    u32 beside = system_headers_find(&h, STR("sibling.h"), 1, inner);
+    u32 elsewhere = system_headers_find(&h, STR("sibling.h"), 0, inner);
+    CHECK(beside != INVALID_INDEX && elsewhere != INVALID_INDEX && beside != elsewhere);
+    CHECK(system_headers_path(&h, beside, path, sizeof(path)) &&
+          str_find(str_cstr(path), STR("sub" PATH_SEP_STR "sibling.h"), 0) != INVALID_INDEX);
+    CHECK(system_headers_path(&h, beside, path, 8) == 0);   // does not fit
+    CHECK(system_headers_find(&h, STR("../sibling.h"), 1, inner) == elsewhere);
+    // Hostile names never read outside the table.
+    char junk[300];
+    for (u32 i = 0; i < 2000; ++i) {
+        u32 len = (i * 7919u) % (u32)sizeof(junk);
+        for (u32 k = 0; k < len; ++k) junk[k] = "./\\.a:"[(i + k * 31u) % 6];
+        system_headers_find(&h, str_make(junk, len), i & 1, i % 3 ? inner : INVALID_INDEX);
+    }
+    system_headers_clear(&h);
+    CHECK(system_headers_find(&h, STR("vector"), 0, INVALID_INDEX) == INVALID_INDEX);
+    header_tree_remove(&t);
+    test_remove_directory(root);
+}
+
+static void test_include_scanner(void) {
+    const char* text =
+        "#include <windows.h>\n"
+        "  #  include \"local.h\"  // comment\n"
+        "#if 0\n#include <inactive_too.h>\n#endif\n"
+        "#include_next <next.h>\r\n"
+        "#import \"objc.h\"\n"
+        "int x; // #include <not_a_line_start.h>\n"
+        "#include <unterminated.h\n"
+        "#include MACRO_NAME\n"
+        "#includes <word.h>\n"
+        "#include <>\n"
+        "#define X 1\n"
+        "#include <last.h>";
+    ScannedInclude out[16];
+    b32 truncated = 0;
+    String s = str_cstr(text);
+    u32 n = symbols_scan_includes(s, out, ARRAY_COUNT(out), &truncated);
+    const char* want[] = { "windows.h", "local.h", "inactive_too.h", "next.h", "objc.h", "last.h" };
+    CHECK(n == ARRAY_COUNT(want) && !truncated);
+    for (u32 i = 0; i < n && i < ARRAY_COUNT(want); ++i) {
+        CHECK(str_make(text + out[i].start, out[i].len) == str_cstr(want[i]));
+    }
+    CHECK(n >= 2 && !out[0].quoted && out[1].quoted);
+    truncated = 0;
+    CHECK(symbols_scan_includes(s, out, 2, &truncated) == 2 && truncated);
+    truncated = 0;
+    CHECK(symbols_scan_includes(str_make("", 0), out, 2, &truncated) == 0 && !truncated);
+    CHECK(symbols_scan_includes(STR("#"), out, 2, &truncated) == 0);
+    CHECK(symbols_scan_includes(STR("#include"), out, 2, &truncated) == 0);
+    CHECK(symbols_scan_includes(STR("#include \""), out, 2, &truncated) == 0);
+    // Garbage never reads outside the text.
+    char junk[512];
+    for (u32 i = 0; i < 3000; ++i) {
+        u32 len = (i * 104729u) % (u32)sizeof(junk);
+        for (u32 k = 0; k < len; ++k) junk[k] = "#include <>\"\n x"[(i * 13u + k * 7u) % 16];
+        truncated = 0;
+        u32 got = symbols_scan_includes(str_make(junk, len), out, ARRAY_COUNT(out), &truncated);
+        for (u32 k = 0; k < got; ++k) CHECK(out[k].start + out[k].len <= len);
+    }
+}
+
+static const char g_test_winuser_h[] =
+    "#ifndef _WINUSER_\n#define _WINUSER_\n#pragma once\n"
+    "#ifdef __cplusplus\nextern \"C\" {\n#endif\n"
+    "typedef LRESULT (CALLBACK* WNDPROC)(HWND, UINT, WPARAM, LPARAM);\n"
+    "typedef struct tagWNDCLASSA {\n    UINT style;\n    WNDPROC lpfnWndProc;\n    LPCSTR lpszClassName;\n"
+    "} WNDCLASSA, *PWNDCLASSA, NEAR *NPWNDCLASSA, FAR *LPWNDCLASSA;\n"
+    "typedef struct tagWNDCLASSW {\n    UINT style;\n    WNDPROC lpfnWndProc;\n    int cbClsExtra;\n"
+    "    HINSTANCE hInstance;\n    LPCWSTR lpszClassName;\n"
+    "} WNDCLASSW, *PWNDCLASSW, NEAR *NPWNDCLASSW, FAR *LPWNDCLASSW;\n"
+    "#ifdef UNICODE\ntypedef WNDCLASSW WNDCLASS;\ntypedef LPWNDCLASSW LPWNDCLASS;\n"
+    "#else\ntypedef WNDCLASSA WNDCLASS;\ntypedef LPWNDCLASSA LPWNDCLASS;\n#endif // UNICODE\n"
+    "WINUSERAPI\nATOM\nWINAPI\nRegisterClassW(\n    _In_ CONST WNDCLASSW *lpWndClass);\n"
+    "#ifdef UNICODE\n#define RegisterClass  RegisterClassW\n#else\n#define RegisterClass  RegisterClassA\n#endif\n"
+    "typedef struct { int left; int right; } SPAN_TEST;\n"
+    "#ifdef __cplusplus\n}\n#endif\n#endif\n";
+
+// `#include <Windows.h>` in a solution file indexes Windows.h and the
+// headers it includes, so their types, members and functions complete; they
+// stay out of file search and Find All References, come back from the cache
+// without being read, and an edit that adds an include brings its header in.
+static void test_external_dependencies(void) {
+    static HeaderTree t;
+    memset(&t, 0, sizeof(t));
+    SearchFixture fx;
+    snprintf(fx.dir, sizeof(fx.dir), "jooballin_external_%llu", (unsigned long long)platform_ticks());
+    CHECK(test_make_directory(fx.dir));
+    snprintf(fx.sln, sizeof(fx.sln), "%s/App.slnx", fx.dir);
+    snprintf(fx.cache, sizeof(fx.cache), "%s/.jooballin/App.slnx.index", fx.dir);
+    header_tree_file(&t, fx.dir, "App.slnx", "<Solution><Project Path=\"app/App.vcxproj\" /></Solution>");
+    header_tree_file(&t, fx.dir, "app/App.vcxproj",
+                   "<Project><ItemGroup><ClCompile Include=\"main.cpp\" /><ClInclude Include=\"local.h\" />"
+                   "</ItemGroup></Project>");
+    const char* main_text = "#include <Windows.h>\n#include \"local.h\"\nint main() { return 0; }\n";
+    header_tree_file(&t, fx.dir, "app/main.cpp", main_text);
+    header_tree_file(&t, fx.dir, "app/local.h", "int app_local_value;\n");
+    header_tree_file(&t, fx.dir, "sdk/um/Windows.h", "#pragma once\n#include <winuser.h>\n#include \"windef.h\"\n");
+    header_tree_file(&t, fx.dir, "sdk/um/winuser.h", g_test_winuser_h);
+    header_tree_file(&t, fx.dir, "sdk/um/local.h", "int sdk_local_not_included;\n");      // the solution's local.h wins
+    header_tree_file(&t, fx.dir, "sdk/um/later.h", "int later_included_value;\n");
+    header_tree_file(&t, fx.dir, "sdk/shared/windef.h",
+                   "#include <missing_header.h>\ntypedef struct tagPOINT { long x; long y; } POINT, *PPOINT;\n");
+    header_tree_file(&t, fx.dir, "sdk/shared/unused.h", "int never_included_value;\n");
+
+    SearchSession s;
+    search_session_open(&s, &fx);
+    static u8 files_block[MB(8)];
+    CHECK(completion_files_memory_required() <= sizeof(files_block));
+    Arena files_arena;
+    arena_init(&files_arena, files_block, sizeof(files_block), "completion files");
+    static CompletionFiles files;
+    CHECK(completion_files_init(&files, &files_arena));
+    if (s.ok) {
+        SearchIndex* x = &s.index;
+        String um = platform_absolute_path(&s.memory.permanent, &s.memory.scratch, str_cstr(fx.dir));
+        String dirs[2] = { str_concat(&s.memory.permanent, um, STR(PATH_SEP_STR "sdk" PATH_SEP_STR "um")),
+                           str_concat(&s.memory.permanent, um, STR(PATH_SEP_STR "sdk" PATH_SEP_STR "shared")) };
+        search_set_include_dirs(x, dirs, 2);
+        search_index_begin(x, &s.tree, &s.sol, str_cstr(fx.cache));
+        search_index_wait(x);
+        SearchProgress p;
+        search_progress(x, &p);
+        CHECK(p.state == SEARCH_STATE_READY && p.external_files == 3 && p.system_headers == 6);
+        CHECK(p.files_done == p.source_files && p.source_files == 5 && p.files_parsed == 5 && !p.truncated);
+        CHECK(live_has_symbol(x, "WNDCLASSW") && live_has_symbol(x, "RegisterClassW") && live_has_symbol(x, "POINT"));
+        CHECK(live_has_symbol(x, "app_local_value"));
+        CHECK(!live_has_symbol(x, "sdk_local_not_included") && !live_has_symbol(x, "never_included_value") &&
+              !live_has_symbol(x, "later_included_value"));
+        u32 externals = 0;
+        for (u32 f = 0; f < x->file_count; ++f) {
+            if (!search_file_external(x, f)) continue;
+            ++externals;
+            CHECK(x->file_node[f] == INVALID_INDEX && search_file_project(x, f) == STR("External Dependencies"));
+        }
+        CHECK(externals == 3);
+        // Not opened by name, not referenced.
+        SearchResult r[SEARCH_MAX_RESULTS];
+        CHECK(search_now(x, SEARCH_FILES, "winuser", r, ARRAY_COUNT(r)) == 0);
+        CHECK(search_now(x, SEARCH_FILES, "main", r, ARRAY_COUNT(r)) == 1);
+        CHECK(references_now(x, "lpfnWndProc", 0) == 0);
+
+        // Completion: the struct behind each typedef, its members, the functions.
+        u32 main_file = INVALID_INDEX;
+        for (u32 f = 0; f < x->file_count; ++f) {
+            if (search_file_name(x, f) == STR("main.cpp")) main_file = f;
+        }
+        CHECK(main_file != INVALID_INDEX);
+        const char* cases[][2] = {
+            { "#include <Windows.h>\nvoid f() {\n    WNDCLASS wc = {};\n    wc.|", "lpfnWndProc" },
+            { "#include <Windows.h>\nvoid f() {\n    WNDCLASSW wc = {};\n    wc.|", "hInstance" },
+            { "#include <Windows.h>\nvoid f(LPWNDCLASS wc) {\n    wc->|", "cbClsExtra" },
+            { "#include <Windows.h>\nvoid f() {\n    POINT pt;\n    pt.|", "y" },
+            { "#include <Windows.h>\nvoid f() {\n    SPAN_TEST s;\n    s.|", "right" },
+            { "#include <Windows.h>\nvoid f() {\n    WNDC|", "WNDCLASS" },
+            { "#include <Windows.h>\nvoid f() {\n    RegisterCl|", "RegisterClassW" },
+            { "#include <Windows.h>\nvoid f() {\n    RegisterCl|", "RegisterClass" },
+        };
+        for (u32 c = 0; c < ARRAY_COUNT(cases); ++c) {
+            CompletionSource src;
+            memset(&src, 0, sizeof(src));
+            src.caret = caret_text(cases[c][0], g_completion_text, sizeof(g_completion_text));
+            src.text = g_completion_text;
+            src.length = (u32)strlen(g_completion_text);
+            src.language = SOURCE_C_FAMILY;
+            src.file = main_file;
+            src.files = &files;
+            completion_begin(&g_completion, x, &src);
+            while (!completion_step(&g_completion, 1 << 20)) {}
+            CHECK(has_item(&g_completion, cases[c][1]));
+        }
+        CompletionSource src;
+        memset(&src, 0, sizeof(src));
+        src.caret = caret_text("void f() {\n    WNDCLASSW wc;\n    wc.|", g_completion_text, sizeof(g_completion_text));
+        src.text = g_completion_text;
+        src.length = (u32)strlen(g_completion_text);
+        src.language = SOURCE_C_FAMILY;
+        src.file = main_file;
+        src.files = &files;
+        completion_begin(&g_completion, x, &src);
+        while (!completion_step(&g_completion, 1 << 20)) {}
+        CHECK(g_completion.resolved && g_completion.count == 5 && !has_item(&g_completion, "lpszClassNameA"));
+
+        // Loaded again: the headers come back from the cache, none read.
+        search_index_begin(x, &s.tree, &s.sol, str_cstr(fx.cache));
+        search_index_wait(x);
+        search_progress(x, &p);
+        CHECK(p.cache_loaded && p.external_files == 3 && p.files_reused == 5 && p.files_parsed == 0);
+        CHECK(live_has_symbol(x, "WNDCLASSW") && live_has_symbol(x, "POINT"));
+
+        // Typing an #include brings its header in.
+        char path[600];
+        snprintf(path, sizeof(path), "%s/app/main.cpp", fx.dir);
+        String main_path = platform_absolute_path(&s.memory.permanent, &s.memory.scratch, str_cstr(path));
+        CHECK(search_live_text(x, main_path, STR("#include <Windows.h>\n#include <later.h>\nint main() {}\n")));
+        search_live_wait(x);
+        search_progress(x, &p);
+        CHECK(p.external_files == 4 && live_has_symbol(x, "later_included_value"));
+
+        // Without include directories there are none.
+        search_set_include_dirs(x, 0, 0);
+        search_index_rebuild(x, &s.tree, &s.sol, str_cstr(fx.cache));
+        search_index_wait(x);
+        search_progress(x, &p);
+        CHECK(p.external_files == 0 && p.system_headers == 0 && p.source_files == 2);
+        CHECK(!live_has_symbol(x, "WNDCLASSW") && live_has_symbol(x, "app_local_value"));
+    }
+    search_session_close(&s);
+    remove(fx.cache);
+    char cache_dir[512];
+    snprintf(cache_dir, sizeof(cache_dir), "%s/.jooballin", fx.dir);
+    header_tree_remove(&t);
+    test_remove_directory(cache_dir);
+    test_remove_directory(fx.dir);
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && strcmp(argv[1], "--fake-msbuild") == 0) return fake_msbuild(argc, argv);
     if (argc > 1 && strcmp(argv[1], "--fake-cmake") == 0) return fake_cmake(argc, argv);
@@ -17977,6 +18325,10 @@ int main(int argc, char** argv) {
     test_completion_analyze();
     test_completion_ranks_members_and_locals();
     test_completion_member_lists();
+    test_include_scanner();
+    test_system_header_folders();
+    test_system_header_table();
+    test_external_dependencies();
     test_completion_parameter_info();
     test_completion_explicit_type();
     test_completion_document_classes();

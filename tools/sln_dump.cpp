@@ -145,6 +145,8 @@ static void reindex_run(SearchIndex* index, Tree* tree, Solution* sol, String ca
     fprintf(stderr, "index: %u files, %u source files, %u parsed (%.2f MB), %u skipped, %u symbols, %u references%s\n",
             progress.files, progress.source_files, progress.files_parsed, mb, progress.files_skipped,
             progress.symbols, progress.references, progress.truncated ? " (TRUNCATED)" : "");
+    fprintf(stderr, "  external dependencies: %u system headers included (of %u in the include folders)\n",
+            progress.external_files, progress.system_headers);
     fprintf(stderr, "  rebuild + cache write, %u threads: %.2f ms (%.0f MB/s)\n", index->config.threads, elapsed,
             elapsed > 0 ? mb * 1000.0 / elapsed : 0.0);
     if (!cpu) {
@@ -183,6 +185,8 @@ static void index_benchmark(SearchIndex* index, Tree* tree, Solution* sol, Strin
     fprintf(stderr, "index: %u files, %u source files, %u parsed (%.2f MB), %u skipped, %u symbols, %u references%s\n",
             progress.files, progress.source_files, progress.files_parsed, mb, progress.files_skipped,
             progress.symbols, progress.references, progress.truncated ? " (TRUNCATED)" : "");
+    fprintf(stderr, "  external dependencies: %u system headers included (of %u in the include folders)\n",
+            progress.external_files, progress.system_headers);
     fprintf(stderr, "  full scan, %u threads, %u runs: min %.2f avg %.2f max %.2f ms (%.0f MB/s)\n", index->config.threads,
             repeat, scan_min, scan_sum / repeat, scan_max, scan_min > 0 ? mb * 1000.0 / scan_min : 0.0);
     if (cache_path.len) {

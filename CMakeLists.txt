@@ -79,6 +79,8 @@ set(JOOBALLIN_CORE_SOURCES
     # code/ - reading, indexing, completing and editing source text.
     src/code/symbols.h
     src/code/symbols.cpp
+    src/code/system_headers.h
+    src/code/system_headers.cpp
     src/code/syntax.h
     src/code/syntax.cpp
     src/code/search.h

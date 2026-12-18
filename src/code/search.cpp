@@ -8,13 +8,15 @@
 
 #define SEARCH_CACHE_MAGIC     0x3158424Au // "JBX1"
 #define SEARCH_CACHE_END       0x444E454Au // "JEND"
-#define SEARCH_CACHE_VERSION   3u
+#define SEARCH_CACHE_VERSION   4u  // 4: External Dependencies (record flags)
+#define SEARCH_CACHE_EXTERNAL  1u  // a record's flags: a system header
 #define SEARCH_MAX_PATH        4096u
 #define SEARCH_PATH_ARENA      KB(256)
 #define SEARCH_CHUNK           65536u
 #define SEARCH_FIND_BUFFER     (SEARCH_CHUNK + SEARCH_MAX_QUERY + 2 * SEARCH_MAX_PREVIEW)
 #define SEARCH_FIND_BATCH      32u
 #define SEARCH_LIVE_MEMORY     MB(8)   // the live thread's scan memory, at most
+#define SEARCH_MAX_INCLUDES    4096u   // #include lines of a file that are followed
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -195,7 +197,7 @@ u64 search_memory_required(SearchConfig c) {
     c.threads = MIN(c.threads, (u32)SEARCH_MAX_THREADS);
     if (c.max_files > 0x40000000u || c.file_chars > 0xFFFFFFFFull || c.name_chars > 0xFFFFFFFFull)
         return ~(u64)0;
-    u64 per_file = 9 * sizeof(u32) + 3 + 2 * sizeof(u32) + 6 * sizeof(u64) + 3;
+    u64 per_file = 10 * sizeof(u32) + 3 + 2 * sizeof(u32) + 6 * sizeof(u64) + 3;
     u64 per_symbol = 5 * sizeof(u32) + 2;
     u64 per_reference = 2 * sizeof(u32) + sizeof(u16);
     u64 per_result = sizeof(u64) + SEARCH_REFERENCE_PREVIEW + 2 * sizeof(u32);
@@ -210,6 +212,8 @@ u64 search_memory_required(SearchConfig c) {
                                   SEARCH_MAX_REFERENCES * sizeof(u64) + 64);
     // The live thread: its queue, its texts and memory like an index worker's.
     fixed += (u64)SEARCH_LIVE_QUEUE * sizeof(u32) + (u64)SEARCH_LIVE_TEXTS * (SEARCH_LIVE_TEXT_BYTES + 64) + 64 * 4;
+    // External Dependencies: the header table and each header's file.
+    fixed += system_headers_memory_required() + (u64)SYSTEM_HEADER_MAX * sizeof(u32) + 64 * 2;
     if (c.worker_memory > (~(u64)0 - fixed) / c.threads) return ~(u64)0;
     return fixed + (u64)c.threads * c.worker_memory + MIN(c.worker_memory, (u64)SEARCH_LIVE_MEMORY);
 }
@@ -242,6 +246,7 @@ b32 search_init(SearchIndex* x, Arena* arena, SearchConfig config) {
     x->file_tier = ARENA_PUSH_ARRAY_NOZERO(arena, u8, nf);
     x->file_incomplete = ARENA_PUSH_ARRAY_NOZERO(arena, u8, nf);
     x->find_order = ARENA_PUSH_ARRAY_NOZERO(arena, u32, nf);
+    x->file_header = ARENA_PUSH_ARRAY_NOZERO(arena, u32, nf);
     x->file_state = ARENA_PUSH_ARRAY_NOZERO(arena, u32, nf);
     x->file_symbols = ARENA_PUSH_ARRAY_NOZERO(arena, u64, nf);
     x->file_refs = ARENA_PUSH_ARRAY_NOZERO(arena, u64, nf);
@@ -281,6 +286,9 @@ b32 search_init(SearchIndex* x, Arena* arena, SearchConfig config) {
     x->file_live_text = ARENA_PUSH_ARRAY(arena, u8, nf);
     x->live_memory = (u8*)arena_push(arena, MIN(config.worker_memory, (u64)SEARCH_LIVE_MEMORY), 64);
     b32 live_ok = x->live_queue && x->live_queued && x->live_force && x->file_live_text && x->live_memory;
+    x->header_file = ARENA_PUSH_ARRAY_NOZERO(arena, u32, SYSTEM_HEADER_MAX);
+    b32 headers_ok = x->header_file && system_headers_init(&x->headers, arena);
+    if (x->header_file) memset((u32*)x->header_file, 0xFF, (u64)SYSTEM_HEADER_MAX * sizeof(u32));
     for (u32 i = 0; live_ok && i < SEARCH_LIVE_TEXTS; ++i) {
         x->live_texts[i].text = (char*)arena_push(arena, SEARCH_LIVE_TEXT_BYTES, 64);
         live_ok = x->live_texts[i].text != 0;
@@ -292,7 +300,7 @@ b32 search_init(SearchIndex* x, Arena* arena, SearchConfig config) {
              x->file_symbols && x->file_size && x->file_modified && x->file_chars && x->symbol_name &&
              x->symbol_name_len && x->symbol_kind && x->symbol_file && x->symbol_line && x->symbol_parent &&
              x->symbol_mask && x->name_chars && x->name_slots && x->file_tier && x->file_incomplete && x->find_order &&
-             x->stat_size && x->stat_modified && x->file_stat && live_ok;
+             x->stat_size && x->stat_modified && x->file_stat && live_ok && x->file_header && headers_ok;
     for (u32 i = 0; ok && i < config.threads; ++i) {
         SearchWorker* w = &x->workers[i];
         w->index = x;
@@ -544,7 +552,7 @@ static void index_stems(SearchIndex* x) {
     for (u32 f = 0; f < x->file_count; ++f) {
         x->stem_next[f] = INVALID_INDEX;
         String stem = file_stem(x, f);
-        if (!stem.len) continue;
+        if (!stem.len || x->file_header[f] != INVALID_INDEX) continue;   // the solution's files only
         u32 slot = stem_slot(x, stem);
         u32 head = x->stem_heads[slot];
         if (head == INVALID_INDEX) {
@@ -643,6 +651,8 @@ void search_progress(SearchIndex* x, SearchProgress* out) {
     for (u32 i = 0; i < SEARCH_LIVE_TEXTS; ++i) pending += x->live_texts[i].state != 0 ? 1u : 0u;
     spin_unlock(&x->live_lock);
     out->live_pending = pending;
+    out->external_files = atomic_load_u32(&x->external_files);
+    out->system_headers = x->headers_ready ? x->headers.count : 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -804,6 +814,9 @@ static b32 reader_copy(CacheReader* r, void* dest, u64 bytes) {
     return 1;
 }
 
+static u32 add_external(SearchIndex* x, u32 h);
+static void wait_headers(SearchIndex* x);
+
 static b32 load_cache(SearchIndex* x, SearchWorker* w, Arena* path_arena) {
     if (!x->cache_path_len) return 0;
     CacheReader r;
@@ -832,7 +845,7 @@ static b32 load_cache(SearchIndex* x, SearchWorker* w, Arena* path_arena) {
         u32 path_len = read_u32(&r);
         u32 count = read_u32(&r);
         u32 ref_count = read_u32(&r);
-        read_u32(&r);
+        u32 flags = read_u32(&r);
         u64 size = read_u64(&r);
         u64 modified = read_u64(&r);
         if (path_len == 0 || path_len > SEARCH_MAX_PATH || count > (1u << 24) || ref_count > (1u << 26) ||
@@ -840,7 +853,19 @@ static b32 load_cache(SearchIndex* x, SearchWorker* w, Arena* path_arena) {
             ok = 0;
             break;
         }
-        u32 f = strmap_get(&x->file_map, str_make((const char*)r.buf + r.pos, path_len));
+        String record_path = str_make((const char*)r.buf + r.pos, path_len);
+        u32 f = strmap_get(&x->file_map, record_path);
+        if (f == INVALID_INDEX && (flags & SEARCH_CACHE_EXTERNAL)) {
+            // A system header the solution included: back in the list while
+            // it is still one of the include directories' files.
+            wait_headers(x);
+            u32 h = system_headers_at_path(&x->headers, record_path);
+            if (h != INVALID_INDEX) {
+                add_external(x, h);
+                f = atomic_load_u32(&x->header_file[h]);
+                if (f >= x->file_count || x->file_header[f] != h) f = INVALID_INDEX;
+            }
+        }
         r.pos += path_len;
         b32 take = f != INVALID_INDEX && x->file_lang[f] != SOURCE_NONE && x->file_state[f] == SEARCH_FILE_PENDING;
         spin_lock(&x->publish_lock);
@@ -988,7 +1013,7 @@ static void write_cache(SearchIndex* x, SearchWorker* worker, Arena* path_arena)
         writer_u32(&w, x->file_path_len[f]);
         writer_u32(&w, count);
         writer_u32(&w, ref_count);
-        writer_u32(&w, 0);
+        writer_u32(&w, x->file_header[f] != INVALID_INDEX ? SEARCH_CACHE_EXTERNAL : 0u);
         writer_u64(&w, x->file_size[f]);
         writer_u64(&w, x->file_modified[f]);
         writer_put(&w, x->file_chars + x->file_path[f], x->file_path_len[f]);
@@ -1023,6 +1048,7 @@ static void write_cache(SearchIndex* x, SearchWorker* worker, Arena* path_arena)
 struct ScanMemory {
     ScannedSymbol* syms;
     u32 sym_cap;
+    ScannedInclude* includes;   // SEARCH_MAX_INCLUDES
     ScannedRefs refs;
     u32 ref_cap;
     u8* content;
@@ -1030,6 +1056,8 @@ struct ScanMemory {
 };
 
 static void scan_memory(u8* memory, u64 size, ScanMemory* m) {
+    m->includes = (ScannedInclude*)(memory + size - (u64)SEARCH_MAX_INCLUDES * sizeof(ScannedInclude));
+    size -= (u64)SEARCH_MAX_INCLUDES * sizeof(ScannedInclude);
     u64 avail = size - SEARCH_PATH_ARENA;
     m->sym_cap = (u32)((avail / 8) / sizeof(ScannedSymbol));
     m->syms = (ScannedSymbol*)(memory + SEARCH_PATH_ARENA);
@@ -1061,79 +1089,245 @@ static String source_text(u8* text, u64 size) {
     return str_make((const char*)text, (u32)size);
 }
 
-// Scans symbols and references of `source` into `m`; returns the symbols.
-static u32 scan_source(SearchIndex* x, String source, SourceLanguage lang, ScanMemory* m) {
+// Scans symbols and references of file `f`'s `source` into `m`; returns the
+// symbols. System headers have no references (Find All References looks in
+// the solution).
+static u32 scan_source(SearchIndex* x, u32 f, String source, SourceLanguage lang, ScanMemory* m) {
     b32 truncated = 0;
     u32 n = symbols_scan(source, lang, m->syms, m->sym_cap, &truncated);
     if (truncated) atomic_store_u32(&x->truncated, 1);
     truncated = 0;
-    m->refs.count = symbols_scan_references(source, lang, m->refs.key, m->refs.check, m->refs.pos, m->ref_cap, &truncated);
+    m->refs.count = 0;
+    if (x->file_header[f] == INVALID_INDEX) {
+        m->refs.count = symbols_scan_references(source, lang, m->refs.key, m->refs.check, m->refs.pos, m->ref_cap,
+                                                &truncated);
+    }
     if (truncated) atomic_store_u32(&x->truncated, 1);
     return n;
+}
+
+// ---------------------------------------------------------------------------
+// External Dependencies
+
+static b32 push_chars(SearchIndex* x, String s, u32* out_offset);
+
+// Lists the include directories' files, once: index thread 1 does it while
+// thread 0 loads the cache (whose system headers come after the solution's
+// files, so the table is usually ready before they are reached).
+static void prepare_headers(SearchIndex* x, Arena* scratch) {
+    if (atomic_load_u32(&x->headers_ready)) return;
+    ArenaMark mark = arena_mark(scratch);
+    String found[SYSTEM_HEADER_MAX_DIRS];
+    const String* dirs = x->include_dirs;
+    u32 count = x->include_dir_count;
+    if (!x->headers_explicit) {
+        count = system_headers_default_dirs(scratch, scratch, found, SYSTEM_HEADER_MAX_DIRS);
+        dirs = found;
+    }
+    system_headers_scan(&x->headers, scratch, dirs, count);
+    if (x->headers.truncated) atomic_store_u32(&x->truncated, 1);
+    memset((u32*)x->header_file, 0xFF, (u64)SYSTEM_HEADER_MAX * sizeof(u32));
+    arena_restore(mark);
+    atomic_store_u32(&x->headers_ready, 1);
+}
+
+// Waits for prepare_headers on another index thread.
+static void wait_headers(SearchIndex* x) {
+    while (!atomic_load_u32(&x->headers_ready)) platform_sleep_ms(1);
+}
+
+void search_set_include_dirs(SearchIndex* x, const String* dirs, u32 count) {
+    if (!x->initialized) return;
+    x->include_dir_count = 0;
+    u32 used = 0;
+    for (u32 i = 0; i < count && x->include_dir_count < SYSTEM_HEADER_MAX_DIRS; ++i) {
+        if (used + dirs[i].len > sizeof(x->include_dir_chars)) break;
+        memcpy(x->include_dir_chars + used, dirs[i].data, dirs[i].len);
+        x->include_dirs[x->include_dir_count++] = str_make(x->include_dir_chars + used, dirs[i].len);
+        used += dirs[i].len;
+    }
+    x->headers_explicit = 1;
+    atomic_store_u32(&x->headers_ready, 0);
+}
+
+// Appends system header `h` to the files (once). Returns its new file, or
+// INVALID_INDEX when it already has one, is one of the solution's files or
+// does not fit (the index is marked truncated).
+static u32 add_external(SearchIndex* x, u32 h) {
+    if (h >= x->headers.count || atomic_load_u32(&x->header_file[h]) != INVALID_INDEX) return INVALID_INDEX;
+    char path[SEARCH_MAX_PATH];
+    u32 len = system_headers_path(&x->headers, h, path, sizeof(path));
+    String p = str_make(path, len);
+    u32 added = INVALID_INDEX;
+    spin_lock(&x->ext_lock);
+    if (x->header_file[h] == INVALID_INDEX) {
+        u32 f = x->file_count;
+        u32 own = len ? strmap_get(&x->file_map, p) : INVALID_INDEX;
+        u32 offset = 0;
+        if (own != INVALID_INDEX) {
+            atomic_store_u32(&x->header_file[h], own);   // the solution has it already
+        } else if (!len || f >= x->config.max_files || !push_chars(x, p, &offset)) {
+            atomic_store_u32(&x->header_file[h], SEARCH_HEADER_DROPPED);
+            atomic_store_u32(&x->truncated, 1);
+        } else {
+            String stored = str_make(x->file_chars + offset, len);
+            String name = path_file_name(stored);
+            x->file_path[f] = offset;
+            x->file_path_len[f] = len;
+            x->file_name[f] = (u32)(name.data - stored.data);
+            x->file_project[f] = x->external_label;
+            x->file_project_len[f] = x->external_label_len;
+            x->file_node[f] = INVALID_INDEX;
+            x->file_name_mask[f] = search_char_mask(name.data, name.len);
+            x->file_path_mask[f] = search_char_mask(stored.data, stored.len);
+            x->file_lang[f] = SOURCE_C_FAMILY;   // <vector> has no extension
+            x->file_tier[f] = 3;                 // not searched for text
+            x->file_header[f] = h;
+            x->file_state[f] = SEARCH_FILE_PENDING;
+            x->file_incomplete[f] = 0;
+            x->file_symbols[f] = 0;
+            x->file_refs[f] = 0;
+            x->file_size[f] = 0;
+            x->file_modified[f] = 0;
+            x->file_stat[f] = SEARCH_STAT_UNKNOWN;
+            x->live_queued[f] = 0;
+            x->live_force[f] = 0;
+            x->file_live_text[f] = 0;
+            atomic_add_u32((volatile u32*)&x->source_file_count, 1);
+            atomic_add_u32(&x->external_files, 1);
+            atomic_store_u32(&x->header_file[h], f);
+            atomic_store_u32(&x->file_count, f + 1);   // publishes the entry
+            added = f;
+        }
+    }
+    spin_unlock(&x->ext_lock);
+    return added;
+}
+
+// Appends the system headers that file `f`'s text includes and that are not
+// indexed yet. With `added`, stops after `capacity` new files, writes them
+// there and returns how many were written.
+static u32 follow_includes(SearchIndex* x, u32 f, String source, ScanMemory* m, Arena* scratch, u32* added,
+                           u32 capacity) {
+    if (!x->headers.count || x->file_lang[f] != SOURCE_C_FAMILY) return 0;
+    b32 truncated = 0;
+    u32 n = symbols_scan_includes(source, m->includes, SEARCH_MAX_INCLUDES, &truncated);
+    u32 from = x->file_header[f];
+    String folder = path_directory(search_file_path(x, f));
+    u32 count = 0;
+    for (u32 i = 0; i < n; ++i) {
+        String name = str_make(source.data + m->includes[i].start, m->includes[i].len);
+        b32 quoted = m->includes[i].quoted;
+        u32 h = system_headers_find(&x->headers, name, quoted, from);
+        if (h == INVALID_INDEX || atomic_load_u32(&x->header_file[h]) != INVALID_INDEX) continue;
+        if (quoted && from == INVALID_INDEX) {
+            // "name" in a solution file: the solution's own file next to it wins.
+            ArenaMark mark = arena_mark(scratch);
+            String own = path_join_normalize(scratch, folder, name, PATH_SEP);
+            b32 solution = own.len && strmap_get(&x->file_map, own) != INVALID_INDEX;
+            arena_restore(mark);
+            if (solution) continue;
+        }
+        if (added && count >= capacity) break;   // the caller looks again
+        u32 g = add_external(x, h);
+        if (g != INVALID_INDEX && added) added[count++] = g;
+    }
+    return count;
+}
+
+// The next file to index, or INVALID_INDEX when none is waiting now.
+static u32 claim_file(SearchIndex* x) {
+    for (;;) {
+        u32 next = atomic_load_u32(&x->next_file);
+        if (next >= atomic_load_u32(&x->file_count)) return INVALID_INDEX;
+        if (atomic_cas_u32(&x->next_file, next, next + 1) == next) return next;
+    }
+}
+
+// Indexes file `f`: keeps its cached symbols when its size and time still
+// match, else reads and scans it (and appends the system headers it includes).
+static void index_file(SearchIndex* x, u32 f, ScanMemory* m, Arena* path_arena) {
+    SourceLanguage lang = (SourceLanguage)x->file_lang[f];
+    if (lang == SOURCE_NONE) return;
+    String path = search_file_path(x, f);
+    ArenaMark mark = arena_mark(path_arena);
+    b32 cached = x->file_state[f] == SEARCH_FILE_CACHED;
+    if (cached) {
+        PlatformFileInfo info = {};
+        u32 stat = atomic_load_u32(&x->file_stat[f]);
+        b32 known = stat == SEARCH_STAT_READ;
+        if (known) {
+            info.size = x->stat_size[f];
+            info.modified = x->stat_modified[f];
+        } else if (stat == SEARCH_STAT_UNKNOWN) {
+            known = platform_file_info(path_arena, path, &info);
+        }
+        if (known && info.size == x->file_size[f] && info.modified == x->file_modified[f]) {
+            arena_restore(mark);
+            atomic_store_u32(&x->file_state[f], SEARCH_FILE_DONE);
+            atomic_add_u32(&x->files_reused, 1);
+            atomic_add_u32(&x->files_done, 1);
+            return;
+        }
+    }
+    PlatformFile file;
+    PlatformFileInfo info;
+    b32 ok = platform_file_open_read(path_arena, path, &file, &info);
+    arena_restore(mark);
+    if (ok) {
+        if (info.size > m->content_cap) ok = 0;
+        else ok = platform_file_read(&file, m->content, info.size);
+        platform_file_close(&file);
+    }
+    if (ok) {
+        String source = source_text(m->content, info.size);
+        u32 n = scan_source(x, f, source, lang, m);
+        publish_scanned(x, f, source.data, m->syms, n, &m->refs);
+        follow_includes(x, f, source, m, path_arena, 0, 0);
+    }
+    if (ok) {
+        x->file_size[f] = info.size;
+        x->file_modified[f] = info.modified;
+        atomic_store_u32(&x->file_state[f], SEARCH_FILE_DONE);
+        atomic_add_u32(&x->files_parsed, 1);
+        atomic_add_u64(&x->bytes_parsed, info.size);
+    } else {
+        retire_file(x, f);
+        atomic_store_u32(&x->file_state[f], SEARCH_FILE_FAILED);
+        atomic_add_u32(&x->files_skipped, 1);
+    }
+    // The cache changes when its record of the file went stale or the file
+    // gets one. A file that still cannot be read (or still does not fit
+    // whole) leaves it as it is, so it is not rewritten on every load.
+    if (cached || (ok && !x->file_incomplete[f])) atomic_store_u32(&x->dirty, 1);
+    atomic_add_u32(&x->files_done, 1);
 }
 
 static void index_files(SearchIndex* x, SearchWorker* w, Arena* path_arena) {
     ScanMemory m;
     scan_memory(w->memory, w->memory_size, &m);
-    u8* content = m.content;
-    u64 content_cap = m.content_cap;
+    // A file being scanned may include system headers that join the list,
+    // so a thread with nothing to take waits until no other is scanning.
+    b32 externals = x->headers.count != 0;
+    u32 idle = 0;
     for (;;) {
         if (atomic_load_u32(&x->cancel)) break;
-        u32 f = atomic_add_u32(&x->next_file, 1);
-        if (f >= x->file_count) break;
-        SourceLanguage lang = (SourceLanguage)x->file_lang[f];
-        if (lang == SOURCE_NONE) continue;
-        String path = search_file_path(x, f);
-        ArenaMark mark = arena_mark(path_arena);
-        b32 cached = x->file_state[f] == SEARCH_FILE_CACHED;
-        if (cached) {
-            PlatformFileInfo info = {};
-            u32 stat = atomic_load_u32(&x->file_stat[f]);
-            b32 known = stat == SEARCH_STAT_READ;
-            if (known) {
-                info.size = x->stat_size[f];
-                info.modified = x->stat_modified[f];
-            } else if (stat == SEARCH_STAT_UNKNOWN) {
-                known = platform_file_info(path_arena, path, &info);
-            }
-            if (known && info.size == x->file_size[f] && info.modified == x->file_modified[f]) {
-                arena_restore(mark);
-                atomic_store_u32(&x->file_state[f], SEARCH_FILE_DONE);
-                atomic_add_u32(&x->files_reused, 1);
-                atomic_add_u32(&x->files_done, 1);
-                continue;
-            }
+        atomic_add_u32(&x->scanning, 1);
+        u32 f = claim_file(x);
+        if (f != INVALID_INDEX) {
+            index_file(x, f, &m, path_arena);
+            atomic_add_u32(&x->scanning, (u32)-1);
+            idle = 0;
+            continue;
         }
-        PlatformFile file;
-        PlatformFileInfo info;
-        b32 ok = platform_file_open_read(path_arena, path, &file, &info);
-        arena_restore(mark);
-        if (ok) {
-            if (info.size > content_cap) ok = 0;
-            else ok = platform_file_read(&file, content, info.size);
-            platform_file_close(&file);
+        atomic_add_u32(&x->scanning, (u32)-1);
+        if (!externals) break;
+        if (atomic_load_u32(&x->scanning) == 0 &&
+            atomic_load_u32(&x->next_file) >= atomic_load_u32(&x->file_count)) {
+            break;
         }
-        if (ok) {
-            String source = source_text(content, info.size);
-            u32 n = scan_source(x, source, lang, &m);
-            publish_scanned(x, f, source.data, m.syms, n, &m.refs);
-        }
-        if (ok) {
-            x->file_size[f] = info.size;
-            x->file_modified[f] = info.modified;
-            atomic_store_u32(&x->file_state[f], SEARCH_FILE_DONE);
-            atomic_add_u32(&x->files_parsed, 1);
-            atomic_add_u64(&x->bytes_parsed, info.size);
-        } else {
-            retire_file(x, f);
-            atomic_store_u32(&x->file_state[f], SEARCH_FILE_FAILED);
-            atomic_add_u32(&x->files_skipped, 1);
-        }
-        // The cache changes when its record of the file went stale or the file
-        // gets one. A file that still cannot be read (or still does not fit
-        // whole) leaves it as it is, so it is not rewritten on every load.
-        if (cached || (ok && !x->file_incomplete[f])) atomic_store_u32(&x->dirty, 1);
-        atomic_add_u32(&x->files_done, 1);
+        if (++idle < 64) platform_yield();
+        else platform_sleep_ms(1);
     }
 }
 
@@ -1143,7 +1337,7 @@ static void index_files(SearchIndex* x, SearchWorker* w, Arena* path_arena) {
 static void stat_files(SearchIndex* x, Arena* path_arena) {
     while (!atomic_load_u32(&x->cache_done) && !atomic_load_u32(&x->cancel)) {
         u32 f = atomic_add_u32(&x->next_stat, 1);
-        if (f >= x->file_count) break;
+        if (f >= atomic_load_u32(&x->file_count)) break;
         if (x->file_lang[f] == SOURCE_NONE) continue;
         ArenaMark mark = arena_mark(path_arena);
         PlatformFileInfo info;
@@ -1168,6 +1362,7 @@ static void index_thread(void* data) {
             // The others read the source files' sizes and times meanwhile.
             if (others) platform_semaphore_signal(&x->start_others, others);
             index_stems(x);
+            if (!others) prepare_headers(x, &path_arena);
             if (x->discard_cache) {
                 if (x->cache_path_len) platform_delete_file(&path_arena, str_make(x->cache_path, x->cache_path_len));
             } else if (!atomic_load_u32(&x->cancel)) {
@@ -1176,9 +1371,11 @@ static void index_thread(void* data) {
             atomic_store_u32(&x->cache_done, 1);
             if (others) platform_semaphore_signal(&x->cache_ready, others);
         } else {
+            if (w->id == 1) prepare_headers(x, &path_arena);
             if (!x->discard_cache) stat_files(x, &path_arena);
             platform_semaphore_wait(&x->cache_ready);
         }
+        wait_headers(x);   // the files' includes are looked up in it
         index_files(x, w, &path_arena);
         if (atomic_add_u32(&x->active, (u32)-1) == 1) {
             // Last one out: persist what was learned (also after a cancel).
@@ -1211,6 +1408,9 @@ static void reset_index(SearchIndex* x, u32 state) {
     atomic_store_u32(&x->stems_ready, 0);
     x->file_count = 0;
     x->source_file_count = 0;
+    memset((u32*)x->header_file, 0xFF, (u64)x->headers.count * sizeof(u32));
+    atomic_store_u32(&x->external_files, 0);
+    atomic_store_u32(&x->scanning, 0);
     memset(x->find_tier_begin, 0, sizeof(x->find_tier_begin));
     x->file_chars_used = 0;
     memset(x->file_map.hashes, 0, (u64)x->file_map.capacity * sizeof(u64));
@@ -1346,6 +1546,7 @@ static void index_begin(SearchIndex* x, Tree* tree, Solution* sol, String cache_
     reset_index(x, SEARCH_STATE_INDEXING);
     reset_live(x);
     x->discard_cache = discard_cache;
+    if (discard_cache) atomic_store_u32(&x->headers_ready, 0);   // a rebuild lists the include directories again
 
     x->cache_path_len = 0;
     if (cache_path.len < sizeof(x->cache_path)) {
@@ -1416,6 +1617,7 @@ static void index_begin(SearchIndex* x, Tree* tree, Solution* sol, String cache_
         x->file_path_mask[f] = search_char_mask(stored.data, stored.len);
         x->file_lang[f] = (u8)source_language_from_path(stored);
         x->file_tier[f] = (u8)find_file_tier(stored);
+        x->file_header[f] = INVALID_INDEX;
         if (x->file_tier[f] < 3) ++x->find_tier_begin[x->file_tier[f] + 1];
         x->file_state[f] = SEARCH_FILE_PENDING;
         x->file_incomplete[f] = 0;
@@ -1428,6 +1630,8 @@ static void index_begin(SearchIndex* x, Tree* tree, Solution* sol, String cache_
         x->file_count = f + 1;
     }
 
+    x->external_label_len = 0;
+    if (push_chars(x, STR("External Dependencies"), &x->external_label)) x->external_label_len = 21;
     for (u32 i = 1; i < ARRAY_COUNT(x->find_tier_begin); ++i)
         x->find_tier_begin[i] += x->find_tier_begin[i - 1];
     u32 next[3];
@@ -1666,12 +1870,22 @@ static void live_spend(SearchIndex* x, u32 f) {
 
 // Scans `source` as file `f` and publishes it. Returns 0 (nothing changed)
 // when the index must start over first.
-static b32 live_publish(SearchIndex* x, u32 f, String source, ScanMemory* m) {
-    u32 n = scan_source(x, source, (SourceLanguage)x->file_lang[f], m);
+static b32 live_publish(SearchIndex* x, u32 f, String source, ScanMemory* m, Arena* path_arena) {
+    u32 n = scan_source(x, f, source, (SourceLanguage)x->file_lang[f], m);
     if (!live_fits(x, m, n) && live_restart(x)) return 0;
     live_spend(x, f);
     publish_scanned(x, f, source.data, m->syms, n, &m->refs);
     atomic_add_u32(&x->live_updates, 1);
+    // System headers it now includes are read next (`#include <Windows.h>`
+    // just typed).
+    u32 added[64];
+    for (;;) {
+        u32 count = follow_includes(x, f, source, m, path_arena, added, ARRAY_COUNT(added));
+        spin_lock(&x->live_lock);
+        for (u32 i = 0; i < count; ++i) live_enqueue(x, added[i], 0);
+        spin_unlock(&x->live_lock);
+        if (count < ARRAY_COUNT(added)) break;   // more were added than fit: look again
+    }
     return 1;
 }
 
@@ -1721,7 +1935,7 @@ static void live_disk(SearchIndex* x, u32 f, b32 force, ScanMemory* m, Arena* pa
         atomic_store_u32(&x->file_state[f], SEARCH_FILE_FAILED);
         return;
     }
-    if (!live_publish(x, f, source_text(m->content, info.size), m)) return;   // the run reads it
+    if (!live_publish(x, f, source_text(m->content, info.size), m, path_arena)) return;   // the run reads it
     x->file_size[f] = info.size;
     x->file_modified[f] = info.modified;
     x->file_live_text[f] = 0;
@@ -1750,7 +1964,7 @@ static b32 live_step(SearchIndex* x, ScanMemory* m, Arena* path_arena) {
         text->state = SEARCH_LIVE_FREE;
         spin_unlock(&x->live_lock);
         if (f < x->file_count && x->file_lang[f] != SOURCE_NONE) {
-            if (live_publish(x, f, source_text(m->content, length), m)) {
+            if (live_publish(x, f, source_text(m->content, length), m, path_arena)) {
                 // Read from the disk again at the next load, and left alone until closed.
                 x->file_size[f] = 0;
                 x->file_modified[f] = 0;
@@ -2020,6 +2234,7 @@ static b32 scan_files(SearchIndex* x, Query* q, u32 begin, u32 end) {
     const u32* masks = q->match_path ? x->file_path_mask : x->file_name_mask;
     for (u32 f = begin; f < end; ++f) {
         if (q->mask & ~masks[f]) continue;
+        if (x->file_header[f] != INVALID_INDEX) continue;   // External Dependencies are not opened by name
         const char* path = x->file_chars + x->file_path[f];
         s32 score;
         if (q->match_path) {
