@@ -18285,10 +18285,14 @@ static void test_external_dependencies_deterministic(void) {
             String name = search_file_name(x, f);
             at += (u32)snprintf(order[run] + at, sizeof(order[run]) - at, "%.*s;", (int)name.len, name.data);
         }
-        for (u32 i = 0; i < x->symbol_count && at < sizeof(order[run]) - 64; ++i) {
-            String name = search_symbol_name(x, i);
-            at += (u32)snprintf(order[run] + at, sizeof(order[run]) - at, "%.*s@%u;", (int)name.len, name.data,
-                                x->symbol_file[i]);
+        // Symbol indices follow publishing order, which varies with thread
+        // timing (search ranks ties by file), so compare each file's symbols.
+        for (u32 f = 0; f < x->file_count; ++f) {
+            for (u32 i = 0; i < x->symbol_count && at < sizeof(order[run]) - 64; ++i) {
+                if (x->symbol_file[i] != f) continue;
+                String name = search_symbol_name(x, i);
+                at += (u32)snprintf(order[run] + at, sizeof(order[run]) - at, "%.*s@%u;", (int)name.len, name.data, f);
+            }
         }
         search_session_close(&s);
     }
