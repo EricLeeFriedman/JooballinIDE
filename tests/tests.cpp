@@ -2613,7 +2613,9 @@ static void test_scaffold_edits_solution_files(void) {
     CHECK(!scaffold_add_to_sln(&tiny, with_game, STR("Lib"), STR("Lib\\Lib.csproj"), SCAFFOLD_CSHARP_PROJECT, lib,
                                &out, &error) && out.len == 0);
     CHECK(scaffold_vcxproj_text(&tiny, STR("Game"), game, 0).len == 0);
-    CHECK(scaffold_vcxproj_text(&tiny, STR("Game"), game, 1).len == 0);
+    CHECK(scaffold_vcxproj_text(&tiny, STR("Game"), game, SCAFFOLD_STATIC_LIBRARY).len == 0);
+    CHECK(scaffold_vcxproj_text(&tiny, STR("Game"), game, SCAFFOLD_WINDOWS_APP).len == 0);
+    CHECK(scaffold_winmain_text(&tiny, STR("Game")).len == 0);
     memory_shutdown(&f.memory);
 }
 
@@ -2787,6 +2789,224 @@ static void test_scaffold_creates_solutions_and_projects(void) {
     memory_shutdown(&memory);
 }
 
+// A Windows Desktop Application: the linker's subsystem is Windows and the
+// program starts at wWinMain; an application's subsystem switches between
+// Console and Windows in the project file.
+static void test_scaffold_windows_app_text(void) {
+    Fixture f;
+    CHECK(fixture_begin(&f, test_capacity()));
+    Arena* a = &f.memory.scratch;
+    String console = scaffold_vcxproj_text(a, STR("Game"), scaffold_guid(1), 0);
+    String windows = scaffold_vcxproj_text(a, STR("Game"), scaffold_guid(1), SCAFFOLD_WINDOWS_APP);
+    CHECK(test_count(windows, "<ConfigurationType>Application</ConfigurationType>") == 4);
+    CHECK(test_count(windows, "<SubSystem>Windows</SubSystem>") == 4 && test_count(windows, "<SubSystem>Console") == 0);
+    CHECK(test_count(windows, ";_WINDOWS;") == 4 && test_count(windows, "_CONSOLE") == 0);
+    CHECK(test_count(windows, "WIN32;_DEBUG;_WINDOWS;") == 1 && test_count(windows, "NDEBUG;_WINDOWS;") == 2);
+    // Otherwise it is the Empty Project (the libraries MSBuild links by
+    // default bring user32 and gdi32).
+    CHECK(windows.len == console.len + 4 * (u32)(strlen("_WINDOWS") - strlen("_CONSOLE")) +
+                             4 * (u32)(strlen("Windows") - strlen("Console")));
+    CHECK(test_count(windows, "AdditionalDependencies") == 0);
+    // A static library wins over a Windows application.
+    String library = scaffold_vcxproj_text(a, STR("Game"), scaffold_guid(1), SCAFFOLD_STATIC_LIBRARY | SCAFFOLD_WINDOWS_APP);
+    CHECK(test_count(library, "<SubSystem>") == 0 && test_count(library, "_WINDOWS") == 0);
+
+    // The starter file: wWinMain registers a class, creates a window titled
+    // with the project's name and runs the message loop.
+    String starter = scaffold_winmain_text(a, STR("Game"));
+    CHECK(str_starts_with(starter, STR("\xEF\xBB\xBF// Game.cpp : ")));
+    CHECK(str_find(starter, STR("#include <windows.h>\r\n"), 0) != INVALID_INDEX);
+    CHECK(str_find(starter, STR("int APIENTRY wWinMain(_In_ HINSTANCE hInstance,"), 0) != INVALID_INDEX);
+    CHECK(str_find(starter, STR("RegisterClassExW(&wcex)"), 0) != INVALID_INDEX);
+    CHECK(str_find(starter, STR("CreateWindowExW(0, kWindowClass, L\"Game\", WS_OVERLAPPEDWINDOW,"), 0) != INVALID_INDEX);
+    CHECK(str_find(starter, STR("while (GetMessageW(&msg, nullptr, 0, 0) > 0)"), 0) != INVALID_INDEX);
+    CHECK(str_find(starter, STR("DispatchMessageW(&msg);"), 0) != INVALID_INDEX);
+    CHECK(str_find(starter, STR("PostQuitMessage(0);"), 0) != INVALID_INDEX);
+    CHECK(str_ends_with_nocase(starter, STR("    return (int)msg.wParam;\r\n}\r\n")));
+    // Every line ends with CRLF.
+    CHECK(test_count(starter, "\n") == test_count(starter, "\r\n"));
+    // A title that is not ASCII is kept byte for byte (the file is UTF-8).
+    String accented = scaffold_winmain_text(a, STR("Caf\xC3\xA9"));
+    CHECK(str_find(accented, STR("L\"Caf\xC3\xA9\", WS_OVERLAPPEDWINDOW"), 0) != INVALID_INDEX);
+
+    // Switching: every <SubSystem> and the _CONSOLE / _WINDOWS macro change,
+    // nothing else does.
+    String out = str_make("", 0);
+    u32 count = 0;
+    const char* error = 0;
+    CHECK(scaffold_set_subsystem(a, console, 1, &out, &count, &error) && error == 0);
+    CHECK(count == 8 && out == windows);
+    CHECK(scaffold_set_subsystem(a, windows, 0, &out, &count, &error));
+    CHECK(count == 8 && out == console);
+    // Already set: the text comes back as it was.
+    CHECK(scaffold_set_subsystem(a, windows, 1, &out, &count, &error));
+    CHECK(count == 0 && out.data == windows.data && out.len == windows.len);
+    // Other macros, and _CONSOLE outside a list entry, are left alone; spaces
+    // around entries are kept.
+    String spaced = STR("<Project>\n  <ItemDefinitionGroup Condition=\"x\">\n    <ClCompile>\n"
+                        "      <PreprocessorDefinitions> MY_CONSOLE; _CONSOLE ;%(PreprocessorDefinitions)"
+                        "</PreprocessorDefinitions>\n    </ClCompile>\n    <Link>\n      <SubSystem> Console </SubSystem>\n"
+                        "    </Link>\n  </ItemDefinitionGroup>\n</Project>\n");
+    CHECK(scaffold_set_subsystem(a, spaced, 1, &out, &count, &error) && count == 2);
+    CHECK(str_find(out, STR("<PreprocessorDefinitions> MY_CONSOLE; _WINDOWS ;%(PreprocessorDefinitions)"), 0) !=
+          INVALID_INDEX);
+    CHECK(str_find(out, STR("<SubSystem> Windows </SubSystem>"), 0) != INVALID_INDEX);
+    // A <SubSystem> outside an item definition's <Link> is not the linker's.
+    String elsewhere = STR("<Project>\n  <PropertyGroup>\n    <SubSystem>Console</SubSystem>\n  </PropertyGroup>\n"
+                           "  <Import Project=\"$(VCTargetsPath)\\Microsoft.Cpp.targets\" />\n</Project>\n");
+    CHECK(scaffold_set_subsystem(a, elsewhere, 1, &out, &count, &error) && count == 1);
+    CHECK(str_find(out, STR("<PropertyGroup>\n    <SubSystem>Console</SubSystem>"), 0) != INVALID_INDEX);
+    // A project that sets none gets one item definition for every
+    // configuration, before the C++ targets, with the file's line endings.
+    CHECK(str_find(out, STR("  <ItemDefinitionGroup>\n    <Link>\n      <SubSystem>Windows</SubSystem>\n    </Link>\n"
+                            "  </ItemDefinitionGroup>\n  <Import Project=\"$(VCTargetsPath)\\Microsoft.Cpp.targets\" />"),
+                   0) != INVALID_INDEX);
+    String bare = STR("<Project>\r\n  <ItemDefinitionGroup>\r\n    <ClCompile>\r\n      <PreprocessorDefinitions>"
+                      "_CONSOLE</PreprocessorDefinitions>\r\n    </ClCompile>\r\n  </ItemDefinitionGroup>\r\n</Project>\r\n");
+    CHECK(scaffold_set_subsystem(a, bare, 1, &out, &count, &error) && count == 2);
+    CHECK(str_ends_with_nocase(out, STR("<PreprocessorDefinitions>_WINDOWS</PreprocessorDefinitions>\r\n"
+                                        "    </ClCompile>\r\n  </ItemDefinitionGroup>\r\n  <ItemDefinitionGroup>\r\n"
+                                        "    <Link>\r\n      <SubSystem>Windows</SubSystem>\r\n    </Link>\r\n"
+                                        "  </ItemDefinitionGroup>\r\n</Project>\r\n")));
+
+    // Refused: what builds no program, and what is not a project.
+    String static_library = scaffold_vcxproj_text(a, STR("Engine"), scaffold_guid(2), SCAFFOLD_STATIC_LIBRARY);
+    CHECK(!scaffold_set_subsystem(a, static_library, 1, &out, &count, &error) && error != 0 && out.len == 0);
+    CHECK(strstr(error, "does not build a program") != 0);
+    String makefile = STR("<Project>\n  <PropertyGroup>\n    <ConfigurationType>Makefile</ConfigurationType>\n"
+                          "  </PropertyGroup>\n</Project>\n");
+    CHECK(!scaffold_set_subsystem(a, makefile, 0, &out, &count, &error) && error != 0);
+    CHECK(!scaffold_set_subsystem(a, STR("<Other />"), 1, &out, &count, &error) && error != 0);
+    CHECK(!scaffold_set_subsystem(a, STR(""), 1, &out, &count, &error) && error != 0);
+    CHECK(!scaffold_set_subsystem(a, STR("<Project><ItemDefinitionGroup>"), 1, &out, &count, &error) && error != 0);
+    // Every cut of a project is refused or edited, never read past its end.
+    for (u32 cut = 0; cut <= console.len; cut += 7) {
+        ArenaMark cut_mark = arena_mark(a);
+        b32 ok = scaffold_set_subsystem(a, str_make(console.data, cut), 1, &out, &count, &error);
+        CHECK(ok ? out.len != 0 || cut == 0 : error != 0);
+        arena_restore(cut_mark);
+    }
+    // A full arena refuses instead of writing half a file.
+    Arena tiny;
+    char tiny_block[64];
+    arena_init(&tiny, tiny_block, sizeof(tiny_block), "tiny");
+    CHECK(!scaffold_set_subsystem(&tiny, console, 1, &out, &count, &error) && out.len == 0 && error != 0);
+    CHECK(!scaffold_set_subsystem(&tiny, bare, 1, &out, &count, &error) && out.len == 0 && error != 0);
+    memory_shutdown(&f.memory);
+}
+
+static void test_scaffold_creates_windows_apps(void) {
+    Memory memory;
+    CHECK(memory_init(&memory, test_budget()));
+    char dir[128];
+    snprintf(dir, sizeof(dir), "jooballin_winapp_test_%llu", (unsigned long long)platform_ticks());
+    CHECK(test_make_directory(dir));
+    String root = platform_absolute_path(&memory.permanent, &memory.scratch, str_cstr(dir));
+    char error[512];
+    Arena* files = &memory.files;
+    Arena* scratch = &memory.scratch;
+    String sol_path = scaffold_path(&memory.permanent, root, STR("Game"), SCAFFOLD_SOLUTION, 1);
+    String sol_dir = path_directory(sol_path);
+    CHECK(scaffold_create(files, scratch, SCAFFOLD_SOLUTION, sol_path, STR(""), 0, 1, error, sizeof(error)));
+
+    // Add New Project > Windows Desktop Application: the project, its
+    // .filters and its Viewer.cpp, listed in both.
+    String viewer = scaffold_path(&memory.permanent, sol_dir, STR("Viewer"), SCAFFOLD_CPP_PROJECT, 1);
+    String viewer_dir = path_directory(viewer);
+    String viewer_filters = str_concat(&memory.permanent, viewer, STR(".filters"));
+    String viewer_cpp = str_concat(&memory.permanent, viewer_dir, STR(PATH_SEP_STR "Viewer.cpp"));
+    CHECK(scaffold_create(files, scratch, SCAFFOLD_CPP_PROJECT, sol_path, viewer, SCAFFOLD_WINDOWS_APP, 2, error,
+                          sizeof(error)));
+    CHECK(error[0] == 0 && files->used == 0 && scratch->used == 0);
+    String text = str_make("", 0);
+    CHECK(platform_read_file(&memory.permanent, scratch, viewer, &text));
+    CHECK(test_count(text, "<SubSystem>Windows</SubSystem>") == 4 && test_count(text, "_CONSOLE") == 0);
+    CHECK(test_count(text, "<ClCompile Include=\"Viewer.cpp\" />") == 1);
+    String filters_text = str_make("", 0);
+    CHECK(platform_read_file(&memory.permanent, scratch, viewer_filters, &filters_text));
+    CHECK(str_find(filters_text, STR("<ClCompile Include=\"Viewer.cpp\">\r\n      <Filter>Source Files</Filter>"), 0) !=
+          INVALID_INDEX);
+    String starter = str_make("", 0);
+    CHECK(platform_read_file(&memory.permanent, scratch, viewer_cpp, &starter));
+    CHECK(starter == scaffold_winmain_text(&memory.permanent, STR("Viewer")));
+    String sol_text = str_make("", 0);
+    CHECK(platform_read_file(&memory.permanent, scratch, sol_path, &sol_text) &&
+          str_find(sol_text, STR("Viewer/Viewer.vcxproj"), 0) != INVALID_INDEX);
+    // The solution loads it as a C++ project with its file.
+    Solution sol;
+    memset(&sol, 0, sizeof(sol));
+    CHECK(solution_load(&memory, sol_path, test_capacity(), &sol) && sol.project_count == 1);
+    if (sol.project_count == 1) {
+        const Project* p = &sol.projects[0];
+        CHECK(p->kind == PROJECT_KIND_CPP && (p->flags & PROJECT_FLAG_LOADED));
+        u32 sources = 0;
+        for (u32 i = 0; i < p->item_count; ++i) {
+            const ProjectItem* item = &sol.items[p->first_item + i];
+            if (item->item_type == STR("ClCompile")) {
+                ++sources;
+                CHECK(path_file_name(item->abs_path) == STR("Viewer.cpp") && item->virtual_dir == STR("Source Files"));
+            }
+        }
+        CHECK(sources == 1);
+    }
+    memory_reset_solution(&memory);
+    // A file in the way is not overwritten, and nothing is created.
+    String blocked = scaffold_path(&memory.permanent, sol_dir, STR("Blocked"), SCAFFOLD_CPP_PROJECT, 1);
+    String blocked_cpp = str_concat(&memory.permanent, path_directory(blocked), STR(PATH_SEP_STR "Blocked.cpp"));
+    char blocked_dir[1024];
+    snprintf(blocked_dir, sizeof(blocked_dir), "%.*s", (int)path_directory(blocked).len, path_directory(blocked).data);
+    CHECK(test_make_directory(blocked_dir));
+    PlatformFile in_the_way;
+    memset(&in_the_way, 0, sizeof(in_the_way));
+    CHECK(platform_file_create(scratch, blocked_cpp, &in_the_way));
+    CHECK(platform_file_write(&in_the_way, "int x;\n", 7));
+    platform_file_close(&in_the_way);
+    CHECK(!scaffold_create(files, scratch, SCAFFOLD_CPP_PROJECT, sol_path, blocked, SCAFFOLD_WINDOWS_APP, 3, error,
+                           sizeof(error)));
+    CHECK(strstr(error, "already exists") != 0 && !platform_file_exists(scratch, blocked));
+    String kept = str_make("", 0);
+    CHECK(platform_read_file(&memory.permanent, scratch, blocked_cpp, &kept) && kept == STR("int x;\n"));
+
+    // The subsystem of a project on disk: Console, then Windows again.
+    CHECK(scaffold_set_project_subsystem(files, scratch, viewer, 0, error, sizeof(error)) && error[0] == 0);
+    CHECK(files->used == 0 && scratch->used == 0);
+    CHECK(platform_read_file(&memory.permanent, scratch, viewer, &text));
+    CHECK(test_count(text, "<SubSystem>Console</SubSystem>") == 4 && test_count(text, ";_CONSOLE;") == 4);
+    CHECK(test_count(text, "<SubSystem>Windows") == 0 && test_count(text, "_WINDOWS") == 0);
+    CHECK(str_starts_with(text, STR("\xEF\xBB\xBF")));   // the byte order mark stays
+    CHECK(scaffold_set_project_subsystem(files, scratch, viewer, 1, error, sizeof(error)));
+    CHECK(platform_read_file(&memory.permanent, scratch, viewer, &text));
+    CHECK(test_count(text, "<SubSystem>Windows</SubSystem>") == 4 && test_count(text, "_CONSOLE") == 0);
+    // Refused: not a C++ project, a static library, a file that is missing.
+    CHECK(!scaffold_set_project_subsystem(files, scratch, sol_path, 1, error, sizeof(error)));
+    CHECK(strstr(error, "Only C++ projects") != 0);
+    String engine = scaffold_path(&memory.permanent, sol_dir, STR("Engine"), SCAFFOLD_CPP_PROJECT, 1);
+    CHECK(scaffold_create(files, scratch, SCAFFOLD_CPP_PROJECT, sol_path, engine, SCAFFOLD_STATIC_LIBRARY, 4, error,
+                          sizeof(error)));
+    String engine_before = str_make("", 0);
+    CHECK(platform_read_file(&memory.permanent, scratch, engine, &engine_before));
+    CHECK(!scaffold_set_project_subsystem(files, scratch, engine, 1, error, sizeof(error)));
+    CHECK(strstr(error, "does not build a program") != 0);
+    String engine_after = str_make("", 0);
+    CHECK(platform_read_file(&memory.permanent, scratch, engine, &engine_after) && engine_before == engine_after);
+    String missing = str_concat(&memory.permanent, sol_dir, STR(PATH_SEP_STR "Missing.vcxproj"));
+    CHECK(!scaffold_set_project_subsystem(files, scratch, missing, 1, error, sizeof(error)));
+    CHECK(strstr(error, "Unable to read the project") != 0);
+    CHECK(files->used == 0 && scratch->used == 0);
+
+    // Clean up.
+    String remove_files[] = { viewer, viewer_filters, viewer_cpp, blocked_cpp, engine,
+                              str_concat(&memory.permanent, engine, STR(".filters")), sol_path };
+    for (u32 i = 0; i < ARRAY_COUNT(remove_files); ++i) CHECK(platform_delete_file(scratch, remove_files[i]));
+    String remove_dirs[] = { viewer_dir, path_directory(blocked), path_directory(engine), sol_dir, root };
+    for (u32 i = 0; i < ARRAY_COUNT(remove_dirs); ++i) {
+        char path[1024];
+        snprintf(path, sizeof(path), "%.*s", (int)remove_dirs[i].len, remove_dirs[i].data);
+        test_remove_directory(path);
+    }
+    memory_shutdown(&memory);
+}
+
 // Add New Item: the names, item types and project edits Visual Studio makes.
 static void test_scaffold_item_text(void) {
     Fixture f;
@@ -2812,7 +3032,7 @@ static void test_scaffold_item_text(void) {
     CHECK(scaffold_is_sdk_project(STR("<Project>\n  <Sdk Name=\"Microsoft.NET.Sdk\" />\n</Project>")));
     CHECK(scaffold_is_sdk_project(STR("<Project>\n  <Import Project=\"Sdk.props\" Sdk=\"Microsoft.NET.Sdk\" />\n</Project>")));
     CHECK(!scaffold_is_sdk_project(scaffold_vcxproj_text(a, STR("Game"), scaffold_guid(1), 0)));
-    CHECK(!scaffold_is_sdk_project(scaffold_vcxproj_text(a, STR("Engine"), scaffold_guid(1), 1)));
+    CHECK(!scaffold_is_sdk_project(scaffold_vcxproj_text(a, STR("Engine"), scaffold_guid(1), SCAFFOLD_STATIC_LIBRARY)));
     CHECK(!scaffold_is_sdk_project(STR("<Other Sdk=\"x\" />")));
     CHECK(!scaffold_is_sdk_project(STR("")));
 
@@ -2822,7 +3042,7 @@ static void test_scaffold_item_text(void) {
     // An Empty Project is a console application in every configuration; a
     // Static Library builds a .lib (no linker subsystem, _LIB like Visual
     // Studio's template) and is otherwise the same project.
-    String library = scaffold_vcxproj_text(a, STR("Game"), scaffold_guid(1), 1);
+    String library = scaffold_vcxproj_text(a, STR("Game"), scaffold_guid(1), SCAFFOLD_STATIC_LIBRARY);
     CHECK(test_count(vcxproj, "<ConfigurationType>Application</ConfigurationType>") == 4);
     CHECK(test_count(vcxproj, "<SubSystem>Console</SubSystem>") == 4);
     CHECK(test_count(vcxproj, ";_CONSOLE;") == 4 && test_count(vcxproj, "_LIB") == 0);
@@ -12237,7 +12457,7 @@ static void test_scaffold_cpp_project_references(void) {
     // is not a GUID gives none.
     char guid[39];
     scaffold_guid_format(scaffold_guid(7), 0, 1, guid);
-    String library = scaffold_vcxproj_text(a, STR("Engine"), scaffold_guid(7), 1);
+    String library = scaffold_vcxproj_text(a, STR("Engine"), scaffold_guid(7), SCAFFOLD_STATIC_LIBRARY);
     String found = scaffold_project_guid(a, library);
     CHECK(found.len == 38 && str_eq_nocase(found, str_cstr(guid)));
     for (u32 i = 0; i < found.len; ++i) CHECK(!(found.data[i] >= 'A' && found.data[i] <= 'F'));
@@ -17711,6 +17931,8 @@ int main(int argc, char** argv) {
     test_scaffold_names_and_paths();
     test_scaffold_edits_solution_files();
     test_scaffold_creates_solutions_and_projects();
+    test_scaffold_windows_app_text();
+    test_scaffold_creates_windows_apps();
     test_scaffold_item_text();
     test_scaffold_creates_items();
     test_scaffold_rename_text();

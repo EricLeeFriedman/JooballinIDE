@@ -279,11 +279,15 @@ String scaffold_solution_text(Arena* arena, b32 slnx, ScaffoldGuid solution_guid
     return st_end(&t);
 }
 
-// Visual Studio's Empty Project template, or (`static_library`) its Static
-// Library template without the precompiled header. The toolset is the one of
-// the MSBuild that builds it, so the project builds with Visual Studio 2026 as
-// well as with an older Visual Studio found instead.
-String scaffold_vcxproj_text(Arena* arena, String name, ScaffoldGuid project_guid, b32 static_library) {
+// Visual Studio's Empty Project template, or (SCAFFOLD_STATIC_LIBRARY) its
+// Static Library template without the precompiled header, or
+// (SCAFFOLD_WINDOWS_APP) its Windows Desktop Application's project settings
+// without the resources. The toolset is the one of the MSBuild that builds
+// it, so the project builds with Visual Studio 2026 as well as with an older
+// Visual Studio found instead.
+String scaffold_vcxproj_text(Arena* arena, String name, ScaffoldGuid project_guid, u32 flags) {
+    b32 static_library = (flags & SCAFFOLD_STATIC_LIBRARY) != 0;
+    b32 windows = !static_library && (flags & SCAFFOLD_WINDOWS_APP) != 0;
     static const char* const configurations[] = { "Debug", "Release" };
     static const char* const platforms[] = { "Win32", "x64" };
     char guid[39];
@@ -388,8 +392,10 @@ String scaffold_vcxproj_text(Arena* arena, String name, ScaffoldGuid project_gui
                      configurations[c], platforms[p],
                      debug ? "" : "      <FunctionLevelLinking>true</FunctionLevelLinking>\n"
                                   "      <IntrinsicFunctions>true</IntrinsicFunctions>\n",
-                     p == 0 ? "WIN32;" : "", debug ? "_DEBUG" : "NDEBUG", static_library ? "_LIB" : "_CONSOLE",
-                     static_library ? "" : "      <SubSystem>Console</SubSystem>\n",
+                     p == 0 ? "WIN32;" : "", debug ? "_DEBUG" : "NDEBUG",
+                     static_library ? "_LIB" : windows ? "_WINDOWS" : "_CONSOLE",
+                     static_library ? "" : windows ? "      <SubSystem>Windows</SubSystem>\n"
+                                                   : "      <SubSystem>Console</SubSystem>\n",
                      debug ? "" : "      <EnableCOMDATFolding>true</EnableCOMDATFolding>\n"
                                   "      <OptimizeReferences>true</OptimizeReferences>\n");
             st_lines(&t, block, k_crlf);
@@ -484,6 +490,102 @@ String scaffold_program_text(Arena* arena) {
     st_lines(&t,
              "// See https://aka.ms/new-console-template for more information\n"
              "Console.WriteLine(\"Hello, World!\");\n",
+             k_crlf);
+    return st_end(&t);
+}
+
+// Visual Studio's Windows Desktop Application without its resources (no
+// .rc, icon, menu or About box): one file that builds with the template's
+// settings (Unicode, warning level 3, SDL checks).
+String scaffold_winmain_text(Arena* arena, String name) {
+    ScaffoldText t;
+    st_begin(&t, arena);
+    st_cstr(&t, "\xEF\xBB\xBF// ");
+    st_put(&t, name);
+    st_lines(&t,
+             ".cpp : Defines the entry point of the application.\n"
+             "//\n"
+             "// The linker's subsystem is Windows (/SUBSYSTEM:WINDOWS), so the program\n"
+             "// starts at wWinMain and gets no console window.\n"
+             "\n"
+             "#ifndef WIN32_LEAN_AND_MEAN\n"
+             "#define WIN32_LEAN_AND_MEAN\n"
+             "#endif\n"
+             "#include <windows.h>\n"
+             "\n"
+             "static const wchar_t kWindowClass[] = L\"MainWindow\";\n"
+             "\n"
+             "// Handles the messages sent to the main window.\n"
+             "static LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)\n"
+             "{\n"
+             "    switch (message)\n"
+             "    {\n"
+             "    case WM_PAINT:\n"
+             "    {\n"
+             "        PAINTSTRUCT ps;\n"
+             "        HDC hdc = BeginPaint(hWnd, &ps);\n"
+             "        RECT client;\n"
+             "        GetClientRect(hWnd, &client);\n"
+             "        DrawTextW(hdc, L\"Hello, World!\", -1, &client, DT_CENTER | DT_VCENTER | DT_SINGLELINE);\n"
+             "        EndPaint(hWnd, &ps);\n"
+             "        return 0;\n"
+             "    }\n"
+             "    case WM_DESTROY:\n"
+             "        PostQuitMessage(0);\n"
+             "        return 0;\n"
+             "    }\n"
+             "    return DefWindowProcW(hWnd, message, wParam, lParam);\n"
+             "}\n"
+             "\n"
+             "int APIENTRY wWinMain(_In_ HINSTANCE hInstance,\n"
+             "                      _In_opt_ HINSTANCE hPrevInstance,\n"
+             "                      _In_ LPWSTR    lpCmdLine,\n"
+             "                      _In_ int       nCmdShow)\n"
+             "{\n"
+             "    UNREFERENCED_PARAMETER(hPrevInstance);\n"
+             "    UNREFERENCED_PARAMETER(lpCmdLine);\n"
+             "\n"
+             "    WNDCLASSEXW wcex = {};\n"
+             "    wcex.cbSize = sizeof(wcex);\n"
+             "    wcex.style = CS_HREDRAW | CS_VREDRAW;\n"
+             "    wcex.lpfnWndProc = WndProc;\n"
+             "    wcex.hInstance = hInstance;\n"
+             "    wcex.hIcon = LoadIconW(nullptr, IDI_APPLICATION);\n"
+             "    wcex.hCursor = LoadCursorW(nullptr, IDC_ARROW);\n"
+             "    wcex.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);\n"
+             "    wcex.lpszClassName = kWindowClass;\n"
+             "    wcex.hIconSm = wcex.hIcon;\n"
+             "    if (!RegisterClassExW(&wcex))\n"
+             "    {\n"
+             "        return 1;\n"
+             "    }\n"
+             "\n"
+             "    HWND hWnd = CreateWindowExW(0, kWindowClass, L\"",
+             k_crlf);
+    // The title, as the body of a wide string literal.
+    for (u32 i = 0; i < name.len; ++i) {
+        char c = name.data[i];
+        if (c == '\\' || c == '"') st_cstr(&t, "\\");
+        st_put(&t, str_make(name.data + i, 1));
+    }
+    st_lines(&t,
+             "\", WS_OVERLAPPEDWINDOW,\n"
+             "                                CW_USEDEFAULT, 0, CW_USEDEFAULT, 0, nullptr, nullptr, hInstance, nullptr);\n"
+             "    if (!hWnd)\n"
+             "    {\n"
+             "        return 1;\n"
+             "    }\n"
+             "    ShowWindow(hWnd, nCmdShow);\n"
+             "    UpdateWindow(hWnd);\n"
+             "\n"
+             "    MSG msg = {};\n"
+             "    while (GetMessageW(&msg, nullptr, 0, 0) > 0)\n"
+             "    {\n"
+             "        TranslateMessage(&msg);\n"
+             "        DispatchMessageW(&msg);\n"
+             "    }\n"
+             "    return (int)msg.wParam;\n"
+             "}\n",
              k_crlf);
     return st_end(&t);
 }
@@ -1803,7 +1905,15 @@ static b32 scaffold_create_project(Arena* arena, Arena* scratch, u32 kind, Strin
     String program = with_program ? str_concat3(arena, path_directory(project_path), STR(PATH_SEP_STR),
                                                 STR(SCAFFOLD_PROGRAM_FILE))
                                   : str_make("", 0);
-    if ((kind == SCAFFOLD_CPP_PROJECT && !filters.len) || (with_program && !program.len)) {
+    // A Windows application's <name>.cpp, like Visual Studio's template.
+    b32 with_winmain = kind == SCAFFOLD_CPP_PROJECT && (flags & SCAFFOLD_WINDOWS_APP) &&
+                       !(flags & SCAFFOLD_STATIC_LIBRARY);
+    String winmain_name = with_winmain ? str_concat(arena, path_stem(project_path), STR(".cpp")) : str_make("", 0);
+    if (with_winmain) {
+        program = winmain_name.len ? str_concat3(arena, path_directory(project_path), STR(PATH_SEP_STR), winmain_name)
+                                   : str_make("", 0);
+    }
+    if ((kind == SCAFFOLD_CPP_PROJECT && !filters.len) || ((with_program || with_winmain) && !program.len)) {
         scaffold_error(error, capacity, "Not enough memory to create ", project_path, ".");
         return 0;
     }
@@ -1836,11 +1946,23 @@ static b32 scaffold_create_project(Arena* arena, Arena* scratch, u32 kind, Strin
         scaffold_error(error, capacity, "Unable to add the project to ", solution_path, reason);
         return 0;
     }
-    String project = kind == SCAFFOLD_CPP_PROJECT ? scaffold_vcxproj_text(arena, path_stem(project_path), guid,
-                                                                          (flags & SCAFFOLD_STATIC_LIBRARY) != 0)
+    String project = kind == SCAFFOLD_CPP_PROJECT ? scaffold_vcxproj_text(arena, path_stem(project_path), guid, flags)
                                                   : scaffold_csproj_text(arena);
     String filters_text = kind == SCAFFOLD_CPP_PROJECT ? scaffold_filters_text(arena) : str_make("", 0);
-    String program_text = program.len ? scaffold_program_text(arena) : str_make("", 0);
+    String program_text = with_winmain ? scaffold_winmain_text(arena, path_stem(project_path))
+                          : program.len ? scaffold_program_text(arena)
+                                        : str_make("", 0);
+    if (with_winmain && project.len && filters_text.len) {
+        // The project and its .filters list the file (Source Files).
+        String listed = str_make("", 0);
+        String filtered = str_make("", 0);
+        const char* ignored = 0;
+        b32 added = scaffold_add_item(arena, project, STR("ClCompile"), winmain_name, STR(""), &listed, &ignored) &&
+                    scaffold_add_item(arena, filters_text, STR("ClCompile"), winmain_name,
+                                      str_cstr(scaffold_item_filter(STR("ClCompile"))), &filtered, &ignored);
+        project = added ? listed : str_make("", 0);
+        filters_text = added ? filtered : str_make("", 0);
+    }
     String saving = str_concat(arena, solution_path, STR(".jooballin-save"));
     if (!project.len || (filters.len && !filters_text.len) || (program.len && !program_text.len) || !saving.len) {
         scaffold_error(error, capacity, "Not enough memory to create ", project_path, ".");
@@ -3423,6 +3545,187 @@ b32 scaffold_delete(Arena* arena, Arena* scratch, String solution_path, String p
     ArenaMark scratch_mark = arena_mark(scratch);
     b32 ok = scaffold_delete_files(arena, scratch, solution_path, project_path, path, mode, recycle, error,
                                    error_capacity);
+    arena_restore(scratch_mark);
+    arena_restore(mark);
+    return ok;
+}
+
+// ---------------------------------------------------------------------------
+// The linker subsystem (Console or Windows).
+
+b32 scaffold_set_subsystem(Arena* arena, String text, b32 windows, String* out, u32* count, const char** error) {
+    *out = str_make("", 0);
+    *count = 0;
+    *error = 0;
+    String subsystem = windows ? STR("Windows") : STR("Console");
+    String macro = windows ? STR("_WINDOWS") : STR("_CONSOLE");
+    String other_macro = windows ? STR("_CONSOLE") : STR("_WINDOWS");
+    ScaffoldEdits edits;
+    edits.count = 0;
+    edits.full = 0;
+    XmlParser parser;
+    xml_init(&parser, text);
+    XmlToken token;
+    memset(&token, 0, sizeof(token));
+    b32 root = 0;
+    // Where the parser is: in an <ItemDefinitionGroup> (depth 2), its <Link>
+    // or <ClCompile> (3), and their <SubSystem> or <PreprocessorDefinitions>
+    // (4); or in a <PropertyGroup>'s <ConfigurationType>.
+    b32 definitions = 0, link = 0, compile = 0, in_subsystem = 0, in_defines = 0;
+    b32 properties = 0, in_type = 0;
+    b32 any_subsystem = 0, any_type = 0, application = 0;
+    while (xml_next(&parser, &token)) {
+        if (token.kind == XML_TOKEN_CLOSE) {
+            if (token.depth == 2) definitions = properties = 0;
+            if (token.depth == 3) link = compile = in_type = 0;
+            if (token.depth == 4) in_subsystem = in_defines = 0;
+            continue;
+        }
+        if (token.kind == XML_TOKEN_OPEN) {
+            String name = xml_local_name(token.name);
+            if (token.depth == 1) {
+                root = name == STR("Project");
+                if (!root) break;
+                continue;
+            }
+            if (token.self_closing) continue;
+            if (token.depth == 2) {
+                definitions = name == STR("ItemDefinitionGroup");
+                properties = name == STR("PropertyGroup");
+            }
+            if (token.depth == 3) {
+                link = definitions && name == STR("Link");
+                compile = definitions && name == STR("ClCompile");
+                in_type = properties && name == STR("ConfigurationType");
+            }
+            if (token.depth == 4) {
+                in_subsystem = link && name == STR("SubSystem");
+                in_defines = compile && name == STR("PreprocessorDefinitions");
+            }
+            continue;
+        }
+        if (token.kind != XML_TOKEN_TEXT) continue;
+        u32 base = scaffold_offset(text, token.text);
+        if (base == INVALID_INDEX) continue;
+        // The text without the spaces around it.
+        u32 a = 0;
+        while (a < token.text.len && char_is_space(token.text.data[a])) ++a;
+        u32 b = token.text.len;
+        while (b > a && char_is_space(token.text.data[b - 1])) --b;
+        String value = str_make(token.text.data + a, b - a);
+        if (in_type && value.len) {
+            any_type = 1;
+            if (str_eq_nocase(value, STR("Application"))) application = 1;
+        } else if (in_subsystem && value.len) {
+            any_subsystem = 1;
+            if (value != subsystem) scaffold_edit(&edits, base + a, base + b, subsystem, SCAFFOLD_ESCAPE_NONE);
+        } else if (in_defines) {
+            // Each entry of the list on its own.
+            u32 start = 0;
+            while (start <= value.len) {
+                u32 end = str_find_char(value, ';', start);
+                if (end == INVALID_INDEX) end = value.len;
+                u32 x = start, y = end;
+                while (x < y && char_is_space(value.data[x])) ++x;
+                while (y > x && char_is_space(value.data[y - 1])) --y;
+                if (str_make(value.data + x, y - x) == other_macro) {
+                    scaffold_edit(&edits, base + a + x, base + a + y, macro, SCAFFOLD_ESCAPE_NONE);
+                }
+                start = end + 1;
+            }
+        }
+    }
+    if (!root || parser.error) {
+        *error = "it is not an MSBuild project file this can edit";
+        return 0;
+    }
+    if (any_type && !application) {
+        *error = "it does not build a program (only an application's linker has a subsystem)";
+        return 0;
+    }
+    if (edits.full) {
+        *error = "it sets the subsystem in too many places";
+        return 0;
+    }
+    if (!any_subsystem) {
+        // Nothing sets it: one unconditional item definition does, for every
+        // configuration (after theirs, where scaffold_add_item puts items).
+        // The macros change first.
+        String changed = edits.count ? scaffold_apply_edits(arena, text, &edits) : text;
+        if (!changed.len) {
+            *error = "there is not enough memory";
+            return 0;
+        }
+        u32 at = 0;
+        b32 own_line = 0;
+        if (!scaffold_insert_point(changed, &at, &own_line, error)) return 0;
+        String nl = scaffold_newline(changed);
+        ScaffoldText t;
+        st_begin(&t, arena);
+        st_put(&t, str_prefix(changed, at));
+        if (!own_line) st_put(&t, nl);
+        st_cstr(&t, "  <ItemDefinitionGroup>");
+        st_put(&t, nl);
+        st_cstr(&t, "    <Link>");
+        st_put(&t, nl);
+        st_cstr(&t, "      <SubSystem>");
+        st_put(&t, subsystem);
+        st_cstr(&t, "</SubSystem>");
+        st_put(&t, nl);
+        st_cstr(&t, "    </Link>");
+        st_put(&t, nl);
+        st_cstr(&t, "  </ItemDefinitionGroup>");
+        st_put(&t, nl);
+        if (!own_line) st_cstr(&t, "  ");
+        st_put(&t, str_skip(changed, at));
+        *out = st_end(&t);
+        if (!out->len) {
+            *error = "there is not enough memory";
+            return 0;
+        }
+        *count = edits.count + 1;
+        return 1;
+    }
+    if (!edits.count) {
+        *out = text;
+        return 1;
+    }
+    *out = scaffold_apply_edits(arena, text, &edits);
+    if (!out->len) {
+        *error = "there is not enough memory";
+        return 0;
+    }
+    *count = edits.count;
+    return 1;
+}
+
+b32 scaffold_set_project_subsystem(Arena* arena, Arena* scratch, String project_path, b32 windows, char* error,
+                                   u32 error_capacity) {
+    if (error && error_capacity) error[0] = 0;
+    if (!str_eq_nocase(path_extension(project_path), STR(".vcxproj"))) {
+        scaffold_error(error, error_capacity, "Only C++ projects have a linker subsystem: ", project_path, ".");
+        return 0;
+    }
+    ArenaMark mark = arena_mark(arena);
+    ArenaMark scratch_mark = arena_mark(scratch);
+    String project = str_make("", 0);
+    b32 bom = 0;
+    b32 ok = scaffold_read_text(arena, scratch, project_path, "Unable to read the project ", &project, &bom, error,
+                                error_capacity);
+    String edited = str_make("", 0);
+    u32 changed = 0;
+    const char* why = 0;
+    if (ok && !scaffold_set_subsystem(arena, project, windows, &edited, &changed, &why)) {
+        char reason[256];
+        snprintf(reason, sizeof(reason), ": %s.", why ? why : "there is not enough memory");
+        scaffold_error(error, error_capacity, "Unable to change the subsystem of ", path_file_name(project_path),
+                       reason);
+        ok = 0;
+    }
+    if (ok && changed && !scaffold_replace_text(arena, scratch, project_path, bom, edited)) {
+        scaffold_error(error, error_capacity, "Unable to write the project ", project_path, ".");
+        ok = 0;
+    }
     arena_restore(scratch_mark);
     arena_restore(mark);
     return ok;

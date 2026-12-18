@@ -116,6 +116,11 @@ static void workspace_loader(void* data) {
                                             str_cstr(ws->worker_create_path), str_cstr(ws->worker_create_item_path),
                                             ws->worker_create_flags, ws->recycle, ws->create_error,
                                             sizeof(ws->create_error));
+        } else if (ws->worker_create == SCAFFOLD_SUBSYSTEM) {
+            ws->create_ok = scaffold_set_project_subsystem(&memory->files, &memory->scratch,
+                                                           str_cstr(ws->worker_create_path),
+                                                           (ws->worker_create_flags & SCAFFOLD_WINDOWS_APP) != 0,
+                                                           ws->create_error, sizeof(ws->create_error));
         } else if (ws->worker_create == SCAFFOLD_REMOVE_REFERENCE) {
             ws->create_ok = scaffold_delete_reference(&memory->files, &memory->scratch,
                                                       str_cstr(ws->worker_create_path),
@@ -147,7 +152,9 @@ static void workspace_loader(void* data) {
                                   ws->worker_keep_expanded_count);
         ws->kept_node = workspace_find_node(ws, str_cstr(ws->worker_keep_path));
     }
-    b32 project_created = ws->worker_create == SCAFFOLD_CPP_PROJECT || ws->worker_create == SCAFFOLD_CSHARP_PROJECT;
+    // A project whose subsystem changed is selected again too.
+    b32 project_created = ws->worker_create == SCAFFOLD_CPP_PROJECT || ws->worker_create == SCAFFOLD_CSHARP_PROJECT ||
+                          ws->worker_create == SCAFFOLD_SUBSYSTEM;
     if (ok && ws->create_ok && (project_created || ws->worker_create == SCAFFOLD_ITEM)) {
         // The node the UI selects (the project, or the file in it: a new C#
         // project's Program.cs, which opens like Visual Studio's), found
@@ -160,6 +167,16 @@ static void workspace_loader(void* data) {
                                          STR(SCAFFOLD_PROGRAM_FILE));
             if (program.len) {
                 created = program;
+                item = 1;
+            }
+        }
+        // A new Windows application opens its <name>.cpp (wWinMain).
+        if (ws->worker_create == SCAFFOLD_CPP_PROJECT && (ws->worker_create_flags & SCAFFOLD_WINDOWS_APP) &&
+            !(ws->worker_create_flags & SCAFFOLD_STATIC_LIBRARY)) {
+            String source = str_concat3(&memory->scratch, path_directory(created), STR(PATH_SEP_STR),
+                                        str_concat(&memory->scratch, path_stem(created), STR(".cpp")));
+            if (source.len) {
+                created = source;
                 item = 1;
             }
         }

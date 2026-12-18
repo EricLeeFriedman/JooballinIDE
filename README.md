@@ -17,9 +17,11 @@ C-style C++ with no third-party libraries.
 * **Solutions and projects.** Solution Explorer for `.sln` and `.slnx` with
   filters, solution folders, references and NuGet packages; Open Folder for
   any directory, with CMake targets on the toolbar. Create blank solutions
-  and add C++ empty projects, C++ static libraries and C# console apps, add
+  and add C++ empty projects, C++ Windows desktop applications (with a
+  starter `wWinMain`), C++ static libraries and C# console apps, add
   new items, and add project references (a referenced C++ library is linked
-  and its folder added to the include path). Rename files and projects in
+  and its folder added to the include path). Switch a C++ project's linker
+  subsystem between Console and Windows from its context menu. Rename files and projects in
   place (F2), and the project, filters and solution files follow.
 * **Code editor.** Multiple carets and column selection, auto-indent and
   bracket snapping, syntax highlighting for C/C++, C# and common languages,
