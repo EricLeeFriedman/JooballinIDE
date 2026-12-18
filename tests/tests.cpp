@@ -18183,6 +18183,34 @@ static void test_external_dependencies(void) {
         search_progress(x, &p);
         CHECK(p.external_files == 4 && live_has_symbol(x, "later_included_value"));
 
+        // A new SDK: main.cpp is unchanged (kept from the cache), yet its
+        // #include <Windows.h> finds the new SDK's Windows.h; the old SDK's
+        // headers are gone, from the index and then from the cache.
+        CHECK(search_live_close(x, main_path));
+        search_live_wait(x);
+        header_tree_file(&t, fx.dir, "sdk2/um/Windows.h", "#include <winuser.h>\nint new_sdk_value;\n");
+        header_tree_file(&t, fx.dir, "sdk2/um/winuser.h", g_test_winuser_h);
+        String sdk2 = str_concat(&s.memory.permanent, um, STR(PATH_SEP_STR "sdk2" PATH_SEP_STR "um"));
+        search_set_include_dirs(x, &sdk2, 1);
+        search_index_begin(x, &s.tree, &s.sol, str_cstr(fx.cache));
+        search_index_wait(x);
+        search_progress(x, &p);
+        CHECK(p.cache_loaded && p.external_files == 2 && p.files_reused == 2 && p.files_parsed == 2);
+        CHECK(live_has_symbol(x, "new_sdk_value") && live_has_symbol(x, "WNDCLASSW") && !live_has_symbol(x, "POINT"));
+        search_index_begin(x, &s.tree, &s.sol, str_cstr(fx.cache));
+        search_index_wait(x);
+        search_progress(x, &p);
+        CHECK(p.external_files == 2 && p.files_reused == 4 && p.files_parsed == 0);
+
+        // A header nothing includes any more leaves the cache.
+        header_tree_file(&t, fx.dir, "app/main.cpp", "int main() { return 0; }\n");
+        search_index_begin(x, &s.tree, &s.sol, str_cstr(fx.cache));
+        search_index_wait(x);
+        search_index_begin(x, &s.tree, &s.sol, str_cstr(fx.cache));
+        search_index_wait(x);
+        search_progress(x, &p);
+        CHECK(p.external_files == 0 && !live_has_symbol(x, "new_sdk_value") && live_has_symbol(x, "app_local_value"));
+
         // Without include directories there are none.
         search_set_include_dirs(x, 0, 0);
         search_index_rebuild(x, &s.tree, &s.sol, str_cstr(fx.cache));
@@ -18197,6 +18225,75 @@ static void test_external_dependencies(void) {
     snprintf(cache_dir, sizeof(cache_dir), "%s/.jooballin", fx.dir);
     header_tree_remove(&t);
     test_remove_directory(cache_dir);
+    test_remove_directory(fx.dir);
+}
+
+// The files and symbols External Dependencies add are the same, in the same
+// order, whatever the number of index threads (axiom 9).
+static void test_external_dependencies_deterministic(void) {
+    static HeaderTree t;
+    memset(&t, 0, sizeof(t));
+    SearchFixture fx;
+    snprintf(fx.dir, sizeof(fx.dir), "jooballin_external_order_%llu", (unsigned long long)platform_ticks());
+    CHECK(test_make_directory(fx.dir));
+    snprintf(fx.sln, sizeof(fx.sln), "%s/App.slnx", fx.dir);
+    fx.cache[0] = 0;
+    header_tree_file(&t, fx.dir, "App.slnx", "<Solution><Project Path=\"App.vcxproj\" /></Solution>");
+    char project[2048] = "<Project><ItemGroup>";
+    char text[512];
+    for (u32 i = 0; i < 12; ++i) {
+        char name[64];
+        snprintf(name, sizeof(name), "src%u.cpp", i);
+        size_t used = strlen(project);
+        snprintf(project + used, sizeof(project) - used, "<ClCompile Include=\"%s\" />", name);
+        // Each file includes a different mix, in a different order.
+        snprintf(text, sizeof(text), "#include <h%u.h>\n#include <h%u.h>\n#include <h%u.h>\nint src_value_%u;\n",
+                 (i * 7u) % 16u, (i * 3u + 5u) % 16u, (11u - i % 11u) % 16u, i);
+        header_tree_file(&t, fx.dir, name, text);
+    }
+    size_t used = strlen(project);
+    snprintf(project + used, sizeof(project) - used, "</ItemGroup></Project>");
+    header_tree_file(&t, fx.dir, "App.vcxproj", project);
+    for (u32 i = 0; i < 24; ++i) {
+        char name[64];
+        snprintf(name, sizeof(name), "sdk/h%u.h", i);
+        snprintf(text, sizeof(text), "#include <h%u.h>\n#include \"h%u.h\"\nstruct header_type_%u { int a; };\n",
+                 (i * 5u + 16u) % 24u, (i + 17u) % 24u, i);
+        header_tree_file(&t, fx.dir, name, text);
+    }
+    static char order[2][16384];
+    for (u32 run = 0; run < 2; ++run) {
+        SearchConfig config = test_search_config();
+        config.threads = run == 0 ? 1 : 4;
+        SearchSession s;
+        search_session_open_with(&s, &fx, config);
+        if (!s.ok) {
+            search_session_close(&s);
+            continue;
+        }
+        SearchIndex* x = &s.index;
+        String root = platform_absolute_path(&s.memory.permanent, &s.memory.scratch, str_cstr(fx.dir));
+        String sdk = str_concat(&s.memory.permanent, root, STR(PATH_SEP_STR "sdk"));
+        search_set_include_dirs(x, &sdk, 1);
+        search_index_begin(x, &s.tree, &s.sol, str_make("", 0));
+        search_index_wait(x);
+        SearchProgress p;
+        search_progress(x, &p);
+        CHECK(p.external_files == 24);
+        u32 at = 0;
+        for (u32 f = 0; f < x->file_count; ++f) {
+            String name = search_file_name(x, f);
+            at += (u32)snprintf(order[run] + at, sizeof(order[run]) - at, "%.*s;", (int)name.len, name.data);
+        }
+        for (u32 i = 0; i < x->symbol_count && at < sizeof(order[run]) - 64; ++i) {
+            String name = search_symbol_name(x, i);
+            at += (u32)snprintf(order[run] + at, sizeof(order[run]) - at, "%.*s@%u;", (int)name.len, name.data,
+                                x->symbol_file[i]);
+        }
+        search_session_close(&s);
+    }
+    CHECK(order[0][0] && strcmp(order[0], order[1]) == 0);
+    header_tree_remove(&t);
     test_remove_directory(fx.dir);
 }
 
@@ -18329,6 +18426,7 @@ int main(int argc, char** argv) {
     test_system_header_folders();
     test_system_header_table();
     test_external_dependencies();
+    test_external_dependencies_deterministic();
     test_completion_parameter_info();
     test_completion_explicit_type();
     test_completion_document_classes();

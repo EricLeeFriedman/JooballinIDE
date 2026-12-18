@@ -64,13 +64,22 @@
 // include, and the headers those include, are indexed too, as Visual
 // Studio's IntelliSense reads them: after a file is scanned its #include
 // lines are looked up in the header table and each header not yet indexed
-// is appended to the file list, where the index threads (or the live thread,
-// for an edit) pick it up, so `#include <Windows.h>` brings WNDCLASS,
-// CreateWindowExW and the rest to completion. External files have symbols
-// but no references, no tree node and no project, and file and text
-// searches leave them out. They are cached like the solution's files, so a
-// load that finds the cache unchanged reads none of them. The table is
-// listed once, at the first index run (again on a rebuild).
+// is marked wanted (a system header's own #include lines count once it is
+// wanted itself), so `#include <Windows.h>` brings WNDCLASS,
+// CreateWindowExW and the rest to completion. Indexing runs in rounds: the
+// threads index every file in the list, then the last one appends the
+// wanted headers that have no file yet, in header table order, and the
+// next round indexes those; a run ends with a round that wants nothing new.
+// The order files are appended in never depends on which thread scanned
+// what (the live thread does the same, alone, for an edit). Each file keeps
+// the #include lines that name system headers (stored with its cache
+// record), so an unchanged file still wants its headers, looked up again
+// in the table of this run (a new SDK). External files have symbols but no
+// references, no tree node and no project, and file and text searches
+// leave them out. They are cached like the solution's files, so a load that
+// finds the cache unchanged reads none of them; one nothing wants any more
+// is left out of the next cache. The table is listed once, at the first
+// index run (again on a rebuild).
 #pragma once
 
 #include "solution/tree.h"
@@ -275,16 +284,31 @@ struct SearchIndex {
     volatile u32 ref_count;      // published
 
     // External Dependencies: the header table, each header's file
-    // (INVALID_INDEX until it is included, SEARCH_HEADER_DROPPED when it did
-    // not fit) and what appending them takes. Files are appended under
-    // ext_lock and published with a release store of file_count; index
-    // threads finish only once no thread is scanning a file that may add
-    // more (scanning).
+    // (INVALID_INDEX until it is appended, SEARCH_HEADER_DROPPED when it did
+    // not fit) and which headers the files include (a bit per header, set
+    // by any thread). Files are appended under ext_lock, by one thread at a
+    // time between rounds, and published with a release store of
+    // file_count.
     SystemHeaders headers;
     volatile u32* header_file;
+    volatile u32* header_wanted;   // SYSTEM_HEADER_MAX bits
     volatile u32  ext_lock;
-    volatile u32  scanning;
     volatile u32  external_files;
+    // The #include lines of each file that name system headers (append
+    // only, like symbols; under publish_lock): file_includes is
+    // (first << 32) | count into the include_* columns.
+    volatile u64* file_includes;
+    u32*  include_name;            // offset into include_chars
+    u8*   include_len;
+    u8*   include_quoted;
+    char* include_chars;
+    u32   include_count;
+    u32   include_chars_used;
+    // Rounds: the threads still in the round, whether another follows, and
+    // a count of rounds ended (the others wait for it to change).
+    volatile u32  round_active;
+    volatile u32  round_more;
+    volatile u32  round_seq;
     u32           external_label;  // "External Dependencies" in file_chars
     u32           external_label_len;
     volatile u32  headers_ready;   // the table was listed (by index thread 1 while thread 0 loads the cache)
