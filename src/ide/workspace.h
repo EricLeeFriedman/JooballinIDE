@@ -142,7 +142,9 @@ b32  workspace_reload(Workspace* ws, b32 rebuild_index);
 // project file `item_path` (SCAFFOLD_PROJECT_REFERENCE), or removing the
 // reference named `item_path` of kind `flags` (a ReferenceKind: package,
 // assembly or project; SCAFFOLD_REMOVE_REFERENCE) from the project at
-// `project_path`, then loading that solution. It replaces any request in flight, like workspace_open.
+// `project_path`, or setting the linker subsystem of the C++ project at
+// `project_path` (SCAFFOLD_SUBSYSTEM: Windows with SCAFFOLD_WINDOWS_APP in
+// `flags`, else Console), then loading that solution. It replaces any request in flight, like workspace_open.
 // When a project, file or reference cannot be created the solution loads as
 // it is; when a solution cannot be created nothing is loaded
 // (WORKSPACE_EMPTY). Returns 0 when the paths cannot be used.
@@ -168,7 +170,8 @@ b32  workspace_delete(Workspace* ws, String solution_path, String project_path, 
 // was superseded or closed) with its ScaffoldKind and, when it failed, a
 // sentence saying why in *error (null when it worked). *node is the tree
 // node of the project or file created (a C# project created with its
-// Program.cs: that file; a renamed file or project), found by the loader (INVALID_INDEX for a
+// Program.cs, or a Windows application with its <name>.cpp: that file; a
+// renamed file or project; a project whose subsystem was set), found by the loader (INVALID_INDEX for a
 // solution, a reference, a failure or a project or file the tree does not
 // show).
 b32  workspace_take_creation(Workspace* ws, u32* kind, const char** error, u32* node);

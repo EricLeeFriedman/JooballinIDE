@@ -9,7 +9,13 @@
 // mapping for every solution configuration (.sln) or the platforms C++ needs
 // (.slnx). A C++ project is an Empty Project (an application) or, with
 // SCAFFOLD_STATIC_LIBRARY, a Static Library (ConfigurationType
-// StaticLibrary: building it makes a .lib). A C# project is a console
+// StaticLibrary: building it makes a .lib), or, with SCAFFOLD_WINDOWS_APP, a
+// Windows Desktop Application (linker SubSystem Windows, _WINDOWS, and a
+// <name>.cpp whose wWinMain registers a window class, creates a window and
+// runs its message loop; user32 and gdi32 come with the libraries MSBuild
+// links by default). A C++ application's linker subsystem can be switched
+// between Console and Windows later (SCAFFOLD_SUBSYSTEM, Visual Studio's
+// Linker > System > SubSystem property). A C# project is a console
 // application, like Visual Studio's Console App, and can get its Program.cs
 // (a top-level statement that prints Hello, World!). It also gets a
 // NuGet.Config without package sources in its folder (unless the folder has
@@ -50,12 +56,14 @@ enum ScaffoldKind {
     SCAFFOLD_PROJECT_REFERENCE,  // a C++ project of the solution added to a C++ project
     SCAFFOLD_RENAME,             // a file or project renamed on disk and in the files that list it
     SCAFFOLD_DELETE,             // a file removed from the files that list it (and deleted), or a project removed
+    SCAFFOLD_SUBSYSTEM,          // a C++ project's linker subsystem set (Console, or Windows with SCAFFOLD_WINDOWS_APP)
     SCAFFOLD_KIND_COUNT,
 };
 
 enum ScaffoldFlags {
     SCAFFOLD_PROGRAM = 1,         // a new C# project gets its Program.cs
     SCAFFOLD_STATIC_LIBRARY = 2,  // a new C++ project is a static library (.lib)
+    SCAFFOLD_WINDOWS_APP = 4,     // a new C++ project is a Windows (GUI) application; SCAFFOLD_SUBSYSTEM: Windows
 };
 
 // The file SCAFFOLD_PROGRAM writes next to the project.
@@ -101,12 +109,20 @@ String scaffold_relative_path(Arena* arena, String from_dir, String to, char sep
 // File contents, built in `arena` (empty when it is full). Text uses CRLF
 // line endings like Visual Studio's templates.
 String scaffold_solution_text(Arena* arena, b32 slnx, ScaffoldGuid solution_guid);
-// A .vcxproj is an application, or a static library when `static_library`.
-String scaffold_vcxproj_text(Arena* arena, String name, ScaffoldGuid project_guid, b32 static_library);
+// A .vcxproj is a console application, a static library with
+// SCAFFOLD_STATIC_LIBRARY in `flags`, or a Windows application with
+// SCAFFOLD_WINDOWS_APP (the first wins when both are given). It lists no
+// files.
+String scaffold_vcxproj_text(Arena* arena, String name, ScaffoldGuid project_guid, u32 flags);
 String scaffold_filters_text(Arena* arena);
 String scaffold_csproj_text(Arena* arena);
 // Program.cs: Console.WriteLine("Hello, World!"); as a top-level statement.
 String scaffold_program_text(Arena* arena);
+// The <name>.cpp of a new Windows application: wWinMain registers a window
+// class, creates a window titled `name` that paints "Hello, World!", and
+// runs the message loop until the window closes. Starts with a UTF-8 byte
+// order mark, so MSVC reads a name that is not ASCII as UTF-8.
+String scaffold_winmain_text(Arena* arena, String name);
 // The NuGet.Config of a new C# project: without package sources, or (once a
 // package is added) with nuget.org alone.
 String scaffold_nuget_config_text(Arena* arena);
@@ -277,10 +293,27 @@ enum ScaffoldDeleteMode {
     SCAFFOLD_DELETE_FILE = 1,    // ... and the file goes to the Recycle Bin
 };
 
+// The linker subsystem (Visual Studio's Linker > System > SubSystem,
+// link.exe's /SUBSYSTEM) of a C++ project's text, set to Windows when
+// `windows`, else Console: the text of every <SubSystem> of a <Link> in an
+// <ItemDefinitionGroup> changes, and so does the _CONSOLE or _WINDOWS entry
+// of every <PreprocessorDefinitions> of a <ClCompile> there (the macro
+// Visual Studio's templates define for each). A project whose item
+// definitions set no subsystem gets an unconditional
+// <ItemDefinitionGroup><Link><SubSystem> where scaffold_add_include_directory
+// puts its group. Everything else is kept as it was. Writes the text to
+// *out (the text itself when nothing changes) and how many places changed
+// to *count. Returns 0 (and why in *error) when the text is not a project
+// this can edit, its configurations build no application (only
+// ConfigurationType Application links a program), or `arena` is full.
+b32 scaffold_set_subsystem(Arena* arena, String text, b32 windows, String* out, u32* count, const char** error);
+
 // Creates what `kind` names on disk. A solution is created at
 // `solution_path` (with its directory); a project at `project_path` (with
 // its directory, with SCAFFOLD_PROGRAM in `flags` a C# project's Program.cs,
-// and with SCAFFOLD_STATIC_LIBRARY a C++ project that builds a .lib) and
+// with SCAFFOLD_STATIC_LIBRARY a C++ project that builds a .lib, and with
+// SCAFFOLD_WINDOWS_APP a Windows application with its <name>.cpp, listed in
+// the project and in its .filters under Source Files) and
 // added to the solution at `solution_path`, whose file is rewritten through
 // a temporary file. Refuses to overwrite anything. All
 // memory comes from `arena` and `scratch` (restored). On failure returns 0
@@ -337,6 +370,12 @@ b32 scaffold_rename(Arena* arena, Arena* scratch, String solution_path, String p
 // Memory and errors as scaffold_create.
 b32 scaffold_delete(Arena* arena, Arena* scratch, String solution_path, String project_path, String path, u32 mode,
                     String recycle, char* error, u32 error_capacity);
+// Sets the linker subsystem of the C++ project at `project_path`
+// (scaffold_set_subsystem: Windows when `windows`), which is rewritten
+// through a temporary file unless nothing changes. Memory and errors as
+// scaffold_create.
+b32 scaffold_set_project_subsystem(Arena* arena, Arena* scratch, String project_path, b32 windows, char* error,
+                                   u32 error_capacity);
 // Removes the reference `name` of `item_type` (scaffold_remove_reference)
 // from the project at `project_path`, which is rewritten through a temporary
 // file. A C++ project reference takes its include directory with it

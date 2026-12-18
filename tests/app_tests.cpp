@@ -2361,6 +2361,85 @@ static void test_shell_create(void) {
         g_app.delete_for_good = 0;
     }
 
+    printf("shell: windows application and subsystem\n");
+    // The Solution Explorer's context menu switches Core (an Empty Project,
+    // a console program) to the Windows subsystem and back.
+    {
+        u32 core_node = INVALID_INDEX;
+        for (u32 i = 0; i < ws->tree.count; ++i) {
+            if (ws->tree.nodes[i].kind == NODE_PROJECT && ws->tree.nodes[i].label == STR("Core")) core_node = i;
+        }
+        require(core_node != INVALID_INDEX, "Core node");
+        g_app.explorers[g_app.explorer_view].selected_node = core_node;
+        String core_path = str_make("", 0);
+        for (u32 i = 0; i < ws->sol.project_count; ++i) {
+            if (ws->sol.projects[i].name == STR("Core")) core_path = ws->sol.projects[i].abs_path;
+        }
+        char core_file[1024];
+        snprintf(core_file, sizeof(core_file), "%.*s", (int)core_path.len, core_path.data);
+        u32 projects = ws->sol.project_count;
+        app_execute(APP_CMD_SUBSYSTEM_WINDOWS);
+        require(shell_wait_workspace(), "subsystem windows");
+        CHECK(workspace_ready(ws) && !g_app.error_open && ws->sol.project_count == projects);
+        String core_text = str_make("", 0);
+        CHECK(platform_read_file(&g_arena, &g_app.ui_memory.scratch, str_cstr(core_file), &core_text) &&
+              str_find(core_text, STR("<SubSystem>Windows</SubSystem>"), 0) != INVALID_INDEX &&
+              str_find(core_text, STR("<SubSystem>Console</SubSystem>"), 0) == INVALID_INDEX);
+        u32 selected_core = g_app.explorers[g_app.explorer_view].selected_node;
+        CHECK(selected_core < ws->tree.count && ws->tree.nodes[selected_core].label == STR("Core"));
+        app_execute(APP_CMD_SUBSYSTEM_CONSOLE);
+        require(shell_wait_workspace(), "subsystem console");
+        CHECK(workspace_ready(ws) && !g_app.error_open);
+        CHECK(platform_read_file(&g_arena, &g_app.ui_memory.scratch, str_cstr(core_file), &core_text) &&
+              str_find(core_text, STR("<SubSystem>Windows</SubSystem>"), 0) == INVALID_INDEX &&
+              str_find(core_text, STR("<SubSystem>Console</SubSystem>"), 0) != INVALID_INDEX);
+        // A static library has no subsystem: the command says why.
+        u32 engine_node = INVALID_INDEX;
+        for (u32 i = 0; i < ws->tree.count; ++i) {
+            if (ws->tree.nodes[i].kind == NODE_PROJECT && ws->tree.nodes[i].label == STR("Engine")) engine_node = i;
+        }
+        require(engine_node != INVALID_INDEX, "Engine node");
+        g_app.explorers[g_app.explorer_view].selected_node = engine_node;
+        app_execute(APP_CMD_SUBSYSTEM_WINDOWS);
+        require(shell_wait_workspace(), "subsystem of a library");
+        CHECK(workspace_ready(ws) && g_app.error_open && strstr(g_app.error_text, "does not build a program") != 0);
+        shell_key(VK_RETURN);
+        CHECK(!g_app.error_open);
+
+        // Add New Project > Windows Desktop Application: the project opens
+        // its wWinMain file.
+        app_execute(APP_CMD_ADD_PROJECT);
+        settle_shell();
+        CHECK(g_app.create.open);
+        g_app.create.choice = 3;
+        ui_text_field_set(&g_app.create.name, STR("Viewer"));
+        shell_key(VK_RETURN);
+        CHECK(!g_app.create.open);
+        require(shell_wait_workspace(), "windows application");
+        CHECK(workspace_ready(ws) && !g_app.error_open && ws->sol.project_count == projects + 1);
+        CHECK(app_edit_document() && str_ends_with_nocase(str_cstr(app_edit_document()->path), STR("\\Viewer\\Viewer.cpp")));
+        String viewer_text = str_make("", 0);
+        for (u32 i = 0; i < ws->sol.project_count; ++i) {
+            if (ws->sol.projects[i].name != STR("Viewer")) continue;
+            CHECK(platform_read_file(&g_arena, &g_app.ui_memory.scratch, ws->sol.projects[i].abs_path, &viewer_text) &&
+                  str_find(viewer_text, STR("<SubSystem>Windows</SubSystem>"), 0) != INVALID_INDEX);
+        }
+        // Remove it again, so what follows sees the solution it expects.
+        u32 viewer_node = INVALID_INDEX;
+        for (u32 i = 0; i < ws->tree.count; ++i) {
+            if (ws->tree.nodes[i].kind == NODE_PROJECT && ws->tree.nodes[i].label == STR("Viewer")) viewer_node = i;
+        }
+        require(viewer_node != INVALID_INDEX, "Viewer node");
+        g_app.explorers[g_app.explorer_view].selected_node = viewer_node;
+        app_execute(APP_CMD_DELETE_SELECTED);
+        settle_shell();
+        CHECK(g_app.delete_open && g_app.delete_choices[0] == APP_DELETE_REMOVE);
+        g_app.delete_open = 0;
+        app_delete_run(APP_DELETE_REMOVE);
+        require(shell_wait_workspace(), "remove windows application");
+        CHECK(workspace_ready(ws) && !g_app.error_open && ws->sol.project_count == projects);
+    }
+
     printf("shell: create fails\n");
     // Ctrl+Shift+N; a solution that exists is not overwritten: nothing is
     // open afterwards and a dialog says why.

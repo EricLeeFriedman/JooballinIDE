@@ -236,6 +236,8 @@ enum AppCommand {
     APP_CMD_RENAME_SELECTED,      // rename the selected file or project in place (F2 in the Solution Explorer)
     APP_CMD_DELETE_SELECTED,      // remove or delete the selected file or project (Del in the Solution Explorer)
     APP_CMD_DELETE_RUN,           // do what the delete question's answer chose
+    APP_CMD_SUBSYSTEM_CONSOLE,    // the selected C++ project's linker subsystem becomes Console
+    APP_CMD_SUBSYSTEM_WINDOWS,    // ... or Windows
     APP_CMD_TRACK_ACTIVE,         // turn the Solution Explorer view's Track Active Item on or off
     APP_CMD_RELOAD_CHANGED,       // the solution's files changed on disk
     APP_CMD_GIT_FETCH,
@@ -1788,6 +1790,7 @@ static const char* app_create_failure(u32 kind) {
     case SCAFFOLD_REMOVE_REFERENCE: return "Unable to remove the reference:\n";
     case SCAFFOLD_RENAME: return "Unable to rename:\n";
     case SCAFFOLD_DELETE: return "Unable to delete:\n";
+    case SCAFFOLD_SUBSYSTEM: return "Unable to change the subsystem:\n";
     default: return "Unable to create the project:\n";
     }
 }
@@ -4667,9 +4670,10 @@ static b32 app_file_dialog(const wchar_t* title, const wchar_t* filter, wchar_t*
 // Add New Project's templates: the dialog's choices, and the ScaffoldKind and
 // ScaffoldFlags each one creates.
 static const String g_create_templates[] = { STR("Empty Project (C++)"), STR("Static Library (C++)"),
-                                             STR("Console App (C#)") };
-static const u32 g_create_template_kinds[] = { SCAFFOLD_CPP_PROJECT, SCAFFOLD_CPP_PROJECT, SCAFFOLD_CSHARP_PROJECT };
-static const u32 g_create_template_flags[] = { 0, SCAFFOLD_STATIC_LIBRARY, 0 };
+                                             STR("Console App (C#)"), STR("Windows Desktop Application (C++)") };
+static const u32 g_create_template_kinds[] = { SCAFFOLD_CPP_PROJECT, SCAFFOLD_CPP_PROJECT, SCAFFOLD_CSHARP_PROJECT,
+                                               SCAFFOLD_CPP_PROJECT };
+static const u32 g_create_template_flags[] = { 0, SCAFFOLD_STATIC_LIBRARY, 0, SCAFFOLD_WINDOWS_APP };
 static const String g_create_formats[] = { STR("XML Solution File (.slnx)"), STR("Solution File (.sln)") };
 
 // Add New Item's templates: empty files named like Visual Studio's (Source.cpp,
@@ -5443,9 +5447,10 @@ static void app_create_run(void) {
         // The solution that is open changes: the documents stay.
         app_prepare_reload();
     }
-    u32 flags = kind == SCAFFOLD_CPP_PROJECT || kind == SCAFFOLD_CSHARP_PROJECT ? g_app.create_flags
-                : kind == SCAFFOLD_REMOVE_REFERENCE                                ? g_app.remove_kind
-                                                                                   : 0u;
+    u32 flags = kind == SCAFFOLD_CPP_PROJECT || kind == SCAFFOLD_CSHARP_PROJECT || kind == SCAFFOLD_SUBSYSTEM
+                    ? g_app.create_flags
+                : kind == SCAFFOLD_REMOVE_REFERENCE ? g_app.remove_kind
+                                                    : 0u;
     if (!workspace_create(ws, kind, solution, project, item, flags, str_cstr(g_app.create_version))) {
         b32 adds = kind == SCAFFOLD_ITEM || kind == SCAFFOLD_PACKAGE_REFERENCE || kind == SCAFFOLD_ASSEMBLY_REFERENCE ||
                    kind == SCAFFOLD_PROJECT_REFERENCE ||
@@ -5547,6 +5552,53 @@ static void app_remove_reference(void) {
     g_app.create_version[0] = 0;
     g_app.remove_kind = r->kind;
     g_app.create_request = SCAFFOLD_REMOVE_REFERENCE;
+    app_create_run();
+}
+
+// ---------------------------------------------------------------------------
+// The linker subsystem (Visual Studio's Properties > Linker > System >
+// SubSystem): the Solution Explorer's context menu switches a C++ project
+// between a console program (main) and a Windows program (wWinMain).
+
+// The C++ project holding the Solution Explorer's selection (else the
+// startup project) when its subsystem can be set: a loaded .vcxproj.
+static u32 app_subsystem_project(void) {
+    Workspace* ws = &g_app.workspace;
+    if (!workspace_ready(ws) || ws->thread_running) return INVALID_INDEX;
+    u32 project = app_item_target_project();
+    if (project >= ws->sol.project_count) return INVALID_INDEX;
+    const Project* p = &ws->sol.projects[project];
+    if (p->kind != PROJECT_KIND_CPP || !(p->flags & PROJECT_FLAG_LOADED) ||
+        !str_eq_nocase(path_extension(p->abs_path), STR(".vcxproj"))) {
+        return INVALID_INDEX;
+    }
+    return project;
+}
+
+// Sets that project's subsystem on the loader thread (scaffold_set_subsystem
+// edits the .vcxproj), which then shows the solution again.
+static void app_set_subsystem(b32 windows) {
+    Workspace* ws = &g_app.workspace;
+    if (g_app.create.open) return;
+    u32 project = app_subsystem_project();
+    if (project == INVALID_INDEX) {
+        MessageBeep(MB_OK);
+        return;
+    }
+    String sol_path = str_cstr(ws->path);
+    String project_path = ws->sol.projects[project].abs_path;
+    if (sol_path.len >= WORKSPACE_PATH_CAPACITY || project_path.len >= WORKSPACE_PATH_CAPACITY) {
+        app_show_error("Unable to change the subsystem:\n", project_path);
+        return;
+    }
+    memcpy(g_app.create_solution, sol_path.data, sol_path.len);
+    g_app.create_solution[sol_path.len] = 0;
+    memcpy(g_app.create_project, project_path.data, project_path.len);
+    g_app.create_project[project_path.len] = 0;
+    g_app.create_item[0] = 0;
+    g_app.create_version[0] = 0;
+    g_app.create_flags = windows ? (u32)SCAFFOLD_WINDOWS_APP : 0u;
+    g_app.create_request = SCAFFOLD_SUBSYSTEM;
     app_create_run();
 }
 
@@ -5999,6 +6051,8 @@ static void app_execute(u32 command) {
     case APP_CMD_RENAME_SELECTED: app_open_file_rename(); break;
     case APP_CMD_DELETE_SELECTED: app_ask_delete(); break;
     case APP_CMD_DELETE_RUN: app_delete_run(g_app.delete_chosen); break;
+    case APP_CMD_SUBSYSTEM_CONSOLE: app_set_subsystem(0); break;
+    case APP_CMD_SUBSYSTEM_WINDOWS: app_set_subsystem(1); break;
     case APP_CMD_RELOAD_CHANGED: app_reload_changed(); break;
     case APP_CMD_GIT_FETCH: app_git_command(GIT_OP_FETCH, STR("")); break;
     case APP_CMD_GIT_PULL: app_git_command(GIT_OP_PULL, STR("")); break;
@@ -6578,6 +6632,9 @@ static const UiMenuItem g_explorer_context[] = {
     { STR("&Delete"), STR("Del"), APP_CMD_DELETE_SELECTED, 0, 0, 0 },
     { STR("Re&name"), STR("F2"), APP_CMD_RENAME_SELECTED, 0, 0, 0 },
     { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
+    { STR("Set Subsystem to Conso&le (/SUBSYSTEM:CONSOLE)"), STR(""), APP_CMD_SUBSYSTEM_CONSOLE, 0, 0, 0 },
+    { STR("Set Subsystem to &Windows (/SUBSYSTEM:WINDOWS)"), STR(""), APP_CMD_SUBSYSTEM_WINDOWS, 0, 0, 0 },
+    { STR(""), STR(""), 0, UI_MENU_SEPARATOR, 0, 0 },
     { STR("&Expand All"), STR(""), APP_CMD_EXPAND_ALL, 0, 0, 0 },
     { STR("&Collapse All"), STR(""), APP_CMD_COLLAPSE_ALL, 0, 0, 0 },
     { STR("Track &Active Item"), STR(""), APP_CMD_TRACK_ACTIVE, 0, 0, 0 },
@@ -6693,9 +6750,11 @@ static u32 app_explorer(Ui* ui, UiRect r, u32 view) {
     b32 renamable = app_renamable_node(node, &rename_project, &rename_path);
     b32 delete_remove = 0, delete_file = 0;
     b32 deletable = app_deletable_node(node, &rename_project, &rename_path, &delete_remove, &delete_file);
+    b32 subsystem = app_subsystem_project() != INVALID_INDEX;
     for (u32 i = 0; i < ARRAY_COUNT(items); ++i) {
         u32 command = items[i].command;
         if ((no_path && (command == APP_CMD_REVEAL_EXPLORER || command == APP_CMD_REVEAL_TERMINAL)) ||
+            (!subsystem && (command == APP_CMD_SUBSYSTEM_CONSOLE || command == APP_CMD_SUBSYSTEM_WINDOWS)) ||
             (!removable && command == APP_CMD_REMOVE_REFERENCE) ||
             (!renamable && command == APP_CMD_RENAME_SELECTED) ||
             (!deletable && command == APP_CMD_DELETE_SELECTED)) {
