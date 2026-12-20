@@ -4390,6 +4390,60 @@ b32 completion_signature_lines(CompletionSignature* sig, const char* lines, u32 
     return sig->length > 0;
 }
 
+#define CPL_MACRO_ALIAS_HOPS 4   // `#define A B`, `#define B C`, ... followed at most this far
+
+// Skips spaces, tabs and line continuations on a #define line.
+static u32 cpl_skip_define_space(String text, u32 p) {
+    while (p < text.len) {
+        char c = text.data[p];
+        if (c == ' ' || c == '\t') {
+            ++p;
+        } else if (c == '\\' && p + 1 < text.len && (text.data[p + 1] == '\n' || text.data[p + 1] == '\r')) {
+            p += (p + 2 < text.len && text.data[p + 1] == '\r' && text.data[p + 2] == '\n') ? 3 : 2;
+        } else {
+            break;
+        }
+    }
+    return p;
+}
+
+// What an object-like macro stands for when its whole body is one
+// identifier: `#define CreateFile  CreateFileW` (the Windows API's A and W
+// names) stands for CreateFileW. Writes that identifier to `out` and
+// returns its length; 0 when the macro takes parameters, its body is
+// anything else, or its #define is not where the index says.
+static u32 cpl_macro_alias(SearchIndex* x, const CompletionSource* source, u32 macro, char* out, u32 capacity) {
+    String text = str_make("", 0);
+    u32 pos = 0;
+    if (!cpl_symbol_text(x, source, macro, &text, &pos) || pos >= text.len) return 0;
+    // The name follows `#define` on its line.
+    u32 p = pos;
+    while (p > 0 && text.data[p - 1] != '\n') --p;
+    while (p < pos && char_is_space(text.data[p])) ++p;
+    if (p >= pos || text.data[p] != '#') return 0;
+    p = cpl_skip_define_space(text, p + 1);
+    if (pos - p < 7 || memcmp(text.data + p, "define", 6) != 0 ||
+        cpl_skip_define_space(text, p + 6) != pos || p + 6 == pos) {
+        return 0;
+    }
+    p = pos + x->symbol_name_len[macro];
+    if (p > text.len || (p < text.len && text.data[p] == '(')) return 0;   // NAME(params)
+    p = cpl_skip_define_space(text, p);
+    u32 start = p;
+    while (p < text.len && cpl_ident_char(text.data[p])) ++p;
+    u32 len = p - start;
+    if (!len || len >= capacity || (text.data[start] >= '0' && text.data[start] <= '9')) return 0;
+    // Nothing but a comment may follow on the line.
+    p = cpl_skip_define_space(text, p);
+    if (p < text.len && text.data[p] != '\n' && text.data[p] != '\r' &&
+        !(text.data[p] == '/' && p + 1 < text.len && (text.data[p + 1] == '/' || text.data[p + 1] == '*'))) {
+        return 0;
+    }
+    memcpy(out, text.data + start, len);
+    out[len] = 0;
+    return len;
+}
+
 // The overloads of the function called around the caret, from the index.
 static void cpl_index_signature(SearchIndex* x, const CompletionSource* source, CompletionContext* ctx,
                                 CompletionSignature* out) {
@@ -4441,6 +4495,19 @@ static void cpl_index_signature(SearchIndex* x, const CompletionSource* source, 
         }
         if (!out->overloads) {
             u32 s = search_declared_name(x, name, len);
+            // A macro that stands for a function (`CreateFile` for
+            // CreateFileW, as the Windows headers name the A and W
+            // versions): that function's parameters, as Visual Studio shows.
+            char alias[COMPLETION_NAME_CAP];
+            for (u32 hop = 0; hop < CPL_MACRO_ALIAS_HOPS && s != INVALID_INDEX && x->symbol_kind[s] == SYMBOL_MACRO;
+                 ++hop) {
+                u32 n = cpl_macro_alias(x, source, s, alias, sizeof(alias));
+                u32 t = n ? search_declared_name(x, alias, n) : INVALID_INDEX;
+                if (t == INVALID_INDEX || t == s) break;
+                s = t;
+                name = alias;
+                len = n;
+            }
             if (s != INVALID_INDEX && (x->symbol_kind[s] == SYMBOL_FUNCTION || x->symbol_kind[s] == SYMBOL_MACRO)) {
                 cpl_add_overload(out, s);
                 // Overloads declared next to it.
