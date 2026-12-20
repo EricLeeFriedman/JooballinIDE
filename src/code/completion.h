@@ -328,6 +328,9 @@ u32  completion_declaration(CompletionSession* s, const CompletionItem* item, co
 // not know yet, or no index) the document's own declarations of it. The
 // text is the declaration as written, return type included, without
 // access modifiers. Returns 0 when there is none or it is unknown.
+// A macro that stands for a function (`#define CreateFile CreateFileW`, as
+// the Windows headers name their A and W versions, and aliases of such
+// macros) shows that function's declarations, as Visual Studio does.
 // In C#, a call of an assembly type's method (`Console.WriteLine(`,
 // `client.Messages.Create(`, `new HttpClient(`) is answered only in part:
 // it returns 0 with `dotnet_type` and `dotnet_name` set, and

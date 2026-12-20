@@ -6554,7 +6554,7 @@ static void test_completion_analyze(void) {
 }
 
 static const char* const k_completion_files[] = { "Game.vcxproj", "Game.slnx", "Shapes.h", "Shapes.cpp", "Tools.cs",
-                                                   "ChainA.h", "ChainB.h", "ChainR.h" };
+                                                   "ChainA.h", "ChainB.h", "ChainR.h", "WinApi.h" };
 
 static const char g_shapes_h[] =
     "#pragma once\n"
@@ -6589,6 +6589,26 @@ static const char g_shapes_cpp[] =
     "float compute_total(int count, float scale) { return count * scale; }\n"
     "float geo::Circle::area() const { return radius * radius; }\n";
 
+// Functions named through macros, as the Windows SDK names its A and W
+// versions.
+static const char g_winapi_h[] =
+    "#pragma once\n"
+    "WINBASEAPI HANDLE WINAPI OpenThingA(_In_ LPCSTR lpName, _In_ DWORD dwFlags);\n"
+    "WINBASEAPI HANDLE WINAPI OpenThingW(_In_ LPCWSTR lpName, _In_ DWORD dwFlags);\n"
+    "#ifdef UNICODE\n"
+    "#define OpenThing  OpenThingW\n"
+    "#else\n"
+    "#define OpenThing  OpenThingA\n"
+    "#endif // !UNICODE\n"
+    "#define OPEN_THING_ALIAS OpenThing // an alias of an alias\n"
+    "#define MakeWidgetW(cls, name) MakeWidgetExW(0, cls, name)\n"
+    "#define MakeWidget MakeWidgetW\n"
+    "#define ALIAS_LOOP_A ALIAS_LOOP_B\n"
+    "#define ALIAS_LOOP_B ALIAS_LOOP_A\n"
+    "#define ALIAS_SELF ALIAS_SELF\n"
+    "#define NOT_AN_ALIAS OpenThingW + 1\n"
+    "#define ALIAS_TO_VALUE SHAPE_MAX\n";
+
 struct CompletionFixture {
     SearchFixture fx;
     SearchSession s;
@@ -6607,12 +6627,14 @@ static b32 completion_fixture_create(CompletionFixture* f) {
     ok &= write_test_file(fx->dir, "Game.vcxproj",
                           "<Project><ItemGroup><ClInclude Include=\"Shapes.h\" /><ClCompile Include=\"Shapes.cpp\" />"
                           "<None Include=\"Tools.cs\" /><ClInclude Include=\"ChainA.h\" />"
-                          "<ClInclude Include=\"ChainB.h\" /><ClInclude Include=\"ChainR.h\" /></ItemGroup></Project>");
+                          "<ClInclude Include=\"ChainB.h\" /><ClInclude Include=\"ChainR.h\" />"
+                          "<ClInclude Include=\"WinApi.h\" /></ItemGroup></Project>");
     // A member chain whose types are declared across three files.
     ok &= write_test_file(fx->dir, "ChainA.h", "auto g_obj = Handle::make().self;\n");
     ok &= write_test_file(fx->dir, "ChainB.h", "using Handle = Mid;\ntypedef Real Mid;\n");
     ok &= write_test_file(fx->dir, "ChainR.h", "struct Real { static Real* make(); Real* self; int zzzz; };\n");
     ok &= write_test_file(fx->dir, "Shapes.h", g_shapes_h);
+    ok &= write_test_file(fx->dir, "WinApi.h", g_winapi_h);
     ok &= write_test_file(fx->dir, "Shapes.cpp", g_shapes_cpp);
     ok &= write_test_file(fx->dir, "Tools.cs",
                           "namespace Tools {\n"
@@ -7357,6 +7379,38 @@ static void test_completion_parameter_info(void) {
         src.caret = caret_text("void f() {\n    SHAPE_MAX(|", g_completion_text, sizeof(g_completion_text));
         src.length = (u32)strlen(g_completion_text);
         CHECK(!completion_signature(&f.s.index, &src, &g_context, &sig));
+
+        // A macro that stands for a function (the Windows API's
+        // `#define CreateFile CreateFileW`): that function's parameters,
+        // through aliases of aliases and to function-like macros.
+        const char* const k_aliases[] = {
+            "void f() {\n    OpenThing(L\"a\", |",
+            "void f() {\n    ::OpenThing(L\"a\", |",
+            "void f() {\n    OPEN_THING_ALIAS(L\"a\", |",
+        };
+        for (u32 i = 0; i < ARRAY_COUNT(k_aliases); ++i) {
+            src.caret = caret_text(k_aliases[i], g_completion_text, sizeof(g_completion_text));
+            src.length = (u32)strlen(g_completion_text);
+            CHECK(completion_signature(&f.s.index, &src, &g_context, &sig) && sig.argument == 1);
+            CHECK(strcmp(sig.text, "WINBASEAPI HANDLE WINAPI OpenThingW(_In_ LPCWSTR lpName, _In_ DWORD dwFlags)") == 0);
+            CHECK(str_make(sig.text + sig.param_start, sig.param_end - sig.param_start) == STR("_In_ DWORD dwFlags"));
+        }
+        src.caret = caret_text("void f() {\n    MakeWidget(|", g_completion_text, sizeof(g_completion_text));
+        src.length = (u32)strlen(g_completion_text);
+        CHECK(completion_signature(&f.s.index, &src, &g_context, &sig));
+        CHECK(strcmp(sig.text, "#define MakeWidgetW(cls, name) MakeWidgetExW(0, cls, name)") == 0);
+        CHECK(str_make(sig.text + sig.param_start, sig.param_end - sig.param_start) == STR("cls"));
+        // Macros that stand for no function show nothing: loops, a value,
+        // an expression.
+        const char* const k_not_aliases[] = {
+            "void f() {\n    ALIAS_LOOP_A(|", "void f() {\n    ALIAS_SELF(|",
+            "void f() {\n    NOT_AN_ALIAS(|", "void f() {\n    ALIAS_TO_VALUE(|",
+        };
+        for (u32 i = 0; i < ARRAY_COUNT(k_not_aliases); ++i) {
+            src.caret = caret_text(k_not_aliases[i], g_completion_text, sizeof(g_completion_text));
+            src.length = (u32)strlen(g_completion_text);
+            CHECK(!completion_signature(&f.s.index, &src, &g_context, &sig));
+        }
 
         // Functions the document declares that the index does not know yet,
         // return type and all, overloads included; calls and constructed

@@ -30,7 +30,8 @@ C-style C++ with no third-party libraries.
   `.`, `->` and `::`, and C# namespaces, types and members read straight from
   .NET and NuGet assemblies. The Windows SDK and MSVC headers your files
   `#include` (`<Windows.h>`, `<vector>`) are indexed too, as Visual Studio's
-  External Dependencies. Parameter info with overloads, Go To Definition
+  External Dependencies. Parameter info with overloads (Windows API macros
+  like `CreateFile` show the `CreateFileW` they stand for), Go To Definition
   (`F12`), Rename across the solution (`Alt+Shift+R`), and Quick Actions and
   Refactorings (`Alt+Enter`).
 * **Navigation and search.** Go To Symbol, Open Any File, Toggle
