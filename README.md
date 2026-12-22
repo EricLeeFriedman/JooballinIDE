@@ -113,3 +113,9 @@ and review the image diff.
 * Known limits: MSBuild conditions are not evaluated in the Solution Explorer
   (every item is shown), CMake files are read rather than run, and the symbol
   scanner is lexical (the first `#if` branch only, no macro expansion).
+
+## License
+
+Copyright (c) 2026 Eric Lee Friedman. All rights reserved. The code may not
+be used, copied, modified or distributed without written permission; see
+[LICENSE](LICENSE).
