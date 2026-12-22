@@ -113,3 +113,7 @@ and review the image diff.
 * Known limits: MSBuild conditions are not evaluated in the Solution Explorer
   (every item is shown), CMake files are read rather than run, and the symbol
   scanner is lexical (the first `#if` branch only, no macro expansion).
+
+## License
+
+JooballinIDE is released under the [MIT License](LICENSE).
