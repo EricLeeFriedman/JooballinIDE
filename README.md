@@ -116,4 +116,6 @@ and review the image diff.
 
 ## License
 
-JooballinIDE is released under the [MIT License](LICENSE).
+Copyright (c) 2026 Eric Lee Friedman. All rights reserved. The code may not
+be used, copied, modified or distributed without written permission; see
+[LICENSE](LICENSE).
