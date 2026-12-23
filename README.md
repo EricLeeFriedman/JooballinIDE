@@ -116,6 +116,9 @@ and review the image diff.
 
 ## License
 
-Copyright (c) 2026 Eric Lee Friedman. All rights reserved. The code may not
-be used, copied, modified or distributed without written permission; see
-[LICENSE](LICENSE).
+JooballinIDE is source-available under the
+[PolyForm Noncommercial License 1.0.0](LICENSE). You may use, change and share
+it for any noncommercial purpose. Commercial use needs separate permission from
+the copyright holder.
+
+Required Notice: Copyright (c) 2026 Eric Lee Friedman
